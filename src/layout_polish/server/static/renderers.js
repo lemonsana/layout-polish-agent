@@ -88,6 +88,82 @@
       .join(" · ");
   }
 
+  function deriveRecommendations(b) {
+    const recs = [];
+    const silk = b.M1_silkscreen_audit || {};
+    const ang = b.M2_right_acute_angles || {};
+    const dec = b.M3_decoupling_audit || {};
+    const diffs = b.M4_diff_pairs || [];
+    const gnd = b.M5_ground_system || {};
+
+    const silkConf = silk.total_conflict_count || 0;
+    const silkIssues = silk.total_issue_count || 0;
+    if (silkIssues > 0) {
+      recs.push({
+        mode: "auto",
+        priority: silkConf > 0 ? "P0" : "P1",
+        title: silkConf > 0 ? "自动重排丝印，消除 " + silkConf + " 处空间冲突" : "统一规范 " + silkIssues + " 处丝印朝向与字号",
+        reason: "可自动无碰撞重排并统一 0°/90° 朝向。",
+        action: { kind: "run", command: "silkscreen", options: {}, dry_run: true, button_label: "一键预览丝印重排" },
+      });
+    }
+    const angTot = ang.total || 0;
+    const acuteCnt = ang.acute_count || 0;
+    const rightCnt = ang.right_angle_count || 0;
+    if (angTot > 0) {
+      const includeAcute = acuteCnt > 0;
+      recs.push({
+        mode: "auto",
+        priority: includeAcute ? "P0" : "P1",
+        title: includeAcute
+          ? "安全 45° 自动倒角，处理 " + acuteCnt + " 处锐角与 " + rightCnt + " 处直角"
+          : "安全 45° 自动倒角，修复 " + rightCnt + " 处直角走线",
+        reason: "在异网间距安全区内自动切 45° 斜角，自动跳过焊盘/过孔锚点。",
+        action: { kind: "run", command: "chamfer", options: { include_acute: includeAcute }, dry_run: true, button_label: "一键预览 45° 倒角" },
+      });
+    }
+    if ((dec.issue_count || 0) > 0) {
+      const counts = dec.counts_by_type || {};
+      const severe = (counts.REVERSED_ORDER || 0) + (counts.MISSING_CAP || 0);
+      recs.push({
+        mode: "manual",
+        priority: severe > 0 ? "P0" : "P1",
+        title: "整改 " + dec.issue_count + " 处芯片去耦电容布局与走线拓扑",
+        reason: "发现 " + (formatCounts(counts, DECOUPLE_LABELS) || "去耦告警") + "；可一键生成逐引脚整改方案。",
+        action: { kind: "advise", focus: "M3", button_label: "生成去耦整改方案" },
+      });
+    }
+    const badDiffs = diffs.filter((d) => d.status !== "OK");
+    if (badDiffs.length) {
+      recs.push({
+        mode: "manual",
+        priority: "P0",
+        title: "调整 " + badDiffs.length + " 组差分对等长",
+        reason: "建议对短线局部蛇形绕线等长，点击生成具体网络绕线建议。",
+        action: { kind: "advise", focus: "M4", button_label: "生成等长绕线建议" },
+      });
+    }
+    if ((gnd.warnings || []).length) {
+      recs.push({
+        mode: "manual",
+        priority: "P1",
+        title: "处理 " + gnd.warnings.length + " 项多地系统告警",
+        reason: String(gnd.warnings[0] || ""),
+        action: { kind: "advise", focus: "M5", button_label: "生成多地整改建议" },
+      });
+    }
+    if (!recs.length) {
+      recs.push({
+        mode: "auto",
+        priority: "P2",
+        title: "体检全部通过，可执行官方工程格式校验",
+        reason: "建议打板前做一次格式完整性校验。",
+        action: { kind: "run", command: "validate", options: {}, dry_run: false, button_label: "执行格式校验" },
+      });
+    }
+    return recs;
+  }
+
   function renderAudit(res, actions) {
     const wrap = el("div", "");
     wrap.style.display = "flex";
@@ -183,8 +259,10 @@
       const det = detailsList("展开问题明细（" + detailLines.length + " 条）", detailLines);
       if (det) card.appendChild(det);
 
-      // Smart Next-Step Recommendations (after expandable details)
-      const recs = Array.isArray(b.recommendations) ? b.recommendations : [];
+      // Smart Next-Step Recommendations (also synthesized for previously cached audit cards)
+      const recs = Array.isArray(b.recommendations) && b.recommendations.length
+        ? b.recommendations
+        : deriveRecommendations(b);
       if (recs.length) {
         const recBox = el("div", "rec-box");
         recBox.appendChild(el("div", "rec-title", "推荐下一步操作"));
