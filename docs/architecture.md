@@ -47,7 +47,7 @@ flowchart TD
   - `right_angle.py`（M2）：同层同网络线段端点拼接成图，向量点积识别锐角（`< 82°`）与非 T 型分支直角（`82°..95°`）。
   - `power_graph.py` & `decoupling.py`（M3）：构建电源网络精确切分铜线图（在焊盘/过孔/T 节点/交叉点处切分导线并桥接同网络铺铜），经三级物理电源源头识别（电源平面、两轮稳压/电感/接口递推、结构回退）与阻断 BFS 检测空间过远（`TOO_FAR`）、缺电容（`MISSING_CAP`）、未布线（`UNROUTED`）、先芯片后电容（`REVERSED_ORDER`）、多电容串联（`DAISY_CHAIN`）及 SMD 电容 GND 焊盘到最近同网络地过孔距离（`GND_VIA_TOO_FAR`/`MISSING_GND_VIA`）。
   - `diff_pair.py`（M4）：规则 + LLM 识别差分对，精确汇总同网络走线段物理长度（`mil → mm`）并计算长度差（Skew）。
-  - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC 功率区与跨地分割缝的 2D 多边形几何检查。
+  - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC/LDO 等常见电源模块地回流平面完整性（下方 GND 覆盖率、跨分割走线、输入/输出/芯片地回流连通）与跨地分割缝的 2D 多边形几何检查。
 
 ### 2.3 `optimizers/`（写回式版图优化层）
 - `geometry2d.py`：纯 Python 标准库精确 2D 欧氏几何原语（点到线段、线段到线段/交点、线段到旋转矩形焊盘距离、多边形与 EasyEDA `POUR` 区域包含与面积计算），供 M1/M2/M3/M5 复用。
