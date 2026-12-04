@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.env
+*.local.json
+
+# Raw unsanitized cloud archives (keep private, do not push to public GitHub)
+samples/_raw_epro2/
+samples/eprj3_direct/
+samples/eprj3_test/
+output/
+*.bak

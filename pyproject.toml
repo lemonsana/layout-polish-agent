@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "layout-polish-agent"
+version = "0.1.0"
+description = "AI-driven mid-to-late-stage PCB layout audit and collision-free silkscreen optimizer for JLCEDA Pro (.eprj3 & CLI)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+geometry = ["shapely>=2.0"]
+ai = ["httpx>=0.27"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+layout-polish = "layout_polish.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

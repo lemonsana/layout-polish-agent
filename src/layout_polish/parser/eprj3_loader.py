@@ -1,0 +1,392 @@
+"""Native parser for JLCEDA Pro `.eprj3` directory projects (V3 log documents).
+
+Resolves eventual-consistency `ticket` logs into clean in-memory PCB and Schematic
+models with world-space pad coordinates (in mil).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class PadWorld:
+    component_id: str
+    designator: str
+    pad_id: str
+    pad_num: str
+    net_name: str
+    layer_id: int
+    x: float
+    y: float
+    width: float
+    height: float
+    is_through_hole: bool = False
+
+
+@dataclass
+class SilkscreenItem:
+    attr_id: str
+    component_id: str
+    designator: str
+    layer_id: int
+    x: float
+    y: float
+    angle: float
+    font_size: float
+    stroke_width: float
+    visible: bool
+    origin: str = "LEFT_BOTTOM"
+
+    def approx_bbox(self) -> tuple[float, float, float, float]:
+        """Return approximate axis-aligned bounding box (x1, y1, x2, y2) in mil."""
+        text_w = max(self.font_size * 0.62 * max(len(self.designator), 1), self.font_size * 0.7)
+        text_h = self.font_size * 1.05
+        norm_angle = round(self.angle) % 360
+        if norm_angle in (90, 270):
+            w, h = text_h, text_w
+        else:
+            w, h = text_w, text_h
+        # EasyEDA LEFT_BOTTOM origin extends right/up in PCB coords (Y-up in mil)
+        if norm_angle == 0:
+            return (self.x, self.y, self.x + w, self.y + h)
+        if norm_angle == 90:
+            return (self.x - w, self.y, self.x, self.y + h)
+        if norm_angle == 180:
+            return (self.x - w, self.y - h, self.x, self.y)
+        if norm_angle == 270:
+            return (self.x, self.y - h, self.x + w, self.y)
+        # Fallback for arbitrary angles
+        diag = math.hypot(text_w, text_h) * 0.5
+        return (self.x - diag, self.y - diag, self.x + diag, self.y + diag)
+
+
+@dataclass
+class TrackSegment:
+    line_id: str
+    net_name: str
+    layer_id: int
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    width: float
+
+    @property
+    def length(self) -> float:
+        return math.hypot(self.x2 - self.x1, self.y2 - self.y1)
+
+
+@dataclass
+class ViaItem:
+    via_id: str
+    net_name: str
+    x: float
+    y: float
+    diameter: float
+    hole_diameter: float
+
+
+@dataclass
+class CopperPour:
+    pour_id: str
+    net_name: str
+    layer_id: int
+    name: str
+    path: Any
+
+
+@dataclass
+class ComponentItem:
+    comp_id: str
+    designator: str
+    footprint_uuid: str
+    layer_id: int
+    x: float
+    y: float
+    angle: float
+    attrs: dict[str, Any] = field(default_factory=dict)
+    pads: list[PadWorld] = field(default_factory=list)
+    silkscreen: SilkscreenItem | None = None
+
+
+@dataclass
+class PcbModel:
+    pcb_path: Path
+    title: str
+    components: dict[str, ComponentItem] = field(default_factory=dict)
+    tracks: list[TrackSegment] = field(default_factory=list)
+    vias: list[ViaItem] = field(default_factory=list)
+    pours: list[CopperPour] = field(default_factory=list)
+    nets: list[str] = field(default_factory=list)
+    board_outline: list[Any] = field(default_factory=list)
+    layers: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
+class Eprj3Project:
+    root_dir: Path
+    manifest_path: Path
+    name: str
+    manifest: dict[str, Any]
+    pcb_files: list[Path] = field(default_factory=list)
+    sch_files: list[Path] = field(default_factory=list)
+    pcbs: list[PcbModel] = field(default_factory=list)
+
+
+def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
+    """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id)."""
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    docs_raw: list[tuple[str, str, list[tuple[str, str, int, Any]]]] = []
+    cur_type = ""
+    cur_uuid = ""
+    cur_recs: list[tuple[str, str, int, Any]] = []
+
+    for line in raw.splitlines():
+        if not line.strip() or "||" not in line:
+            continue
+        outer_s, inner_s = line.split("||", 1)
+        outer = json.loads(outer_s)
+        rec_type = str(outer.get("type", ""))
+        rec_id = str(outer.get("id", ""))
+        ticket = int(outer.get("ticket", 0) or 0)
+        inner_clean = inner_s[:-1] if inner_s.endswith("|") else inner_s
+        inner = None if (not inner_clean or inner_clean == '""') else json.loads(inner_clean)
+
+        if rec_type == "DOCHEAD":
+            if cur_type:
+                docs_raw.append((cur_type, cur_uuid, cur_recs))
+            cur_type = str((inner or {}).get("docType", ""))
+            cur_uuid = str((inner or {}).get("uuid", ""))
+            cur_recs = []
+        else:
+            cur_recs.append((rec_type, rec_id, ticket, inner))
+
+    if cur_type:
+        docs_raw.append((cur_type, cur_uuid, cur_recs))
+
+    resolved_docs: list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]] = []
+    for dtype, duuid, recs in docs_raw:
+        latest: dict[tuple[str, str], tuple[int, Any]] = {}
+        order: list[tuple[str, str]] = []
+        for rec_type, rec_id, ticket, inner in recs:
+            key = (rec_type, rec_id)
+            if key not in latest:
+                order.append(key)
+            if inner is None:
+                latest[key] = (ticket, None)
+            else:
+                prev = latest.get(key)
+                if prev is None or ticket >= prev[0]:
+                    latest[key] = (ticket, inner)
+        active = [
+            (k[0], k[1], latest[k][1])
+            for k in order
+            if latest[k][1] is not None and isinstance(latest[k][1], dict)
+        ]
+        resolved_docs.append((dtype, duuid, active))
+    return resolved_docs
+
+
+def _rotate_local_to_world(cx: float, cy: float, angle_deg: float, lx: float, ly: float, bottom_layer: bool) -> tuple[float, float]:
+    # Bottom-layer footprints are mirrored around local X axis in EasyEDA Pro
+    if bottom_layer:
+        lx = -lx
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    wx = cx + lx * ca - ly * sa
+    wy = cy + lx * sa + ly * ca
+    return wx, wy
+
+
+def load_pcb_file(epcb2_path: Path) -> PcbModel:
+    docs = parse_log_documents(epcb2_path)
+    footprints: dict[str, dict[str, dict[str, Any]]] = {}
+    pcb_records: list[tuple[str, str, dict[str, Any]]] = []
+
+    for dtype, duuid, records in docs:
+        if dtype == "FOOTPRINT":
+            fp_pads: dict[str, dict[str, Any]] = {}
+            for rec_type, rec_id, data in records:
+                if rec_type == "PAD":
+                    fp_pads[rec_id] = data
+            footprints[duuid] = fp_pads
+        elif dtype == "PCB":
+            pcb_records = records
+
+    model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
+    comp_attrs: dict[str, dict[str, dict[str, Any]]] = {}
+    pad_nets: dict[tuple[str, str], str] = {}
+
+    for rec_type, rec_id, data in pcb_records:
+        if rec_type == "META":
+            model.title = str(data.get("title") or epcb2_path.stem)
+        elif rec_type == "LAYER":
+            lid = data.get("layerId")
+            if isinstance(lid, int):
+                model.layers[lid] = data
+        elif rec_type == "NET":
+            try:
+                parsed_id = json.loads(rec_id)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
+                    model.nets.append(str(parsed_id[1]))
+            except Exception:
+                if rec_id:
+                    model.nets.append(rec_id)
+        elif rec_type == "COMPONENT":
+            model.components[rec_id] = ComponentItem(
+                comp_id=rec_id,
+                designator="",
+                footprint_uuid="",
+                layer_id=int(data.get("layerId", 1)),
+                x=float(data.get("x", 0.0) or 0.0),
+                y=float(data.get("y", 0.0) or 0.0),
+                angle=float(data.get("angle", 0.0) or 0.0),
+                attrs=dict(data.get("attrs") or {}),
+            )
+        elif rec_type == "ATTR":
+            parent_id = str(data.get("parentId", ""))
+            key = str(data.get("key", ""))
+            if parent_id and key:
+                comp_attrs.setdefault(parent_id, {})[key] = {"_id": rec_id, **data}
+        elif rec_type == "PAD_NET":
+            try:
+                parsed_id = json.loads(rec_id)
+                # ["PAD_NET", compId, padNum, padElemId]
+                if isinstance(parsed_id, list) and len(parsed_id) >= 4:
+                    pad_nets[(str(parsed_id[1]), str(parsed_id[3]))] = str(data.get("padNet", ""))
+            except Exception:
+                pass
+        elif rec_type == "LINE":
+            layer_id = int(data.get("layerId", 0) or 0)
+            net_name = str(data.get("netName", "") or "")
+            # Copper routing layers are typically 1 (Top), 2 (Bottom), 15..46 (Inner)
+            if net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
+                model.tracks.append(
+                    TrackSegment(
+                        line_id=rec_id,
+                        net_name=net_name,
+                        layer_id=layer_id,
+                        x1=float(data.get("startX", 0.0) or 0.0),
+                        y1=float(data.get("startY", 0.0) or 0.0),
+                        x2=float(data.get("endX", 0.0) or 0.0),
+                        y2=float(data.get("endY", 0.0) or 0.0),
+                        width=float(data.get("width", 0.0) or 0.0),
+                    )
+                )
+        elif rec_type == "VIA":
+            model.vias.append(
+                ViaItem(
+                    via_id=rec_id,
+                    net_name=str(data.get("netName", "") or ""),
+                    x=float(data.get("centerX", 0.0) or 0.0),
+                    y=float(data.get("centerY", 0.0) or 0.0),
+                    diameter=float(data.get("viaDiameter", 24.0) or 24.0),
+                    hole_diameter=float(data.get("holeDiameter", 12.0) or 12.0),
+                )
+            )
+        elif rec_type == "POUR":
+            model.pours.append(
+                CopperPour(
+                    pour_id=rec_id,
+                    net_name=str(data.get("netName", "") or ""),
+                    layer_id=int(data.get("layerId", 0) or 0),
+                    name=str(data.get("name", "") or ""),
+                    path=data.get("path"),
+                )
+            )
+        elif rec_type == "POLY" and data.get("polyType") == "BOARD_OUTLINE":
+            model.board_outline.append(data.get("path"))
+
+    # Hydrate components with designator, footprint, silkscreen and world pads
+    for comp_id, comp in model.components.items():
+        attrs = comp_attrs.get(comp_id, {})
+        des_attr = attrs.get("Designator")
+        fp_attr = attrs.get("Footprint")
+        if des_attr:
+            comp.designator = str(des_attr.get("value", "") or "")
+            if des_attr.get("x") is not None and des_attr.get("y") is not None:
+                comp.silkscreen = SilkscreenItem(
+                    attr_id=str(des_attr["_id"]),
+                    component_id=comp_id,
+                    designator=comp.designator,
+                    layer_id=int(des_attr.get("layerId", 3) or 3),
+                    x=float(des_attr["x"]),
+                    y=float(des_attr["y"]),
+                    angle=float(des_attr.get("angle", 0.0) or 0.0),
+                    font_size=float(des_attr.get("fontSize", 45.0) or 45.0),
+                    stroke_width=float(des_attr.get("strokeWidth", 6.0) or 6.0),
+                    visible=bool(des_attr.get("valueVisible", True)),
+                    origin=str(des_attr.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
+                )
+        if fp_attr:
+            comp.footprint_uuid = str(fp_attr.get("value", "") or "")
+        for k, v in attrs.items():
+            if k not in ("Designator", "Footprint"):
+                comp.attrs[k] = v.get("value")
+
+        fp_pads = footprints.get(comp.footprint_uuid, {})
+        is_bottom = comp.layer_id == 2
+        for pad_elem_id, pdata in fp_pads.items():
+            lx = float(pdata.get("centerX", 0.0) or 0.0)
+            ly = float(pdata.get("centerY", 0.0) or 0.0)
+            wx, wy = _rotate_local_to_world(comp.x, comp.y, comp.angle, lx, ly, is_bottom)
+            dp = pdata.get("defaultPad") or {}
+            pw = float(dp.get("width", 20.0) or 20.0)
+            ph = float(dp.get("height", pw) or pw)
+            pad_layer = int(pdata.get("layerId", comp.layer_id) or comp.layer_id)
+            if is_bottom and pad_layer == 1:
+                pad_layer = 2
+            elif is_bottom and pad_layer == 2:
+                pad_layer = 1
+            comp.pads.append(
+                PadWorld(
+                    component_id=comp_id,
+                    designator=comp.designator,
+                    pad_id=pad_elem_id,
+                    pad_num=str(pdata.get("num", "")),
+                    net_name=pad_nets.get((comp_id, pad_elem_id), ""),
+                    layer_id=pad_layer,
+                    x=wx,
+                    y=wy,
+                    width=pw,
+                    height=ph,
+                    is_through_hole=bool(pdata.get("hole") or pad_layer == 12),
+                )
+            )
+
+    return model
+
+
+def load_eprj3_project(project_path: str | Path) -> Eprj3Project:
+    """Load an `.eprj3` directory (or path to `<name>.eprj3` manifest)."""
+    p = Path(project_path)
+    if p.is_file() and p.suffix == ".eprj3":
+        manifest_path = p
+        root_dir = p.parent
+    elif p.is_dir():
+        manifests = list(p.glob("*.eprj3"))
+        if not manifests:
+            raise FileNotFoundError(f"目录 {p} 中未找到 .eprj3 工程索引文件")
+        manifest_path = manifests[0]
+        root_dir = p
+    else:
+        raise FileNotFoundError(f"无效的 .eprj3 工程路径: {p}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pcb_files = sorted(root_dir.glob("pcb/*.epcb2"))
+    sch_files = sorted(root_dir.glob("sch/**/*.esch2"))
+    pcbs = [load_pcb_file(pf) for pf in pcb_files]
+    return Eprj3Project(
+        root_dir=root_dir,
+        manifest_path=manifest_path,
+        name=str(manifest.get("name") or manifest_path.stem),
+        manifest=manifest,
+        pcb_files=pcb_files,
+        sch_files=sch_files,
+        pcbs=pcbs,
+    )

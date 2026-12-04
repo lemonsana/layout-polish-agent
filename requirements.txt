@@ -1,0 +1,5 @@
+# Core analyzer & CLI bridge use Python standard library only (zero mandatory deps).
+# Optional packages for advanced 2D polygon ops, multi-model HTTP evaluation & testing:
+# shapely>=2.0
+# httpx>=0.27
+# pytest>=8.0

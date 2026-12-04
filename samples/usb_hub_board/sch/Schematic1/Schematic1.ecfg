@@ -1,0 +1,4 @@
+{"type":"DOCHEAD","ticket":8849}||{"docType":"SCH","client":"ccbfbb06571cdf0d","uuid":"b333f004a85c3d5f","updateTime":1788351136253,"version":"1788351136253","editVersion":"3.2.186","user":{}}|
+{"type":"META","ticket":4,"id":"META"}||{"title":"Schematic1","source":"","board":"1685c5621cf84ad4","zIndex":null}|
+{"type":"RULE","ticket":8847,"id":"[\"RULE\",\"TRACK\",\"copperThickness1oz\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.127}]}}}|
+{"type":"RULE","ticket":8848,"id":"[\"RULE\",\"TRACK\",\"copperThickness2oz\"]"}||{"ruleState":"NORMAL","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.203}]}}}|
