@@ -33,7 +33,7 @@
 
 ```bash
 # 1. 克隆仓库
-git clone <your-repo-url>
+git clone https://github.com/lemonsana/layout-polish-agent.git
 cd layout-polish-agent
 
 # 2. （可选）以可编辑模式安装 CLI 命令
