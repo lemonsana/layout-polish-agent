@@ -20,7 +20,9 @@ description: Global architectural rules, hard invariants, and AI collaboration w
 | `src/layout_polish/parser/` | `.epro2 → .eprj3` 解包器与 `.eprj3` 日志流解析器（含子目录规则） |
 | `src/layout_polish/checkers/` | 确定性 PCB 规则体检引擎 M2–M5（含子目录规则） |
 | `src/layout_polish/optimizers/` | 写回式版图优化引擎 M1 丝印重排 / M2 安全倒角（含子目录规则） |
-| `src/layout_polish/agent/` | OpenAI-Compatible 多厂商大模型适配层与语义推理编排 |
+| `src/layout_polish/agent/` | OpenAI-Compatible 多厂商大模型适配层、侧边栏指令路由与确定性摘要 |
+| `src/layout_polish/server/` | 纯标准库侧边栏本地 HTTP 桥接服务、前端静态界面与 `.eext` 打包器 |
+| `extensions/lceda-sidebar/` | 嘉立创 EDA 专业版侧边栏扩展清单与入口脚本 |
 | `tests/` | 基于真实 `.eprj3` 工程的自动化测试（标准库 `unittest` 可直接运行） |
 | `samples/` | 已脱敏的真实 `.eprj3` 公开测试工程（原始未脱敏归档位于 `_raw_epro2/` 且已被 `.gitignore` 忽略） |
 | `docs/` | 真相源文档：`architecture.md`（架构与 ADR）、`PROGRESS.md`（动态进度与会话交接） |

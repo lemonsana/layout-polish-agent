@@ -60,7 +60,41 @@ python -m layout_polish.cli validate samples/stm32f405_board
 
 # 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描
 python -m layout_polish.cli audit samples/stm32f405_board
+
+# 5. 对 .eprj3 工程执行 M1 丝印重排 / M2 安全 45° 倒角（支持 --dry-run 预演）
+python -m layout_polish.cli silkscreen samples/stm32f405_board --dry-run
+python -m layout_polish.cli chamfer samples/usb_hub_board --dry-run
+
+# 6. 启动侧边栏本地桥接服务（支持浏览器预览 & 嘉立创 EDA 扩展侧边栏联动）
+python -m layout_polish.cli serve --open
+
+# 7. 一次配置开机后台静默自启（免每次手敲终端，以后打开 EDA 即连）
+python -m layout_polish.cli install-autostart
+# （如需查询状态或移除自启）
+python -m layout_polish.cli autostart-status
+python -m layout_polish.cli uninstall-autostart
+
+# 8. 一键静默拉起后台服务并打开/激活嘉立创 EDA（可选直接打开指定工程）
+python -m layout_polish.cli launch samples/stm32f405_board
+
+# 9. 打包嘉立创 EDA 专业版侧边栏扩展（输出 dist/layout-polish-sidebar_v0.1.0.eext）
+python -m layout_polish.cli build-extension -o dist
 ```
+
+### 嘉立创 EDA 专业版右侧边栏安装与「免手动开终端」说明
+
+1. 运行 `python -m layout_polish.cli build-extension -o dist` 生成 `.eext` 扩展包；
+2. 打开嘉立创 EDA 专业版 → **顶部菜单 → 高级 → 扩展管理器 → 导入扩展**，选择 `dist/layout-polish-sidebar_v0.1.0.eext`；
+3. 在扩展管理器 → **已安装 → LayoutPolish Agent 侧边栏 → 配置** 中勾选 **「允许外部交互」**；
+4. **免手动敲终端配置（任选其一，只需配置一次）**：
+   - **方式 A（推荐 · 一次配置永久静默常驻）**：运行一次 `python -m layout_polish.cli install-autostart`。它会在当前用户的 Windows「启动」目录写入无黑框 `pythonw.exe` 启动项（支持中文路径、无需管理员权限）并立即在后台启动服务。之后每次开机打开嘉立创 EDA 和任意 PCB/原理图工程时，插件会自动检测到后台服务并在右侧展开贴边侧边栏，**无需再手动打开终端输入命令**（如需卸载，运行 `python -m layout_polish.cli uninstall-autostart`）。
+   - **方式 B（按需一键联动）**：直接运行 `python -m layout_polish.cli launch [可选工程路径]`，自动静默拉起本地桥接服务并激活嘉立创 EDA。
+   > **为什么需要上述本机配置？** 嘉立创 EDA 专业版扩展运行在安全前端沙箱中，官方 API 不提供直接启动本地终端或系统子进程的权限，因此通过一次性的本机无黑框自启来免去每次手动敲命令的步骤。
+5. **右侧停靠与快捷操作**：
+   - **快捷键**：按 **`Alt + Shift + L`** 随时展开/收起右侧边栏，或从顶部菜单 **「LayoutPolish」** 打开/切换「打开工程时自动唤出」；
+   - **右侧无缝贴边**：展开时会自动收起系统右侧面板并紧贴最右竖条（图层/过滤/显示/属性）满高停靠；点击标题栏最小化按钮可折叠停靠在右上角，点击即可原地向下展开；
+   - **全中文交互**：内置一键体检、丝印重排、45° 倒角、格式校验与连接诊断，支持中文 `/` 命令（如 `/一键体检`、`/丝印重排`、`/45°倒角`）、自然语言描述、多标签对话、写回前预览确认与「直接写回」开关。
+   > **关于停靠形态的平台说明**：嘉立创 EDA 专业版当前公开扩展 API 尚未开放「向顶部工具栏注入自定义图标」「向右侧原生竖条新增自定义标签页」或「原生画布分栏」接口，扩展自定义界面统一承载于 `eda.sys_IFrame`，本扩展已在官方 API 范围内实现贴右满高对齐、自动让位原生右侧面板与右上角折叠交互。
 
 ---
 

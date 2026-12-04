@@ -57,8 +57,15 @@ flowchart TD
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
 
-### 2.5 `agent/`（多厂商大模型语义层）
+### 2.5 `agent/`（多厂商大模型语义层与指令路由）
 - `llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 客户端，预置多家国内外厂商及本地 Ollama 端点，API Key 仅从环境变量读取。
+- `intent.py` & `summarize.py`：侧边栏指令路由器（斜杠命令 `/audit` / `/silkscreen` / `/chamfer` / `/validate` / `/doctor`、规则引擎离线关键词路由、可选多厂商 LLM 意图路由与确定性中文摘要生成）。
+
+### 2.6 `server/` & `extensions/lceda-sidebar/`（侧边栏本地桥接服务与 EDA 扩展）
+- `services.py`：CLI 与侧边栏共用的高层服务编排层，保证 CLI 与 UI 输出完全同源。
+- `server/app.py`：纯标准库 `ThreadingHTTPServer` 本地桥接服务（默认仅绑定 `127.0.0.1:8765`，内置 `Host` 防 DNS Rebinding 与 JLCEDA/本地 Origin CORS 守卫、写回互斥锁），提供 `/api/health`、`/api/commands`、`/api/models`、`/api/projects`、`/api/projects/add`、`/api/chat`、`/api/run` 及静态预览页面。
+- `server/static/`：Claudian 风格深色/浅色侧边栏前端（`index.html` / `style.css` / `renderers.js` / `app.js`），自动适配 `eda.sys_ClientUrl.request` 与浏览器 `fetch`，支持多标签会话、`/` 与 `@` 自动补全、结构化 M1–M5 诊断卡片、默认 `dry-run` 预览 + 确认写回与 `YOLO` 开关。
+- `extensions/lceda-sidebar/` & `server/extension_pack.py` & `server/autostart.py`：嘉立创 EDA 专业版标准扩展清单（`onStartupFinished: true`、`extension.json`、`dist/index.js` 自动收起原生右侧面板并紧贴右侧 32px 竖条满高停靠、注册 `Alt+Shift+L` 快捷键、打开 PCB/原理图标签页时自动检测服务并按配置唤出），配套纯 Python 标准库 `.eext` 打包器与 Windows UTF-16 无黑框静默自启/一键联动启动器（`install-autostart` / `launch`）。
 
 ---
 
@@ -98,3 +105,8 @@ flowchart TD
 - **背景**：早期丝印审计未考虑焊盘旋转角、`DEVICE → FOOTPRINT` 间接引用的安装孔（如 `SCREW1..4` 的 M3 孔）、EasyEDA `TPcbSinglePolygon` 矩形 `['R', x, y, w, h, rot, cornerRadius]` 的圆角板框以及板面独立 `STRING` 丝印；若审计与求解采用两套碰撞口径，容易出现“求解认为无冲突但落盘复审仍报冲突”或挪位压住安装孔/越过圆角板边的问题。
 - **决策**：① 严格按官方 `lceda-pro doc format` 核实并修正 `'R'` 槽位（`sub[5]=rot`, `sub[6]=cornerRadius`）与 9 种 `EAlign` + `mirror` 锚点映射，在 `eprj3_loader.py` 补齐 `DEVICE → FOOTPRINT` 回退解析与 `STRING` 丝印加载；② `audit_silkscreen` 与 `optimize_silkscreen` 共享同一 `SilkscreenObstacleMap`（旋转焊盘 SAT + 圆形过孔 + 圆角/多边形板框内含 + 固定丝印），保证求解结果与落盘重载审计 100% 一致；③ 采用“静态硬可行过滤 + 多目标候选位评分（贴近所属器件、归属无歧义、避让本体、0°/90° 朝向与字高/线宽规范、已净位号最小扰动）→ MRV 贪心 + 确定性 SA（单项/双项交换）+ 1-opt/2-opt 局部修复 + 残余冲突活网扩展”的求解架构，且仅对完全无硬碰撞的解经 `Epcb2Writer` 原地更新 `ATTR`（保留 `groupID` 等原字段），不可解或锁定图元优雅跳过。
 - **收益**：在全部 3 套真实板卡上实现丝印冲突 100% 归零（零字号缩水、中位距器件 `5.0 mil`、求解耗时 ~1s），写回全部通过 `lceda-pro format validate` 零新增 ERROR 门禁与无头打开复验。
+
+### ADR-008：嘉立创 EDA 侧边栏采用「原生 IFrame 扩展 + 本机标准库 HTTP 桥接 + 单文件内联」架构
+- **背景**：嘉立创 EDA 专业版扩展运行在受限沙箱中（禁止原生 `fetch()`，需经 `eda.sys_ClientUrl.request` 通信；右侧系统面板标签枚举 `ESYS_RightPanelTab` 为固定枚举，不支持第三方注入，而 `eda.sys_IFrame.openIFrame/modifyIFrame/hideIFrame/showIFrame` 支持按视口尺寸精确停靠在右侧）；同时项目需保持零 Node.js / 零第三方 Python 依赖约束（ADR-002）。
+- **决策**：① 通过标准 `extension.json`（`headerMenus` 注册于 `home`/`sch`/`pcb`）与 `edaEsbuildExportName` IIFE 入口，结合 `eda.sys_Window.getViewportSize()` 将侧边栏精确停靠在编辑器右侧，并用 `hideIFrame`/`showIFrame` 切换显隐以保留多标签会话状态；② 后端由 `layout-polish serve` 提供纯标准库 `127.0.0.1` HTTP 桥接（严格校验 `Host` 与 JLCEDA/本地 `Origin` 防止跨站驱动写盘），前端自动优先走 `eda.sys_ClientUrl.request` 并回退 `fetch`，实现 EDA 侧边栏与独立浏览器预览共用一套代码；③ 写回类操作默认走 `dry_run=True` 预览 +「确认写回」二次确认，打开 `YOLO` 开关后直接写回（依然强制走 ADR-004 快照 + `format validate` 门禁）；④ `layout-polish build-extension` 用纯 Python `zipfile` 将静态资源内联进 `iframe/index.html` 生成标准 `.eext` 扩展包。
+- **收益**：无需 Node.js 工具链即可一键产出 `.eext` 扩展包，既在嘉立创 EDA 内部无缝唤出侧边栏，也可在浏览器单独打开调试，且所有检测数值与 CLI 100% 一致。
