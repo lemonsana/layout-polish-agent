@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish.bridge.lceda_cli import LcedaCli
-from layout_polish.checkers.decoupling import check_decoupling
+from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import check_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
@@ -77,7 +77,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for pcb in proj.pcbs:
         silk = audit_silkscreen(pcb)
         angles = check_right_angles(pcb)
-        decouple = check_decoupling(pcb, max_dist_mm=args.max_decouple_mm)
+        decouple = audit_decoupling(
+            pcb,
+            max_dist_mm=args.max_decouple_mm,
+            max_gnd_via_dist_mm=args.max_gnd_via_mm,
+        )
         diffs = check_diff_pairs(pcb, warn_skew_mm=args.max_skew_mm)
         gnd = check_ground_system(pcb)
 
@@ -97,10 +101,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
                 "samples": [a.to_dict() for a in angles[:10]],
             },
-            "M3_decoupling_audit": {
-                "issue_count": len(decouple),
-                "samples": [d.to_dict() for d in decouple[:10]],
-            },
+            "M3_decoupling_audit": decouple.to_dict(),
             "M4_diff_pairs": [d.to_dict() for d in diffs],
             "M5_ground_system": gnd.to_dict(),
         }
@@ -175,6 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud = sub.add_parser("audit", help="对 .eprj3 工程执行 4+1 PCB 中后期体检与丝印冲突扫描")
     p_aud.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_aud.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
+    p_aud.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
     p_aud.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)

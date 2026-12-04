@@ -7,6 +7,7 @@ M1 silkscreen optimization, M2 chamfer clearance pre-checks, and M5 polygon chec
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from layout_polish.parser.eprj3_loader import PadWorld
 
@@ -127,3 +128,159 @@ def segment_to_pad_distance(ax1: float, ay1: float, ax2: float, ay2: float, pad:
             if best <= 0.0:
                 return 0.0
     return best
+
+
+def segment_intersection_point(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+    eps: float = 1e-9,
+) -> tuple[float, float] | None:
+    """Return exact intersection point `(ix, iy)` of two proper-crossing 2D segments, or None."""
+    r_x, r_y = ax2 - ax1, ay2 - ay1
+    s_x, s_y = bx2 - bx1, by2 - by1
+    denom = r_x * s_y - r_y * s_x
+    if abs(denom) <= eps:
+        return None
+    qp_x, qp_y = bx1 - ax1, by1 - ay1
+    t = (qp_x * s_y - qp_y * s_x) / denom
+    u = (qp_x * r_y - qp_y * r_x) / denom
+    if -eps <= t <= 1.0 + eps and -eps <= u <= 1.0 + eps:
+        t_c = max(0.0, min(1.0, t))
+        return (ax1 + t_c * r_x, ay1 + t_c * r_y)
+    return None
+
+
+def _extract_polygon_vertices(sub_path: list[Any]) -> list[tuple[float, float]]:
+    """Extract ordered 2D polygon vertices from an EasyEDA path token list."""
+    pts: list[tuple[float, float]] = []
+    i = 0
+    n = len(sub_path)
+    while i < n:
+        tok = sub_path[i]
+        if isinstance(tok, (int, float)) and i + 1 < n and isinstance(sub_path[i + 1], (int, float)):
+            pts.append((float(tok), float(sub_path[i + 1])))
+            i += 2
+        elif isinstance(tok, str):
+            cmd = tok.upper()
+            if cmd in ("L", "M") and i + 2 < n:
+                # Consume one or more (x, y) pairs following 'L'/'M'
+                i += 1
+                while i + 1 < n and isinstance(sub_path[i], (int, float)) and isinstance(sub_path[i + 1], (int, float)):
+                    pts.append((float(sub_path[i]), float(sub_path[i + 1])))
+                    i += 2
+            elif cmd == "ARC" and i + 3 < n and isinstance(sub_path[i + 2], (int, float)) and isinstance(sub_path[i + 3], (int, float)):
+                # EasyEDA path arc: ['ARC', angle, endX, endY] -> approximate with endpoint
+                pts.append((float(sub_path[i + 2]), float(sub_path[i + 3])))
+                i += 4
+            else:
+                i += 1
+        else:
+            i += 1
+    return pts
+
+
+def point_in_polygon(
+    px: float,
+    py: float,
+    polygon: list[tuple[float, float]],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if `(px, py)` lies inside (or within `margin` of boundary of) `polygon`."""
+    n = len(polygon)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = polygon[i]
+        xj, yj = polygon[j]
+        if margin > 0.0 and point_to_segment_distance(px, py, xj, yj, xi, yi) <= margin:
+            return True
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _rect_subpath_corners(sub: list[Any]) -> list[tuple[float, float]] | None:
+    if len(sub) < 5 or sub[0] != "R":
+        return None
+    try:
+        rx = float(sub[1])
+        ry = float(sub[2])
+        rw = float(sub[3])
+        rh = float(sub[4])
+        rot = float(sub[6]) if len(sub) >= 7 and sub[6] is not None else 0.0
+    except (TypeError, ValueError):
+        return None
+    # EasyEDA PCB rect: top-left (rx, ry), width extends +X, height extends -Y (Y-up mil)
+    local_corners = [(0.0, 0.0), (rw, 0.0), (rw, -rh), (0.0, -rh)]
+    if abs(rot) <= 1e-9:
+        return [(rx + lx, ry + ly) for lx, ly in local_corners]
+    rad = math.radians(rot)
+    ca, sa = math.cos(rad), math.sin(rad)
+    return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_corners]
+
+
+def _iter_pour_polygons(pour_path: Any) -> list[list[tuple[float, float]]]:
+    """Decode an EasyEDA `POUR.path` into a list of closed 2D polygon vertex lists."""
+    if not isinstance(pour_path, list) or not pour_path:
+        return []
+    polys: list[list[tuple[float, float]]] = []
+    # Could be list-of-subpaths (standard) or a single flat subpath
+    subpaths = pour_path if isinstance(pour_path[0], list) else [pour_path]
+    for sub in subpaths:
+        if not isinstance(sub, list) or not sub:
+            continue
+        if sub[0] == "R":
+            corners = _rect_subpath_corners(sub)
+            if corners:
+                polys.append(corners)
+        else:
+            pts = _extract_polygon_vertices(sub)
+            if len(pts) >= 3:
+                polys.append(pts)
+    return polys
+
+
+def point_in_pour(px: float, py: float, pour_path: Any, margin: float = 1.0) -> bool:
+    """Return True if point `(px, py)` falls inside an EasyEDA `POUR.path` (rect or polygon)."""
+    for poly in _iter_pour_polygons(pour_path):
+        if point_in_polygon(px, py, poly, margin=margin):
+            return True
+    return False
+
+
+def pour_path_bbox(pour_path: Any) -> tuple[float, float, float, float] | None:
+    """Return `(min_x, min_y, max_x, max_y)` of an EasyEDA `POUR.path`, or None if empty."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for poly in _iter_pour_polygons(pour_path):
+        for x, y in poly:
+            xs.append(x)
+            ys.append(y)
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def pour_path_area(pour_path: Any) -> float:
+    """Compute approximate total area (in mil^2) of an EasyEDA `POUR.path` via shoelace formula."""
+    total = 0.0
+    for poly in _iter_pour_polygons(pour_path):
+        n = len(poly)
+        if n < 3:
+            continue
+        acc = 0.0
+        for i in range(n):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % n]
+            acc += x1 * y2 - x2 * y1
+        total += abs(acc) * 0.5
+    return total
