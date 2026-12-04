@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -30,7 +32,7 @@ from layout_polish.agent.intent import (
     route_by_rules,
     route_with_llm,
 )
-from layout_polish.agent.llm_client import DEFAULT_VENDOR_PRESETS, ModelEndpoint
+from layout_polish.agent.llm_client import DEFAULT_VENDOR_PRESETS, ModelEndpoint, load_local_env, save_env_key
 from layout_polish.agent.summarize import help_text, summarize
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
@@ -43,11 +45,18 @@ RULES_MODEL_ID = "rules"
 class SidebarBackend:
     """Transport-independent request logic (unit-testable without sockets)."""
 
-    def __init__(self, lceda_bin: str | None = None, samples_dirs: list[Path] | None = None) -> None:
+    def __init__(
+        self,
+        lceda_bin: str | None = None,
+        samples_dirs: list[Path] | None = None,
+        env_path: Path | None = None,
+    ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
+        self.env_path = env_path
         self.recent_paths: list[str] = []
         self._write_lock = threading.Lock()
+        load_local_env(self.env_path)
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -57,6 +66,7 @@ class SidebarBackend:
         return {"ok": True, "commands": public_command_specs()}
 
     def models(self) -> dict[str, Any]:
+        load_local_env(self.env_path)
         items = [{"id": RULES_MODEL_ID, "label": "规则引擎", "model": "offline", "configured": True}]
         for ep in DEFAULT_VENDOR_PRESETS:
             local = ep.vendor == "Ollama-Local"
@@ -70,6 +80,19 @@ class SidebarBackend:
                 }
             )
         return {"ok": True, "models": items}
+
+    def set_model_key(self, vendor: str, api_key: str) -> dict[str, Any]:
+        """Save an API key to local gitignored `.env` without echoing the secret back."""
+        ep = _find_endpoint(vendor.strip())
+        if ep is None:
+            raise ValueError(f"未找到模型厂商：{vendor}")
+        save_env_key(ep.api_key_env, api_key, env_path=self.env_path)
+        return {
+            "ok": True,
+            "vendor": ep.vendor,
+            "env": ep.api_key_env,
+            "configured": ep.vendor == "Ollama-Local" or bool(os.environ.get(ep.api_key_env)),
+        }
 
     def projects(self, include_sessions: bool = True) -> dict[str, Any]:
         items = services.discover_projects(
@@ -95,11 +118,13 @@ class SidebarBackend:
         for candidate in (hint, project):
             if not candidate:
                 continue
-            if Path(candidate).exists():
+            p = Path(candidate)
+            if p.exists():
                 return candidate
+            target_name = p.stem.lower() if p.suffix.lower() == ".eprj3" else p.name.lower()
             for include_sessions in (False, True):
                 for item in self.projects(include_sessions=include_sessions)["projects"]:
-                    if item["name"].lower() == candidate.lower():
+                    if item["name"].lower() in (candidate.lower(), target_name):
                         return item["path"]
         return project or None
 
@@ -210,7 +235,7 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
         server_version = f"LayoutPolish/{__version__}"
 
         def log_message(self, fmt: str, *args: Any) -> None:  # quieter console
-            if not self.path.startswith("/static/"):
+            if not self.path.startswith("/static/") and sys.stderr is not None:
                 super().log_message(fmt, *args)
 
         # ---- helpers ----
@@ -295,13 +320,34 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
+        def _read_body(self) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                while True:
+                    size_line = self.rfile.readline().strip()
+                    if not size_line:
+                        break
+                    size = int(size_line.split(b";", 1)[0], 16)
+                    if size == 0:
+                        while True:
+                            trailer = self.rfile.readline()
+                            if trailer in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()  # consume trailing CRLF
+                return b"".join(chunks)
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length > 0 else b""
+
         def do_POST(self) -> None:  # noqa: N802
             if not self._guard():
                 return
             path = urlparse(self.path).path
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                raw = self._read_body()
+                payload = json.loads(raw.decode("utf-8") or "{}") if raw else {}
             except (ValueError, UnicodeDecodeError):
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体不是合法 JSON"})
                 return
@@ -309,6 +355,9 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
                 "/api/chat": lambda: backend.chat(payload),
                 "/api/run": lambda: backend.run(payload),
                 "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
+                "/api/models/key": lambda: backend.set_model_key(
+                    str(payload.get("vendor", "")), str(payload.get("api_key", ""))
+                ),
             }
             if path in routes:
                 self._dispatch(routes[path])
@@ -321,7 +370,8 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
             except (FileNotFoundError, ValueError) as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception as exc:  # surface engine errors to the sidebar instead of a dead socket
-                traceback.print_exc()
+                if sys.stderr is not None:
+                    traceback.print_exc()
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
     return Handler
@@ -341,6 +391,21 @@ def create_server(
     return httpd
 
 
+def _ensure_std_streams() -> None:
+    """Under Windows ``pythonw.exe``, ``sys.stdout`` and ``sys.stderr`` are ``None``."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_path = Path(tempfile.gettempdir()) / "layout_polish_bridge.log"
+        stream = log_path.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -349,10 +414,11 @@ def serve(
     allow_origins: list[str] | None = None,
     open_browser: bool = False,
 ) -> None:
+    _ensure_std_streams()
     httpd = create_server(host, port, lceda_bin=lceda_bin, allow_origins=allow_origins)
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{httpd.server_address[1]}/"
     print(f"LayoutPolish 侧边栏服务已启动：{url}")
-    print("在嘉立创 EDA 顶部菜单「LayoutPolish → 打开侧边栏」即可使用；按 Ctrl+C 停止。")
+    print("在嘉立创 EDA 顶部菜单「LayoutPolish → 打开 / 收起侧边栏」即可使用；按 Ctrl+C 停止。")
     if open_browser:
         webbrowser.open(url)
     try:

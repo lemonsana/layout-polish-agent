@@ -33,7 +33,7 @@
       </header>
 
       <!-- Settings drawer (hidden by default) -->
-      <section id="settings-drawer" class="drawer hidden" aria-label="服务设置">
+      <section id="settings-drawer" class="drawer hidden" aria-label="服务与模型设置">
         <div class="drawer-row">
           <label for="input-server-url">本地服务地址</label>
           <div class="drawer-inline">
@@ -41,7 +41,16 @@
             <button id="btn-save-server" class="btn-primary-sm" type="button">连接</button>
           </div>
         </div>
-        <p class="drawer-hint">先在终端运行 <code>python -m layout_polish.cli serve</code>；在嘉立创 EDA 扩展管理器中需开启「允许外部交互」。</p>
+        <div class="drawer-row" style="margin-top: 8px;">
+          <label for="input-api-key">大模型 API Key（仅保存在本机 .env，不上传 Git）</label>
+          <div class="drawer-inline">
+            <select id="select-vendor" class="drawer-select" aria-label="模型厂商"></select>
+            <input id="input-api-key" type="password" placeholder="粘贴 API Key（留空保存即清除）" />
+            <button id="btn-save-key" class="btn-primary-sm" type="button">保存</button>
+          </div>
+          <p id="key-status-msg" class="drawer-hint"></p>
+        </div>
+        <p class="drawer-hint">扩展管理器中需同时勾选「允许外部交互」与「显示在顶部菜单」；运行一次 <code>install-autostart</code> 后免手动开终端。</p>
       </section>
 
       <!-- Main conversation / welcome canvas -->

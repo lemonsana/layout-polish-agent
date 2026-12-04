@@ -30,6 +30,11 @@ from layout_polish.server.autostart import (
     render_vbs_launcher,
     uninstall_autostart,
 )
+from layout_polish.server.desktop_dock import (
+    adjust_rect_for_dwm_frame,
+    compute_split_rects,
+    install_dock_shortcut,
+)
 from layout_polish.server.extension_pack import build_extension
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -127,7 +132,9 @@ class TestIntentRouting(unittest.TestCase):
 
 class TestSidebarBridgeServer(unittest.TestCase):
     def setUp(self) -> None:
-        self.backend = SidebarBackend(samples_dirs=[SAMPLES_DIR])
+        self._env_td = tempfile.TemporaryDirectory()
+        self.env_file = Path(self._env_td.name) / ".env"
+        self.backend = SidebarBackend(samples_dirs=[SAMPLES_DIR], env_path=self.env_file)
         self.httpd = create_server("127.0.0.1", 0, backend=self.backend)
         self.port = self.httpd.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -138,6 +145,7 @@ class TestSidebarBridgeServer(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=5)
+        self._env_td.cleanup()
 
     def test_static_assets_and_traversal_guard(self) -> None:
         code, _, body = _http_request(self.base_url, "/")
@@ -338,6 +346,53 @@ class TestSidebarBridgeServer(unittest.TestCase):
         self.assertEqual(code2, 400)
         self.assertFalse(json.loads(raw2)["ok"])
 
+    def test_save_model_api_key_to_local_env(self) -> None:
+        with mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": ""}, clear=False):
+            code, _, raw = _http_request(
+                self.base_url,
+                "/api/models/key",
+                method="POST",
+                payload={"vendor": "DeepSeek", "api_key": "sk-test-dummy-value"},
+            )
+            self.assertEqual(code, 200)
+            resp = json.loads(raw)
+            self.assertTrue(resp["ok"])
+            self.assertTrue(resp["configured"])
+            self.assertNotIn("sk-test-dummy-value", raw.decode("utf-8"))
+            self.assertIn("DEEPSEEK_API_KEY=sk-test-dummy-value", self.env_file.read_text(encoding="utf-8"))
+
+            # Clearing with empty string removes key
+            code2, _, raw2 = _http_request(
+                self.base_url,
+                "/api/models/key",
+                method="POST",
+                payload={"vendor": "DeepSeek", "api_key": ""},
+            )
+            self.assertEqual(code2, 200)
+            self.assertFalse(json.loads(raw2)["configured"])
+
+    def test_chunked_transfer_encoding_post_supported(self) -> None:
+        """JLCEDA Pro's `eda.sys_ClientUrl.request` sends POST bodies as HTTP chunked encoding."""
+        import http.client
+
+        body = json.dumps({"command": "help"}).encode("utf-8")
+        chunked = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.putrequest("POST", "/api/run")
+            conn.putheader("Host", f"127.0.0.1:{self.port}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunked)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["command"], "help")
+
 
 class TestExtensionPackaging(unittest.TestCase):
     def test_build_extension_produces_valid_eext(self) -> None:
@@ -434,6 +489,40 @@ class TestAutostartAndLauncher(unittest.TestCase):
         )
         self.assertIn("硬件工程", text)
         self.assertIn("--port 8765", text)
+
+    def test_desktop_dock_geometry_and_shortcut_generation(self) -> None:
+        eda_r, side_r = compute_split_rects((0, 0, 1920, 1032), sidebar_width=410)
+        self.assertEqual(eda_r, (0, 0, 1510, 1032))
+        self.assertEqual(side_r, (1510, 0, 1920, 1032))
+        # Clamp extreme width to <= 45% of screen
+        eda_r2, side_r2 = compute_split_rects((0, 0, 1000, 800), sidebar_width=900)
+        self.assertEqual(side_r2[2] - side_r2[0], 450)
+        self.assertEqual(eda_r2[2], side_r2[0])
+
+        # DWM 7px shadow compensation on left/right/bottom
+        x, y, w, h = adjust_rect_for_dwm_frame(
+            desired=(1510, 0, 1920, 1032),
+            window_rect=(93, 100, 507, 907),
+            extended_rect=(100, 100, 500, 900),
+        )
+        self.assertEqual((x, y, w, h), (1503, 0, 424, 1039))
+
+        with tempfile.TemporaryDirectory() as td:
+            res = install_dock_shortcut(target_dir=Path(td), host="127.0.0.1", port=8765, width=420)
+            self.assertTrue(res["ok"])
+            script = Path(res["shortcut_path"])
+            self.assertTrue(script.is_file())
+            raw = script.read_bytes()
+            self.assertTrue(raw.startswith(b"\xff\xfe"))
+            decoded = raw.decode("utf-16")
+            self.assertIn("layout_polish.cli dock --host 127.0.0.1 --port 8765 --width 420", decoded)
+
+    def test_stale_temp_project_path_recovers_by_name(self) -> None:
+        backend = SidebarBackend(samples_dirs=[SAMPLES_DIR])
+        resolved = backend.resolve_project(r"C:\Temp\deleted_dir_xyz\stm32f405_board", None)
+        self.assertIsNotNone(resolved)
+        self.assertTrue(Path(resolved).is_dir())
+        self.assertEqual(Path(resolved).name, "stm32f405_board")
 
 
 if __name__ == "__main__":

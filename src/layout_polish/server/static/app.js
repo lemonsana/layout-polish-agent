@@ -102,6 +102,9 @@
     projectPillName: $("project-pill-name"),
     settingsDrawer: $("settings-drawer"),
     serverInput: $("input-server-url"),
+    vendorSelect: $("select-vendor"),
+    apiKeyInput: $("input-api-key"),
+    keyStatusMsg: $("key-status-msg"),
     canvas: $("canvas"),
     welcome: $("welcome"),
     welcomeTip: $("welcome-tip"),
@@ -167,8 +170,24 @@
 
     let data = {};
     try { data = rawText ? JSON.parse(rawText) : {}; } catch (_) { data = { ok: false, error: rawText.slice(0, 300) }; }
+    // JLCEDA's sys_ClientUrl proxy converts connection-refused errors into HTTP 500 {success:false, code:500}.
+    if (status === 500 && data && data.success === false && !("ok" in data)) {
+      throw new Error(
+        "无法连接本地服务 (" + url + ")。\n本地桥接服务当前未运行，请在终端运行：\npython -m layout_polish.cli serve\n（或运行 python -m layout_polish.cli install-autostart 配置开机自启）"
+      );
+    }
     if (status >= 400 || data.ok === false) {
+      if ("ok" in data && !connected) {
+        connected = true;
+        dom.statusDot.className = "status-dot ok";
+        dom.statusLabel.textContent = "已连接";
+      }
       throw new Error(data.error || "请求失败 (HTTP " + status + ")");
+    }
+    if (!connected && path !== "/api/health") {
+      connected = true;
+      dom.statusDot.className = "status-dot ok";
+      dom.statusLabel.textContent = "已连接";
     }
     return data;
   }
@@ -190,15 +209,43 @@
       commandsCache = cmdRes.commands || [];
       modelsCache = modRes.models || modelsCache;
       projectsCache = projRes.projects || [];
-      if (!state.project && projectsCache.length) {
-        state.project = projectsCache[0];
-        saveState();
+      populateVendorSelect();
+      if (projectsCache.length) {
+        const cur = state.project;
+        const exact = cur && projectsCache.find((p) => p.path === cur.path);
+        const byName = !exact && cur && projectsCache.find((p) => p.name.toLowerCase() === String(cur.name || "").toLowerCase());
+        if (exact) {
+          state.project = exact;
+        } else if (byName) {
+          state.project = byName;
+          saveState();
+        } else if (!cur || /[\\/]temp[\\/]/i.test(String(cur.path || ""))) {
+          state.project = projectsCache[0];
+          saveState();
+        }
       }
       renderTopbar();
     } catch (_) {
       connected = false;
       dom.statusDot.className = "status-dot err";
       dom.statusLabel.textContent = "未连接服务";
+    }
+  }
+
+  function populateVendorSelect() {
+    if (!dom.vendorSelect) return;
+    const prev = dom.vendorSelect.value;
+    dom.vendorSelect.innerHTML = "";
+    modelsCache.filter((m) => m.id !== "rules").forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label + (m.configured ? " ✓" : "");
+      dom.vendorSelect.appendChild(opt);
+    });
+    if (prev && Array.from(dom.vendorSelect.options).some((o) => o.value === prev)) {
+      dom.vendorSelect.value = prev;
+    } else if (state.model !== "rules") {
+      dom.vendorSelect.value = state.model;
     }
   }
 
@@ -883,6 +930,27 @@
   $("btn-save-server").addEventListener("click", () => {
     const v = dom.serverInput.value.trim();
     if (v) { state.serverUrl = v; saveState(); dom.settingsDrawer.classList.add("hidden"); refreshMetadata(); }
+  });
+  $("btn-save-key").addEventListener("click", async () => {
+    const vendor = dom.vendorSelect ? dom.vendorSelect.value : "";
+    const apiKey = dom.apiKeyInput ? dom.apiKeyInput.value.trim() : "";
+    if (!vendor) return;
+    dom.keyStatusMsg.textContent = "正在保存到本机 .env...";
+    try {
+      const res = await apiRequest("/api/models/key", "POST", { vendor, api_key: apiKey });
+      dom.apiKeyInput.value = "";
+      if (res.configured) {
+        state.model = vendor;
+        saveState();
+        dom.keyStatusMsg.textContent = "已保存并切换到 " + vendor + "（仅存本机 .env）";
+      } else {
+        if (state.model === vendor) { state.model = "rules"; saveState(); }
+        dom.keyStatusMsg.textContent = "已清除 " + vendor + " 的 API Key";
+      }
+      await refreshMetadata();
+    } catch (err) {
+      dom.keyStatusMsg.textContent = "保存失败：" + (err.message || String(err));
+    }
   });
   $("btn-theme").addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";

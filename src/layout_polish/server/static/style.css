@@ -206,8 +206,17 @@ code {
   font-family: var(--font-mono);
   font-size: 12px;
 }
-.drawer-inline input:focus {
+.drawer-inline input:focus, .drawer-select:focus {
   border-color: var(--accent);
+}
+.drawer-select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 5px 6px;
+  font-size: 11.5px;
+  color: var(--text);
+  max-width: 112px;
 }
 .drawer-hint {
   margin-top: 6px;

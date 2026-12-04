@@ -143,11 +143,53 @@ def cmd_autostart_status(args: argparse.Namespace) -> int:
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
+    if args.dock:
+        from layout_polish.server.desktop_dock import dock_with_eda
+
+        res = dock_with_eda(
+            args.project,
+            host=args.host,
+            port=args.port,
+            width=args.width,
+            follow=not args.once,
+            lceda_bin=args.lceda_bin,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+
     from layout_polish.server.autostart import launch_with_eda
 
     res = launch_with_eda(args.project, host=args.host, port=args.port, lceda_bin=args.lceda_bin)
     _emit(res)
     return 0 if res.get("ok") else 1
+
+
+def cmd_dock(args: argparse.Namespace) -> int:
+    from layout_polish.server.desktop_dock import dock_with_eda
+
+    res = dock_with_eda(
+        args.project,
+        host=args.host,
+        port=args.port,
+        width=args.width,
+        follow=not args.once,
+        lceda_bin=args.lceda_bin,
+    )
+    _emit(res)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_install_dock_shortcut(args: argparse.Namespace) -> int:
+    from layout_polish.server.desktop_dock import install_dock_shortcut
+
+    res = install_dock_shortcut(
+        target_dir=Path(args.dir) if args.dir else None,
+        host=args.host,
+        port=args.port,
+        width=args.width,
+    )
+    _emit(res)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -243,12 +285,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ln.add_argument("project", nargs="?", default=None, help="可选：要打开的 .eprj3 工程目录或文件路径")
     p_ln.add_argument("--host", default="127.0.0.1", help="桥接服务地址（默认 127.0.0.1）")
     p_ln.add_argument("--port", type=int, default=8765, help="桥接服务端口（默认 8765）")
+    p_ln.add_argument("--dock", action="store_true", help="同时以 Windows 左右无缝并排分栏模式打开侧边栏")
+    p_ln.add_argument("--width", type=int, default=410, help="并排侧边栏宽度（像素，默认 410）")
+    p_ln.add_argument("--once", action="store_true", help="仅并排对齐一次后退出监听（不随最小化自动还原 EDA）")
     p_ln.set_defaults(func=cmd_launch)
+
+    p_dk = sub.add_parser("dock", help="Windows 桌面无缝并排分栏模式（左：嘉立创 EDA，右：LayoutPolish 侧边栏，不遮挡画布）")
+    p_dk.add_argument("project", nargs="?", default=None, help="可选：要打开的 .eprj3 工程目录或文件路径")
+    p_dk.add_argument("--host", default="127.0.0.1", help="桥接服务地址（默认 127.0.0.1）")
+    p_dk.add_argument("--port", type=int, default=8765, help="桥接服务端口（默认 8765）")
+    p_dk.add_argument("--width", type=int, default=410, help="侧边栏宽度（像素，默认 410）")
+    p_dk.add_argument("--once", action="store_true", help="仅并排对齐一次后直接返回（不保持最小化联动）")
+    p_dk.set_defaults(func=cmd_dock)
+
+    p_ds = sub.add_parser("install-dock-shortcut", help="生成双击无黑框启动脚本（默认放到桌面，一键并排打开 EDA 与侧边栏）")
+    p_ds.add_argument("--dir", default=None, help="自定义保存目录（默认用户桌面 Desktop）")
+    p_ds.add_argument("--host", default="127.0.0.1", help="桥接服务地址（默认 127.0.0.1）")
+    p_ds.add_argument("--port", type=int, default=8765, help="桥接服务端口（默认 8765）")
+    p_ds.add_argument("--width", type=int, default=410, help="侧边栏宽度（像素，默认 410）")
+    p_ds.set_defaults(func=cmd_install_dock_shortcut)
 
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    from layout_polish.agent.llm_client import load_local_env
+
+    load_local_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

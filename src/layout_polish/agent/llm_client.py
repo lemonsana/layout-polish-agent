@@ -6,7 +6,78 @@ import json
 import os
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def default_env_file() -> Path:
+    """Return the local project `.env` path (gitignored)."""
+    return _REPO_ROOT / ".env"
+
+
+def load_local_env(env_path: Path | None = None, *, override: bool = False) -> dict[str, str]:
+    """Load simple KEY=VALUE lines from local `.env` into ``os.environ`` (stdlib only)."""
+    loaded: dict[str, str] = {}
+    candidates = [env_path] if env_path is not None else [default_env_file(), Path.cwd() / ".env"]
+    seen: set[str] = set()
+    for p in candidates:
+        if p is None:
+            continue
+        key_path = str(p.resolve()).lower()
+        if key_path in seen or not p.is_file():
+            continue
+        seen.add(key_path)
+        for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if not k:
+                continue
+            if override or not os.environ.get(k):
+                os.environ[k] = v
+                loaded[k] = v
+    return loaded
+
+
+def save_env_key(env_var: str, value: str, env_path: Path | None = None) -> Path:
+    """Persist a single KEY=VALUE into local gitignored `.env` and update ``os.environ``."""
+    target = Path(env_path) if env_path is not None else default_env_file()
+    clean_key = env_var.strip()
+    clean_val = value.strip()
+    if not clean_key or any(c in clean_key for c in "=\r\n "):
+        raise ValueError(f"非法的环境变量名：{env_var!r}")
+    if any(c in clean_val for c in "\r\n"):
+        raise ValueError("API Key 不能包含换行符")
+
+    lines: list[str] = []
+    if target.is_file():
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    updated = False
+    out_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip() == clean_key:
+            if clean_val:
+                out_lines.append(f"{clean_key}={clean_val}")
+            updated = True
+        else:
+            out_lines.append(line)
+    if not updated and clean_val:
+        out_lines.append(f"{clean_key}={clean_val}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8", newline="\n")
+    if clean_val:
+        os.environ[clean_key] = clean_val
+    else:
+        os.environ.pop(clean_key, None)
+    return target
 
 
 @dataclass
