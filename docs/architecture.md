@@ -1,0 +1,83 @@
+# 系统架构与技术决策（Architecture & ADRs）
+
+本文档是 **LayoutPolish Agent** 的静态架构真相源，描述模块边界、核心数据流、内部模型契约以及关键架构决策记录（ADR）。
+
+---
+
+## 1. 系统整体架构与数据流
+
+```mermaid
+flowchart TD
+    IN1["本地 .eprj3 目录 (.esch2 + .epcb2)"] --> P["parser/eprj3_loader.py"]
+    IN2["云端导出 .epro2 归档"] --> UN["parser/epro2_unpacker.py"] --> IN1
+
+    P --> M["统一内存模型: Eprj3Project / PcbModel"]
+
+    M --> C2["checkers/right_angle.py (M2)"]
+    M --> C3["checkers/decoupling.py (M3)"]
+    M --> C4["checkers/diff_pair.py (M4)"]
+    M --> C5["checkers/ground_plane.py (M5)"]
+    M --> O1["optimizers/silkscreen.py (M1)"]
+
+    M --> AG["agent/llm_client.py (多厂商 LLM 语义层)"]
+    AG -->|"隐式差分对 / 功能域标注"| C4
+    AG -->|"模拟/数字/功率域标注"| C5
+    AG -->|"排针/接口功能丝印与排版策略"| O1
+
+    O1 -->|"快照备份 + 写回 .epcb2"| WB["写回与门禁校验"]
+    C2 -->|"安全 45° 自动倒角写回"| WB
+    WB --> CLI["bridge/lceda_cli.py (format validate + open)"]
+    CLI --> RPT["JSON / HTML / SVG 前后对比诊断报告"]
+```
+
+---
+
+## 2. 模块边界与核心数据契约
+
+### 2.1 `parser/`（格式与内存模型）
+- `epro2_unpacker.py`：将 `.epro2` zip 中的 `.epru` 按 `DOCHEAD` 拆分为符合官方 `easyeda-eprj3-format` 规范的目录结构（`<name>.eprj3`、`sch/`、`pcb/`、`panel/`），按官方 `TYAxisDirection` 表仅对原理图族执行 Y 轴翻转，并在 `sanitize=True` 时清除用户信息与个人标题文本。
+- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），并将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（单位 `mil`）。
+- **核心实体**：`Eprj3Project` → `PcbModel`（`components: dict[str, ComponentItem]`、`tracks: list[TrackSegment]`、`vias: list[ViaItem]`、`pours: list[CopperPour]`、`nets: list[str]`、`board_outline`、`layers`）。
+
+### 2.2 `checkers/`（确定性只读体检层）
+- **输入**：`PcbModel`（及可选的原理图/AI 语义标签）。
+- **原则**：只读无副作用、零幻觉数学/图论计算、每条告警带精确坐标或器件/网络标识。
+- **模块清单**：
+  - `right_angle.py`（M2）：同层同网络线段端点拼接成图，向量点积识别锐角（`< 82°`）与非 T 型分支直角（`82°..95°`）。
+  - `decoupling.py`（M3）：识别 IC 电源脚与同网络去耦电容，校验空间距离及（待补）电源主干到芯片脚的铜线图 BFS 拓扑顺序与 GND 过孔距离。
+  - `diff_pair.py`（M4）：规则 + LLM 识别差分对，精确汇总同网络走线段物理长度（`mil → mm`）并计算长度差（Skew）。
+  - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC 功率区与跨地分割缝的 2D 多边形几何检查。
+
+### 2.3 `optimizers/`（写回式版图优化层）
+- `silkscreen.py`（M1）：2D 障碍物碰撞检测（焊盘、过孔、同层丝印、板框）+ 朝向/嘉立创最小字高线宽校验；写回阶段采用「快照备份 → 候选位评分/模拟退火求解 → 原子更新 `.epcb2` → `lceda-pro format validate` 校验」四步闭环。
+- M2 安全 45° 自动倒角写回遵循同一安全门禁，冲突区域优雅跳过绝不强改短路。
+
+### 2.4 `bridge/`（嘉立创 CLI 桥接层）
+- `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
+
+### 2.5 `agent/`（多厂商大模型语义层）
+- `llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 客户端，预置多家国内外厂商及本地 Ollama 端点，API Key 仅从环境变量读取。
+
+---
+
+## 3. 架构决策记录（ADR）
+
+### ADR-001：确定性几何/图论引擎与大模型语义层严格解耦
+- **背景**：纯聊天式大模型审查原理图/PCB 容易产生坐标幻觉、漏检与无法量化的弊端。
+- **决策**：所有数值测量（碰撞数、拐角角度、物理线长差、距离、多边形覆盖率）均由确定性 Python 引擎计算；LLM 仅负责语义识别（隐藏差分引脚、接口功能名、模拟/数字/功率功能域）、自然语言策略解析和整改建议生成。
+- **收益**：测试 100% 可复现、离线无 Key 时确定性体检仍可运行，且易于对多厂商大模型做客观横评。
+
+### ADR-002：核心运行与测试坚持零强制第三方依赖
+- **背景**：评审复现与开源社区试用往往卡在复杂的环境安装与二进制包编译上。
+- **决策**：核心解析、CLI 桥接、基础 4+1 体检与 `tests/` 自动化测试（`unittest`）仅使用 Python 3.10+ 标准库；高阶多边形几何（`shapely`）等作为可选加速依赖或按需引入。
+- **收益**：克隆仓库后 0 依赖 1 秒即可跑通全部核心测试与真实板子体检。
+
+### ADR-003：内置 `.epro2 → .eprj3` 规范解包与隐私自动脱敏
+- **背景**：嘉立创 EDA 桌面端在 `ONLINE` 模式下不支持直接导出离线 `.eprj3` 文件夹，绝大多数用户的历史板子在云端且默认导出为 `.epro2`。
+- **决策**：依据官方 `easyeda-eprj3-format` 与 `TYAxisDirection` 规范实现原生解包器，并默认清除 `DOCHEAD.user` 与个人标题信息；原始 `.epro2` 纳入 `.gitignore`。
+- **收益**：无缝兼容在线云端与本地 `.eprj3` 两种用户工作流，同时确保公开仓库零隐私泄露。
+
+### ADR-004：所有 `.eprj3` 写回必须受「快照 + 碰撞预检 + `format validate`」三重门禁保护
+- **背景**：直接修改文本日志流一旦产生字段缺失或跨引用悬空，可能导致编辑器无法加载或静默丢图元。
+- **决策**：统一要求写回前落盘快照备份、强制 LF 换行（配合 `.gitattributes`）、修改后自动执行 `lceda-pro format validate`，不通过即回滚。
+- **收益**：保障用户工程零损坏，满足高可靠性工程验收标准。

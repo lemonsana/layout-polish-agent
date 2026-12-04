@@ -83,17 +83,20 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 五、目标验收表与开发路线
+## 五、目标验收表
 
 完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)。
 
-- [x] **v0.1（2026-12-04）**：打通嘉立创 EDA V4.1.123 `lceda-pro` CLI 桥接、`.epro2 → .eprj3` 规范解包器、原生 `.eprj3` 解析器、4+1 基础扫描引擎与 3 块真实板子自动化测试。
-- [ ] **v0.2（期末阶段）**：完善 M2 安全 45° 自动倒角写回 + `lceda-pro format validate` 闭环；完善 M3 基于图论 BFS 的去耦“防串接/顺序反”拓扑检测。
-- [ ] **v0.3（寒假阶段）**：完成 M1 丝印全局无碰撞求解器（模拟退火/局部搜索写回 `.epcb2`）+ AI 原理图语义接口标脚；完成 M5 多地跨分割与 DCDC 功率区 2D 几何检测及 SVG/HTML 对比报告。
-- [ ] **v1.0（终评提交）**：完成 8~12 家大模型厂商同一测试集横向兼容评测报告与完整功能演示视频。
+---
+
+## 六、项目知识库与工程文档
+
+- 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
+- 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
+- AI 协作规则与按需工作流技能：[AGENTS.md](./AGENTS.md) 与 `.agents/`
 
 ---
 
-## 六、开源协议
+## 七、开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源。
