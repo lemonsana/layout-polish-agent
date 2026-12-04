@@ -155,10 +155,15 @@ def _transform_block_lines(
 
         if sanitize and rec_type == "ATTR" and isinstance(inner, dict):
             val = inner.get("value")
+            key = str(inner.get("key", ""))
             if isinstance(val, str) and (
-                re.search(r"1329\d+[A-Za-z]?", val) or "谢宇恒" in val or "夏雨荷" in val
+                key in ("Title", "Project", "ProjectName")
+                or re.search(r"^\S+-\d{6,}[A-Za-z]?-", val)
             ):
                 inner["value"] = project_title
+                modified = True
+            elif isinstance(val, str) and key in ("Author", "Designer", "DrawnBy"):
+                inner["value"] = ""
                 modified = True
 
         if flip_y and isinstance(inner, dict) and rec_type != "DOCHEAD":
