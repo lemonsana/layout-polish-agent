@@ -228,6 +228,37 @@ class TestSidebarBridgeServer(unittest.TestCase):
         board = data["result"]["boards"][0]
         self.assertEqual(board["M1_silkscreen_audit"]["total_conflict_count"], 33)
         self.assertEqual(board["M2_right_acute_angles"]["total"], 44)
+        # Smart next-step recommendations auto-map M1/M2 fixes and M3 advice
+        rec_ids = [r["id"] for r in board.get("recommendations", [])]
+        self.assertEqual(rec_ids[:3], ["fix_m1_silkscreen", "fix_m2_chamfer", "advise_m3_decoupling"])
+        self.assertEqual(board["recommendations"][1]["action"]["options"], {"include_acute": True})
+
+        # Targeted /api/advise endpoint (deterministic offline mode)
+        c_adv, _, raw_adv = _http_request(
+            self.base_url,
+            "/api/advise",
+            method="POST",
+            payload={"project": "stm32f405_board", "focus": "M3", "model": "rules"},
+        )
+        self.assertEqual(c_adv, 200)
+        adv = json.loads(raw_adv)
+        self.assertTrue(adv["ok"])
+        self.assertEqual(adv["command"], "advise")
+        self.assertGreater(len(adv["result"]["steps"]), 0)
+
+        # /api/advise with mocked LLM enrichment
+        fake_llm = {"vendor": "DeepSeek", "model": "deepseek-chat", "content": "1. 优先整改 U5.19 去耦走线顺序。"}
+        with mock.patch("layout_polish.agent.recommender.call_chat_completion", return_value=fake_llm):
+            c_adv2, _, raw_adv2 = _http_request(
+                self.base_url,
+                "/api/advise",
+                method="POST",
+                payload={"project": "stm32f405_board", "focus": "M3", "model": "DeepSeek"},
+            )
+        self.assertEqual(c_adv2, 200)
+        adv2 = json.loads(raw_adv2)
+        self.assertEqual(adv2["result"]["source"], "DeepSeek")
+        self.assertIn("U5.19", adv2["reply"])
 
     def test_dry_run_preview_then_confirm_writeback_on_temp_board(self) -> None:
         with tempfile.TemporaryDirectory() as td:

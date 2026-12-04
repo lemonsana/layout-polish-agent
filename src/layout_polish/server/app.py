@@ -33,6 +33,7 @@ from layout_polish.agent.intent import (
     route_with_llm,
 )
 from layout_polish.agent.llm_client import DEFAULT_VENDOR_PRESETS, ModelEndpoint, load_local_env, save_env_key
+from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
@@ -183,6 +184,35 @@ class SidebarBackend:
         kwargs = apply_flags(command, raw, errors) if any(str(k).startswith("--") for k in raw) else dict(raw)
         intent = Intent(command=command, options=kwargs, source="button", errors=errors)
         return self._respond(intent, payload.get("project"), bool(payload.get("dry_run", True)), [])
+
+    def advise(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Generate targeted remediation advice for M3/M4/M5 using real audit data (+ optional LLM)."""
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择工程后再生成整改方案")
+        focus = str(payload.get("focus") or "M3").upper()
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        endpoint = _find_endpoint(model_id) if model_id != RULES_MODEL_ID else None
+
+        t0 = time.perf_counter()
+        audit_report = services.build_audit_report(resolved)
+        boards = audit_report.get("boards") or []
+        if not boards:
+            raise ValueError("工程中未找到 PCB 文件")
+        advice = generate_focused_advice(boards[0], focus, endpoint=endpoint)
+        reply = advice.get("llm_advice") or f"已基于真实体检数据生成「{advice['title']}」（共 {len(advice['steps'])} 条操作建议）。"
+        return {
+            "ok": True,
+            "reply": reply,
+            "command": "advise",
+            "intent": {"command": "advise", "source": "llm" if advice["source"] != "rules" else "rules"},
+            "project": resolved,
+            "result": advice,
+            "dry_run": True,
+            "pending_write": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            "notices": advice.get("notices") or [],
+        }
 
     def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         message = str(payload.get("message", "")).strip()
@@ -354,6 +384,7 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
             routes = {
                 "/api/chat": lambda: backend.chat(payload),
                 "/api/run": lambda: backend.run(payload),
+                "/api/advise": lambda: backend.advise(payload),
                 "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
                 "/api/models/key": lambda: backend.set_model_key(
                     str(payload.get("vendor", "")), str(payload.get("api_key", ""))

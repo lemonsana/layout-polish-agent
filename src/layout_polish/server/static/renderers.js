@@ -183,20 +183,60 @@
       const det = detailsList("展开问题明细（" + detailLines.length + " 条）", detailLines);
       if (det) card.appendChild(det);
 
-      const actBar = el("div", "card-actions");
-      if ((silk.total_issue_count || 0) > 0) {
-        const b1 = el("button", "btn-secondary-sm", "预览丝印重排");
-        b1.type = "button";
-        b1.addEventListener("click", () => actions.quickRun("silkscreen"));
-        actBar.appendChild(b1);
+      // Smart Next-Step Recommendations (after expandable details)
+      const recs = Array.isArray(b.recommendations) ? b.recommendations : [];
+      if (recs.length) {
+        const recBox = el("div", "rec-box");
+        recBox.appendChild(el("div", "rec-title", "推荐下一步操作"));
+        const autoActions = [];
+        recs.forEach((rec) => {
+          const item = el("div", "rec-item");
+          const hd = el("div", "rec-head");
+          const left = el("div", "rec-head-left");
+          const isAuto = rec.mode === "auto";
+          left.appendChild(badge(isAuto ? "可自动修复" : "整改建议", isAuto ? "accent" : "warn"));
+          left.appendChild(el("span", "", rec.title || ""));
+          hd.appendChild(left);
+          if (rec.priority === "P0") hd.appendChild(badge("优先", "err"));
+          item.appendChild(hd);
+          if (rec.reason) item.appendChild(el("div", "rec-reason", rec.reason));
+
+          if (rec.action && rec.action.button_label) {
+            const ft = el("div", "rec-footer");
+            const btn = el("button", isAuto ? "btn-primary-sm" : "btn-secondary-sm", rec.action.button_label);
+            btn.type = "button";
+            btn.addEventListener("click", () => actions.runRecommendation(rec.action));
+            ft.appendChild(btn);
+            item.appendChild(ft);
+            if (isAuto && rec.action.kind === "run" && rec.action.command !== "validate") {
+              autoActions.push(rec.action);
+            }
+          }
+          recBox.appendChild(item);
+        });
+        if (autoActions.length >= 2) {
+          const allBtn = el("button", "rec-all-btn", "一键顺序预览全部自动修复（" + autoActions.length + " 项）");
+          allBtn.type = "button";
+          allBtn.addEventListener("click", () => actions.runSequence(autoActions));
+          recBox.appendChild(allBtn);
+        }
+        card.appendChild(recBox);
+      } else {
+        const actBar = el("div", "card-actions");
+        if ((silk.total_issue_count || 0) > 0) {
+          const b1 = el("button", "btn-secondary-sm", "预览丝印重排");
+          b1.type = "button";
+          b1.addEventListener("click", () => actions.quickRun("silkscreen"));
+          actBar.appendChild(b1);
+        }
+        if (angTot > 0) {
+          const b2 = el("button", "btn-secondary-sm", "预览 45° 倒角");
+          b2.type = "button";
+          b2.addEventListener("click", () => actions.quickRun("chamfer"));
+          actBar.appendChild(b2);
+        }
+        if (actBar.childElementCount) card.appendChild(actBar);
       }
-      if (angTot > 0) {
-        const b2 = el("button", "btn-secondary-sm", "预览 45° 倒角");
-        b2.type = "button";
-        b2.addEventListener("click", () => actions.quickRun("chamfer"));
-        actBar.appendChild(b2);
-      }
-      if (actBar.childElementCount) card.appendChild(actBar);
       wrap.appendChild(card);
     });
     wrap.appendChild(rawJsonDetails(res));
@@ -312,6 +352,17 @@
 
       if (meta.pending_write && (s.applied_count || 0) > 0) {
         card.appendChild(renderConfirmBar(meta, actions));
+      } else if (!res.dry_run) {
+        const nextBar = el("div", "card-actions");
+        const reAudit = el("button", "btn-secondary-sm", "重新一键体检复验");
+        reAudit.type = "button";
+        reAudit.addEventListener("click", () => actions.quickRun("audit"));
+        const valBtn = el("button", "btn-secondary-sm", "执行格式校验");
+        valBtn.type = "button";
+        valBtn.addEventListener("click", () => actions.quickRun("validate"));
+        nextBar.appendChild(reAudit);
+        nextBar.appendChild(valBtn);
+        card.appendChild(nextBar);
       }
       wrap.appendChild(card);
     });
@@ -356,6 +407,17 @@
 
       if (meta.pending_write && (s.applied_count || 0) > 0) {
         card.appendChild(renderConfirmBar(meta, actions));
+      } else if (!res.dry_run) {
+        const nextBar = el("div", "card-actions");
+        const reAudit = el("button", "btn-secondary-sm", "重新一键体检复验");
+        reAudit.type = "button";
+        reAudit.addEventListener("click", () => actions.quickRun("audit"));
+        const valBtn = el("button", "btn-secondary-sm", "执行格式校验");
+        valBtn.type = "button";
+        valBtn.addEventListener("click", () => actions.quickRun("validate"));
+        nextBar.appendChild(reAudit);
+        nextBar.appendChild(valBtn);
+        card.appendChild(nextBar);
       }
       wrap.appendChild(card);
     });
@@ -431,6 +493,28 @@
     return card;
   }
 
+  function renderAdvise(res, actions) {
+    const card = el("div", "card");
+    const head = el("div", "card-head");
+    head.appendChild(el("span", "", res.title || "整改方案"));
+    head.appendChild(badge(res.source === "rules" ? "工程清单" : res.source, "accent"));
+    card.appendChild(head);
+
+    const list = el("div", "advice-list");
+    (res.steps || []).forEach((step, idx) => {
+      list.appendChild(el("div", "advice-step", (idx + 1) + ". " + step));
+    });
+    card.appendChild(list);
+
+    const actBar = el("div", "card-actions");
+    const reAudit = el("button", "btn-secondary-sm", "改完后重新一键体检");
+    reAudit.type = "button";
+    reAudit.addEventListener("click", () => actions.quickRun("audit"));
+    actBar.appendChild(reAudit);
+    card.appendChild(actBar);
+    return card;
+  }
+
   global.LPRenderers = {
     PROJECT_SOURCE_LABELS,
     renderResult(command, result, meta, actions) {
@@ -441,6 +525,7 @@
       if (command === "validate") return renderValidate(result);
       if (command === "doctor") return renderDoctor(result, actions);
       if (command === "projects") return renderProjects(result, actions);
+      if (command === "advise") return renderAdvise(result, actions);
       return null;
     },
   };

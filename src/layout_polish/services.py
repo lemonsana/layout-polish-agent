@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from layout_polish.agent.recommender import build_board_recommendations
 from layout_polish.bridge.lceda_cli import LcedaCli
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import check_diff_pairs
@@ -53,28 +54,28 @@ def build_audit_report(
         decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
         diffs = check_diff_pairs(pcb, warn_skew_mm=max_skew_mm)
         gnd = check_ground_system(pcb)
-        report["boards"].append(
-            {
-                "pcb_title": pcb.title,
-                "stats": {
-                    "components": len(pcb.components),
-                    "tracks": len(pcb.tracks),
-                    "vias": len(pcb.vias),
-                    "pours": len(pcb.pours),
-                    "nets": len(pcb.nets),
-                },
-                "M1_silkscreen_audit": silk.to_dict(),
-                "M2_right_acute_angles": {
-                    "total": len(angles),
-                    "acute_count": sum(1 for a in angles if a.severity == "ACUTE"),
-                    "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
-                    "samples": [a.to_dict() for a in angles[:10]],
-                },
-                "M3_decoupling_audit": decouple.to_dict(),
-                "M4_diff_pairs": [d.to_dict() for d in diffs],
-                "M5_ground_system": gnd.to_dict(),
-            }
-        )
+        board_summary = {
+            "pcb_title": pcb.title,
+            "stats": {
+                "components": len(pcb.components),
+                "tracks": len(pcb.tracks),
+                "vias": len(pcb.vias),
+                "pours": len(pcb.pours),
+                "nets": len(pcb.nets),
+            },
+            "M1_silkscreen_audit": silk.to_dict(),
+            "M2_right_acute_angles": {
+                "total": len(angles),
+                "acute_count": sum(1 for a in angles if a.severity == "ACUTE"),
+                "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
+                "samples": [a.to_dict() for a in angles[:10]],
+            },
+            "M3_decoupling_audit": decouple.to_dict(),
+            "M4_diff_pairs": [d.to_dict() for d in diffs],
+            "M5_ground_system": gnd.to_dict(),
+        }
+        board_summary["recommendations"] = build_board_recommendations(board_summary)
+        report["boards"].append(board_summary)
     return report
 
 

@@ -82,10 +82,19 @@
         <div id="messages" class="messages hidden" role="log" aria-live="polite"></div>
       </main>
 
-      <!-- Bottom docking area: tabs + popovers + composer (Claudian-inspired) -->
+      <!-- Bottom docking area: quick bar + tabs + popovers + composer (Claudian-inspired) -->
       <footer class="dock">
         <!-- Popover container for autocomplete / models / params / projects / history -->
         <div id="popover" class="popover hidden" role="listbox"></div>
+
+        <!-- Persistent compact quick-action strip (shown once conversation starts) -->
+        <div id="quick-bar" class="quick-bar hidden" aria-label="快捷功能">
+          <button class="quick-pill-btn" data-cmd="audit" type="button">一键体检</button>
+          <button class="quick-pill-btn" data-cmd="silkscreen" type="button">丝印重排</button>
+          <button class="quick-pill-btn" data-cmd="chamfer" type="button">45° 倒角</button>
+          <button class="quick-pill-btn" data-cmd="validate" type="button">格式校验</button>
+          <button class="quick-pill-btn" data-cmd="doctor" type="button">连接诊断</button>
+        </div>
 
         <!-- Session tab bar -->
         <div class="tabbar">

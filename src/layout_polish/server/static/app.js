@@ -21,6 +21,7 @@
     doctor: "连接诊断",
     projects: "工程列表",
     help: "使用帮助",
+    advise: "整改方案",
   };
   const SOURCE_LABELS = {
     button: "快捷操作",
@@ -109,6 +110,7 @@
     welcome: $("welcome"),
     welcomeTip: $("welcome-tip"),
     messages: $("messages"),
+    quickBar: $("quick-bar"),
     tabs: $("tabs"),
     popover: $("popover"),
     input: $("input"),
@@ -302,11 +304,14 @@
     const hasMsgs = tab.messages.length > 0;
     dom.welcome.classList.toggle("hidden", hasMsgs);
     dom.messages.classList.toggle("hidden", !hasMsgs);
+    if (dom.quickBar) dom.quickBar.classList.toggle("hidden", !hasMsgs);
     dom.messages.innerHTML = "";
     if (!hasMsgs) return;
 
     const actions = {
       quickRun: (cmd) => executeDirect(cmd, true),
+      runRecommendation: (act) => executeRecommendation(act),
+      runSequence: (acts) => executeSequence(acts),
       confirmWrite: (meta) => executeConfirmWrite(meta),
       selectProject: (p) => { selectProject(p); },
       selectProjectPath: (path) => addAndSelectProject(path),
@@ -444,14 +449,14 @@
     }
   }
 
-  async function executeDirect(cmd, forceDryRun) {
+  async function executeDirect(cmd, forceDryRun, customOptions) {
     if (busy) return;
     closePopover();
     const tab = activeTab();
     const dryRun = forceDryRun === true ? true : !state.yolo;
     const title = commandTitle(cmd);
     const needsProj = !["doctor", "projects", "help"].includes(cmd);
-    const actionPrefix = forceDryRun === true ? "预览" : "执行";
+    const actionPrefix = forceDryRun === true && ["silkscreen", "chamfer"].includes(cmd) ? "预览" : "执行";
     const label = needsProj && state.project
       ? actionPrefix + "「" + state.project.name + "」的" + title
       : actionPrefix + "：" + title;
@@ -464,10 +469,11 @@
     setBusy(true);
 
     try {
+      const mergedOpts = Object.assign({}, paramsForCommand(cmd), customOptions || {});
       const res = await apiRequest("/api/run", "POST", {
         command: cmd,
         project: state.project ? state.project.path : null,
-        options: paramsForCommand(cmd),
+        options: mergedOpts,
         dry_run: dryRun,
       });
       syncResolvedProject(res.project);
@@ -491,6 +497,59 @@
       saveState();
       renderTopbar();
       renderMessages();
+    }
+  }
+
+  async function executeAdvise(focus, buttonLabel) {
+    if (busy) return;
+    closePopover();
+    const tab = activeTab();
+    const label = (state.project ? "为「" + state.project.name + "」" : "") + (buttonLabel || "生成整改方案");
+    tab.messages.push({ role: "user", text: label });
+    const placeholder = { role: "assistant", pending: true, text: "正在结合真实体检数据生成整改方案..." };
+    tab.messages.push(placeholder);
+    renderMessages();
+    setBusy(true);
+    try {
+      const res = await apiRequest("/api/advise", "POST", {
+        project: state.project ? state.project.path : null,
+        focus: focus || "M3",
+        model: state.model,
+      });
+      Object.assign(placeholder, {
+        pending: false,
+        text: res.reply,
+        command: "advise",
+        intent: res.intent,
+        project: res.project,
+        result: res.result,
+        elapsed_ms: res.elapsed_ms,
+        notices: res.notices || [],
+      });
+    } catch (err) {
+      Object.assign(placeholder, { pending: false, error: err.message || String(err) });
+    } finally {
+      setBusy(false);
+      saveState();
+      renderMessages();
+    }
+  }
+
+  async function executeRecommendation(act) {
+    if (!act) return;
+    if (act.kind === "advise") {
+      await executeAdvise(act.focus, act.button_label);
+      return;
+    }
+    if (act.kind === "run" && act.command) {
+      const forceDry = act.dry_run !== false;
+      await executeDirect(act.command, forceDry, act.options || {});
+    }
+  }
+
+  async function executeSequence(acts) {
+    for (const act of acts || []) {
+      await executeRecommendation(act);
     }
   }
 
@@ -985,7 +1044,7 @@
     }
   });
 
-  document.querySelectorAll(".quick-chip").forEach((btn) => {
+  document.querySelectorAll(".quick-chip, .quick-pill-btn").forEach((btn) => {
     btn.addEventListener("click", () => executeDirect(btn.dataset.cmd, false));
   });
 

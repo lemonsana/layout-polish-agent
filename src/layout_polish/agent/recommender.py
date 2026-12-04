@@ -1,0 +1,294 @@
+"""Deterministic next-step recommender and targeted remediation advice generator.
+
+Follows ADR-001 strictly:
+- Every priority, count, option choice, and auto-fix command mapping is derived
+  deterministically from real engine audit output (zero fabricated metrics).
+- Optional LLM enrichment (e.g., DeepSeek) only turns those verified issues into
+  concise pin-by-pin / net-by-net PCB engineering remediation steps.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from layout_polish.agent.llm_client import ModelEndpoint, call_chat_completion
+
+_DECOUPLE_CN = {
+    "REVERSED_ORDER": "先芯片后电容",
+    "DAISY_CHAIN": "多电容串联",
+    "GND_VIA_TOO_FAR": "地过孔偏远",
+    "MISSING_GND_VIA": "缺少地过孔",
+    "TOO_FAR": "电容偏远",
+    "MISSING_CAP": "缺少去耦电容",
+    "UNROUTED": "未布线",
+}
+
+
+def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Inspect a single board's 4+1 audit summary and emit prioritized next-step actions."""
+    recs: list[dict[str, Any]] = []
+    silk = board_summary.get("M1_silkscreen_audit") or {}
+    ang = board_summary.get("M2_right_acute_angles") or {}
+    dec = board_summary.get("M3_decoupling_audit") or {}
+    diffs = board_summary.get("M4_diff_pairs") or []
+    gnd = board_summary.get("M5_ground_system") or {}
+
+    # 1. M1 Silkscreen auto-layout
+    silk_conflicts = int(silk.get("total_conflict_count") or 0)
+    silk_issues = int(silk.get("total_issue_count") or 0)
+    if silk_issues > 0:
+        parts = []
+        if silk.get("pad_overlap_count"):
+            parts.append(f"压焊盘 {silk['pad_overlap_count']}")
+        if silk.get("via_overlap_count"):
+            parts.append(f"压过孔 {silk['via_overlap_count']}")
+        if silk.get("silk_overlap_count"):
+            parts.append(f"丝印互叠 {silk['silk_overlap_count']}")
+        if silk.get("out_of_board_count"):
+            parts.append(f"出板框 {silk['out_of_board_count']}")
+        if silk.get("non_standard_angle_count"):
+            parts.append(f"倒字朝向 {silk['non_standard_angle_count']}")
+        if silk.get("undersized_text_count"):
+            parts.append(f"字号偏小 {silk['undersized_text_count']}")
+        recs.append(
+            {
+                "id": "fix_m1_silkscreen",
+                "module": "M1",
+                "priority": "P0" if silk_conflicts > 0 else "P1",
+                "mode": "auto",
+                "title": (
+                    f"自动重排丝印，消除 {silk_conflicts} 处空间冲突"
+                    if silk_conflicts > 0
+                    else f"统一规范 {silk_issues} 处丝印朝向与字号"
+                ),
+                "reason": "检测到 " + " · ".join(parts) + "，可自动无碰撞重排并统一 0°/90° 朝向。",
+                "action": {
+                    "kind": "run",
+                    "command": "silkscreen",
+                    "options": {},
+                    "dry_run": True,
+                    "button_label": "一键预览丝印重排",
+                },
+            }
+        )
+
+    # 2. M2 Safe 45° chamfer (smartly picks include_acute based on actual counts)
+    ang_total = int(ang.get("total") or 0)
+    acute_cnt = int(ang.get("acute_count") or 0)
+    right_cnt = int(ang.get("right_angle_count") or 0)
+    if ang_total > 0:
+        include_acute = acute_cnt > 0
+        if include_acute and right_cnt > 0:
+            title = f"安全 45° 自动倒角，处理 {acute_cnt} 处锐角与 {right_cnt} 处直角"
+            reason = "锐角走线存在酸蚀陷阱风险，直角易引起高频反射；系统会在异网间距安全区内自动倒角并跳过焊盘/过孔锚点。"
+        elif include_acute:
+            title = f"安全 45° 自动倒角，消除 {acute_cnt} 处锐角酸蚀陷阱"
+            reason = "优先修复锐角拐点，碰撞预检不安全的拐点会自动安全跳过。"
+        else:
+            title = f"安全 45° 自动倒角，修复 {right_cnt} 处直角走线"
+            reason = "已自动选择「仅倒直角」模式，在碰撞安全区内自动切 45° 斜角。"
+        recs.append(
+            {
+                "id": "fix_m2_chamfer",
+                "module": "M2",
+                "priority": "P0" if acute_cnt > 0 else "P1",
+                "mode": "auto",
+                "title": title,
+                "reason": reason,
+                "action": {
+                    "kind": "run",
+                    "command": "chamfer",
+                    "options": {"include_acute": include_acute},
+                    "dry_run": True,
+                    "button_label": "一键预览 45° 倒角",
+                },
+            }
+        )
+
+    # 3. M3 Decoupling topology manual routing advice
+    dec_cnt = int(dec.get("issue_count") or 0)
+    if dec_cnt > 0:
+        counts = dec.get("counts_by_type") or {}
+        top_tags = [f"{_DECOUPLE_CN.get(k, k)} {v}" for k, v in counts.items()]
+        severe = int(counts.get("REVERSED_ORDER") or 0) + int(counts.get("MISSING_CAP") or 0)
+        recs.append(
+            {
+                "id": "advise_m3_decoupling",
+                "module": "M3",
+                "priority": "P0" if severe > 0 else "P1",
+                "mode": "manual",
+                "title": f"整改 {dec_cnt} 处芯片去耦电容布局与走线拓扑",
+                "reason": "发现 " + " · ".join(top_tags) + "；需在 PCB 中调整电源走线顺序或就近补打地过孔。",
+                "action": {
+                    "kind": "advise",
+                    "focus": "M3",
+                    "button_label": "生成去耦整改方案",
+                },
+            }
+        )
+
+    # 4. M4 Differential pair skew
+    bad_diffs = [d for d in diffs if d.get("status") != "OK"]
+    if bad_diffs:
+        worst = max(bad_diffs, key=lambda d: float(d.get("skew_mm") or 0.0))
+        recs.append(
+            {
+                "id": "advise_m4_diff_pair",
+                "module": "M4",
+                "priority": "P0",
+                "mode": "manual",
+                "title": f"调整 {len(bad_diffs)} 组差分对等长（最大超差 {worst.get('skew_mm')}mm）",
+                "reason": f"例如 {worst.get('pos_net')}/{worst.get('neg_net')} 长度差 {worst.get('skew_mm')}mm，建议对短线局部蛇形绕线等长。",
+                "action": {
+                    "kind": "advise",
+                    "focus": "M4",
+                    "button_label": "生成等长绕线建议",
+                },
+            }
+        )
+
+    # 5. M5 Ground system warnings
+    gnd_warnings = gnd.get("warnings") or []
+    if gnd_warnings:
+        recs.append(
+            {
+                "id": "advise_m5_ground",
+                "module": "M5",
+                "priority": "P1",
+                "mode": "manual",
+                "title": f"处理 {len(gnd_warnings)} 项多地系统与参考平面告警",
+                "reason": str(gnd_warnings[0]),
+                "action": {
+                    "kind": "advise",
+                    "focus": "M5",
+                    "button_label": "生成多地整改建议",
+                },
+            }
+        )
+
+    # 6. Clean board -> final format validation gate
+    if not recs:
+        recs.append(
+            {
+                "id": "run_validate",
+                "module": "CLI",
+                "priority": "P2",
+                "mode": "auto",
+                "title": "体检全部通过，可执行官方工程格式校验",
+                "reason": "当前 4+1 体检未发现告警，建议打板前做一次格式完整性校验。",
+                "action": {
+                    "kind": "run",
+                    "command": "validate",
+                    "options": {},
+                    "dry_run": False,
+                    "button_label": "执行格式校验",
+                },
+            }
+        )
+
+    return recs
+
+
+def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str, list[str], dict[str, Any]]:
+    """Build exact, zero-hallucination remediation steps from real board audit data."""
+    focus_u = focus.upper()
+    if focus_u == "M3":
+        dec = board.get("M3_decoupling_audit") or {}
+        samples = dec.get("samples") or []
+        steps: list[str] = []
+        for item in samples[:10]:
+            kind = item.get("issue") or ""
+            ic_pin = f"{item.get('ic')}.{item.get('pin')}" if item.get("pin") else str(item.get("ic"))
+            net = item.get("net") or ""
+            cap = item.get("nearest_cap") or "去耦电容"
+            if kind == "REVERSED_ORDER":
+                steps.append(f"【先芯片后电容】{ic_pin}（{net}）：切断直连走线，让电源主干先进入 {cap} 焊盘，再从 {cap} 引短粗线到 {ic_pin}。")
+            elif kind == "DAISY_CHAIN":
+                chain = " -> ".join(item.get("daisy_chain_caps") or [cap])
+                steps.append(f"【多电容串联】{ic_pin}（{net}，串联链 {chain}）：改为星型并联供电或就近打电源平面过孔，避免多颗电容串接。")
+            elif kind in ("GND_VIA_TOO_FAR", "MISSING_GND_VIA"):
+                dist = item.get("gnd_via_distance_mm")
+                d_txt = f"当前距地过孔 {dist}mm" if dist is not None else "未发现就近同网地过孔"
+                steps.append(f"【地过孔偏远】{cap}（{item.get('gnd_net') or 'GND'}，{d_txt}）：在电容 GND 焊盘旁 1~2mm 内就近补打同网络地过孔。")
+            elif kind == "TOO_FAR":
+                steps.append(f"【电容偏远】{ic_pin}（{net}）距 {cap} 约 {item.get('distance_mm')}mm：将 {cap} 移近至 3~5mm 内以减小回路电感。")
+            elif kind == "MISSING_CAP":
+                steps.append(f"【缺去耦电容】{ic_pin}（{net}）：在芯片该电源引脚旁就近补放 100nF 陶瓷去耦电容并就近打地过孔。")
+            else:
+                steps.append(f"【{_DECOUPLE_CN.get(kind, kind)}】{ic_pin}（{net}）：{item.get('detail') or '检查供电路径连通性'}。")
+        if not steps:
+            steps.append("当前未检测到去耦电容拓扑告警。")
+        return "去耦电容拓扑整改方案", steps, {"counts_by_type": dec.get("counts_by_type"), "samples": samples[:10]}
+
+    if focus_u == "M4":
+        diffs = [d for d in (board.get("M4_diff_pairs") or []) if d.get("status") != "OK"]
+        steps = []
+        for d in diffs:
+            pos_l = float(d.get("pos_length_mm") or 0.0)
+            neg_l = float(d.get("neg_length_mm") or 0.0)
+            shorter = d.get("pos_net") if pos_l < neg_l else d.get("neg_net")
+            if d.get("status") == "UNROUTED":
+                steps.append(f"【未布线】{d.get('pos_net')} / {d.get('neg_net')}：请成对平行布线，保持等距并尽量减少换层。")
+            else:
+                steps.append(
+                    f"【线长超差 {d.get('skew_mm')}mm】{d.get('pos_net')}（{pos_l}mm）/ {d.get('neg_net')}（{neg_l}mm）："
+                    f"在较短的 {shorter} 上靠近失配端增加约 {d.get('skew_mm')}mm 的蛇形绕线（幅度 ≥ 3 倍线宽），使长度差控制在 2mm 以内。"
+                )
+        if not steps:
+            steps.append("当前所有已识别差分对均满足等长要求。")
+        return "差分对等长整改方案", steps, {"diff_pairs": diffs}
+
+    if focus_u == "M5":
+        gnd = board.get("M5_ground_system") or {}
+        warns = gnd.get("warnings") or []
+        steps = [f"【多地系统】{w}" for w in warns]
+        if warns:
+            steps.append("建议在模拟/数字地分界处就近放置 0Ω 电阻或磁珠做单点汇接，并检查高速/模拟信号避免跨分割沟槽走线。")
+        else:
+            steps.append("当前多地系统基础检查通过。")
+        return "多地系统整改方案", steps, {"ground_system": gnd}
+
+    return "综合整改建议", ["请先运行一键体检定位具体问题项。"], {}
+
+
+def generate_focused_advice(
+    board: dict[str, Any],
+    focus: str,
+    endpoint: ModelEndpoint | None = None,
+    timeout: int = 35,
+) -> dict[str, Any]:
+    """Return structured remediation advice; uses LLM to synthesize if configured, never invents data."""
+    title, deterministic_steps, context = _deterministic_advice_lines(board, focus)
+    source = "rules"
+    llm_summary: str | None = None
+    notices: list[str] = []
+
+    if endpoint is not None and deterministic_steps:
+        sys_prompt = (
+            "你是资深 PCB Layout 硬件工程师助手。严格依据下面给出的真实确定性体检数据，"
+            "输出 3~5 条可直接照做的中文改板建议（优先指出最关键的器件、引脚、网络和实操动作）。"
+            "严禁编造数据中不存在的位号、引脚号或数值；不要使用 Markdown 标题符号，直接分点简洁输出。"
+        )
+        user_prompt = (
+            f"关注模块：{title}（{focus}）\n"
+            f"真实检出数据：{json.dumps(context, ensure_ascii=False)}\n"
+            f"确定性初步清单：\n" + "\n".join(f"- {s}" for s in deterministic_steps)
+        )
+        try:
+            res = call_chat_completion(endpoint, sys_prompt, user_prompt, temperature=0.2, timeout=timeout)
+            text = str(res.get("content") or "").strip()
+            if text:
+                llm_summary = text
+                source = endpoint.vendor
+        except Exception as exc:
+            notices.append(f"大模型生成建议失败，已展示本地工程整改清单：{exc}")
+
+    return {
+        "title": title,
+        "focus": focus.upper(),
+        "source": source,
+        "llm_advice": llm_summary,
+        "steps": deterministic_steps,
+        "notices": notices,
+    }
