@@ -65,7 +65,7 @@ flowchart TD
 - `services.py`：CLI 与侧边栏共用的高层服务编排层，保证 CLI 与 UI 输出完全同源。
 - `server/app.py`：纯标准库 `ThreadingHTTPServer` 本地桥接服务（默认仅绑定 `127.0.0.1:8765`，内置 `Host` 防 DNS Rebinding 与 JLCEDA/本地 Origin CORS 守卫、写回互斥锁），提供 `/api/health`、`/api/commands`、`/api/models`、`/api/projects`、`/api/projects/add`、`/api/chat`、`/api/run` 及静态预览页面。
 - `server/static/`：Claudian 风格深色/浅色侧边栏前端（`index.html` / `style.css` / `renderers.js` / `app.js`），自动适配 `eda.sys_ClientUrl.request` 与浏览器 `fetch`，支持多标签会话、`/` 与 `@` 自动补全、结构化 M1–M5 诊断卡片、默认 `dry-run` 预览 + 确认写回与 `YOLO` 开关。
-- `extensions/lceda-sidebar/` & `server/extension_pack.py` & `server/autostart.py`：嘉立创 EDA 专业版标准扩展清单（`onStartupFinished: true`、`extension.json`、`dist/index.js` 自动收起原生右侧面板并紧贴右侧 32px 竖条满高停靠、注册 `Alt+Shift+L` 快捷键、打开 PCB/原理图标签页时自动检测服务并按配置唤出），配套纯 Python 标准库 `.eext` 打包器与 Windows UTF-16 无黑框静默自启/一键联动启动器（`install-autostart` / `launch`）。
+- `extensions/lceda-sidebar/` & `server/extension_pack.py` & `server/autostart.py` & `server/desktop_dock.py`：提供两种侧边栏形态：① 嘉立创 EDA 专业版内置扩展（`onStartupFinished: true`、`Alt+Shift+L`、自动收起原生右面板并贴右满高停靠、支持 `eda.sys_ClientUrl` 分块 `POST` 与本地 `.env` Key 配置）；② Windows 桌面无缝并排分栏模式（`layout-polish dock` / `install-dock-shortcut`，基于 Edge `--app` 无边框应用窗口与 `DWMWA_EXTENDED_FRAME_BOUNDS` 阴影补偿，实现 100% 不遮挡 PCB 画布的左右无缝分屏与最小化自动联动还原）；配套纯标准库 `.eext` 打包器与 UTF-16 无黑框静默自启。
 
 ---
 

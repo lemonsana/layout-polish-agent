@@ -6,7 +6,7 @@
 
 ## 1. 当前总体状态
 
-- **当前版本**：`v0.5`（核心底座、4+1 体检、`.epcb2` 安全写回快照器、M1 丝印全局无碰撞自动排版与安全写回、M2 安全 45° 自动倒角写回、M3 去耦电容 BFS 铜线图拓扑/GND 过孔检查、**嘉立创 EDA 专业版右侧边栏扩展（嘉立创蓝主题、全中文交互与免终端静默自启）**均已跑通，自动化测试 **45/45** 全部通过）
+- **当前版本**：`v0.5`（核心底座、4+1 体检、`.epcb2` 安全写回快照器、M1 丝印全局无碰撞自动排版与安全写回、M2 安全 45° 自动倒角写回、M3 去耦电容 BFS 铜线图拓扑/GND 过孔检查、**嘉立创 EDA 右侧边栏双形态（内置扩展 + Windows 桌面无缝并排分栏）、本地 `.env` Key 管理与免终端静默自启**均已跑通，自动化测试 **49/49** 全部通过）
 - **实测环境**：`JLCEDA Pro 4.1.123.e61f456f`（Windows，Python `3.13.4`）
 - **仓库地址**：https://github.com/lemonsana/layout-polish-agent
 - **赛事立项状态**：已在立创开源平台提交立项申请（当前状态：**审核中**）
@@ -30,9 +30,10 @@
 - [x] **嘉立创 EDA 侧边栏交互界面与扩展包（`services.py`、`agent/intent.py`、`agent/summarize.py`、`server/`、`extensions/lceda-sidebar/`）**：
   - 抽离 `services.py` 共用服务编排层，确保 CLI 与侧边栏结果 100% 同源；
   - 新增本地标准库桥接服务（`layout-polish serve`，默认绑定 `127.0.0.1:8765`，具备 `Host`/CORS 守卫与写回锁）与嘉立创官方蓝色（`#1890ff`）主题、全中文交互的侧边栏前端（多标签对话、中文 `/` 与 `@` 自动补全、4+1 快捷按钮与中文结果卡片、离线规则引擎 + 可选多厂商 LLM 路由、写回前预览确认与「直接写回」开关）；
-  - 新增 `server/autostart.py`（`install-autostart` / `uninstall-autostart` / `autostart-status` / `launch`），通过 Windows UTF-16 无黑框启动项实现免手动开终端自动连通；
+  - 新增 `server/autostart.py`（`install-autostart` / `uninstall-autostart` / `autostart-status` / `launch`）与 `server/desktop_dock.py`（`dock` / `install-dock-shortcut`），提供 Windows UTF-16 无黑框静默自启以及类似 Obsidian/IDE 的像素级左右无缝并排分栏（不遮挡画布，最小化/关闭自动恢复 EDA 全宽）；
+  - 补齐 `Transfer-Encoding: chunked` 分块 `POST` 解析（适配嘉立创 `eda.sys_ClientUrl.request`）、`pythonw.exe` 无控制台日志流重定向、本地 `.env` 自动加载与侧边栏 `⚙` 设置面板 API Key 配置、失效临时工程路径自动修正；
   - 新增嘉立创 EDA 专业版扩展源码（`extensions/lceda-sidebar/`）与零依赖 `.eext` 打包命令（`layout-polish build-extension`），支持启动自激活（`onStartupFinished`）、`Alt+Shift+L` 快捷键、自动收起原生右面板并紧贴右侧满高停靠、打开工程自动检测/唤出及 `eda.sys_ClientUrl` 通信。
-- [x] **工程化基础设施**：`tests/test_real_boards.py` + `tests/test_writeback_and_chamfer.py` + `tests/test_decoupling_topology.py` + `tests/test_silkscreen_optimizer.py` + `tests/test_sidebar_and_extension.py`（**45 项测试全部通过**）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
+- [x] **工程化基础设施**：`tests/test_real_boards.py` + `tests/test_writeback_and_chamfer.py` + `tests/test_decoupling_topology.py` + `tests/test_silkscreen_optimizer.py` + `tests/test_sidebar_and_extension.py`（**49 项测试全部通过**）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
 
 ---
 
@@ -63,9 +64,9 @@
   - 新增 `src/layout_polish/agent/intent.py` 与 `src/layout_polish/agent/summarize.py`：实现斜杠命令解析（含 CLI 参数映射）、离线中文关键词规则路由、可选多厂商 OpenAI-Compatible LLM 路由（无 Key/网络异常自动回退规则引擎）及确定性中文摘要；
   - 新增 `src/layout_polish/server/`（`app.py`、`extension_pack.py`、`static/index.html`、`style.css`、`renderers.js`、`app.js`）：纯标准库本地 HTTP 桥接服务（`127.0.0.1:8765`、防 DNS Rebinding 与 CORS 守卫、写回互斥锁）与 Claudian 风格深色/浅色侧边栏界面（多标签对话、历史归档、`/` 与 `@` 自动补全、参数/模型/工程弹窗、结构化 M1–M5 诊断卡片、默认 `dry-run` 预览 +「确认写回」与 `YOLO` 开关），兼容 `eda.sys_ClientUrl.request` 与浏览器 `fetch`；
   - 新增 `extensions/lceda-sidebar/`（`extension.json`、`dist/index.js`、`images/logo.png`）与纯 Python `.eext` 打包器（内联静态资源为单文件 `iframe/index.html`，通过 `eda.sys_IFrame` 与 `eda.sys_Window.getViewportSize()` 在嘉立创 EDA 右侧自适应停靠、隐藏/恢复保活）；
-  - 新增 `tests/test_sidebar_and_extension.py`（13 项测试覆盖中英文斜杠指令与意图路由、LLM 回退、CORS/Host 安全守卫、真实板卡预览→确认写回闭环、YOLO 直接倒角、UTF-16 静默自启脚本与 `.eext` 扩展包完整性），并通过 `420×820` 真实浏览器渲染验收嘉立创蓝主题（`#1890ff`）与全中文呈现（零控制台报错）；
-  - 更新 `pyproject.toml`（纳入 `server/static/*`）、`README.md`（补充免手动敲命令的静默自启/一键启动及 EDA 沙箱停靠说明）、`AGENTS.md`、`docs/architecture.md`（新增 ADR-008）与 `docs/PROGRESS.md`。
-- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **45/45 全部通过**，`layout-polish build-extension -o dist` 成功产出 `dist/layout-polish-sidebar_v0.1.0.eext`。
+  - 新增 `tests/test_sidebar_and_extension.py`（17 项测试覆盖中英文斜杠指令、LLM 回退、`chunked` 分块 `POST`、`.env` Key 配置、失效临时路径恢复、CORS/Host 守卫、真实板卡预览→确认写回闭环、YOLO 直接倒角、UTF-16 静默自启、桌面并排几何/DWM 补偿与 `.eext` 扩展包完整性），并通过嘉立创 EDA v4.1.123 真机 `sys_ClientUrl` 联调与 `420×820` 浏览器视觉验收；
+  - 更新 `pyproject.toml`（纳入 `server/static/*`）、`README.md`（补充两种侧边栏形态与免手动敲命令启动方案）、`AGENTS.md`、`docs/architecture.md`（新增 ADR-008）与 `docs/PROGRESS.md`。
+- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **49/49 全部通过**，`layout-polish build-extension -o dist` 成功产出 `dist/layout-polish-sidebar_v0.1.0.eext`。
 - **推荐下一会话开场**：
   > 「先看 `docs/PROGRESS.md` 和 `docs/architecture.md`，我们推进队列第 1 项（P0 · T2 & T4）：实现 `.esch2` 原理图网表解析并接入多厂商 LLM 语义层，完成排针/接口功能丝印自动生成写回与隐式命名隐藏差分对识别，补充真实工程与构造测试。」
 

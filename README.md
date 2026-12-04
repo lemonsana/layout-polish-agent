@@ -74,18 +74,28 @@ python -m layout_polish.cli install-autostart
 python -m layout_polish.cli autostart-status
 python -m layout_polish.cli uninstall-autostart
 
-# 8. 一键静默拉起后台服务并打开/激活嘉立创 EDA（可选直接打开指定工程）
-python -m layout_polish.cli launch samples/stm32f405_board
+# 8. Windows 桌面无缝并排分栏模式（左：嘉立创 EDA，右：LayoutPolish 侧边栏，100% 不遮挡画布）
+python -m layout_polish.cli dock
+# （可选：在桌面生成双击无黑框启动脚本，以后双击即可一键并排）
+python -m layout_polish.cli install-dock-shortcut
 
-# 9. 打包嘉立创 EDA 专业版侧边栏扩展（输出 dist/layout-polish-sidebar_v0.1.0.eext）
+# 9. 一键静默拉起后台服务并打开/激活嘉立创 EDA（加 --dock 可同时并排打开侧边栏）
+python -m layout_polish.cli launch samples/stm32f405_board --dock
+
+# 10. 打包嘉立创 EDA 专业版侧边栏扩展（输出 dist/layout-polish-sidebar_v0.1.0.eext）
 python -m layout_polish.cli build-extension -o dist
 ```
 
-### 嘉立创 EDA 专业版右侧边栏安装与「免手动开终端」说明
+### 两种侧边栏形态（按需任选）
+
+- **形态 A · Windows 桌面无缝并排分栏（推荐，类似 Obsidian / IDE 右侧分栏，完全不遮挡画布与图层条）**：
+  - 运行 `python -m layout_polish.cli dock`（或运行一次 `python -m layout_polish.cli install-dock-shortcut` 在桌面生成双击无黑框脚本）；
+  - 自动利用 Windows 自带的 Edge 无边框应用窗口并补偿 DWM 阴影边，将嘉立创 EDA 排在左侧、LayoutPolish 侧边栏像素级紧贴右侧；最小化或关闭侧边栏时，嘉立创 EDA 自动恢复全屏宽度，恢复侧边栏时自动重新并排。
+- **形态 B · 嘉立创 EDA 内置扩展侧边栏（`.eext`）**：
 
 1. 运行 `python -m layout_polish.cli build-extension -o dist` 生成 `.eext` 扩展包；
 2. 打开嘉立创 EDA 专业版 → **顶部菜单 → 高级 → 扩展管理器 → 导入扩展**，选择 `dist/layout-polish-sidebar_v0.1.0.eext`；
-3. 在扩展管理器 → **已安装 → LayoutPolish Agent 侧边栏 → 配置** 中勾选 **「允许外部交互」**；
+3. 在扩展管理器 → **已安装 → LayoutPolish Agent 侧边栏 → 配置** 中同时勾选 **「允许外部交互」** 和 **「显示在顶部菜单」**（若需配置 DeepSeek / 通义千问等大模型 API Key，打开侧边栏后点击右上角 `⚙` 齿轮图标直接填写，仅保存在本机 `.env` 不上传 Git）；
 4. **免手动敲终端配置（任选其一，只需配置一次）**：
    - **方式 A（推荐 · 一次配置永久静默常驻）**：运行一次 `python -m layout_polish.cli install-autostart`。它会在当前用户的 Windows「启动」目录写入无黑框 `pythonw.exe` 启动项（支持中文路径、无需管理员权限）并立即在后台启动服务。之后每次开机打开嘉立创 EDA 和任意 PCB/原理图工程时，插件会自动检测到后台服务并在右侧展开贴边侧边栏，**无需再手动打开终端输入命令**（如需卸载，运行 `python -m layout_polish.cli uninstall-autostart`）。
    - **方式 B（按需一键联动）**：直接运行 `python -m layout_polish.cli launch [可选工程路径]`，自动静默拉起本地桥接服务并激活嘉立创 EDA。
