@@ -26,6 +26,7 @@ class PadWorld:
     width: float
     height: float
     is_through_hole: bool = False
+    angle: float = 0.0
 
 
 @dataclass
@@ -75,6 +76,7 @@ class TrackSegment:
     x2: float
     y2: float
     width: float
+    locked: bool = False
 
     @property
     def length(self) -> float:
@@ -177,12 +179,9 @@ def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str,
             key = (rec_type, rec_id)
             if key not in latest:
                 order.append(key)
-            if inner is None:
-                latest[key] = (ticket, None)
-            else:
-                prev = latest.get(key)
-                if prev is None or ticket >= prev[0]:
-                    latest[key] = (ticket, inner)
+            prev = latest.get(key)
+            if prev is None or ticket >= prev[0]:
+                latest[key] = (ticket, inner)
         active = [
             (k[0], k[1], latest[k][1])
             for k in order
@@ -276,6 +275,7 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                         x2=float(data.get("endX", 0.0) or 0.0),
                         y2=float(data.get("endY", 0.0) or 0.0),
                         width=float(data.get("width", 0.0) or 0.0),
+                        locked=bool(data.get("locked", False)),
                     )
                 )
         elif rec_type == "VIA":
@@ -343,6 +343,8 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 pad_layer = 2
             elif is_bottom and pad_layer == 2:
                 pad_layer = 1
+            pad_local_angle = float(pdata.get("padAngle", 0.0) or 0.0)
+            world_pad_angle = (comp.angle - pad_local_angle) % 360.0 if is_bottom else (comp.angle + pad_local_angle) % 360.0
             comp.pads.append(
                 PadWorld(
                     component_id=comp_id,
@@ -356,6 +358,7 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                     width=pw,
                     height=ph,
                     is_through_hole=bool(pdata.get("hole") or pad_layer == 12),
+                    angle=world_pad_angle,
                 )
             )
 

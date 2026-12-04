@@ -1,0 +1,466 @@
+"""Safe incremental `.epcb2` writer with snapshot backup, ticket bumping, and validation rollback.
+
+Implements ADR-004: preserves non-PCB blocks & untouched lines verbatim (strict LF), bumps
+`ticket` & `DOCHEAD` monotonically, snapshots before atomic write, gates through `lceda-pro
+format validate` (zero new ERRORs), and rolls back automatically on failure.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import secrets
+import tempfile
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from layout_polish.bridge.lceda_cli import CliResult, LcedaCli
+
+
+class Epcb2ValidationError(RuntimeError):
+    """Raised when post-write `lceda-pro format validate` fails (after automatic rollback)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        pcb_path: Path,
+        snapshot_path: Path | None = None,
+        problems: list[dict[str, Any]] | None = None,
+        rolled_back: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.pcb_path = pcb_path
+        self.snapshot_path = snapshot_path
+        self.problems = problems or []
+        self.rolled_back = rolled_back
+
+
+@dataclass
+class WriteBackResult:
+    pcb_path: str
+    snapshot_path: str | None
+    changed: bool
+    updated_count: int = 0
+    added_count: int = 0
+    deleted_count: int = 0
+    final_ticket: int = 0
+    validated: bool = False
+    format_ok: bool | None = None
+    validation_summary: dict[str, Any] | None = None
+    preexisting_error_count: int = 0
+    rolled_back: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pcb_path": self.pcb_path,
+            "snapshot_path": self.snapshot_path,
+            "changed": self.changed,
+            "updated_count": self.updated_count,
+            "added_count": self.added_count,
+            "deleted_count": self.deleted_count,
+            "final_ticket": self.final_ticket,
+            "validated": self.validated,
+            "format_ok": self.format_ok,
+            "validation_summary": self.validation_summary,
+            "preexisting_error_count": self.preexisting_error_count,
+            "rolled_back": self.rolled_back,
+        }
+
+
+@dataclass
+class _LogEntry:
+    rec_type: str
+    rec_id: str
+    outer: dict[str, Any]
+    inner: dict[str, Any] | None
+    raw_line: str | None = None
+
+    def serialize(self) -> str:
+        if self.raw_line is not None:
+            return self.raw_line
+        outer_s = json.dumps(self.outer, ensure_ascii=False, separators=(",", ":"))
+        if self.inner is None:
+            return f"{outer_s}|||"
+        inner_s = json.dumps(self.inner, ensure_ascii=False, separators=(",", ":"))
+        return f"{outer_s}||{inner_s}|"
+
+
+@dataclass
+class _RawDocBlock:
+    doc_type: str
+    uuid: str
+    lines: list[str] = field(default_factory=list)
+
+
+def default_backup_dir(epcb2_path: str | Path) -> Path:
+    """Resolve default snapshot backup directory for a `.epcb2` file."""
+    p = Path(epcb2_path).resolve()
+    if p.parent.name.lower() == "pcb" and list(p.parent.parent.glob("*.eprj3")):
+        return p.parent.parent / ".layout_polish_backups"
+    return p.parent / ".layout_polish_backups"
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def restore_snapshot(snapshot_path: str | Path, target_path: str | Path) -> None:
+    """Atomically restore an `.epcb2` file from a previously created snapshot backup."""
+    snap = Path(snapshot_path)
+    if not snap.is_file():
+        raise FileNotFoundError(f"快照文件不存在: {snap}")
+    _atomic_write_bytes(Path(target_path), snap.read_bytes())
+
+
+def _error_key(prob: dict[str, Any]) -> tuple[Any, ...]:
+    return (prob.get("code"), prob.get("docType"), prob.get("type"), prob.get("id"), prob.get("field"), prob.get("value"))
+
+
+def _error_signatures(problems: list[dict[str, Any]]) -> Counter[tuple[Any, ...]]:
+    return Counter(_error_key(p) for p in problems if str(p.get("severity", "")).lower() == "error")
+
+
+class Epcb2Writer:
+    """Safe, ticket-consistent incremental updater for JLCEDA Pro `.epcb2` files."""
+
+    def __init__(self, epcb2_path: str | Path) -> None:
+        self.pcb_path = Path(epcb2_path)
+        if not self.pcb_path.is_file():
+            raise FileNotFoundError(f"未找到 .epcb2 文件: {self.pcb_path}")
+
+        self._original_bytes = self.pcb_path.read_bytes()
+        self._blocks: list[_RawDocBlock] = []
+        self._pcb_block_idx = -1
+        self._dochead_outer: dict[str, Any] = {}
+        self._dochead_inner: dict[str, Any] = {}
+        self._dochead_raw = ""
+        self._entries: list[_LogEntry] = []
+        self._latest_idx: dict[tuple[str, str], int] = {}
+        self._all_ids: set[str] = set()
+        self._max_ticket = 0
+        self._updated_count = 0
+        self._added_count = 0
+        self._deleted_count = 0
+        self._parse(self._original_bytes.decode("utf-8", errors="replace"))
+
+    def _parse(self, raw_text: str) -> None:
+        blocks: list[_RawDocBlock] = []
+        cur: _RawDocBlock | None = None
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.rstrip("\r\n")
+            if not stripped.strip() or "||" not in stripped:
+                continue
+            outer_s, inner_s = stripped.split("||", 1)
+            outer = json.loads(outer_s)
+            inner_clean = inner_s[:-1] if inner_s.endswith("|") else inner_s
+            inner = None if (not inner_clean or inner_clean == '""') else json.loads(inner_clean)
+            if outer.get("type") == "DOCHEAD":
+                cur = _RawDocBlock(
+                    doc_type=str((inner or {}).get("docType", "")) if isinstance(inner, dict) else "",
+                    uuid=str((inner or {}).get("uuid", "")) if isinstance(inner, dict) else "",
+                    lines=[stripped],
+                )
+                blocks.append(cur)
+            elif cur is not None:
+                cur.lines.append(stripped)
+
+        pcb_indices = [i for i, b in enumerate(blocks) if b.doc_type == "PCB"]
+        if not pcb_indices:
+            raise ValueError(f"{self.pcb_path} 中未找到 docType='PCB' 的文档头块")
+
+        self._blocks = blocks
+        self._pcb_block_idx = pcb_indices[-1]
+        pcb_lines = blocks[self._pcb_block_idx].lines
+
+        self._dochead_raw = pcb_lines[0]
+        ho_s, hi_s = self._dochead_raw.split("||", 1)
+        self._dochead_outer = json.loads(ho_s)
+        hi_clean = hi_s[:-1] if hi_s.endswith("|") else hi_s
+        self._dochead_inner = json.loads(hi_clean) if hi_clean else {}
+        self._bump_max_ticket(self._dochead_outer.get("ticket"))
+        self._bump_max_ticket(self._dochead_inner.get("ticket"))
+
+        for line in pcb_lines[1:]:
+            o_s, i_s = line.split("||", 1)
+            outer = json.loads(o_s)
+            rec_type, rec_id = str(outer.get("type", "")), str(outer.get("id", ""))
+            ticket = int(outer.get("ticket", 0) or 0)
+            self._bump_max_ticket(ticket)
+            self._bump_max_ticket(outer.get("firstTicket"))
+            i_clean = i_s[:-1] if i_s.endswith("|") else i_s
+            inner = None if (not i_clean or i_clean == '""') else json.loads(i_clean)
+
+            entry_idx = len(self._entries)
+            self._entries.append(_LogEntry(rec_type, rec_id, outer, inner, raw_line=line))
+            if rec_id:
+                self._all_ids.add(rec_id)
+            key = (rec_type, rec_id)
+            prev_idx = self._latest_idx.get(key)
+            if prev_idx is None or ticket >= int(self._entries[prev_idx].outer.get("ticket", 0) or 0):
+                self._latest_idx[key] = entry_idx
+
+    def _bump_max_ticket(self, value: Any) -> None:
+        if isinstance(value, int) and not isinstance(value, bool) and value > self._max_ticket:
+            self._max_ticket = value
+
+    def _next_ticket(self) -> int:
+        self._max_ticket += 1
+        return self._max_ticket
+
+    def _mutate_entry(self, entry: _LogEntry, new_inner: dict[str, Any] | None) -> int:
+        ticket = self._next_ticket()
+        first_ticket = entry.outer.get("firstTicket") or entry.outer.get("ticket")
+        new_outer: dict[str, Any] = {"type": entry.rec_type, "ticket": ticket, "id": entry.rec_id}
+        if isinstance(first_ticket, int) and first_ticket > 0:
+            new_outer["firstTicket"] = first_ticket
+        entry.outer, entry.inner, entry.raw_line = new_outer, new_inner, None
+        return ticket
+
+    @property
+    def max_ticket(self) -> int:
+        return self._max_ticket
+
+    @property
+    def has_changes(self) -> bool:
+        return (self._updated_count + self._added_count + self._deleted_count) > 0
+
+    def generate_element_id(self) -> str:
+        """Generate a unique 16-char lowercase hexadecimal `TElementId` within the PCB block."""
+        while True:
+            candidate = secrets.token_hex(8)
+            if candidate not in self._all_ids:
+                self._all_ids.add(candidate)
+                return candidate
+
+    def has_record(self, rec_type: str, rec_id: str) -> bool:
+        idx = self._latest_idx.get((rec_type, rec_id))
+        return idx is not None and isinstance(self._entries[idx].inner, dict)
+
+    def get_record(self, rec_type: str, rec_id: str) -> dict[str, Any] | None:
+        idx = self._latest_idx.get((rec_type, rec_id))
+        if idx is None or not isinstance(self._entries[idx].inner, dict):
+            return None
+        return copy.deepcopy(self._entries[idx].inner)
+
+    def list_records(self, rec_type: str | None = None) -> list[tuple[str, str, dict[str, Any]]]:
+        active = sorted(
+            idx for key, idx in self._latest_idx.items()
+            if (rec_type is None or key[0] == rec_type) and isinstance(self._entries[idx].inner, dict)
+        )
+        return [
+            (self._entries[i].rec_type, self._entries[i].rec_id, copy.deepcopy(self._entries[i].inner))  # type: ignore[arg-type]
+            for i in active
+        ]
+
+    def find_referencing_teardrops(self, target_id: str) -> list[str]:
+        return [
+            td_id for _, td_id, data in self.list_records("TEARDROP")
+            if isinstance(data.get("refs"), list) and target_id in data["refs"]
+        ]
+
+    def update_record(
+        self,
+        rec_type: str,
+        rec_id: str,
+        patch: dict[str, Any] | None = None,
+        *,
+        inner: dict[str, Any] | None = None,
+    ) -> int:
+        """Update an active record in-place with an incremented ticket and preserved `firstTicket`."""
+        if (patch is None) == (inner is None):
+            raise ValueError("必须且只能提供 patch 或 inner 其中之一")
+        idx = self._latest_idx.get((rec_type, rec_id))
+        if idx is None or not isinstance(self._entries[idx].inner, dict):
+            raise KeyError(f"活动图元不存在: ({rec_type}, {rec_id})")
+        entry = self._entries[idx]
+        if inner is not None:
+            new_inner = copy.deepcopy(inner)
+        else:
+            assert isinstance(entry.inner, dict)
+            new_inner = copy.deepcopy(entry.inner)
+            new_inner.update(copy.deepcopy(patch))
+        ticket = self._mutate_entry(entry, new_inner)
+        self._updated_count += 1
+        return ticket
+
+    def add_record(self, rec_type: str, inner: dict[str, Any], rec_id: str | None = None) -> tuple[str, int]:
+        """Append a new record to the PCB block and return `(rec_id, ticket)`."""
+        elem_id = rec_id or self.generate_element_id()
+        if self.has_record(rec_type, elem_id):
+            raise ValueError(f"图元已存在且处于活动状态: ({rec_type}, {elem_id})")
+        ticket = self._next_ticket()
+        outer: dict[str, Any] = {"type": rec_type, "ticket": ticket, "id": elem_id}
+        self._latest_idx[(rec_type, elem_id)] = len(self._entries)
+        self._entries.append(_LogEntry(rec_type, elem_id, outer, copy.deepcopy(inner), raw_line=None))
+        self._all_ids.add(elem_id)
+        self._added_count += 1
+        return elem_id, ticket
+
+    def upsert_record(self, rec_type: str, rec_id: str, inner: dict[str, Any]) -> int:
+        idx = self._latest_idx.get((rec_type, rec_id))
+        if idx is not None:
+            ticket = self._mutate_entry(self._entries[idx], copy.deepcopy(inner))
+            self._updated_count += 1
+            return ticket
+        _, ticket = self.add_record(rec_type, inner, rec_id=rec_id)
+        return ticket
+
+    def delete_record(self, rec_type: str, rec_id: str, *, cascade_teardrops: bool = False) -> list[tuple[str, str]]:
+        """Write a deletion tombstone for `(rec_type, rec_id)` and optionally cascade teardrops."""
+        idx = self._latest_idx.get((rec_type, rec_id))
+        if idx is None or self._entries[idx].inner is None:
+            raise KeyError(f"待删除的活动图元不存在: ({rec_type}, {rec_id})")
+        deleted: list[tuple[str, str]] = []
+        if cascade_teardrops and rec_type != "TEARDROP":
+            for td_id in self.find_referencing_teardrops(rec_id):
+                deleted.extend(self.delete_record("TEARDROP", td_id, cascade_teardrops=False))
+        self._mutate_entry(self._entries[idx], None)
+        self._deleted_count += 1
+        deleted.append((rec_type, rec_id))
+        return deleted
+
+    def create_snapshot(self, backup_dir: str | Path | None = None) -> Path:
+        """Persist a byte-exact backup snapshot of the original `.epcb2` file."""
+        bdir = Path(backup_dir) if backup_dir is not None else default_backup_dir(self.pcb_path)
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        snap_path = bdir / f"{self.pcb_path.stem}_{stamp}.epcb2.bak"
+        suffix = 1
+        while snap_path.exists():
+            snap_path = bdir / f"{self.pcb_path.stem}_{stamp}_{suffix}.epcb2.bak"
+            suffix += 1
+        _atomic_write_bytes(snap_path, self._original_bytes)
+        return snap_path
+
+    def render_text(self, *, bump_dochead: bool = True) -> str:
+        """Render the complete `.epcb2` text with strict LF line endings."""
+        if bump_dochead and self.has_changes:
+            head_ticket = self._next_ticket()
+            now_ms = int(time.time() * 1000)
+            head_outer = {**self._dochead_outer, "ticket": head_ticket}
+            head_inner = {**self._dochead_inner, "updateTime": now_ms, "version": str(now_ms)}
+            if "ticket" in head_inner:
+                head_inner["ticket"] = head_ticket
+            head_line = (
+                f"{json.dumps(head_outer, ensure_ascii=False, separators=(',', ':'))}"
+                f"||{json.dumps(head_inner, ensure_ascii=False, separators=(',', ':'))}|"
+            )
+            self._dochead_outer, self._dochead_inner, self._dochead_raw = head_outer, head_inner, head_line
+        else:
+            head_line = self._dochead_raw
+
+        pcb_rendered = [head_line] + [e.serialize() for e in self._entries]
+        all_lines: list[str] = []
+        for idx, block in enumerate(self._blocks):
+            all_lines.extend(pcb_rendered if idx == self._pcb_block_idx else block.lines)
+        return "\n".join(all_lines) + "\n"
+
+    def _validate_written(
+        self, cli: LcedaCli, snapshot_path: Path, *, lenient: bool, allow_preexisting_errors: bool
+    ) -> tuple[bool, dict[str, Any], list[dict[str, Any]], int]:
+        res: CliResult = cli.validate_format(self.pcb_path, lenient=lenient, max_problems=200)
+        if not res.ok or not isinstance(res.value, dict):
+            msg = json.dumps(res.error, ensure_ascii=False) if res.error else res.raw_stderr[:300]
+            return False, {"cli_error": msg}, [{"severity": "error", "code": "CLI_ERROR", "message": msg}], 0
+
+        summary = res.value.get("summary") or {}
+        problems = list(res.value.get("problems") or [])
+        post_errors = int(summary.get("error", 0) or 0)
+        if res.value.get("ok") and post_errors == 0:
+            return True, summary, [], 0
+        if not allow_preexisting_errors:
+            return False, summary, [p for p in problems if str(p.get("severity", "")).lower() == "error"] or problems, 0
+
+        base_res: CliResult = cli.validate_format(snapshot_path, lenient=lenient, max_problems=200)
+        if not base_res.ok or not isinstance(base_res.value, dict):
+            return False, summary, problems, 0
+        base_errors = int((base_res.value.get("summary") or {}).get("error", 0) or 0)
+        diff_sigs = _error_signatures(problems) - _error_signatures(list(base_res.value.get("problems") or []))
+        if post_errors <= base_errors and not diff_sigs:
+            return True, summary, [], post_errors
+        new_probs = [p for p in problems if str(p.get("severity", "")).lower() == "error" and _error_key(p) in diff_sigs]
+        return False, summary, new_probs or problems, base_errors
+
+    def commit(
+        self,
+        *,
+        backup_dir: str | Path | None = None,
+        validate: bool = True,
+        lenient: bool = True,
+        allow_preexisting_errors: bool = True,
+        cli: LcedaCli | None = None,
+        lceda_bin: str | None = None,
+        force: bool = False,
+    ) -> WriteBackResult:
+        """Snapshot, write LF `.epcb2` atomically, validate with `lceda-pro`, and rollback on error."""
+        if not self.has_changes and not force:
+            return WriteBackResult(str(self.pcb_path), None, False, final_ticket=self._max_ticket)
+
+        snapshot_path = self.create_snapshot(backup_dir=backup_dir)
+        payload_bytes = self.render_text(bump_dochead=True).encode("utf-8")
+        try:
+            _atomic_write_bytes(self.pcb_path, payload_bytes)
+            summary: dict[str, Any] | None = None
+            preexisting = 0
+            if validate:
+                lceda = cli or LcedaCli(executable=lceda_bin)
+                ok, summary, new_probs, preexisting = self._validate_written(
+                    lceda, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
+                )
+                if not ok:
+                    restore_snapshot(snapshot_path, self.pcb_path)
+                    raise Epcb2ValidationError(
+                        f".epcb2 写回格式校验未通过，已自动回滚至快照 {snapshot_path}（新增错误 {len(new_probs)} 条）",
+                        pcb_path=self.pcb_path,
+                        snapshot_path=snapshot_path,
+                        problems=new_probs,
+                        rolled_back=True,
+                    )
+
+            self._original_bytes = payload_bytes
+            res = WriteBackResult(
+                pcb_path=str(self.pcb_path),
+                snapshot_path=str(snapshot_path),
+                changed=True,
+                updated_count=self._updated_count,
+                added_count=self._added_count,
+                deleted_count=self._deleted_count,
+                final_ticket=self._max_ticket,
+                validated=validate,
+                format_ok=True if validate else None,
+                validation_summary=summary,
+                preexisting_error_count=preexisting,
+                rolled_back=False,
+            )
+            self._updated_count = self._added_count = self._deleted_count = 0
+            return res
+        except Epcb2ValidationError:
+            raise
+        except Exception as exc:
+            restore_snapshot(snapshot_path, self.pcb_path)
+            raise Epcb2ValidationError(
+                f".epcb2 写回或校验过程异常，已自动回滚至快照 {snapshot_path}: {exc}",
+                pcb_path=self.pcb_path,
+                snapshot_path=snapshot_path,
+                rolled_back=True,
+            ) from exc

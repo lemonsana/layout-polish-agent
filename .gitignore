@@ -15,4 +15,5 @@ samples/_raw_epro2/
 samples/eprj3_direct/
 samples/eprj3_test/
 output/
+.layout_polish_backups/
 *.bak
