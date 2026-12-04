@@ -1,0 +1,120 @@
+{
+	"name": "layout-polish-sidebar",
+	"uuid": "7c4e8a2f1d9b4e30a6f5c2d8b1e490a3",
+	"displayName": "LayoutPolish Agent 侧边栏",
+	"description": "嘉立创 EDA 专业版 PCB 中后期智能体检与丝印无碰撞美化右侧边栏助手",
+	"version": "0.1.0",
+	"publisher": "lemonsana",
+	"engines": {
+		"eda": "^3.2.0"
+	},
+	"license": "MIT",
+	"repository": {
+		"type": "extension-store",
+		"url": "https://github.com/lemonsana/layout-polish-agent"
+	},
+	"categories": "Other",
+	"keywords": [
+		"PCB",
+		"AI",
+		"Silkscreen",
+		"DRC",
+		"LayoutPolish"
+	],
+	"images": {
+		"logo": "./images/logo.png"
+	},
+	"homepage": "https://github.com/lemonsana/layout-polish-agent",
+	"bugs": "https://github.com/lemonsana/layout-polish-agent/issues",
+	"activationEvents": {
+		"onStartupFinished": true
+	},
+	"entry": "./dist/index",
+	"dependentExtensions": {},
+	"headerMenus": {
+		"home": [
+			{
+				"id": "lp_menu_home",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_home_toggle",
+						"title": "打开 / 收起侧边栏 (Alt+Shift+L)",
+						"registerFn": "toggleSidebar"
+					},
+					{
+						"id": "lp_home_dock",
+						"title": "贴紧右侧停靠",
+						"registerFn": "dockRight"
+					},
+					{
+						"id": "lp_home_autoopen",
+						"title": "切换：打开工程时自动唤出",
+						"registerFn": "toggleAutoOpen"
+					},
+					{
+						"id": "lp_home_about",
+						"title": "关于 LayoutPolish",
+						"registerFn": "about"
+					}
+				]
+			}
+		],
+		"sch": [
+			{
+				"id": "lp_menu_sch",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_sch_toggle",
+						"title": "打开 / 收起侧边栏 (Alt+Shift+L)",
+						"registerFn": "toggleSidebar"
+					},
+					{
+						"id": "lp_sch_dock",
+						"title": "贴紧右侧停靠",
+						"registerFn": "dockRight"
+					},
+					{
+						"id": "lp_sch_autoopen",
+						"title": "切换：打开工程时自动唤出",
+						"registerFn": "toggleAutoOpen"
+					},
+					{
+						"id": "lp_sch_about",
+						"title": "关于 LayoutPolish",
+						"registerFn": "about"
+					}
+				]
+			}
+		],
+		"pcb": [
+			{
+				"id": "lp_menu_pcb",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_pcb_toggle",
+						"title": "打开 / 收起侧边栏 (Alt+Shift+L)",
+						"registerFn": "toggleSidebar"
+					},
+					{
+						"id": "lp_pcb_dock",
+						"title": "贴紧右侧停靠",
+						"registerFn": "dockRight"
+					},
+					{
+						"id": "lp_pcb_autoopen",
+						"title": "切换：打开工程时自动唤出",
+						"registerFn": "toggleAutoOpen"
+					},
+					{
+						"id": "lp_pcb_about",
+						"title": "关于 LayoutPolish",
+						"registerFn": "about"
+					}
+				]
+			}
+		]
+	}
+}

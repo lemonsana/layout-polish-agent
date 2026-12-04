@@ -8,30 +8,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from layout_polish.bridge.lceda_cli import LcedaCli
-from layout_polish.checkers.decoupling import audit_decoupling
-from layout_polish.checkers.diff_pair import check_diff_pairs
-from layout_polish.checkers.ground_plane import check_ground_system
-from layout_polish.checkers.right_angle import check_right_angles
-from layout_polish.optimizers.chamfer import chamfer_pcb
-from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
-from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
+from layout_polish import services
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
 
+def _emit(payload: dict[str, Any], out: str | None = None) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(text + "\n", encoding="utf-8", newline="\n")
+    print(text)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    cli = LcedaCli(executable=args.lceda_bin)
-    doc_res = cli.doctor()
-    mode_res = cli.mode_query()
-    sess_res = cli.session_list()
-    out = {
-        "executable": cli.executable,
-        "doctor": doc_res.value if doc_res.ok else doc_res.error,
-        "mode": mode_res.value if mode_res.ok else mode_res.error,
-        "sessions": sess_res.value if sess_res.ok else sess_res.error,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if doc_res.ok else 1
+    out = services.run_doctor(lceda_bin=args.lceda_bin)
+    ok = bool(out.pop("ok"))
+    _emit(out)
+    return 0 if ok else 1
 
 
 def cmd_unpack(args: argparse.Namespace) -> int:
@@ -41,163 +34,120 @@ def cmd_unpack(args: argparse.Namespace) -> int:
         project_name=args.name,
         sanitize=not args.no_sanitize,
     )
-    print(json.dumps({"ok": True, "manifest": str(manifest)}, ensure_ascii=False, indent=2))
+    _emit({"ok": True, "manifest": str(manifest)})
     return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    proj = load_eprj3_project(args.project)
-    cli = LcedaCli(executable=args.lceda_bin)
-    results: list[dict[str, Any]] = []
-    all_ok = True
-    for pf in proj.pcb_files:
-        r = cli.validate_format(pf, lenient=True)
-        val_ok = bool(r.ok and isinstance(r.value, dict) and r.value.get("ok"))
-        all_ok = all_ok and val_ok
-        results.append(
-            {
-                "file": str(pf),
-                "cli_ok": r.ok,
-                "format_ok": val_ok,
-                "summary": (r.value or {}).get("summary") if isinstance(r.value, dict) else r.error,
-            }
-        )
-    print(json.dumps({"project": proj.name, "all_ok": all_ok, "files": results}, ensure_ascii=False, indent=2))
-    return 0 if all_ok else 1
+    out = services.run_validate(args.project, lceda_bin=args.lceda_bin)
+    _emit(out)
+    return 0 if out["all_ok"] else 1
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
-    proj = load_eprj3_project(args.project)
-    report: dict[str, Any] = {
-        "project": proj.name,
-        "manifest": str(proj.manifest_path),
-        "pcb_count": len(proj.pcbs),
-        "boards": [],
-    }
-    for pcb in proj.pcbs:
-        silk = audit_silkscreen(pcb)
-        angles = check_right_angles(pcb)
-        decouple = audit_decoupling(
-            pcb,
-            max_dist_mm=args.max_decouple_mm,
-            max_gnd_via_dist_mm=args.max_gnd_via_mm,
-        )
-        diffs = check_diff_pairs(pcb, warn_skew_mm=args.max_skew_mm)
-        gnd = check_ground_system(pcb)
-
-        board_summary = {
-            "pcb_title": pcb.title,
-            "stats": {
-                "components": len(pcb.components),
-                "tracks": len(pcb.tracks),
-                "vias": len(pcb.vias),
-                "pours": len(pcb.pours),
-                "nets": len(pcb.nets),
-            },
-            "M1_silkscreen_audit": silk.to_dict(),
-            "M2_right_acute_angles": {
-                "total": len(angles),
-                "acute_count": sum(1 for a in angles if a.severity == "ACUTE"),
-                "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
-                "samples": [a.to_dict() for a in angles[:10]],
-            },
-            "M3_decoupling_audit": decouple.to_dict(),
-            "M4_diff_pairs": [d.to_dict() for d in diffs],
-            "M5_ground_system": gnd.to_dict(),
-        }
-        report["boards"].append(board_summary)
-
-    text = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text + "\n", encoding="utf-8")
-    print(text)
+    report = services.build_audit_report(
+        args.project,
+        max_decouple_mm=args.max_decouple_mm,
+        max_gnd_via_mm=args.max_gnd_via_mm,
+        max_skew_mm=args.max_skew_mm,
+    )
+    _emit(report, args.out)
     return 0
 
 
 def cmd_chamfer(args: argparse.Namespace) -> int:
-    target = Path(args.project)
-    if target.is_file() and target.suffix.lower() == ".epcb2":
-        proj_name = target.stem
-        pcbs = [load_pcb_file(target)]
-    else:
-        proj = load_eprj3_project(target)
-        proj_name = proj.name
-        pcbs = proj.pcbs
-
-    reports: list[dict[str, Any]] = []
-    for pcb in pcbs:
-        rep = chamfer_pcb(
-            pcb,
-            chamfer_mil=args.chamfer_mil,
-            min_chamfer_mil=args.min_chamfer_mil,
-            min_clearance_mil=args.min_clearance_mil,
-            include_acute=not args.right_angle_only,
-            dry_run=args.dry_run,
-            validate=not args.no_validate,
-            backup_dir=args.backup_dir,
-            lceda_bin=args.lceda_bin,
-        )
-        reports.append(rep.to_dict())
-
-    payload = {
-        "project": proj_name,
-        "dry_run": bool(args.dry_run),
-        "board_count": len(reports),
-        "boards": reports,
-    }
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text + "\n", encoding="utf-8", newline="\n")
-    print(text)
+    payload = services.run_chamfer(
+        args.project,
+        lceda_bin=args.lceda_bin,
+        chamfer_mil=args.chamfer_mil,
+        min_chamfer_mil=args.min_chamfer_mil,
+        min_clearance_mil=args.min_clearance_mil,
+        include_acute=not args.right_angle_only,
+        dry_run=args.dry_run,
+        validate=not args.no_validate,
+        backup_dir=args.backup_dir,
+    )
+    _emit(payload, args.out)
     return 0
 
 
 def cmd_silkscreen(args: argparse.Namespace) -> int:
-    target = Path(args.project)
-    if target.is_file() and target.suffix.lower() == ".epcb2":
-        proj_name = target.stem
-        pcbs = [load_pcb_file(target)]
-    else:
-        proj = load_eprj3_project(target)
-        proj_name = proj.name
-        pcbs = proj.pcbs
-
-    reports: list[dict[str, Any]] = []
-    for pcb in pcbs:
-        rep = optimize_silkscreen(
-            pcb,
-            pad_margin_mil=args.pad_margin_mil,
-            via_margin_mil=args.via_margin_mil,
-            silk_margin_mil=args.silk_margin_mil,
-            board_margin_mil=args.board_margin_mil,
-            min_font_size_mil=args.min_font_size_mil,
-            min_stroke_mil=args.min_stroke_mil,
-            target_font_size_mil=args.font_size_mil,
-            target_stroke_mil=args.stroke_width_mil,
-            allow_adaptive_font_shrink=not args.no_font_shrink,
-            seed=args.seed,
-            repack_all=args.repack_all,
-            dry_run=args.dry_run,
-            validate=not args.no_validate,
-            backup_dir=args.backup_dir,
-            lceda_bin=args.lceda_bin,
-        )
-        reports.append(rep.to_dict())
-
-    payload = {
-        "project": proj_name,
-        "dry_run": bool(args.dry_run),
-        "board_count": len(reports),
-        "boards": reports,
-    }
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text + "\n", encoding="utf-8", newline="\n")
-    print(text)
+    payload = services.run_silkscreen(
+        args.project,
+        lceda_bin=args.lceda_bin,
+        pad_margin_mil=args.pad_margin_mil,
+        via_margin_mil=args.via_margin_mil,
+        silk_margin_mil=args.silk_margin_mil,
+        board_margin_mil=args.board_margin_mil,
+        min_font_size_mil=args.min_font_size_mil,
+        min_stroke_mil=args.min_stroke_mil,
+        target_font_size_mil=args.font_size_mil,
+        target_stroke_mil=args.stroke_width_mil,
+        allow_adaptive_font_shrink=not args.no_font_shrink,
+        seed=args.seed,
+        repack_all=args.repack_all,
+        dry_run=args.dry_run,
+        validate=not args.no_validate,
+        backup_dir=args.backup_dir,
+    )
+    _emit(payload, args.out)
     return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from layout_polish.server.app import serve
+
+    serve(
+        host=args.host,
+        port=args.port,
+        lceda_bin=args.lceda_bin,
+        allow_origins=args.allow_origin,
+        open_browser=args.open,
+    )
+    return 0
+
+
+def cmd_build_extension(args: argparse.Namespace) -> int:
+    from layout_polish.server.extension_pack import build_extension
+
+    out = build_extension(output_dir=args.output, default_port=args.port)
+    _emit({"ok": True, "eext": str(out)})
+    return 0
+
+
+def cmd_install_autostart(args: argparse.Namespace) -> int:
+    from layout_polish.server.autostart import install_autostart
+
+    res = install_autostart(
+        host=args.host,
+        port=args.port,
+        start_now=not args.no_start,
+        lceda_bin=args.lceda_bin,
+    )
+    _emit(res)
+    return 0
+
+
+def cmd_uninstall_autostart(args: argparse.Namespace) -> int:
+    from layout_polish.server.autostart import uninstall_autostart
+
+    _emit(uninstall_autostart())
+    return 0
+
+
+def cmd_autostart_status(args: argparse.Namespace) -> int:
+    from layout_polish.server.autostart import autostart_status
+
+    _emit(autostart_status(host=args.host, port=args.port))
+    return 0
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    from layout_polish.server.autostart import launch_with_eda
+
+    res = launch_with_eda(args.project, host=args.host, port=args.port, lceda_bin=args.lceda_bin)
+    _emit(res)
+    return 0 if res.get("ok") else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -257,6 +207,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
+
+    p_srv = sub.add_parser("serve", help="启动侧边栏本地桥接服务（供嘉立创 EDA 扩展侧边栏 / 浏览器调用）")
+    p_srv.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）")
+    p_srv.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    p_srv.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="额外允许跨源调用的 Origin（可重复；传 * 放开全部，仅建议调试时使用）",
+    )
+    p_srv.add_argument("--open", action="store_true", help="启动后在默认浏览器中打开侧边栏预览")
+    p_srv.set_defaults(func=cmd_serve)
+
+    p_ext = sub.add_parser("build-extension", help="打包嘉立创 EDA 专业版侧边栏扩展 .eext")
+    p_ext.add_argument("-o", "--output", default="dist", help="输出目录（默认 dist/）")
+    p_ext.add_argument("--port", type=int, default=8765, help="侧边栏默认连接的本地服务端口（默认 8765）")
+    p_ext.set_defaults(func=cmd_build_extension)
+
+    p_ia = sub.add_parser("install-autostart", help="注册 Windows 登录静默自启（免每次手敲终端，打开 EDA 即连）")
+    p_ia.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_ia.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    p_ia.add_argument("--no-start", action="store_true", help="仅写入自启项，不立即启动后台服务")
+    p_ia.set_defaults(func=cmd_install_autostart)
+
+    p_ua = sub.add_parser("uninstall-autostart", help="移除 Windows 登录静默自启项")
+    p_ua.set_defaults(func=cmd_uninstall_autostart)
+
+    p_st = sub.add_parser("autostart-status", help="查看自启项状态与后台桥接服务存活状态")
+    p_st.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_st.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    p_st.set_defaults(func=cmd_autostart_status)
+
+    p_ln = sub.add_parser("launch", help="一键静默拉起侧边栏后台服务并打开/激活嘉立创 EDA（可选指定 .eprj3 工程）")
+    p_ln.add_argument("project", nargs="?", default=None, help="可选：要打开的 .eprj3 工程目录或文件路径")
+    p_ln.add_argument("--host", default="127.0.0.1", help="桥接服务地址（默认 127.0.0.1）")
+    p_ln.add_argument("--port", type=int, default=8765, help="桥接服务端口（默认 8765）")
+    p_ln.set_defaults(func=cmd_launch)
 
     return p
 

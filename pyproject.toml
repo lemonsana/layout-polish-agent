@@ -21,3 +21,6 @@ layout-polish = "layout_polish.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+layout_polish = ["server/static/*"]
