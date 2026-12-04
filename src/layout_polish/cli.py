@@ -13,8 +13,9 @@ from layout_polish.checkers.decoupling import check_decoupling
 from layout_polish.checkers.diff_pair import check_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.silkscreen import audit_silkscreen
-from layout_polish.parser.eprj3_loader import load_eprj3_project
+from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
 
@@ -113,6 +114,45 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_chamfer(args: argparse.Namespace) -> int:
+    target = Path(args.project)
+    if target.is_file() and target.suffix.lower() == ".epcb2":
+        proj_name = target.stem
+        pcbs = [load_pcb_file(target)]
+    else:
+        proj = load_eprj3_project(target)
+        proj_name = proj.name
+        pcbs = proj.pcbs
+
+    reports: list[dict[str, Any]] = []
+    for pcb in pcbs:
+        rep = chamfer_pcb(
+            pcb,
+            chamfer_mil=args.chamfer_mil,
+            min_chamfer_mil=args.min_chamfer_mil,
+            min_clearance_mil=args.min_clearance_mil,
+            include_acute=not args.right_angle_only,
+            dry_run=args.dry_run,
+            validate=not args.no_validate,
+            backup_dir=args.backup_dir,
+            lceda_bin=args.lceda_bin,
+        )
+        reports.append(rep.to_dict())
+
+    payload = {
+        "project": proj_name,
+        "dry_run": bool(args.dry_run),
+        "board_count": len(reports),
+        "boards": reports,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text + "\n", encoding="utf-8", newline="\n")
+    print(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="layout-polish", description="LayoutPolish Agent — JLCEDA Pro PCB 体检与丝印美化助手")
     p.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
@@ -138,6 +178,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_ch = sub.add_parser("chamfer", help="对 .eprj3/.epcb2 执行 M2 安全 45° 自动倒角修复并安全写回")
+    p_ch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_ch.add_argument("--chamfer-mil", type=float, default=None, help="目标倒角切边长度（mil，默认按线宽自适应）")
+    p_ch.add_argument("--min-chamfer-mil", type=float, default=4.0, help="最小可接受倒角切边（mil，默认 4.0）")
+    p_ch.add_argument("--min-clearance-mil", type=float, default=6.0, help="异网安全间距门槛（mil，默认 6.0）")
+    p_ch.add_argument("--right-angle-only", action="store_true", help="仅修复直角拐点（82°..95°），跳过锐角")
+    p_ch.add_argument("--dry-run", action="store_true", help="仅预演分析并输出前后对比，不修改磁盘文件")
+    p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
+    p_ch.set_defaults(func=cmd_chamfer)
 
     return p
 
