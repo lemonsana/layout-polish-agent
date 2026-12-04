@@ -36,9 +36,9 @@ flowchart TD
 
 ### 2.1 `parser/`（格式与内存模型）
 - `epro2_unpacker.py`：将 `.epro2` zip 中的 `.epru` 按 `DOCHEAD` 拆分为符合官方 `easyeda-eprj3-format` 规范的目录结构（`<name>.eprj3`、`sch/`、`pcb/`、`panel/`），按官方 `TYAxisDirection` 表仅对原理图族执行 Y 轴翻转，并在 `sanitize=True` 时清除用户信息与个人标题文本。
-- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），并将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（单位 `mil`，含世界旋转角 `angle` 与走线锁定状态 `locked`）。
+- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（含旋转角 `angle` 与 `DEVICE → FOOTPRINT` 安装孔回退解析），解析独立 `STRING` 丝印图元及走线/丝印 `locked`/`mirror` 状态，并提供 9 种 `EAlign` 锚点与包围盒正反算。
 - `epcb2_writer.py`：通用 `.epcb2` 增量安全写回器（`Epcb2Writer`），原样保留非 PCB 块与未修改记录（最小化 Diff、强制 LF 换行），维护单调递增 `ticket` / `firstTicket` 与唯一 16 位 hex ID，支持可选 `TEARDROP` 级联墓碑删除、写前字节级快照备份、原子写盘、`lceda-pro format validate` 零新增 ERROR 门禁（自动对比快照基线兼容旧工程历史告警）与校验失败自动回滚。
-- **核心实体**：`Eprj3Project` → `PcbModel`（`components: dict[str, ComponentItem]`、`tracks: list[TrackSegment]`、`vias: list[ViaItem]`、`pours: list[CopperPour]`、`nets: list[str]`、`board_outline`、`layers`）。
+- **核心实体**：`Eprj3Project` → `PcbModel`（`components: dict[str, ComponentItem]`、`tracks: list[TrackSegment]`、`vias: list[ViaItem]`、`pours: list[CopperPour]`、`silkscreen_texts: list[SilkscreenText]`、`nets: list[str]`、`board_outline`、`layers`）。
 
 ### 2.2 `checkers/`（确定性只读体检层）
 - **输入**：`PcbModel`（及可选的原理图/AI 语义标签）。
@@ -50,9 +50,9 @@ flowchart TD
   - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC/LDO 等常见电源模块地回流平面完整性（下方 GND 覆盖率、跨分割走线、输入/输出/芯片地回流连通）与跨地分割缝的 2D 多边形几何检查。
 
 ### 2.3 `optimizers/`（写回式版图优化层）
-- `geometry2d.py`：纯 Python 标准库精确 2D 欧氏几何原语（点到线段、线段到线段/交点、线段到旋转矩形焊盘距离、多边形与 EasyEDA `POUR` 区域包含与面积计算），供 M1/M2/M3/M5 复用。
+- `geometry2d.py`：纯 Python 标准库精确 2D 欧氏几何原语（点到线段、线段到线段/交点、线段到旋转矩形焊盘距离、旋转焊盘 SAT 碰撞、圆形过孔碰撞、EasyEDA 圆角矩形/圆形/多边形 `POUR` 与 `BOARD_OUTLINE` 解码、盒内含多边形检测与面积计算），供 M1/M2/M3/M5 复用。
 - `chamfer.py`（M2）：安全 45° 自动倒角写回引擎（`chamfer_pcb`），内置拓扑安全守卫（跳过焊盘/过孔锚点、多分支 T 节点、非分割 T 节点、锁定走线、短线段）、精确 2D 异网铜皮（走线/焊盘/过孔）间距预检与自适应切边尺寸回退，经 `Epcb2Writer` 安全写回并输出真实落盘前后对比。
-- `silkscreen.py`（M1）：2D 障碍物碰撞检测（焊盘、过孔、同层丝印、板框）+ 朝向/嘉立创最小字高线宽校验；写回阶段将复用 `Epcb2Writer` 与 `geometry2d.py` 走同一四步闭环。
+- `silkscreen_grid.py` / `silkscreen_candidates.py` / `silkscreen_solver.py` / `silkscreen.py`（M1）：共享单真相源 2D 空间哈希障碍物网格（旋转焊盘、圆形过孔、带圆角/多边形板框、独立 `STRING` 与锁定丝印、器件本体包络）+ 四层候选位多目标评分 + MRV 贪心/模拟退火（SA）/1-opt & 2-opt 局部搜索求解器，统一 0°/90° 朝向与嘉立创可读字高线宽规范，经 `Epcb2Writer` 安全写回并输出落盘前后量化对比。
 
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
@@ -93,3 +93,8 @@ flowchart TD
 - **背景**：若直接以 `LINE`/`PAD` 图元邻接建图，连续穿过焊盘的导线或汇聚在焊盘内的两条导线会让 BFS 直接跨过焊盘，导致无法判定“先过电容还是先过芯片”；同时真实板卡存在多级电源（USB 接口 → 理想二极管/LDO/Buck 电感 → 负载芯片，或 4 层板内层电源平面）与混合功能芯片（如双电源电流检测芯片），简单静态规则易误判电源方向或将 LDO 输出脚误当负载脚。
 - **决策**：① `power_graph.py` 在每条导线所有接触到的同网络焊盘、过孔、T 节点与交叉点处做参数化切分，并将焊盘内部端点收敛至唯一 `PAD` 节点，同时用 `point_in_pour` 桥接同网络铺铜；② 采用三级物理电源源头识别（Tier-1 内层/大面积电源平面 → Tier-2 基于外部接口与纯功率器件的电压/上游两轮递推，区分 Buck 输出电感与 Boost 输入电感，排除含通用信号脚的监测/混合芯片 → Tier-3 按连通分量回退至非 IC 馈电焊盘、电源过孔或最宽主干端点，并支持 `power_source_hints`），并将识别出的稳压器输出脚从负载 IC 引脚检查中排除；③ 以阻断 BFS（割点屏蔽与独立馈电判定）结合物理铜长最短路同时识别 `REVERSED_ORDER` 与 `DAISY_CHAIN`，避免对并联星型和 4 层独立电源过孔产生误报。
 - **收益**：无需原理图即可在 3 套真实板卡上 100% 准确还原全部电源轨方向，精准检出真实硬件工程中的顺序反、多电容串联及远距 GND 过孔问题，且对构造故障与边界用例完全确定可复现。
+
+### ADR-007：M1 丝印单真相源 2D 障碍物网格与两阶段候选位 + SA/局部搜索求解
+- **背景**：早期丝印审计未考虑焊盘旋转角、`DEVICE → FOOTPRINT` 间接引用的安装孔（如 `SCREW1..4` 的 M3 孔）、EasyEDA `TPcbSinglePolygon` 矩形 `['R', x, y, w, h, rot, cornerRadius]` 的圆角板框以及板面独立 `STRING` 丝印；若审计与求解采用两套碰撞口径，容易出现“求解认为无冲突但落盘复审仍报冲突”或挪位压住安装孔/越过圆角板边的问题。
+- **决策**：① 严格按官方 `lceda-pro doc format` 核实并修正 `'R'` 槽位（`sub[5]=rot`, `sub[6]=cornerRadius`）与 9 种 `EAlign` + `mirror` 锚点映射，在 `eprj3_loader.py` 补齐 `DEVICE → FOOTPRINT` 回退解析与 `STRING` 丝印加载；② `audit_silkscreen` 与 `optimize_silkscreen` 共享同一 `SilkscreenObstacleMap`（旋转焊盘 SAT + 圆形过孔 + 圆角/多边形板框内含 + 固定丝印），保证求解结果与落盘重载审计 100% 一致；③ 采用“静态硬可行过滤 + 多目标候选位评分（贴近所属器件、归属无歧义、避让本体、0°/90° 朝向与字高/线宽规范、已净位号最小扰动）→ MRV 贪心 + 确定性 SA（单项/双项交换）+ 1-opt/2-opt 局部修复 + 残余冲突活网扩展”的求解架构，且仅对完全无硬碰撞的解经 `Epcb2Writer` 原地更新 `ATTR`（保留 `groupID` 等原字段），不可解或锁定图元优雅跳过。
+- **收益**：在全部 3 套真实板卡上实现丝印冲突 100% 归零（零字号缩水、中位距器件 `5.0 mil`、求解耗时 ~1s），写回全部通过 `lceda-pro format validate` 零新增 ERROR 门禁与无头打开复验。
