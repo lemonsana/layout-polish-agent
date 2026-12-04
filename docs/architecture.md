@@ -36,7 +36,8 @@ flowchart TD
 
 ### 2.1 `parser/`（格式与内存模型）
 - `epro2_unpacker.py`：将 `.epro2` zip 中的 `.epru` 按 `DOCHEAD` 拆分为符合官方 `easyeda-eprj3-format` 规范的目录结构（`<name>.eprj3`、`sch/`、`pcb/`、`panel/`），按官方 `TYAxisDirection` 表仅对原理图族执行 Y 轴翻转，并在 `sanitize=True` 时清除用户信息与个人标题文本。
-- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），并将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（单位 `mil`）。
+- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），并将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（单位 `mil`，含世界旋转角 `angle` 与走线锁定状态 `locked`）。
+- `epcb2_writer.py`：通用 `.epcb2` 增量安全写回器（`Epcb2Writer`），原样保留非 PCB 块与未修改记录（最小化 Diff、强制 LF 换行），维护单调递增 `ticket` / `firstTicket` 与唯一 16 位 hex ID，支持可选 `TEARDROP` 级联墓碑删除、写前字节级快照备份、原子写盘、`lceda-pro format validate` 零新增 ERROR 门禁（自动对比快照基线兼容旧工程历史告警）与校验失败自动回滚。
 - **核心实体**：`Eprj3Project` → `PcbModel`（`components: dict[str, ComponentItem]`、`tracks: list[TrackSegment]`、`vias: list[ViaItem]`、`pours: list[CopperPour]`、`nets: list[str]`、`board_outline`、`layers`）。
 
 ### 2.2 `checkers/`（确定性只读体检层）
@@ -49,8 +50,9 @@ flowchart TD
   - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC 功率区与跨地分割缝的 2D 多边形几何检查。
 
 ### 2.3 `optimizers/`（写回式版图优化层）
-- `silkscreen.py`（M1）：2D 障碍物碰撞检测（焊盘、过孔、同层丝印、板框）+ 朝向/嘉立创最小字高线宽校验；写回阶段采用「快照备份 → 候选位评分/模拟退火求解 → 原子更新 `.epcb2` → `lceda-pro format validate` 校验」四步闭环。
-- M2 安全 45° 自动倒角写回遵循同一安全门禁，冲突区域优雅跳过绝不强改短路。
+- `geometry2d.py`：纯 Python 标准库精确 2D 欧氏几何原语（点到线段、线段到线段、线段到旋转矩形焊盘距离），供 M1/M2/M5 复用。
+- `chamfer.py`（M2）：安全 45° 自动倒角写回引擎（`chamfer_pcb`），内置拓扑安全守卫（跳过焊盘/过孔锚点、多分支 T 节点、非分割 T 节点、锁定走线、短线段）、精确 2D 异网铜皮（走线/焊盘/过孔）间距预检与自适应切边尺寸回退，经 `Epcb2Writer` 安全写回并输出真实落盘前后对比。
+- `silkscreen.py`（M1）：2D 障碍物碰撞检测（焊盘、过孔、同层丝印、板框）+ 朝向/嘉立创最小字高线宽校验；写回阶段将复用 `Epcb2Writer` 与 `geometry2d.py` 走同一四步闭环。
 
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
@@ -81,3 +83,8 @@ flowchart TD
 - **背景**：直接修改文本日志流一旦产生字段缺失或跨引用悬空，可能导致编辑器无法加载或静默丢图元。
 - **决策**：统一要求写回前落盘快照备份、强制 LF 换行（配合 `.gitattributes`）、修改后自动执行 `lceda-pro format validate`，不通过即回滚。
 - **收益**：保障用户工程零损坏，满足高可靠性工程验收标准。
+
+### ADR-005：`.epcb2` 原地 `ticket` 更新与“绝不断网”的保守倒角边界
+- **背景**：实测真实 `.epcb2` 工程发现两点关键事实：① 大量 `TEARDROP.refs` 强引用 `LINE` 的图元 `id`，若倒角采用“删旧线+建新线”会制造大量悬空引用；② 真实板子中超过 85% 的 90° 交点位于焊盘中心或过孔中心，盲目斜切会造成直接开路。
+- **决策**：① `Epcb2Writer` 对已有图元执行原地更新（保留原 `id` 与 `firstTicket`，递增 `ticket` 与 `DOCHEAD`），仅对新增斜切段分配新 16 位 hex `id`；当历史云端工程本身存在少量存量 `ERROR` 时，与写前快照校验结果做差集比对，确保零新增 `ERROR`。② M2 倒角严格仅对自由空间 2 度拐点生效，任何位于焊盘/过孔上、多分支 T 节点、锁定走线或异网间距不满足安全门槛的拐点一律优雅跳过并记录结构化原因。
+- **收益**：在真实硬件工程上零开路、零短路、零悬空泪滴引用，且保持最小 Git Diff。
