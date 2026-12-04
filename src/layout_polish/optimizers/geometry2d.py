@@ -208,7 +208,8 @@ def point_in_polygon(
     return inside
 
 
-def _rect_subpath_corners(sub: list[Any]) -> list[tuple[float, float]] | None:
+def _rect_subpath_corners(sub: list[Any], arc_segments: int = 6) -> list[tuple[float, float]] | None:
+    """Decode EasyEDA `TPcbSinglePolygon` rect: `['R', x, y, width, height, rot, cornerRadius]`."""
     if len(sub) < 5 or sub[0] != "R":
         return None
     try:
@@ -216,11 +217,31 @@ def _rect_subpath_corners(sub: list[Any]) -> list[tuple[float, float]] | None:
         ry = float(sub[2])
         rw = float(sub[3])
         rh = float(sub[4])
-        rot = float(sub[6]) if len(sub) >= 7 and sub[6] is not None else 0.0
+        rot = float(sub[5]) if len(sub) >= 6 and sub[5] is not None else 0.0
+        cr = float(sub[6]) if len(sub) >= 7 and sub[6] is not None else 0.0
     except (TypeError, ValueError):
         return None
+
     # EasyEDA PCB rect: top-left (rx, ry), width extends +X, height extends -Y (Y-up mil)
-    local_corners = [(0.0, 0.0), (rw, 0.0), (rw, -rh), (0.0, -rh)]
+    cr = max(0.0, min(cr, abs(rw) * 0.5, abs(rh) * 0.5))
+    if cr <= 1e-6 or rw <= 0.0 or rh <= 0.0:
+        local_corners: list[tuple[float, float]] = [(0.0, 0.0), (rw, 0.0), (rw, -rh), (0.0, -rh)]
+    else:
+        local_corners = []
+        corner_arcs = (
+            (cr, -cr, 180.0, 90.0),                  # top-left
+            (rw - cr, -cr, 90.0, 0.0),               # top-right
+            (rw - cr, -rh + cr, 0.0, -90.0),         # bottom-right
+            (cr, -rh + cr, -90.0, -180.0),           # bottom-left
+        )
+        steps = max(2, arc_segments)
+        for cx, cy, a_start, a_end in corner_arcs:
+            for k in range(steps + 1):
+                ang = math.radians(a_start + (a_end - a_start) * (k / steps))
+                pt = (cx + cr * math.cos(ang), cy + cr * math.sin(ang))
+                if not local_corners or math.hypot(pt[0] - local_corners[-1][0], pt[1] - local_corners[-1][1]) > 1e-6:
+                    local_corners.append(pt)
+
     if abs(rot) <= 1e-9:
         return [(rx + lx, ry + ly) for lx, ly in local_corners]
     rad = math.radians(rot)
@@ -228,8 +249,23 @@ def _rect_subpath_corners(sub: list[Any]) -> list[tuple[float, float]] | None:
     return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_corners]
 
 
+def _circle_subpath_vertices(sub: list[Any], segments: int = 32) -> list[tuple[float, float]] | None:
+    if len(sub) < 4 or sub[0] != "CIRCLE":
+        return None
+    try:
+        cx, cy, r = float(sub[1]), float(sub[2]), float(sub[3])
+    except (TypeError, ValueError):
+        return None
+    if r <= 0.0:
+        return None
+    return [
+        (cx + r * math.cos(2.0 * math.pi * i / segments), cy + r * math.sin(2.0 * math.pi * i / segments))
+        for i in range(segments)
+    ]
+
+
 def _iter_pour_polygons(pour_path: Any) -> list[list[tuple[float, float]]]:
-    """Decode an EasyEDA `POUR.path` into a list of closed 2D polygon vertex lists."""
+    """Decode an EasyEDA `POUR.path` / `POLY.path` into closed 2D polygon vertex lists."""
     if not isinstance(pour_path, list) or not pour_path:
         return []
     polys: list[list[tuple[float, float]]] = []
@@ -242,11 +278,159 @@ def _iter_pour_polygons(pour_path: Any) -> list[list[tuple[float, float]]]:
             corners = _rect_subpath_corners(sub)
             if corners:
                 polys.append(corners)
+        elif sub[0] == "CIRCLE":
+            verts = _circle_subpath_vertices(sub)
+            if verts:
+                polys.append(verts)
         else:
             pts = _extract_polygon_vertices(sub)
             if len(pts) >= 3:
                 polys.append(pts)
     return polys
+
+
+def decode_outline_polygons(outline_paths: list[Any]) -> list[list[tuple[float, float]]]:
+    """Decode `PcbModel.board_outline` entries into closed 2D polygon vertex lists."""
+    polys: list[list[tuple[float, float]]] = []
+    for path in outline_paths:
+        polys.extend(_iter_pour_polygons(path))
+    return polys
+
+
+def aabb_intersects_aabb(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if two AABBs overlap when expanded by `margin` (touching edges do not overlap)."""
+    return not (
+        a[2] + margin <= b[0]
+        or b[2] + margin <= a[0]
+        or a[3] + margin <= b[1]
+        or b[3] + margin <= a[1]
+    )
+
+
+def aabb_overlap_area(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    margin: float = 0.0,
+) -> float:
+    """Return overlap area (in mil^2) between AABB `a` (expanded by `margin`) and AABB `b`."""
+    ox = min(a[2] + margin, b[2]) - max(a[0] - margin, b[0])
+    if ox <= 0.0:
+        return 0.0
+    oy = min(a[3] + margin, b[3]) - max(a[1] - margin, b[1])
+    if oy <= 0.0:
+        return 0.0
+    return ox * oy
+
+
+def aabb_distance(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    """Exact minimum Euclidean distance between two AABBs (0.0 if overlapping or touching)."""
+    dx = max(0.0, b[0] - a[2], a[0] - b[2])
+    dy = max(0.0, b[1] - a[3], a[1] - b[3])
+    return math.hypot(dx, dy)
+
+
+def pad_world_aabb(pad: PadWorld, margin: float = 0.0) -> tuple[float, float, float, float]:
+    """Return exact world-space AABB of rotated `pad` expanded by `margin` in local axes."""
+    rad = math.radians(pad.angle)
+    ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+    phw = pad.width * 0.5 + margin
+    phh = pad.height * 0.5 + margin
+    hw = phw * ca + phh * sa
+    hh = phw * sa + phh * ca
+    return (pad.x - hw, pad.y - hh, pad.x + hw, pad.y + hh)
+
+
+def aabb_intersects_oriented_pad(
+    box: tuple[float, float, float, float],
+    pad: PadWorld,
+    margin: float = 0.0,
+) -> bool:
+    """Exact SAT intersection between axis-aligned `box` and rotated rectangular `pad` + `margin`."""
+    pbox = pad_world_aabb(pad, margin)
+    if box[2] <= pbox[0] or pbox[2] <= box[0] or box[3] <= pbox[1] or pbox[3] <= box[1]:
+        return False
+    rad = math.radians(pad.angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    # Fast path for axis-aligned pads (0/90/180/270 deg)
+    if abs(ca * sa) <= 1e-9:
+        return True
+    bx = (box[0] + box[2]) * 0.5
+    by = (box[1] + box[3]) * 0.5
+    bhw = (box[2] - box[0]) * 0.5
+    bhh = (box[3] - box[1]) * 0.5
+    dx, dy = bx - pad.x, by - pad.y
+    phw = pad.width * 0.5 + margin
+    phh = pad.height * 0.5 + margin
+    # Test pad local X axis (ca, sa) and local Y axis (-sa, ca)
+    if abs(dx * ca + dy * sa) >= phw + bhw * abs(ca) + bhh * abs(sa):
+        return False
+    if abs(-dx * sa + dy * ca) >= phh + bhw * abs(sa) + bhh * abs(ca):
+        return False
+    return True
+
+
+def aabb_intersects_circle(
+    box: tuple[float, float, float, float],
+    cx: float,
+    cy: float,
+    radius: float,
+    margin: float = 0.0,
+) -> bool:
+    """Exact intersection test between closed AABB `box` and open circle of radius `radius + margin`."""
+    px = max(box[0], min(cx, box[2]))
+    py = max(box[1], min(cy, box[3]))
+    lim = radius + margin
+    dx, dy = cx - px, cy - py
+    return (dx * dx + dy * dy) < (lim * lim - 1e-12)
+
+
+def box_inside_polygon(
+    box: tuple[float, float, float, float],
+    polygon: list[tuple[float, float]],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if AABB `box` lies completely inside `polygon` with at least `margin` clearance."""
+    n = len(polygon)
+    if n < 3:
+        return False
+    x1, y1, x2, y2 = box
+    # All 4 corners must lie strictly inside polygon
+    for cx, cy in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
+        if not point_in_polygon(cx, cy, polygon, margin=0.0):
+            return False
+    # No polygon vertex may poke into the expanded box interior
+    ex1, ey1, ex2, ey2 = x1 - margin, y1 - margin, x2 + margin, y2 + margin
+    for vx, vy in polygon:
+        if ex1 < vx < ex2 and ey1 < vy < ey2:
+            return False
+    box_edges = (
+        (x1, y1, x2, y1),
+        (x2, y1, x2, y2),
+        (x2, y2, x1, y2),
+        (x1, y2, x1, y1),
+    )
+    for i in range(n):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        # Fast AABB rejection for this polygon edge against expanded box
+        if (
+            max(px1, px2) < ex1
+            or min(px1, px2) > ex2
+            or max(py1, py2) < ey1
+            or min(py1, py2) > ey2
+        ):
+            continue
+        for bx1, by1, bx2, by2 in box_edges:
+            if margin > 0.0:
+                if segment_to_segment_distance(bx1, by1, bx2, by2, px1, py1, px2, py2) < margin - 1e-9:
+                    return False
+            elif segments_intersect(bx1, by1, bx2, by2, px1, py1, px2, py2):
+                return False
+    return True
 
 
 def point_in_pour(px: float, py: float, pour_path: Any, margin: float = 1.0) -> bool:

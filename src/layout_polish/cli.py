@@ -14,7 +14,7 @@ from layout_polish.checkers.diff_pair import check_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.chamfer import chamfer_pcb
-from layout_polish.optimizers.silkscreen import audit_silkscreen
+from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
 from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
@@ -154,6 +154,52 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_silkscreen(args: argparse.Namespace) -> int:
+    target = Path(args.project)
+    if target.is_file() and target.suffix.lower() == ".epcb2":
+        proj_name = target.stem
+        pcbs = [load_pcb_file(target)]
+    else:
+        proj = load_eprj3_project(target)
+        proj_name = proj.name
+        pcbs = proj.pcbs
+
+    reports: list[dict[str, Any]] = []
+    for pcb in pcbs:
+        rep = optimize_silkscreen(
+            pcb,
+            pad_margin_mil=args.pad_margin_mil,
+            via_margin_mil=args.via_margin_mil,
+            silk_margin_mil=args.silk_margin_mil,
+            board_margin_mil=args.board_margin_mil,
+            min_font_size_mil=args.min_font_size_mil,
+            min_stroke_mil=args.min_stroke_mil,
+            target_font_size_mil=args.font_size_mil,
+            target_stroke_mil=args.stroke_width_mil,
+            allow_adaptive_font_shrink=not args.no_font_shrink,
+            seed=args.seed,
+            repack_all=args.repack_all,
+            dry_run=args.dry_run,
+            validate=not args.no_validate,
+            backup_dir=args.backup_dir,
+            lceda_bin=args.lceda_bin,
+        )
+        reports.append(rep.to_dict())
+
+    payload = {
+        "project": proj_name,
+        "dry_run": bool(args.dry_run),
+        "board_count": len(reports),
+        "boards": reports,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text + "\n", encoding="utf-8", newline="\n")
+    print(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="layout-polish", description="LayoutPolish Agent — JLCEDA Pro PCB 体检与丝印美化助手")
     p.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
@@ -192,6 +238,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
+
+    p_sk = sub.add_parser("silkscreen", help="对 .eprj3/.epcb2 执行 M1 丝印全局无碰撞自动排版并安全写回")
+    p_sk.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_sk.add_argument("--pad-margin-mil", type=float, default=2.0, help="丝印距焊盘最小安全间距（mil，默认 2.0）")
+    p_sk.add_argument("--via-margin-mil", type=float, default=1.0, help="丝印距过孔最小安全间距（mil，默认 1.0）")
+    p_sk.add_argument("--silk-margin-mil", type=float, default=2.0, help="丝印互距最小安全间距（mil，默认 2.0）")
+    p_sk.add_argument("--board-margin-mil", type=float, default=2.0, help="丝印距板框最小内缩间距（mil，默认 2.0）")
+    p_sk.add_argument("--min-font-size-mil", type=float, default=31.5, help="嘉立创最小可读字高（mil，默认 31.5）")
+    p_sk.add_argument("--min-stroke-mil", type=float, default=5.5, help="嘉立创最小可读线宽（mil，默认 5.5）")
+    p_sk.add_argument("--font-size-mil", type=float, default=None, help="可选：全局统一目标字高（mil）")
+    p_sk.add_argument("--stroke-width-mil", type=float, default=None, help="可选：全局统一目标线宽（mil）")
+    p_sk.add_argument("--no-font-shrink", action="store_true", help="禁用极端拥挤区域的自适应微缩字号兜底")
+    p_sk.add_argument("--repack-all", action="store_true", help="全局重排全部可动位号（默认优先保持已无冲突位号不动）")
+    p_sk.add_argument("--seed", type=int, default=42, help="模拟退火确定性随机种子（默认 42）")
+    p_sk.add_argument("--dry-run", action="store_true", help="仅预演求解并输出前后对比，不修改磁盘文件")
+    p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
+    p_sk.set_defaults(func=cmd_silkscreen)
 
     return p
 

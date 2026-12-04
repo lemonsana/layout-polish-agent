@@ -1,0 +1,417 @@
+"""Multi-ring silkscreen candidate pose generator & multi-objective unary scorer.
+
+Generates statically collision-free `(x, y, angle, font_size, stroke_width)` candidates
+normalized to 0°/90° and JLC readable typography, ranked by component proximity, ownership
+unambiguity, body avoidance, orientation alignment, clearance, and stability.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from layout_polish.optimizers.geometry2d import aabb_distance, aabb_intersects_aabb
+from layout_polish.optimizers.silkscreen_grid import BBox, SilkscreenObstacleMap
+from layout_polish.parser.eprj3_loader import (
+    ComponentItem,
+    SilkscreenItem,
+    anchor_for_bbox_center,
+    estimate_text_size,
+    silkscreen_bbox_for_pose,
+)
+
+
+@dataclass
+class SilkscreenSolverConfig:
+    pad_margin_mil: float = 2.0
+    via_margin_mil: float = 1.0
+    silk_margin_mil: float = 2.0
+    board_margin_mil: float = 2.0
+    min_font_size_mil: float = 31.5
+    min_stroke_mil: float = 5.5
+    target_font_size_mil: float | None = None
+    target_stroke_mil: float | None = None
+    allow_adaptive_font_shrink: bool = True
+    max_candidates_per_item: int = 48
+    max_search_radius_mil: float = 520.0
+    sa_iterations: int = 3200
+    sa_t_start: float = 800.0
+    sa_t_end: float = 1.0
+    seed: int = 42
+    preserve_clean_bonus: float = 40.0
+    repack_all: bool = False
+
+
+@dataclass(frozen=True)
+class SilkCandidate:
+    x: float
+    y: float
+    angle: float
+    font_size: float
+    stroke_width: float
+    box: BBox
+    unary_cost: float
+    is_original: bool = False
+    dist_to_comp: float = 0.0
+    clearance_mil: float = 0.0
+
+
+def box_center(box: BBox) -> tuple[float, float]:
+    return ((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5)
+
+
+def target_typography(item: SilkscreenItem, cfg: SilkscreenSolverConfig) -> tuple[float, float]:
+    """Compute target `(font_size, stroke_width)` respecting JLC readable DFM minimums."""
+    if cfg.target_font_size_mil is not None:
+        fs = max(cfg.min_font_size_mil, float(cfg.target_font_size_mil))
+    elif item.font_size < cfg.min_font_size_mil:
+        fs = round(max(cfg.min_font_size_mil, 32.0), 3)
+    else:
+        fs = item.font_size
+
+    if cfg.target_stroke_mil is not None:
+        sw = max(cfg.min_stroke_mil, float(cfg.target_stroke_mil))
+    elif item.stroke_width < cfg.min_stroke_mil:
+        sw = round(max(cfg.min_stroke_mil, 6.0), 3)
+    else:
+        sw = item.stroke_width
+    return (fs, sw)
+
+
+def score_candidate(
+    item: SilkscreenItem,
+    comp: ComponentItem,
+    obs_map: SilkscreenObstacleMap,
+    cfg: SilkscreenSolverConfig,
+    ax: float,
+    ay: float,
+    angle: float,
+    font_size: float,
+    stroke_width: float,
+    *,
+    is_original: bool,
+    orig_clean_static: bool,
+    orig_center: tuple[float, float],
+) -> SilkCandidate | None:
+    """Validate candidate against static obstacles and compute its multi-objective unary cost."""
+    box = silkscreen_bbox_for_pose(
+        item.designator, ax, ay, angle, font_size, origin=item.origin, mirror=item.mirror
+    )
+    if obs_map.has_static_conflict(box, item.layer_id):
+        return None
+
+    comp_body = obs_map.comp_bodies[comp.comp_id]
+    bcx, bcy = box_center(comp_body)
+    bw = comp_body[2] - comp_body[0]
+    bh = comp_body[3] - comp_body[1]
+    cx, cy = box_center(box)
+
+    dist_to_comp = aabb_distance(box, comp_body)
+    center_dist = math.hypot(cx - bcx, cy - bcy)
+    own_ov, other_ov, nearest_other = obs_map.body_and_ambiguity_metrics(box, comp.comp_id, item.layer_id)
+    clr = obs_map.estimate_static_clearance(box, item.layer_id, cap_mil=14.0)
+
+    # Multi-objective unary cost: proximity + unambiguous ownership + body avoidance + readability + clearance
+    cost = 1.0 * dist_to_comp + 0.008 * (dist_to_comp * dist_to_comp) + 0.015 * center_dist
+    if nearest_other < dist_to_comp - 2.0:
+        cost += 4.5 * (dist_to_comp - nearest_other)
+    cost += 55.0 * own_ov + 185.0 * other_ov
+
+    # Orientation alignment: favor 0° slightly overall; match elongated vertical components with 90°
+    if bw > bh * 1.25:
+        if angle != 0.0:
+            cost += 8.0
+    elif bh > bw * 1.25:
+        if angle == 0.0:
+            cost += 3.0
+    else:
+        if angle != 0.0:
+            cost += 6.0
+
+    cost -= 1.4 * min(clr, 10.0)
+
+    # Stability preference: preserve already-clean spots and prefer in-place angle-only fixes
+    disp_from_orig = math.hypot(cx - orig_center[0], cy - orig_center[1])
+    if is_original and orig_clean_static and not cfg.repack_all:
+        cost -= cfg.preserve_clean_bonus
+    elif not cfg.repack_all:
+        if disp_from_orig <= 1.5 and dist_to_comp <= 120.0:
+            cost -= cfg.preserve_clean_bonus * 0.65
+        else:
+            cost += 0.03 * disp_from_orig
+
+    # Discourage adaptive font shrink unless needed
+    if font_size < item.font_size - 1e-6 and cfg.target_font_size_mil is None:
+        cost += 65.0 * (item.font_size - font_size)
+
+    return SilkCandidate(
+        x=ax,
+        y=ay,
+        angle=angle,
+        font_size=font_size,
+        stroke_width=stroke_width,
+        box=box,
+        unary_cost=cost,
+        is_original=is_original,
+        dist_to_comp=dist_to_comp,
+        clearance_mil=clr,
+    )
+
+
+def _prune_diverse(raw: list[SilkCandidate], max_keep: int, min_sep: float) -> list[SilkCandidate]:
+    raw_sorted = sorted(raw, key=lambda c: c.unary_cost)
+    kept: list[SilkCandidate] = []
+    orig = next((c for c in raw_sorted if c.is_original), None)
+    if orig is not None:
+        kept.append(orig)
+    sep_sq = min_sep * min_sep
+
+    for cand in raw_sorted:
+        if len(kept) >= max_keep:
+            break
+        if cand is orig:
+            continue
+        cx, cy = box_center(cand.box)
+        too_close = False
+        for prev in kept:
+            if prev.angle != cand.angle or abs(prev.font_size - cand.font_size) > 0.5:
+                continue
+            px, py = box_center(prev.box)
+            if (cx - px) ** 2 + (cy - py) ** 2 < sep_sq:
+                too_close = True
+                break
+        if not too_close:
+            kept.append(cand)
+
+    if len(kept) < min(12, len(raw_sorted)):
+        seen_ids = {id(c) for c in kept}
+        for cand in raw_sorted:
+            if len(kept) >= max_keep:
+                break
+            if id(cand) not in seen_ids:
+                kept.append(cand)
+                seen_ids.add(id(cand))
+    kept.sort(key=lambda c: c.unary_cost)
+    return kept
+
+
+def _fine_grid_scan(
+    bcx: float,
+    bcy: float,
+    span: float,
+    step: float,
+    board_bbox: BBox | None,
+    add_fn: object,
+) -> None:
+    x_lo, x_hi = bcx - span, bcx + span
+    y_lo, y_hi = bcy - span, bcy + span
+    if board_bbox is not None:
+        x_lo = max(x_lo, board_bbox[0])
+        x_hi = min(x_hi, board_bbox[2])
+        y_lo = max(y_lo, board_bbox[1])
+        y_hi = min(y_hi, board_bbox[3])
+    nx = max(1, int((x_hi - x_lo) / step))
+    ny = max(1, int((y_hi - y_lo) / step))
+    while (nx + 1) * (ny + 1) > 1600:
+        step *= 1.35
+        nx = max(1, int((x_hi - x_lo) / step))
+        ny = max(1, int((y_hi - y_lo) / step))
+    for ix in range(nx + 1):
+        px = x_lo + ix * step
+        for iy in range(ny + 1):
+            py = y_lo + iy * step
+            add_fn(px, py, 0.0)  # type: ignore[operator]
+            add_fn(px, py, 90.0)  # type: ignore[operator]
+
+
+def _sample_candidates_for_font(
+    item: SilkscreenItem,
+    comp: ComponentItem,
+    obs_map: SilkscreenObstacleMap,
+    cfg: SilkscreenSolverConfig,
+    font_size: float,
+    stroke_width: float,
+) -> tuple[list[SilkCandidate], bool]:
+    comp_body = obs_map.comp_bodies[comp.comp_id]
+    bx1, by1, bx2, by2 = comp_body
+    bcx, bcy = box_center(comp_body)
+    bw, bh = bx2 - bx1, by2 - by1
+
+    orig_norm_ang = round(item.angle) % 360
+    orig_is_std = orig_norm_ang in (0, 90)
+    orig_box = item.approx_bbox()
+    orig_center = box_center(orig_box)
+    same_typo = abs(font_size - item.font_size) <= 1e-6 and abs(stroke_width - item.stroke_width) <= 1e-6
+    orig_clean_static = orig_is_std and same_typo and not obs_map.has_static_conflict(orig_box, item.layer_id)
+
+    raw: list[SilkCandidate] = []
+    seen_keys: set[tuple[int, int, int]] = set()
+
+    def _add_center(cx: float, cy: float, ang: float, *, is_orig: bool = False, raw_xy: tuple[float, float] | None = None) -> None:
+        if raw_xy is not None:
+            ax, ay = raw_xy
+        else:
+            ax, ay = anchor_for_bbox_center(
+                cx, cy, item.designator, ang, font_size, origin=item.origin, mirror=item.mirror
+            )
+            ax, ay = round(ax, 2), round(ay, 2)
+        key = (round(ax * 2), round(ay * 2), int(ang))
+        if not is_orig and key in seen_keys:
+            return
+        seen_keys.add(key)
+        cand = score_candidate(
+            item,
+            comp,
+            obs_map,
+            cfg,
+            ax,
+            ay,
+            ang,
+            font_size,
+            stroke_width,
+            is_original=is_orig,
+            orig_clean_static=orig_clean_static,
+            orig_center=orig_center,
+        )
+        if cand is not None:
+            raw.append(cand)
+
+    # Tier 0: original pose + in-place canonicalized 0°/90° rotation
+    if orig_is_std and same_typo:
+        _add_center(orig_center[0], orig_center[1], float(orig_norm_ang), is_orig=True, raw_xy=(item.x, item.y))
+    for ang in (0.0, 90.0):
+        _add_center(orig_center[0], orig_center[1], ang)
+
+    # Tier 1: Canonical compass & along-edge slots around component body
+    base_tw, base_th = estimate_text_size(item.designator, font_size)
+    for ang in (0.0, 90.0):
+        tw, th = (base_th, base_tw) if ang == 90.0 else (base_tw, base_th)
+        xs_along = (
+            [bx1 + bw * frac for frac in (0.15, 0.35, 0.5, 0.65, 0.85)]
+            if bw > 130.0
+            else [bcx, bx1 + tw * 0.5, bx2 - tw * 0.5]
+        )
+        ys_along = (
+            [by1 + bh * frac for frac in (0.15, 0.35, 0.5, 0.65, 0.85)]
+            if bh > 130.0
+            else [bcy, by1 + th * 0.5, by2 - th * 0.5]
+        )
+        for gap in (5.0, 12.0, 22.0, 36.0, 54.0):
+            for sx in xs_along:
+                _add_center(sx, by2 + gap + th * 0.5, ang)
+                _add_center(sx, by1 - gap - th * 0.5, ang)
+            for sy in ys_along:
+                _add_center(bx2 + gap + tw * 0.5, sy, ang)
+                _add_center(bx1 - gap - tw * 0.5, sy, ang)
+        for gap in (6.0, 18.0, 36.0):
+            _add_center(bx2 + gap + tw * 0.5, by2 + gap + th * 0.5, ang)
+            _add_center(bx1 - gap - tw * 0.5, by2 + gap + th * 0.5, ang)
+            _add_center(bx2 + gap + tw * 0.5, by1 - gap - th * 0.5, ang)
+            _add_center(bx1 - gap - tw * 0.5, by1 - gap - th * 0.5, ang)
+        _add_center(bcx, bcy, ang)
+
+    # Tier 2: Expanding radial rings around component envelope
+    radii = [r for r in (75.0, 110.0, 155.0, 210.0, 280.0, 360.0, 450.0, 520.0) if r <= cfg.max_search_radius_mil + 1e-6]
+    for r in radii:
+        n_dirs = 16 if r <= 210.0 else 24
+        for k in range(n_dirs):
+            theta = 2.0 * math.pi * k / n_dirs
+            px = bcx + (bw * 0.5 + r) * math.cos(theta)
+            py = bcy + (bh * 0.5 + r) * math.sin(theta)
+            _add_center(px, py, 0.0)
+            _add_center(px, py, 90.0)
+
+    # Tier 3: Fine local Cartesian grid sweep when tight surroundings leave few slots
+    if len(raw) < 12:
+        _fine_grid_scan(bcx, bcy, min(280.0, cfg.max_search_radius_mil), 18.0, obs_map.board_bbox, _add_center)
+    if len(raw) < 4:
+        _fine_grid_scan(bcx, bcy, max(cfg.max_search_radius_mil, 600.0), 32.0, obs_map.board_bbox, _add_center)
+
+    min_sep = min(base_tw, base_th) * 0.45
+    return (_prune_diverse(raw, cfg.max_candidates_per_item, min_sep), orig_clean_static)
+
+
+def generate_candidates(
+    item: SilkscreenItem,
+    comp: ComponentItem,
+    obs_map: SilkscreenObstacleMap,
+    cfg: SilkscreenSolverConfig,
+) -> tuple[list[SilkCandidate], bool]:
+    """Generate statically valid diverse candidates (with optional readable font-shrink fallback)."""
+    base_fs, base_sw = target_typography(item, cfg)
+    cands, orig_clean = _sample_candidates_for_font(item, comp, obs_map, cfg, base_fs, base_sw)
+    if cands or not cfg.allow_adaptive_font_shrink or cfg.target_font_size_mil is not None:
+        return (cands, orig_clean)
+
+    if base_fs > cfg.min_font_size_mil + 0.5:
+        for ratio in (0.82, 0.70):
+            try_fs = round(max(cfg.min_font_size_mil, base_fs * ratio), 2)
+            cands, _ = _sample_candidates_for_font(item, comp, obs_map, cfg, try_fs, base_sw)
+            if cands:
+                return (cands, False)
+    return ([], orig_clean)
+
+
+def expand_conflict_free_candidate(
+    item: SilkscreenItem,
+    comp: ComponentItem,
+    obs_map: SilkscreenObstacleMap,
+    cfg: SilkscreenSolverConfig,
+    other_boxes: list[BBox],
+) -> SilkCandidate | None:
+    """Targeted live-grid search avoiding both static obstacles and active neighbor silk boxes."""
+    base_fs, base_sw = target_typography(item, cfg)
+    comp_body = obs_map.comp_bodies[comp.comp_id]
+    bcx, bcy = box_center(comp_body)
+    orig_center = box_center(item.approx_bbox())
+    font_trials = [base_fs]
+    if cfg.allow_adaptive_font_shrink and cfg.target_font_size_mil is None and base_fs > cfg.min_font_size_mil + 0.5:
+        font_trials.append(round(max(cfg.min_font_size_mil, 32.0), 2))
+
+    best: SilkCandidate | None = None
+    for fs in font_trials:
+        for span, step in ((320.0, 16.0), (650.0, 28.0)):
+            x_lo, x_hi = bcx - span, bcx + span
+            y_lo, y_hi = bcy - span, bcy + span
+            if obs_map.board_bbox is not None:
+                x_lo = max(x_lo, obs_map.board_bbox[0])
+                x_hi = min(x_hi, obs_map.board_bbox[2])
+                y_lo = max(y_lo, obs_map.board_bbox[1])
+                y_hi = min(y_hi, obs_map.board_bbox[3])
+            nx = max(1, int((x_hi - x_lo) / step))
+            ny = max(1, int((y_hi - y_lo) / step))
+            while (nx + 1) * (ny + 1) > 2500:
+                step *= 1.3
+                nx = max(1, int((x_hi - x_lo) / step))
+                ny = max(1, int((y_hi - y_lo) / step))
+            for ix in range(nx + 1):
+                px = x_lo + ix * step
+                for iy in range(ny + 1):
+                    py = y_lo + iy * step
+                    for ang in (0.0, 90.0):
+                        ax, ay = anchor_for_bbox_center(
+                            px, py, item.designator, ang, fs, origin=item.origin, mirror=item.mirror
+                        )
+                        cand = score_candidate(
+                            item,
+                            comp,
+                            obs_map,
+                            cfg,
+                            round(ax, 2),
+                            round(ay, 2),
+                            ang,
+                            fs,
+                            base_sw,
+                            is_original=False,
+                            orig_clean_static=False,
+                            orig_center=orig_center,
+                        )
+                        if cand is None:
+                            continue
+                        if any(aabb_intersects_aabb(cand.box, ob, cfg.silk_margin_mil) for ob in other_boxes):
+                            continue
+                        if best is None or cand.unary_cost < best.unary_cost:
+                            best = cand
+            if best is not None:
+                return best
+    return best

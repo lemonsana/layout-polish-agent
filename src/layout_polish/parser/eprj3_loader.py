@@ -29,6 +29,90 @@ class PadWorld:
     angle: float = 0.0
 
 
+def estimate_text_size(text: str, font_size: float) -> tuple[float, float]:
+    """Estimate rendered `(width, height)` in mil for EasyEDA PCB silkscreen text."""
+    if not text:
+        return (font_size * 0.7, font_size * 1.05)
+    width_units = sum(1.05 if ord(ch) > 127 else 0.62 for ch in text)
+    return (max(font_size * width_units, font_size * 0.7), font_size * 1.05)
+
+
+def _local_text_extents(
+    text_w: float,
+    text_h: float,
+    origin: str = "LEFT_BOTTOM",
+    mirror: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return unrotated local `(lx1, ly1, lx2, ly2)` of text relative to anchor `(0, 0)`."""
+    org = (origin or "LEFT_BOTTOM").upper()
+    if org.startswith("CENTER_"):
+        lx1, lx2 = -text_w * 0.5, text_w * 0.5
+    elif org.startswith("RIGHT_"):
+        lx1, lx2 = -text_w, 0.0
+    else:
+        lx1, lx2 = 0.0, text_w
+
+    if org.endswith("_MIDDLE"):
+        ly1, ly2 = -text_h * 0.5, text_h * 0.5
+    elif org.endswith("_TOP"):
+        ly1, ly2 = -text_h, 0.0
+    else:
+        ly1, ly2 = 0.0, text_h
+
+    if mirror:
+        lx1, lx2 = -lx2, -lx1
+    return (lx1, ly1, lx2, ly2)
+
+
+def silkscreen_bbox_for_pose(
+    text: str,
+    x: float,
+    y: float,
+    angle: float,
+    font_size: float,
+    origin: str = "LEFT_BOTTOM",
+    mirror: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return axis-aligned world bounding box `(x1, y1, x2, y2)` in mil for silkscreen text."""
+    text_w, text_h = estimate_text_size(text, font_size)
+    lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
+    rad = math.radians(angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    # Snap cardinal angles to avoid tiny floating-point trig noise
+    if abs(ca) < 1e-12:
+        ca = 0.0
+    if abs(sa) < 1e-12:
+        sa = 0.0
+    xs: list[float] = []
+    ys: list[float] = []
+    for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+        xs.append(x + lx * ca - ly * sa)
+        ys.append(y + lx * sa + ly * ca)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def anchor_for_bbox_center(
+    cx: float,
+    cy: float,
+    text: str,
+    angle: float,
+    font_size: float,
+    origin: str = "LEFT_BOTTOM",
+    mirror: bool = False,
+) -> tuple[float, float]:
+    """Invert `silkscreen_bbox_for_pose`: return EasyEDA anchor `(x, y)` centering text at `(cx, cy)`."""
+    text_w, text_h = estimate_text_size(text, font_size)
+    lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
+    lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
+    rad = math.radians(angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    if abs(ca) < 1e-12:
+        ca = 0.0
+    if abs(sa) < 1e-12:
+        sa = 0.0
+    return (cx - (lcx * ca - lcy * sa), cy - (lcx * sa + lcy * ca))
+
+
 @dataclass
 class SilkscreenItem:
     attr_id: str
@@ -42,28 +126,48 @@ class SilkscreenItem:
     stroke_width: float
     visible: bool
     origin: str = "LEFT_BOTTOM"
+    locked: bool = False
+    mirror: bool = False
 
     def approx_bbox(self) -> tuple[float, float, float, float]:
         """Return approximate axis-aligned bounding box (x1, y1, x2, y2) in mil."""
-        text_w = max(self.font_size * 0.62 * max(len(self.designator), 1), self.font_size * 0.7)
-        text_h = self.font_size * 1.05
-        norm_angle = round(self.angle) % 360
-        if norm_angle in (90, 270):
-            w, h = text_h, text_w
-        else:
-            w, h = text_w, text_h
-        # EasyEDA LEFT_BOTTOM origin extends right/up in PCB coords (Y-up in mil)
-        if norm_angle == 0:
-            return (self.x, self.y, self.x + w, self.y + h)
-        if norm_angle == 90:
-            return (self.x - w, self.y, self.x, self.y + h)
-        if norm_angle == 180:
-            return (self.x - w, self.y - h, self.x, self.y)
-        if norm_angle == 270:
-            return (self.x, self.y - h, self.x + w, self.y)
-        # Fallback for arbitrary angles
-        diag = math.hypot(text_w, text_h) * 0.5
-        return (self.x - diag, self.y - diag, self.x + diag, self.y + diag)
+        return silkscreen_bbox_for_pose(
+            self.designator,
+            self.x,
+            self.y,
+            self.angle,
+            self.font_size,
+            origin=self.origin,
+            mirror=self.mirror,
+        )
+
+
+@dataclass
+class SilkscreenText:
+    """Standalone PCB `STRING` primitive on a silkscreen layer (3=TopSilk, 4=BotSilk)."""
+
+    string_id: str
+    text: str
+    layer_id: int
+    x: float
+    y: float
+    angle: float
+    font_size: float
+    stroke_width: float
+    origin: str = "LEFT_BOTTOM"
+    mirror: bool = False
+    locked: bool = False
+
+    def approx_bbox(self) -> tuple[float, float, float, float]:
+        return silkscreen_bbox_for_pose(
+            self.text,
+            self.x,
+            self.y,
+            self.angle,
+            self.font_size,
+            origin=self.origin,
+            mirror=self.mirror,
+        )
 
 
 @dataclass
@@ -127,6 +231,7 @@ class PcbModel:
     nets: list[str] = field(default_factory=list)
     board_outline: list[Any] = field(default_factory=list)
     layers: dict[int, dict[str, Any]] = field(default_factory=dict)
+    silkscreen_texts: list[SilkscreenText] = field(default_factory=list)
 
 
 @dataclass
@@ -205,6 +310,7 @@ def _rotate_local_to_world(cx: float, cy: float, angle_deg: float, lx: float, ly
 def load_pcb_file(epcb2_path: Path) -> PcbModel:
     docs = parse_log_documents(epcb2_path)
     footprints: dict[str, dict[str, dict[str, Any]]] = {}
+    device_footprints: dict[str, str] = {}
     pcb_records: list[tuple[str, str, dict[str, Any]]] = []
 
     for dtype, duuid, records in docs:
@@ -214,6 +320,12 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 if rec_type == "PAD":
                     fp_pads[rec_id] = data
             footprints[duuid] = fp_pads
+        elif dtype == "DEVICE":
+            for rec_type, _rec_id, data in records:
+                if rec_type == "META":
+                    fp_ref = str((data.get("attributes") or {}).get("Footprint") or "")
+                    if fp_ref:
+                        device_footprints[duuid] = fp_ref
         elif dtype == "PCB":
             pcb_records = records
 
@@ -301,6 +413,25 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
             )
         elif rec_type == "POLY" and data.get("polyType") == "BOARD_OUTLINE":
             model.board_outline.append(data.get("path"))
+        elif rec_type == "STRING":
+            layer_id = int(data.get("layerId", 0) or 0)
+            text_val = str(data.get("text", "") or "")
+            if layer_id in (3, 4) and text_val and data.get("x") is not None and data.get("y") is not None:
+                model.silkscreen_texts.append(
+                    SilkscreenText(
+                        string_id=rec_id,
+                        text=text_val,
+                        layer_id=layer_id,
+                        x=float(data["x"]),
+                        y=float(data["y"]),
+                        angle=float(data.get("angle", 0.0) or 0.0),
+                        font_size=float(data.get("fontSize", 45.0) or 45.0),
+                        stroke_width=float(data.get("strokeWidth", 6.0) or 6.0),
+                        origin=str(data.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
+                        mirror=bool(data.get("mirror", False)),
+                        locked=bool(data.get("locked", False)),
+                    )
+                )
 
     # Hydrate components with designator, footprint, silkscreen and world pads
     for comp_id, comp in model.components.items():
@@ -322,12 +453,18 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                     stroke_width=float(des_attr.get("strokeWidth", 6.0) or 6.0),
                     visible=bool(des_attr.get("valueVisible", True)),
                     origin=str(des_attr.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
+                    locked=bool(des_attr.get("locked", False)),
+                    mirror=bool(des_attr.get("mirror", False)),
                 )
         if fp_attr:
             comp.footprint_uuid = str(fp_attr.get("value", "") or "")
         for k, v in attrs.items():
             if k not in ("Designator", "Footprint"):
                 comp.attrs[k] = v.get("value")
+        if not comp.footprint_uuid:
+            dev_uuid = str(comp.attrs.get("Device") or "")
+            if dev_uuid and dev_uuid in device_footprints:
+                comp.footprint_uuid = device_footprints[dev_uuid]
 
         fp_pads = footprints.get(comp.footprint_uuid, {})
         is_bottom = comp.layer_id == 2
