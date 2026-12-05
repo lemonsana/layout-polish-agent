@@ -167,21 +167,34 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             }
         )
 
-    # 5. M5 Ground system warnings
+    # 5. M5 Ground system, power return-plane, split-plane crossing & domain mixing
     gnd_warnings = gnd.get("warnings") or []
-    if gnd_warnings:
+    gnd_issues = gnd.get("issues") or []
+    gnd_errors = int(gnd.get("error_count") or 0)
+    if gnd_issues or gnd_warnings:
+        m5_summary_parts = []
+        if gnd.get("power_module_count"):
+            m5_summary_parts.append(f"电源模块 {gnd['power_module_count']} 处")
+        if gnd.get("split_crossing_count"):
+            m5_summary_parts.append(f"跨分割 {gnd['split_crossing_count']} 处")
+        if gnd.get("domain_mixing_count"):
+            m5_summary_parts.append(f"模拟/功率混排 {gnd['domain_mixing_count']} 处")
+        head_reason = str(gnd_warnings[0]) if gnd_warnings else str(gnd_issues[0].get("detail") or "")
         recs.append(
             {
                 "id": "advise_m5_ground",
                 "module": "M5",
-                "priority": "P1",
+                "priority": "P0" if gnd_errors > 0 else "P1",
                 "mode": "manual",
-                "title": f"处理 {len(gnd_warnings)} 项多地系统与参考平面告警",
-                "reason": str(gnd_warnings[0]),
+                "title": (
+                    f"处理 {len(gnd_issues) or len(gnd_warnings)} 项地回流平面、跨分割与电源/模拟分区问题"
+                    + (f"（{' · '.join(m5_summary_parts)}）" if m5_summary_parts else "")
+                ),
+                "reason": head_reason,
                 "action": {
                     "kind": "advise",
                     "focus": "M5",
-                    "button_label": "生成多地整改建议",
+                    "button_label": "生成 M5 地平面整改方案",
                 },
             }
         )
@@ -283,13 +296,35 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
 
     if focus_u == "M5":
         gnd = board.get("M5_ground_system") or {}
-        warns = gnd.get("warnings") or []
-        steps = [f"【多地系统】{w}" for w in warns]
-        if warns:
-            steps.append("建议在模拟/数字地分界处就近放置 0Ω 电阻或磁珠做单点汇接，并检查高速/模拟信号避免跨分割沟槽走线。")
-        else:
-            steps.append("当前多地系统基础检查通过。")
-        return "多地系统整改方案", steps, {"ground_system": gnd}
+        steps: list[str] = []
+        for pm in (gnd.get("power_modules") or [])[:6]:
+            if pm.get("status") != "OK":
+                for iss in (pm.get("issues") or [])[:3]:
+                    steps.append(f"【电源模块 {pm.get('designator')}({pm.get('model')})】{iss.get('detail')} → {iss.get('recommendation')}")
+        for sc in (gnd.get("split_crossings") or [])[:6]:
+            steps.append(
+                f"【跨参考缝隙 {sc.get('net')}】L{sc.get('layerId')} 跨越 L{sc.get('ref_layerId')} "
+                f"{sc.get('gap_mm')}mm 缝隙（{sc.get('x_mil')}, {sc.get('y_mil')} mil）："
+                + (
+                    f"严禁跨越 {sc.get('from_ground')}/{sc.get('to_ground')} 沟槽，请改由单点汇接处上方走线。"
+                    if sc.get("kind") == "CROSS_GROUND_DOMAIN"
+                    else f"请绕避 L{sc.get('ref_layerId')} 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+                )
+            )
+        for dm in (gnd.get("domain_mixing") or [])[:5]:
+            steps.append(f"【模拟/功率混排】{dm.get('detail')} → {dm.get('recommendation')}")
+        if not steps:
+            for w in (gnd.get("warnings") or []):
+                steps.append(f"【多地系统】{w}")
+        if not steps:
+            steps.append("当前多地系统与电源地回流平面体检通过。")
+        return "多地系统与电源地回流平面整改方案", steps, {
+            "ground_topology": gnd.get("ground_topology"),
+            "power_modules": gnd.get("power_modules"),
+            "split_crossings": (gnd.get("split_crossings") or [])[:10],
+            "domain_mixing": (gnd.get("domain_mixing") or [])[:8],
+            "warnings": gnd.get("warnings"),
+        }
 
     return "综合整改建议", ["请先运行一键体检定位具体问题项。"], {}
 

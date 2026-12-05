@@ -8,26 +8,26 @@
 
 ```mermaid
 flowchart TD
-    IN1["本地 .eprj3 目录 (.esch2 + .epcb2)"] --> P["parser/eprj3_loader.py"]
+    IN1["本地 .eprj3 目录 (.esch2 + .epcb2)"] --> P["parser/eprj3_loader.py + parser/esch2_loader.py"]
     IN2["云端导出 .epro2 归档"] --> UN["parser/epro2_unpacker.py"] --> IN1
 
-    P --> M["统一内存模型: Eprj3Project / PcbModel"]
+    P --> M["统一内存模型: Eprj3Project / PcbModel + SchematicModel"]
 
     M --> C2["checkers/right_angle.py (M2)"]
     M --> C3["checkers/decoupling.py (M3)"]
     M --> C4["checkers/diff_pair.py (M4)"]
     M --> C5["checkers/ground_plane.py (M5)"]
-    M --> O1["optimizers/silkscreen.py (M1)"]
+    M --> O1["optimizers/silkscreen.py + optimizers/pin_labels.py (M1)"]
 
-    M --> AG["agent/llm_client.py (多厂商 LLM 语义层)"]
-    AG -->|"隐式差分对 / 功能域标注"| C4
-    AG -->|"模拟/数字/功率域标注"| C5
-    AG -->|"排针/接口功能丝印与排版策略"| O1
+    M --> AG["agent/llm_client.py + semantic.py + pin_semantics.py + domain_semantics.py (AI 语义增强层)"]
+    AG -->|"隐式差分对 / 运放模拟对去误报"| C4
+    AG -->|"DCDC/LDO 与模拟/功率域标注"| C5
+    AG -->|"排针/接口功能丝印提炼"| O1
 
     O1 -->|"快照备份 + 写回 .epcb2"| WB["写回与门禁校验"]
     C2 -->|"安全 45° 自动倒角写回"| WB
     WB --> CLI["bridge/lceda_cli.py (format validate + open)"]
-    CLI --> RPT["JSON / HTML / SVG 前后对比诊断报告"]
+    CLI --> RPT["report/ (独立 SVG/HTML 红线与前后对比报告)"]
 ```
 
 ---
@@ -36,9 +36,10 @@ flowchart TD
 
 ### 2.1 `parser/`（格式与内存模型）
 - `epro2_unpacker.py`：将 `.epro2` zip 中的 `.epru` 按 `DOCHEAD` 拆分为符合官方 `easyeda-eprj3-format` 规范的目录结构（`<name>.eprj3`、`sch/`、`pcb/`、`panel/`），按官方 `TYAxisDirection` 表仅对原理图族执行 Y 轴翻转，并在 `sanitize=True` 时清除用户信息与个人标题文本。
-- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（含旋转角 `angle` 与 `DEVICE → FOOTPRINT` 安装孔回退解析），解析独立 `STRING` 丝印图元及走线/丝印 `locked`/`mirror` 状态，并提供 9 种 `EAlign` 锚点与包围盒正反算。
+- `eprj3_loader.py`：合并多 `DOCHEAD` 增量日志（同 `(type, id)` 取最大 `ticket`，空内层视为删除），将封装内 `PAD` 局部坐标经镜像（底层）与旋转平移还原为世界坐标 `PadWorld`（含旋转角 `angle` 与 `DEVICE → FOOTPRINT` 安装孔回退解析），解析独立 `STRING` 丝印图元、走线/丝印 `locked`/`mirror` 状态、真实 `POURED` 实铺铜多边形（`10 mil` 缩放为 `mil` 含外环与挖空孔）、`REGION` 铜禁区（`CopperKeepout`）及物理铜层栈 `active_copper_layers`，并提供 9 种 `EAlign` 锚点与包围盒正反算；加载 `.eprj3` 时同步调用 `esch2_loader.py` 生成工程级 `SchematicModel`。
+- `esch2_loader.py`：遵循官方 `easyeda-eprj3-format` 与 `TYAxisDirection` 规范解析 `.esch2` 原理图日志流（`SYMBOL` / `DEVICE` / `SCH_PAGE`），将原理图坐标统一归一化到笛卡尔 Y 向上（`10 mil` 单位），按位号自动合并多部件器件（如 `LM324PWRG.1..4`、`STM32F405RGT6.1..2`），通过并查集解析 `WIRE`/`LINE`、T 型节点、线标 `NET`、电源/地端口（`docType=17/18/19`）与短接符（`docType=22`）连通关系，并关联原理图 `RECT` + `TEXT` 功能区块标题，输出统一 `SchematicModel` 与 `(designator, pin_number) -> net_name` 映射表（支持多页合并 `merge_schematics`）。
 - `epcb2_writer.py`：通用 `.epcb2` 增量安全写回器（`Epcb2Writer`），原样保留非 PCB 块与未修改记录（最小化 Diff、强制 LF 换行），维护单调递增 `ticket` / `firstTicket` 与唯一 16 位 hex ID，支持可选 `TEARDROP` 级联墓碑删除、写前字节级快照备份、原子写盘、`lceda-pro format validate` 零新增 ERROR 门禁（自动对比快照基线兼容旧工程历史告警）与校验失败自动回滚。
-- **核心实体**：`Eprj3Project` → `PcbModel`（`components: dict[str, ComponentItem]`、`tracks: list[TrackSegment]`、`vias: list[ViaItem]`、`pours: list[CopperPour]`、`silkscreen_texts: list[SilkscreenText]`、`nets: list[str]`、`board_outline`、`layers`）。
+- **核心实体**：`Eprj3Project` → `PcbModel`（`components`、`tracks`、`vias`、`pours`（含 `filled_regions`）、`keepout_regions`、`active_copper_layers`、`silkscreen_texts`、`nets`、`board_outline`、`layers`）+ `SchematicModel`（`components: dict[str, SchComponent]`、`nets: dict[str, SchNet]`、`pin_net_map`、`block_annotations`、`power_ports`）。
 
 ### 2.2 `checkers/`（确定性只读体检层）
 - **输入**：`PcbModel`（及可选的原理图/AI 语义标签）。
@@ -46,20 +47,23 @@ flowchart TD
 - **模块清单**：
   - `right_angle.py`（M2）：同层同网络线段端点拼接成图，向量点积识别锐角（`< 82°`）与非 T 型分支直角（`82°..95°`）。
   - `power_graph.py` & `decoupling.py`（M3）：构建电源网络精确切分铜线图（在焊盘/过孔/T 节点/交叉点处切分导线并桥接同网络铺铜），经三级物理电源源头识别（电源平面、两轮稳压/电感/接口递推、结构回退）与阻断 BFS 检测空间过远（`TOO_FAR`）、缺电容（`MISSING_CAP`）、未布线（`UNROUTED`）、先芯片后电容（`REVERSED_ORDER`）、多电容串联（`DAISY_CHAIN`）及 SMD 电容 GND 焊盘到最近同网络地过孔距离（`GND_VIA_TOO_FAR`/`MISSING_GND_VIA`）。
-  - `diff_pair.py`（M4）：规则 + LLM 识别差分对，精确汇总同网络走线段物理长度（`mil → mm`）并计算长度差（Skew）。
-  - `ground_plane.py`（M5）：分类 `AGND`/`DGND`/`PGND`/`PE`/`GND`，检查多地单点汇接桥接器件、参考层铺铜，及（待补）DCDC/LDO 等常见电源模块地回流平面完整性（下方 GND 覆盖率、跨分割走线、输入/输出/芯片地回流连通）与跨地分割缝的 2D 多边形几何检查。
+  - `diff_pair.py`（M4）：结合命名规则与 `.esch2`/LLM 语义层（`audit_diff_pairs` / `check_diff_pairs`），自动识别 `PA12`/`PA11`、`NET_1`/`NET_2` 等隐式命名 USB/CAN/RS485/ETH 差分对（含串联匹配电阻跨段追踪），精准剔除运放/电流检测放大器模拟输入（如 `IN+`/`IN-`）误报，并由确定性引擎汇总同网络走线段物理长度（`mil → mm`）计算高精度 Skew。
+  - `copper_index.py` & `power_plane.py` & `ground_plane.py`（M5）：构建基于真实 `POURED` 多边形与 `REGION` 禁布区的 2D 空间哈希铜皮索引，结合 `agent/domain_semantics.py` 识别 `DCDC`/`LDO` 电源模块及 `ANALOG`/`POWER_SWITCHING`/`POWER_LINEAR` 功能域，核查芯片/功率电感/散热焊盘参考层 GND 覆盖率、输入→芯片→输出地回流连续性与就近地过孔，精确 2D 线段-多边形交点检出跨地分割沟槽与参考层缝隙走线，并检测显式多地漏单点汇接/多点地环路及统一地下的模拟/开关电源混排风险。
 
 ### 2.3 `optimizers/`（写回式版图优化层）
 - `geometry2d.py`：纯 Python 标准库精确 2D 欧氏几何原语（点到线段、线段到线段/交点、线段到旋转矩形焊盘距离、旋转焊盘 SAT 碰撞、圆形过孔碰撞、EasyEDA 圆角矩形/圆形/多边形 `POUR` 与 `BOARD_OUTLINE` 解码、盒内含多边形检测与面积计算），供 M1/M2/M3/M5 复用。
 - `chamfer.py`（M2）：安全 45° 自动倒角写回引擎（`chamfer_pcb`），内置拓扑安全守卫（跳过焊盘/过孔锚点、多分支 T 节点、非分割 T 节点、锁定走线、短线段）、精确 2D 异网铜皮（走线/焊盘/过孔）间距预检与自适应切边尺寸回退，经 `Epcb2Writer` 安全写回并输出真实落盘前后对比。
 - `silkscreen_grid.py` / `silkscreen_candidates.py` / `silkscreen_solver.py` / `silkscreen.py`（M1）：共享单真相源 2D 空间哈希障碍物网格（旋转焊盘、圆形过孔、带圆角/多边形板框、独立 `STRING` 与锁定丝印、器件本体包络）+ 四层候选位多目标评分 + MRV 贪心/模拟退火（SA）/1-opt & 2-opt 局部搜索求解器，统一 0°/90° 朝向与嘉立创可读字高线宽规范，经 `Epcb2Writer` 安全写回并输出落盘前后量化对比。
+- `pin_labels.py`（M1 排针/接口语义标脚）：结合 `.esch2` 与 `agent/pin_semantics.py` 语义标签，复用 `SilkscreenObstacleMap`（将全部已有可见位号与独立 `STRING` 纳入固定障碍物），针对单排/双排排针与接线端子自动择优对齐方向与 0°/90° 无碰撞空位（含幂等去重与无位优雅跳过），按官方 `TPcbString` 规范经 `Epcb2Writer` 写入 `STRING` 丝印并过快照 + `format validate` 门禁。
 
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
 
-### 2.5 `agent/` & `services.py`（多厂商大模型语义层与高层编排）
-- `services.py`：面向 CLI Agent 与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_silkscreen`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
+### 2.5 `agent/`、`report/` & `services.py`（语义层、可视化报告与高层编排）
+- `services.py`：面向 CLI Agent 与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_report`、`run_silkscreen`、`run_pin_labels`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
 - `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、清晰 HTTP 错误解析与 `test_endpoint()` 连通性检测。
+- `agent/semantic.py`、`agent/pin_semantics.py` & `agent/domain_semantics.py`：AI 语义增强层（默认 `Google-Gemini` + 全量离线确定性原理图规则回退），分别负责 M4 隐式差分对发现/运放模拟对去误报、M1 排针/接口功能丝印提炼与 M5 `DCDC`/`LDO` 电源模块及模拟/功率功能域识别，所有 LLM 输出均经过严格真网表/真器件/ASCII 护栏校验。
+- `report/svg_renderer.py` & `report/html_report.py`：零第三方依赖与零外部 CDN 的独立 SVG/HTML 红线诊断与前后对比报告生成器，按 PCB `(x, -y)` 坐标准确渲染板框、多层实铺铜（`fill-rule="evenodd"` 挖空）、走线、焊盘、过孔、丝印与 M1–M5 红线高亮，支持图层开关、滚轮缩放拖拽、M1/M2 `--compare-after` 前后双栏对比与整改清单筛选。
 - `agent/recommender.py`：严格遵循 ADR-001 的确定性下一步动作推荐与零幻觉改板建议生成器（`layout-polish advise`），基于真实引擎数据可选调用 Gemini 或其他厂商输出逐脚中文整改步骤。
 
 ---
@@ -105,3 +109,13 @@ flowchart TD
 - **背景**：曾尝试提供嘉立创内置 `.eext` 侧边栏与 Windows 桌面分栏本地 HTTP 服务，但受限于 EDA 扩展沙箱交互限制与额外常驻进程维护负担，实际体验不如纯 CLI Agent + 宿主 Skill 简洁可靠。
 - **决策**：移除 `server/`、`extensions/lceda-sidebar/` 与开机自启脚本，保留 `services.py`、`agent/llm_client.py`（案例默认模型 `Google-Gemini / gemini-3.5-flash-lite`）与 `agent/recommender.py`，通过纯 CLI（`audit`/`silkscreen`/`chamfer`/`advise`/`test-model`/`validate`）直接服务终端用户与各类 AI Agent 宿主。
 - **收益**：零后台常驻进程、零跨平台窗口兼容包袱，聚焦赛事核心的 `.eprj3` 工程深度接入、确定性算法与多厂商大模型横评。
+
+### ADR-009：`.esch2` 原理图网表解析与「离线规则 + LLM 语义增强」双层护栏设计
+- **背景**：仅依赖 PCB 网络名会面临两大结构性局限：① 隐式命名的高速差分对（如 `stm32f405_board` 上连至 Type-C `USB1` 的 `PA12`/`PA11`）无法靠命名后缀检出，而运放/电流检测模拟输入（如 `current_0_20ma_board` 上 `U5 INA199A1DCKR` 的 `IN+`/`IN-`）会被通用 `+`/`-` 规则误判为高速差分对；② 排针/接线端子常出现 `PA9`/`PA10`、`PA13`/`PA14` 或未命名网络 `$1N155`/`$1N130`，仅靠网络名无法直接标出 `SCL`/`SDA`/`SWDIO`/`SWCLK`/`IOUT`/`VIN` 等功能丝印。
+- **决策**：① 在 `parser/esch2_loader.py` 中严格遵循 `TYAxisDirection` 规范统一原理图坐标至笛卡尔 Y 向上，通过并查集还原导线/T 节点/网络标签/电源端口/`Short-Symbol` 连通性并合并多部件器件及 `RECT`+`TEXT` 原理图功能框标题；与 PCB 联查时优先经 `(designator, pin_number) → PCB PAD_NET` 映射回填未命名自动网络（`$1N...`），确保线长计算精确无误。② 在 `agent/semantic.py` 与 `agent/pin_semantics.py` 中采用「离线确定性原理图规则底座 + 可选 LLM（默认 `Google-Gemini`）语义提炼 + 严格确定性护栏校验」架构：所有 LLM 输出必须通过真 PCB 网络存在性校验、电源/地防篡改保护与合法 ASCII 丝印字符过滤，无 Key 或网络异常时零中断回退离线规则。③ `optimizers/pin_labels.py` 将全部可见位号纳入 `SilkscreenObstacleMap` 固定障碍物，按官方 `TPcbString` 契约经 `Epcb2Writer` 安全写入 `STRING` 丝印并强制通过快照 + `lceda-pro format validate` 门禁。
+- **收益**：3 套真实工程 `.esch2` 命名网表与 PCB 实测 100% 一致；M4 精准捕获隐式 USB 差分对并消除运放误报；M1 排针功能丝印在 3 套真实板上实现 62/62 引脚 100% 语义准确、零碰撞写回并通过官方格式校验与无头打开复验。
+
+### ADR-010：M5 真实 `POURED` 实铺铜 2D 跨分割检出与零依赖 SVG/HTML 红线对比报告
+- **背景**：仅靠 `POUR.path` 只能看到铺铜外框矩形（几乎覆盖整板），无法反映焊盘/过孔/非地走线/禁布区挖空后的实际铜皮沟槽与割裂；此外，在混合信号板（如 `current_0_20ma_board`）中若不加区分地建议“所有板子都割地”，反而会引入新的跨缝回流问题。
+- **决策**：① 在 `eprj3_loader.py` 中解析 `.epcb2` 的真实 `POURED.pourFill`（实测存储单位为 `10 mil`，需在圆弧采样后乘以 `10.0` 还原为 `mil`，首环为外框、后续环为真实挖空洞）与 `REGION` 铜禁区，并在 `copper_index.py` 中构建 2D 空间哈希边索引，对拼接后的同网走线做精确线段-多边形交点检测；② 结合 `domain_semantics.py` 识别 DCDC/LDO 电源模块与模拟/功率域，在 `MULTI_GND` 下检出漏单点汇接与跨沟槽走线，在 `UNIFIED_GND` 下检出模拟链路与开关电源核心节点的近距混排风险并明确建议“保持统一地平面 + 物理分区拉距”，不盲目推荐割地；③ 在 `report/` 中纯标准库生成独立单文件 HTML5+SVG 报告（`layout-polish report`），支持单板红线排查与 `--compare-after` 前后可视化对比。
+- **收益**：M5 在 3 套真实板上 0.5–1.2s 内精准还原电源参考层覆盖率与跨缝/混排坐标（全量测试 53/53 通过），报告零外部依赖离线双击即可交互查看。

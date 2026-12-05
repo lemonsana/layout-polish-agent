@@ -19,8 +19,8 @@
    - 检出普通 DRC 无法发现的新手误区：去耦电容距 IC 电源脚过远、走线顺序反了（先过芯片再接电容）、多电容错误串联及电容 GND 过孔偏远。
 4. **M4 · AI 隐藏差分引脚识别 + 差分线等长/并行体检**：
    - 规则 + 大模型双引擎识别 USB / CAN / RS485 / 以太网等差分对（即使网络名随意命名，也能结合芯片引脚定义识别），精确计算物理线长差（Skew）。
-5. **M5 · 多地系统（AGND/DGND/PGND）识别 + 常见电源模块（DCDC/LDO 等）地回流平面体检**：
-   - 识别模拟地/数字地/功率地与模拟/数字/功率器件分区，检查多地漏接 0Ω/磁珠单点汇接、信号跨分割沟槽及 DCDC/LDO 等电源模块下方参考地回流平面割裂。
+5. **M5 · 多地系统（AGND/DGND/PGND）识别 + DCDC/LDO 电源模块地回流平面 2D 体检与红线报告**：
+   - 解析真实 `POURED` 实铺铜与禁布区，自动识别 `SY8089`/`MT3608`/`TLV75733`/`LP5907` 等电源模块及模拟/功率功能域，检查参考层 GND 覆盖率、输入→芯片→输出回流连续性、就近地过孔、多地漏单点汇接、2D 跨分割走线及统一地下的模拟/开关电源混排风险，并生成零依赖交互式 SVG/HTML 红线与前后对比报告。
 
 此外，工具内置 **`.epro2 → .eprj3` 规范解包器**（严格遵循嘉立创官方 `TYAxisDirection` Y 轴翻转规范），支持在线模式云端导出的 `.epro2` 一键转为标准本地 `.eprj3` 工程目录并自动脱敏。
 
@@ -73,17 +73,22 @@ python -m layout_polish.cli unpack path/to/board.epro2 -o samples/my_board --nam
 # 3. 调用嘉立创官方 lceda-pro format validate 校验 .eprj3 工程完整性
 python -m layout_polish.cli validate samples/stm32f405_board
 
-# 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描
+# 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor Google-Gemini）
 python -m layout_polish.cli audit samples/stm32f405_board
 
-# 5. 执行 M1 丝印全局无碰撞重排 / M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
+# 5. 执行 M1 丝印全局无碰撞重排 / M1 排针功能丝印自动标脚 / M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
 python -m layout_polish.cli silkscreen samples/stm32f405_board --dry-run
+python -m layout_polish.cli pin-labels samples/current_0_20ma_board --vendor Google-Gemini --dry-run
 python -m layout_polish.cli chamfer samples/usb_hub_board --dry-run
 
-# 6. 验证案例大模型（Google-Gemini）API 连通性
+# 6. 生成独立可打开的可视化 SVG/HTML 红线诊断报告（支持 --compare-after 生成整改前后对比视图）
+python -m layout_polish.cli report samples/current_0_20ma_board --out report.html
+python -m layout_polish.cli report path/to/before.eprj3 --compare-after path/to/after.eprj3 --out compare_report.html
+
+# 7. 验证案例大模型（Google-Gemini）API 连通性
 python -m layout_polish.cli test-model --vendor Google-Gemini
 
-# 7. 基于真实体检数据调用 Google-Gemini 生成逐脚中文改板方案（传 --vendor rules 走离线规则）
+# 8. 基于真实体检数据调用 Google-Gemini 生成逐脚中文改板方案（传 --vendor rules 走离线规则）
 python -m layout_polish.cli advise samples/stm32f405_board --focus M3 --vendor Google-Gemini
 ```
 
@@ -101,9 +106,9 @@ python -m unittest discover -s tests -v
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（可直接复现） |
 | :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；M1 丝印冲突 `33 → 0`（100% 归零）；M3 检出先芯片后电容/串联/远地过孔并可由 Gemini 生成逐脚整改方案；`USB_D+/D-` 线长差 `0.01mm`（OK） |
-| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | M1 丝印冲突 `34 → 0`、非标准朝向 `11 → 0`（100% 归零，0 新增校验错误）；M3 精准识别 LDO `U2.5` 电源源头与 `VBUS` 4 电容串联链 |
-| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `28 → 0`；M2 安全倒 45° 角写回通过校验；M4 自动识别 **5 组 USB 差分对**并检出 `DP1/DM1`（`4.54mm`）与 `DP2/DM2`（`8.76mm`）超差 |
+| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `33 → 0` 且 40 脚排针 `H1` 全部无碰撞标脚；M3 检出先芯片后电容/串联/远地过孔；M4 同时检出 `USB_D+/D-` 与隐式 USB `PA12/PA11`；M5 精准识别 `U3(SY8089AAAC)` BUCK 及电感 `L1` 下方 `+3V3` 穿入割裂（`82.7%`）与 `PA12`/`PA11` 跨参考缝隙 |
+| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | M1 丝印冲突 `34 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M3 识别 LDO `U2.5` 源头与 `VBUS` 串联链；M4 自动排除 `INA199` `IN+/IN-` 误报；M5 同时识别 `U1(MT3608B)` BOOST 与 `U2(TLV75733PDBVR)` LDO（下方 GND `66.7%` + 远地过孔），并检出模拟链路与 `MT3608B` 混排（给出保持统一地建议） |
+| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `28 → 0` 且 8/8 排针无碰撞标脚；M2 安全倒 45° 角通过校验；M4 检出 5 组 USB 差分对超差；M5 精准识别 `U2(LP5907MFX-3.3)` LDO 下方 GND 仅 `44.4%`（`+3V3`/`VIN` 穿入）及多处高速差分跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
 | **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间与断网/无 Key 边界 | 明确报错或优雅跳过，绝不造成新短路或破坏原工程；无 API Key 时确定性引擎与规则建议独立可用 |
 
 ---

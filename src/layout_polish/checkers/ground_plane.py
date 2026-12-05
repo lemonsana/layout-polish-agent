@@ -1,12 +1,30 @@
-"""M5: Multi-ground (AGND/DGND/PGND) & DCDC return-plane auditor (v0.1 baseline)."""
+"""M5: Multi-ground (AGND/DGND/PGND), DCDC/LDO return-plane & domain-mixing auditor."""
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
-from layout_polish.parser.eprj3_loader import PcbModel
+from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
+from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
+from layout_polish.checkers.power_graph import MIL_TO_MM
+from layout_polish.checkers.power_plane import (
+    DomainMixingIssue,
+    GroundIssue,
+    PowerModuleReport,
+    SplitPlaneCrossing,
+    audit_analog_power_mixing,
+    audit_power_modules,
+    audit_split_plane_crossings,
+)
+from layout_polish.optimizers.geometry2d import pad_world_aabb
+from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel
+
+if TYPE_CHECKING:
+    from layout_polish.agent.llm_client import ModelEndpoint
+    from layout_polish.parser.esch2_loader import SchematicModel
 
 GND_CLASS_PATTERNS = {
     "AGND": re.compile(r"^(AGND|GNDA|VSSA|A_GND|ANALOG_GND)$", re.I),
@@ -23,6 +41,15 @@ class GroundAuditSummary:
     ground_pours_by_layer: dict[int, list[str]]
     bridge_components: list[str]
     warnings: list[str]
+    ground_topology: str = "UNIFIED_GND"  # "NO_GND" | "UNIFIED_GND" | "MULTI_GND"
+    active_copper_layers: list[int] = field(default_factory=list)
+    power_modules: list[PowerModuleReport] = field(default_factory=list)
+    split_crossings: list[SplitPlaneCrossing] = field(default_factory=list)
+    domain_mixing: list[DomainMixingIssue] = field(default_factory=list)
+    issues: list[GroundIssue] = field(default_factory=list)
+    domain_zones: dict[str, dict[str, Any]] = field(default_factory=dict)
+    semantic_source: str = "rules"
+    notices: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -30,11 +57,88 @@ class GroundAuditSummary:
             "ground_pours_by_layer": self.ground_pours_by_layer,
             "bridge_components": self.bridge_components,
             "warnings": self.warnings,
+            "ground_topology": self.ground_topology,
+            "active_copper_layers": list(self.active_copper_layers),
+            "semantic_source": self.semantic_source,
+            "power_module_count": len(self.power_modules),
+            "split_crossing_count": len(self.split_crossings),
+            "cross_ground_domain_count": sum(1 for c in self.split_crossings if c.kind == "CROSS_GROUND_DOMAIN"),
+            "domain_mixing_count": len(self.domain_mixing),
+            "issue_count": len(self.issues),
+            "error_count": sum(1 for i in self.issues if i.severity == "ERROR"),
+            "power_modules": [m.to_dict() for m in self.power_modules],
+            "split_crossings": [c.to_dict() for c in self.split_crossings[:25]],
+            "domain_mixing": [d.to_dict() for d in self.domain_mixing[:20]],
+            "issues": [i.to_dict() for i in self.issues[:30]],
+            "domain_zones": self.domain_zones,
+            "notices": list(self.notices),
         }
 
 
-def check_ground_system(pcb: PcbModel) -> GroundAuditSummary:
-    """Identify ground domains (AGND/DGND/PGND/GND), pours, and missing single-point bridges."""
+def _build_domain_zones(pcb: PcbModel, semantics: DomainSemanticsResult) -> dict[str, dict[str, Any]]:
+    comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
+    grouped: dict[str, list[ComponentItem]] = {}
+    for des, dom in semantics.component_domains.items():
+        if des in comp_by_des:
+            grouped.setdefault(dom, []).append(comp_by_des[des])
+    zones: dict[str, dict[str, Any]] = {}
+    for dom, comps in grouped.items():
+        boxes = [
+            pad_world_aabb(p)
+            for c in comps
+            for p in c.pads
+        ]
+        bbox = (
+            [
+                round(min(b[0] for b in boxes), 2),
+                round(min(b[1] for b in boxes), 2),
+                round(max(b[2] for b in boxes), 2),
+                round(max(b[3] for b in boxes), 2),
+            ]
+            if boxes
+            else None
+        )
+        zones[dom] = {
+            "designators": sorted(c.designator for c in comps),
+            "count": len(comps),
+            "bbox_mil": bbox,
+        }
+    return zones
+
+
+def _find_ground_components(all_gnd_names: set[str], edges: set[tuple[str, str]]) -> list[set[str]]:
+    adj: dict[str, set[str]] = {g: set() for g in all_gnd_names}
+    for a, b in edges:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+    visited: set[str] = set()
+    comps: list[set[str]] = []
+    for g in sorted(all_gnd_names):
+        if g in visited:
+            continue
+        stack = [g]
+        visited.add(g)
+        cur: set[str] = set()
+        while stack:
+            node = stack.pop()
+            cur.add(node)
+            for nxt in adj.get(node, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        comps.append(cur)
+    return comps
+
+
+def check_ground_system(
+    pcb: PcbModel,
+    schematic: SchematicModel | None = None,
+    *,
+    diff_pair_nets: set[str] | None = None,
+    endpoint: ModelEndpoint | None = None,
+    timeout: int = 35,
+) -> GroundAuditSummary:
+    """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing."""
     ground_nets: dict[str, list[str]] = {}
     all_gnd_names: set[str] = set()
 
@@ -50,8 +154,18 @@ def check_ground_system(pcb: PcbModel) -> GroundAuditSummary:
         if pour.net_name in all_gnd_names:
             ground_pours_by_layer.setdefault(pour.layer_id, []).append(pour.net_name)
 
-    # Check single-point bridge components connecting two distinct ground domains
+    if not all_gnd_names:
+        ground_topology = "NO_GND"
+    elif len(all_gnd_names) > 1:
+        ground_topology = "MULTI_GND"
+    else:
+        ground_topology = "UNIFIED_GND"
+
+    active_layers = resolve_active_copper_layers(pcb)
+
+    # 1. Explicit multi-ground single-point bridge analysis
     bridge_components: list[str] = []
+    bridge_objs_by_pair: dict[tuple[str, str], list[ComponentItem]] = {}
     connected_pairs: set[tuple[str, str]] = set()
     for comp in pcb.components.values():
         gnd_touched = {p.net_name for p in comp.pads if p.net_name in all_gnd_names}
@@ -60,19 +174,207 @@ def check_ground_system(pcb: PcbModel) -> GroundAuditSummary:
             glist = sorted(gnd_touched)
             for i in range(len(glist)):
                 for j in range(i + 1, len(glist)):
-                    connected_pairs.add((glist[i], glist[j]))
+                    pair = (glist[i], glist[j])
+                    connected_pairs.add(pair)
+                    bridge_objs_by_pair.setdefault(pair, []).append(comp)
 
+    issues: list[GroundIssue] = []
     warnings: list[str] = []
-    if len(all_gnd_names) > 1 and not connected_pairs:
-        warnings.append(
-            f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
-        )
+
+    if len(all_gnd_names) > 1:
+        gnd_clusters = _find_ground_components(all_gnd_names, connected_pairs)
+        if not connected_pairs:
+            msg = f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
+            warnings.append(msg)
+            issues.append(
+                GroundIssue(
+                    code="MISSING_SINGLE_POINT_BRIDGE",
+                    severity="ERROR",
+                    category="MULTI_GROUND",
+                    title="多地系统缺少单点汇接器件",
+                    detail=msg,
+                    recommendation=f"在 {sorted(all_gnd_names)} 分界处就近放置 0Ω 电阻、磁珠或 Net-Tie 实现单点接地。",
+                )
+            )
+        elif len(gnd_clusters) > 1:
+            isolated = [sorted(c) for c in gnd_clusters]
+            msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
+            warnings.append(msg)
+            issues.append(
+                GroundIssue(
+                    code="MISSING_SINGLE_POINT_BRIDGE",
+                    severity="ERROR",
+                    category="MULTI_GROUND",
+                    title="部分地网络未与主地单点汇接",
+                    detail=msg,
+                    recommendation="补充 0Ω 电阻或磁珠将孤立地网单点连接至系统主地。",
+                )
+            )
+        for pair, comps in bridge_objs_by_pair.items():
+            if len(comps) >= 2:
+                max_sep = max(
+                    math.hypot(comps[i].x - comps[j].x, comps[i].y - comps[j].y) * MIL_TO_MM
+                    for i in range(len(comps))
+                    for j in range(i + 1, len(comps))
+                )
+                if max_sep > 10.0:
+                    names = "、".join(c.designator for c in comps)
+                    msg = f"{pair[0]} 与 {pair[1]} 存在多个相距较远的桥接器件（{names}，跨距 {max_sep:.1f}mm），可能形成地环路。"
+                    warnings.append(msg)
+                    issues.append(
+                        GroundIssue(
+                            code="MULTIPLE_GROUND_BRIDGES",
+                            severity="WARN",
+                            category="MULTI_GROUND",
+                            title=f"{pair[0]}/{pair[1]} 多点桥接形成地环路风险",
+                            detail=msg,
+                            recommendation="将多处跨地桥接收敛为单一 0Ω 电阻/磁珠单点汇接。",
+                            x_mil=comps[0].x,
+                            y_mil=comps[0].y,
+                            designator=comps[0].designator,
+                        )
+                    )
+
     if not ground_pours_by_layer:
-        warnings.append("未检测到任何地网络铺铜（POUR），建议在参考层铺设完整 GND 回流平面。")
+        msg = "未检测到任何地网络铺铜（POUR），建议在参考层铺设完整 GND 回流平面。"
+        warnings.append(msg)
+        if pcb.components or pcb.tracks:
+            issues.append(
+                GroundIssue(
+                    code="NO_GROUND_POUR",
+                    severity="WARN",
+                    category="POWER_PLANE",
+                    title="板面未检测到地网络铺铜",
+                    detail=msg,
+                    recommendation="在参考层（如底层或内电层）铺设完整 GND 铜皮并通过地过孔充分连接。",
+                )
+            )
+
+    # 2. Build 2D copper layer spatial index per ground-poured layer
+    gnd_indices_by_layer: dict[int, CopperLayerIndex] = {}
+    for lid in sorted(ground_pours_by_layer):
+        idx = CopperLayerIndex(pcb, lid, allowed_nets=all_gnd_names)
+        if idx.regions:
+            gnd_indices_by_layer[lid] = idx
+
+    # 3. Power module & functional domain semantics (offline rules + optional LLM)
+    semantics = infer_domain_semantics(pcb, schematic, endpoint=endpoint, timeout=timeout)
+    high_speed_nets = set(diff_pair_nets or set())
+    for net in pcb.nets:
+        if re.match(r"^(?:USB|DP\d*|DM\d*|CAN[HL_]|485_|ETH_|TX[+-]|RX[+-])", net, re.I):
+            high_speed_nets.add(net)
+
+    # 4. Audit DCDC/LDO power modules
+    power_reports = audit_power_modules(
+        pcb,
+        semantics.power_modules,
+        gnd_indices_by_layer,
+        active_layers,
+        all_gnd_names,
+    )
+    for pr in power_reports:
+        issues.extend(pr.issues)
+        if pr.status != "OK" and pr.issues:
+            warnings.append(pr.issues[0].detail)
+
+    # 5. Audit 2D split-plane crossings
+    split_crossings = audit_split_plane_crossings(
+        pcb,
+        gnd_indices_by_layer,
+        active_layers,
+        all_gnd_names,
+        high_speed_nets=high_speed_nets,
+        analog_nets=semantics.analog_nets,
+        switching_nets=semantics.switching_nets,
+        clock_nets=semantics.clock_nets,
+    )
+    cross_domain_cnt = sum(1 for c in split_crossings if c.kind == "CROSS_GROUND_DOMAIN")
+    sw_split_cnt = sum(1 for c in split_crossings if c.kind == "SW_NODE_SPLIT_CROSSING")
+    hs_ana_split_cnt = sum(
+        1
+        for c in split_crossings
+        if c.kind == "REF_PLANE_SLOT_CROSSING" and c.signal_class in ("HIGH_SPEED", "ANALOG", "CLOCK")
+    )
+    if cross_domain_cnt:
+        sample = next(c for c in split_crossings if c.kind == "CROSS_GROUND_DOMAIN")
+        msg = f"检测到 {cross_domain_cnt} 处走线跨越不同地铜皮分割沟槽（如 {sample.net_name} 在 ({sample.x_mil:.0f}, {sample.y_mil:.0f}) mil 跨越 {sample.from_ground}/{sample.to_ground}）。"
+        warnings.append(msg)
+    if sw_split_cnt:
+        sample = next(c for c in split_crossings if c.kind == "SW_NODE_SPLIT_CROSSING")
+        warnings.append(f"检测到 {sw_split_cnt} 处开关节点跨越参考地平面分割缝（如 {sample.net_name} 缝宽 {sample.gap_mm:.2f}mm）。")
+    if hs_ana_split_cnt:
+        sample = next(
+            c
+            for c in split_crossings
+            if c.kind == "REF_PLANE_SLOT_CROSSING" and c.signal_class in ("HIGH_SPEED", "ANALOG", "CLOCK")
+        )
+        warnings.append(
+            f"检测到 {hs_ana_split_cnt} 处高速/模拟/时钟信号跨越参考地缝隙（如 {sample.net_name} 在 L{sample.layer_id} 跨过 L{sample.ref_layer_id} {sample.gap_mm:.2f}mm 缝隙）。"
+        )
+    elif split_crossings and not cross_domain_cnt and not sw_split_cnt:
+        sample = split_crossings[0]
+        warnings.append(
+            f"检测到 {len(split_crossings)} 处走线跨越参考层 L{sample.ref_layer_id} 地铜皮分割缝（最大缝宽 {sample.gap_mm:.2f}mm，网络 {sample.net_name}）。"
+        )
+
+    for sc in split_crossings[:15]:
+        issues.append(
+            GroundIssue(
+                code=sc.kind,
+                severity=sc.severity,
+                category="SPLIT_CROSSING",
+                title=f"{sc.net_name} 跨参考平面分割（{sc.gap_mm:.2f}mm）",
+                detail=sc.detail,
+                recommendation=(
+                    f"禁止跨 {sc.from_ground}/{sc.to_ground} 沟槽走线，请绕行至单点汇接处上方"
+                    if sc.kind == "CROSS_GROUND_DOMAIN"
+                    else f"将 {sc.net_name} 改线避开 L{sc.ref_layer_id} 铜皮缺口，或在两侧就近打 GND 过孔缝合回流路径。"
+                ),
+                x_mil=sc.x_mil,
+                y_mil=sc.y_mil,
+                layer_id=sc.layer_id,
+                net_name=sc.net_name,
+            )
+        )
+
+    # 6. Audit unified-ground analog/power mixing
+    domain_mixing = audit_analog_power_mixing(pcb, semantics, power_reports, ground_topology)
+    if domain_mixing:
+        top_mix = domain_mixing[0]
+        warnings.append(
+            f"检测到 {len(domain_mixing)} 处模拟链路与开关电源空间混排/过近耦合风险（最近 {top_mix.analog_item} 距 {top_mix.power_item} 仅 {top_mix.distance_mm:.2f}mm）；建议保持统一地平面并拉大物理分区间距而非盲目割地。"
+        )
+        for dm in domain_mixing[:10]:
+            issues.append(
+                GroundIssue(
+                    code=dm.kind,
+                    severity=dm.severity,
+                    category="DOMAIN_MIXING",
+                    title=f"模拟/功率混排：{dm.analog_item} 距 {dm.power_item} {dm.distance_mm:.2f}mm",
+                    detail=dm.detail,
+                    recommendation=dm.recommendation,
+                    x_mil=dm.x_mil,
+                    y_mil=dm.y_mil,
+                    designator=dm.analog_item if dm.analog_kind == "COMPONENT" else dm.power_module,
+                    net_name=dm.analog_item if dm.analog_kind == "TRACK" else "",
+                )
+            )
+
+    domain_zones = _build_domain_zones(pcb, semantics)
+    issues.sort(key=lambda i: (0 if i.severity == "ERROR" else 1, i.category, i.code))
 
     return GroundAuditSummary(
         ground_nets=ground_nets,
         ground_pours_by_layer=ground_pours_by_layer,
         bridge_components=bridge_components,
         warnings=warnings,
+        ground_topology=ground_topology,
+        active_copper_layers=active_layers,
+        power_modules=power_reports,
+        split_crossings=split_crossings,
+        domain_mixing=domain_mixing,
+        issues=issues,
+        domain_zones=domain_zones,
+        semantic_source=semantics.source,
+        notices=semantics.notices,
     )

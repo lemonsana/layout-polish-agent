@@ -666,3 +666,34 @@ def pour_path_area(pour_path: Any) -> float:
             acc += x1 * y2 - x2 * y1
         total += abs(acc) * 0.5
     return total
+
+
+def polygon_bbox(polygon: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    """Return `(min_x, min_y, max_x, max_y)` for a non-empty 2D polygon."""
+    xs = [p[0] for p in polygon]
+    ys = [p[1] for p in polygon]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def decode_poured_fill_regions(
+    pour_fill: list[dict[str, Any]],
+    scale: float = 10.0,
+) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
+    """Decode EasyEDA `POURED.pourFill` entries (stored in 10 mil) into `(outer, holes)` in mil."""
+    regions: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
+    for item in pour_fill:
+        if not isinstance(item, dict):
+            continue
+        paths = item.get("path") or []
+        if not isinstance(paths, list):
+            continue
+        sub_polys: list[list[tuple[float, float]]] = []
+        for sub in paths:
+            if not isinstance(sub, list) or not sub:
+                continue
+            pts = _extract_polygon_vertices(sub)
+            if len(pts) >= 3:
+                sub_polys.append([(x * scale, y * scale) for x, y in pts])
+        if sub_polys:
+            regions.append((sub_polys[0], sub_polys[1:]))
+    return regions

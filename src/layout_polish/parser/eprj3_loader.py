@@ -10,7 +10,10 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from layout_polish.parser.esch2_loader import SchematicModel
 
 
 @dataclass
@@ -210,12 +213,22 @@ class ViaItem:
 
 
 @dataclass
+class CopperKeepout:
+    region_id: str
+    layer_id: int
+    prohibit_types: list[str]
+    path: Any
+    name: str = ""
+
+
+@dataclass
 class CopperPour:
     pour_id: str
     net_name: str
     layer_id: int
     name: str
     path: Any
+    filled_regions: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = field(default_factory=list)
 
 
 @dataclass
@@ -245,6 +258,8 @@ class PcbModel:
     board_cutouts: list[Any] = field(default_factory=list)
     layers: dict[int, dict[str, Any]] = field(default_factory=dict)
     silkscreen_texts: list[SilkscreenText] = field(default_factory=list)
+    keepout_regions: list[CopperKeepout] = field(default_factory=list)
+    active_copper_layers: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -256,6 +271,8 @@ class Eprj3Project:
     pcb_files: list[Path] = field(default_factory=list)
     sch_files: list[Path] = field(default_factory=list)
     pcbs: list[PcbModel] = field(default_factory=list)
+    schematics: list[SchematicModel] = field(default_factory=list)
+    schematic: SchematicModel | None = None
 
 
 def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
@@ -348,6 +365,7 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
     layer11_segments: list[list[tuple[float, float]]] = []
     board_record_outlines: list[Any] = []
     board_record_cutouts: list[Any] = []
+    poured_by_id: dict[str, list[dict[str, Any]]] = {}
 
     for rec_type, rec_id, data in pcb_records:
         if rec_type == "META":
@@ -447,6 +465,25 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                     path=data.get("path"),
                 )
             )
+        elif rec_type == "POURED":
+            try:
+                parsed_id = json.loads(rec_id)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2:
+                    poured_by_id[str(parsed_id[1])] = list(data.get("pourFill") or [])
+            except Exception:
+                pass
+        elif rec_type == "REGION":
+            prohibits = [str(x) for x in (data.get("prohibitType") or []) if x]
+            if data.get("regionType") == "PROHIBIT" or "COPPER" in prohibits:
+                model.keepout_regions.append(
+                    CopperKeepout(
+                        region_id=rec_id,
+                        layer_id=int(data.get("layerId", 0) or 0),
+                        prohibit_types=prohibits,
+                        path=data.get("path"),
+                        name=str(data.get("name", "") or ""),
+                    )
+                )
         elif rec_type == "BOARD":
             bpath = data.get("path")
             if isinstance(bpath, list) and bpath:
@@ -567,6 +604,35 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 )
             )
 
+    if poured_by_id:
+        from layout_polish.optimizers.geometry2d import decode_poured_fill_regions
+
+        for pour in model.pours:
+            raw_fills = poured_by_id.get(pour.pour_id)
+            if raw_fills:
+                pour.filled_regions = decode_poured_fill_regions(raw_fills, scale=10.0)
+
+    copper_set: set[int] = set()
+    for lid, ldata in model.layers.items():
+        if (lid in (1, 2) or 15 <= lid <= 46) and bool(ldata.get("use")):
+            copper_set.add(lid)
+    for tr in model.tracks:
+        if tr.layer_id in (1, 2) or 15 <= tr.layer_id <= 46:
+            copper_set.add(tr.layer_id)
+    for pr in model.pours:
+        if pr.layer_id in (1, 2) or 15 <= pr.layer_id <= 46:
+            copper_set.add(pr.layer_id)
+    if not copper_set and (model.components or model.vias):
+        copper_set.update((1, 2))
+    inner_layers = sorted(lid for lid in copper_set if 15 <= lid <= 46)
+    ordered_copper: list[int] = []
+    if 1 in copper_set:
+        ordered_copper.append(1)
+    ordered_copper.extend(inner_layers)
+    if 2 in copper_set:
+        ordered_copper.append(2)
+    model.active_copper_layers = ordered_copper
+
     return model
 
 
@@ -589,12 +655,19 @@ def load_eprj3_project(project_path: str | Path) -> Eprj3Project:
     pcb_files = sorted(root_dir.glob("pcb/*.epcb2"))
     sch_files = sorted(root_dir.glob("sch/**/*.esch2"))
     pcbs = [load_pcb_file(pf) for pf in pcb_files]
+    from layout_polish.parser.esch2_loader import load_schematic_file, merge_schematics
+
+    proj_name = str(manifest.get("name") or manifest_path.stem)
+    schematics = [load_schematic_file(sf) for sf in sch_files]
+    merged_sch = merge_schematics(schematics, project_name=proj_name)
     return Eprj3Project(
         root_dir=root_dir,
         manifest_path=manifest_path,
-        name=str(manifest.get("name") or manifest_path.stem),
+        name=proj_name,
         manifest=manifest,
         pcb_files=pcb_files,
         sch_files=sch_files,
         pcbs=pcbs,
+        schematics=schematics,
+        schematic=merged_sch,
     )
