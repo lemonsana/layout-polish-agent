@@ -26,7 +26,7 @@ class SilkscreenSolverConfig:
     pad_margin_mil: float = 2.0
     via_margin_mil: float = 1.0
     silk_margin_mil: float = 2.0
-    board_margin_mil: float = 2.0
+    board_margin_mil: float = 8.0
     min_font_size_mil: float = 31.5
     min_stroke_mil: float = 5.5
     target_font_size_mil: float | None = None
@@ -95,7 +95,14 @@ def score_candidate(
 ) -> SilkCandidate | None:
     """Validate candidate against static obstacles and compute its multi-objective unary cost."""
     box = silkscreen_bbox_for_pose(
-        item.designator, ax, ay, angle, font_size, origin=item.origin, mirror=item.mirror
+        item.designator,
+        ax,
+        ay,
+        angle,
+        font_size,
+        origin=item.origin,
+        mirror=item.mirror,
+        stroke_width=stroke_width,
     )
     if obs_map.has_static_conflict(box, item.layer_id):
         return None
@@ -283,7 +290,8 @@ def _sample_candidates_for_font(
         _add_center(orig_center[0], orig_center[1], ang)
 
     # Tier 1: Canonical compass & along-edge slots around component body
-    base_tw, base_th = estimate_text_size(item.designator, font_size)
+    raw_tw, raw_th = estimate_text_size(item.designator, font_size)
+    base_tw, base_th = raw_tw + stroke_width, raw_th + stroke_width
     for ang in (0.0, 90.0):
         tw, th = (base_th, base_tw) if ang == 90.0 else (base_tw, base_th)
         xs_along = (

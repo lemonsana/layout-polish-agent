@@ -18,7 +18,10 @@ from layout_polish.optimizers.geometry2d import (
     aabb_intersects_oriented_pad,
     aabb_overlap_area,
     box_inside_polygon,
+    box_intersects_polygon,
+    classify_board_polygons,
     decode_outline_polygons,
+    min_box_to_polygon_edge_distance,
     pad_world_aabb,
     point_to_segment_distance,
 )
@@ -123,7 +126,7 @@ class SilkscreenObstacleMap:
         pad_margin_mil: float = 2.0,
         via_margin_mil: float = 1.0,
         silk_margin_mil: float = 2.0,
-        board_margin_mil: float = 2.0,
+        board_margin_mil: float = 8.0,
         cell_size_mil: float = 100.0,
         locked_designators: list[SilkscreenItem] | None = None,
     ) -> None:
@@ -201,8 +204,12 @@ class SilkscreenObstacleMap:
                     )
                     grid.insert(sbox, obs)
 
-        # Decode board outlines
-        self.outline_polygons: list[list[tuple[float, float]]] = decode_outline_polygons(pcb.board_outline)
+        # Decode board outlines & inner cutouts (slots/holes)
+        raw_outline_polys = decode_outline_polygons(pcb.board_outline)
+        outer_polys, inferred_cutouts = classify_board_polygons(raw_outline_polys)
+        explicit_cutouts = decode_outline_polygons(getattr(pcb, "board_cutouts", []))
+        self.outline_polygons: list[list[tuple[float, float]]] = outer_polys
+        self.cutout_polygons: list[list[tuple[float, float]]] = inferred_cutouts + explicit_cutouts
         self.outline_aabbs: list[BBox] = [
             (
                 min(p[0] for p in poly),
@@ -262,10 +269,11 @@ class SilkscreenObstacleMap:
         return None
 
     def is_inside_board(self, box: BBox, margin: float | None = None) -> bool:
-        """Return True if `box` lies completely inside the board outline (True when no outline defined)."""
+        """Return True if `box` lies completely inside board outline and outside all board cutouts."""
         if not self.outline_polygons:
             return True
         m = self.board_margin_mil if margin is None else margin
+        inside_outer = False
         for poly, poly_aabb in zip(self.outline_polygons, self.outline_aabbs):
             if (
                 box[0] < poly_aabb[0] + m - 1e-9
@@ -275,8 +283,31 @@ class SilkscreenObstacleMap:
             ):
                 continue
             if box_inside_polygon(box, poly, margin=m):
-                return True
-        return False
+                inside_outer = True
+                break
+        if not inside_outer:
+            return False
+        for cutout in self.cutout_polygons:
+            if box_intersects_polygon(box, cutout, margin=m):
+                return False
+        return True
+
+    def describe_board_violation(self, box: BBox, margin: float | None = None) -> tuple[float | None, str]:
+        """Return `(edge_clearance_mil, chinese_detail)` for a box failing `is_inside_board`."""
+        m = self.board_margin_mil if margin is None else margin
+        if not self.outline_polygons:
+            return (None, "")
+        inside_raw = any(box_inside_polygon(box, poly, margin=0.0) for poly in self.outline_polygons)
+        if not inside_raw:
+            return (0.0, "超出板框边界")
+        for cutout in self.cutout_polygons:
+            if box_intersects_polygon(box, cutout, margin=0.0):
+                return (0.0, "落入板内挖槽区域")
+            if m > 0.0 and box_intersects_polygon(box, cutout, margin=m):
+                clr = min_box_to_polygon_edge_distance(box, cutout)
+                return (round(clr, 2), f"距板内挖槽仅 {clr:.1f} mil < 安全阈值 {m:.1f} mil")
+        clr = min(min_box_to_polygon_edge_distance(box, poly) for poly in self.outline_polygons)
+        return (round(clr, 2), f"距板框边沿仅 {clr:.1f} mil < 安全阈值 {m:.1f} mil")
 
     def has_static_conflict(
         self,
@@ -302,7 +333,8 @@ class SilkscreenObstacleMap:
     def static_conflict_reason(self, box: BBox, silk_layer_id: int) -> str | None:
         """Return a human-readable description of the first static obstacle blocking `box`, or None."""
         if not self.is_inside_board(box):
-            return "超出板框边界"
+            _, detail = self.describe_board_violation(box)
+            return detail or "超出板框边界"
         pad_hit = self.find_pad_overlap(box, silk_layer_id)
         if pad_hit is not None:
             return f"压焊盘 {pad_hit.label}"
@@ -349,10 +381,10 @@ class SilkscreenObstacleMap:
                     if best <= 0.0:
                         return 0.0
 
-        # Distance from box corners to board outline edges
-        if self.outline_polygons:
+        # Distance from box corners to board outline & cutout edges
+        if self.outline_polygons or self.cutout_polygons:
             x1, y1, x2, y2 = box
-            for poly in self.outline_polygons:
+            for poly in self.outline_polygons + self.cutout_polygons:
                 n = len(poly)
                 for i in range(n):
                     ax, ay = poly[i]

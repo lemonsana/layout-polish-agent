@@ -72,10 +72,20 @@ def silkscreen_bbox_for_pose(
     font_size: float,
     origin: str = "LEFT_BOTTOM",
     mirror: bool = False,
+    stroke_width: float = 0.0,
 ) -> tuple[float, float, float, float]:
-    """Return axis-aligned world bounding box `(x1, y1, x2, y2)` in mil for silkscreen text."""
+    """Return axis-aligned world ink bounding box `(x1, y1, x2, y2)` in mil for silkscreen text.
+
+    Expands glyph centerline extents by `stroke_width * 0.5` on all 4 sides so actual rendered
+    silkscreen ink overhang is accurately accounted for near pads, vias, and board edges.
+    """
     text_w, text_h = estimate_text_size(text, font_size)
     lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
+    pad = max(0.0, float(stroke_width)) * 0.5
+    lx1 -= pad
+    ly1 -= pad
+    lx2 += pad
+    ly2 += pad
     rad = math.radians(angle)
     ca, sa = math.cos(rad), math.sin(rad)
     # Snap cardinal angles to avoid tiny floating-point trig noise
@@ -130,7 +140,7 @@ class SilkscreenItem:
     mirror: bool = False
 
     def approx_bbox(self) -> tuple[float, float, float, float]:
-        """Return approximate axis-aligned bounding box (x1, y1, x2, y2) in mil."""
+        """Return approximate axis-aligned ink bounding box (x1, y1, x2, y2) in mil."""
         return silkscreen_bbox_for_pose(
             self.designator,
             self.x,
@@ -139,6 +149,7 @@ class SilkscreenItem:
             self.font_size,
             origin=self.origin,
             mirror=self.mirror,
+            stroke_width=self.stroke_width,
         )
 
 
@@ -167,6 +178,7 @@ class SilkscreenText:
             self.font_size,
             origin=self.origin,
             mirror=self.mirror,
+            stroke_width=self.stroke_width,
         )
 
 
@@ -230,6 +242,7 @@ class PcbModel:
     pours: list[CopperPour] = field(default_factory=list)
     nets: list[str] = field(default_factory=list)
     board_outline: list[Any] = field(default_factory=list)
+    board_cutouts: list[Any] = field(default_factory=list)
     layers: dict[int, dict[str, Any]] = field(default_factory=dict)
     silkscreen_texts: list[SilkscreenText] = field(default_factory=list)
 
@@ -332,6 +345,9 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
     model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
     comp_attrs: dict[str, dict[str, dict[str, Any]]] = {}
     pad_nets: dict[tuple[str, str], str] = {}
+    layer11_segments: list[list[tuple[float, float]]] = []
+    board_record_outlines: list[Any] = []
+    board_record_cutouts: list[Any] = []
 
     for rec_type, rec_id, data in pcb_records:
         if rec_type == "META":
@@ -390,6 +406,26 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                         locked=bool(data.get("locked", False)),
                     )
                 )
+            elif layer_id == 11:
+                # BoardOutLine drawn with discrete LINE primitives
+                layer11_segments.append(
+                    [
+                        (float(data.get("startX", 0.0) or 0.0), float(data.get("startY", 0.0) or 0.0)),
+                        (float(data.get("endX", 0.0) or 0.0), float(data.get("endY", 0.0) or 0.0)),
+                    ]
+                )
+        elif rec_type == "ARC":
+            layer_id = int(data.get("layerId", 0) or 0)
+            if layer_id == 11:
+                from layout_polish.optimizers.geometry2d import sample_two_point_arc
+
+                sx = float(data.get("startX", 0.0) or 0.0)
+                sy = float(data.get("startY", 0.0) or 0.0)
+                ex = float(data.get("endX", 0.0) or 0.0)
+                ey = float(data.get("endY", 0.0) or 0.0)
+                ang = float(data.get("angle", 0.0) or 0.0)
+                pts = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang)
+                layer11_segments.append(pts)
         elif rec_type == "VIA":
             model.vias.append(
                 ViaItem(
@@ -411,8 +447,29 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                     path=data.get("path"),
                 )
             )
-        elif rec_type == "POLY" and data.get("polyType") == "BOARD_OUTLINE":
-            model.board_outline.append(data.get("path"))
+        elif rec_type == "BOARD":
+            bpath = data.get("path")
+            if isinstance(bpath, list) and bpath:
+                if isinstance(bpath[0], list):
+                    board_record_outlines.append(bpath[0])
+                    board_record_cutouts.extend(sub for sub in bpath[1:] if isinstance(sub, list) and sub)
+                else:
+                    board_record_outlines.append(bpath)
+        elif rec_type == "POLY" and (data.get("polyType") == "BOARD_OUTLINE" or int(data.get("layerId", 0) or 0) == 11):
+            ppath = data.get("path")
+            if isinstance(ppath, list) and ppath:
+                if ppath[0] in ("R", "CIRCLE"):
+                    model.board_outline.append(ppath)
+                else:
+                    from layout_polish.optimizers.geometry2d import _extract_polygon_vertices
+
+                    verts = _extract_polygon_vertices(ppath)
+                    if len(verts) >= 3 and math.hypot(verts[0][0] - verts[-1][0], verts[0][1] - verts[-1][1]) <= 2.0:
+                        model.board_outline.append(ppath)
+                    elif len(verts) >= 2:
+                        layer11_segments.append(verts)
+                        if data.get("polyType") == "BOARD_OUTLINE" and len(verts) >= 3:
+                            model.board_outline.append(ppath)
         elif rec_type == "STRING":
             layer_id = int(data.get("layerId", 0) or 0)
             text_val = str(data.get("text", "") or "")
@@ -432,6 +489,17 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                         locked=bool(data.get("locked", False)),
                     )
                 )
+
+    # Finalize board outlines: prefer explicit BOARD / POLY outlines, plus stitched layer-11 LINE/ARC loops
+    if board_record_outlines:
+        model.board_outline.extend(board_record_outlines)
+    if board_record_cutouts:
+        model.board_cutouts.extend(board_record_cutouts)
+    if layer11_segments:
+        from layout_polish.optimizers.geometry2d import stitch_segments_to_polygons
+
+        for loop in stitch_segments_to_polygons(layer11_segments):
+            model.board_outline.append(loop)
 
     # Hydrate components with designator, footprint, silkscreen and world pads
     for comp_id, comp in model.components.items():

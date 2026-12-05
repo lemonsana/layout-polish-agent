@@ -79,7 +79,7 @@ def audit_silkscreen(
     pad_margin_mil: float = 2.0,
     via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
-    board_margin_mil: float = 2.0,
+    board_margin_mil: float = 8.0,
 ) -> SilkscreenAuditReport:
     """Audit visible PCB designators for pad/via/board/silk collisions and JLC DFM limits."""
     items: list[SilkscreenItem] = [
@@ -113,11 +113,14 @@ def audit_silkscreen(
             via_overlaps.append({"designator": it.designator, "via": via_hit.via_id, "layerId": it.layer_id})
 
         if not obs_map.is_inside_board(box):
+            edge_clr, detail = obs_map.describe_board_violation(box)
             out_of_board.append(
                 {
                     "designator": it.designator,
                     "layerId": it.layer_id,
                     "bbox_mil": [round(v, 2) for v in box],
+                    "edge_clearance_mil": edge_clr,
+                    "detail": detail,
                 }
             )
 
@@ -289,7 +292,7 @@ def optimize_silkscreen(
     pad_margin_mil: float = 2.0,
     via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
-    board_margin_mil: float = 2.0,
+    board_margin_mil: float = 8.0,
     min_font_size_mil: float = 31.5,
     min_stroke_mil: float = 5.5,
     target_font_size_mil: float | None = None,

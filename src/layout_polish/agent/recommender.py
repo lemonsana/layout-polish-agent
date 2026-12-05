@@ -73,18 +73,21 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             }
         )
 
-    # 2. M2 Safe 45° chamfer (smartly picks include_acute based on actual counts)
+    # 2. M2 Safe 45° chamfer (auto-fix for 2-way bends; manual advice for multi-branch acute Y-junctions)
     ang_total = int(ang.get("total") or 0)
     acute_cnt = int(ang.get("acute_count") or 0)
     right_cnt = int(ang.get("right_angle_count") or 0)
-    if ang_total > 0:
-        include_acute = acute_cnt > 0
+    chamferable_cnt = int(ang["chamferable_count"]) if "chamferable_count" in ang else ang_total
+    branch_cnt = int(ang.get("branch_acute_count") or max(0, ang_total - chamferable_cnt))
+    if chamferable_cnt > 0:
+        free_acute = max(0, chamferable_cnt - right_cnt)
+        include_acute = free_acute > 0
         if include_acute and right_cnt > 0:
-            title = f"安全 45° 自动倒角，处理 {acute_cnt} 处锐角与 {right_cnt} 处直角"
-            reason = "锐角走线存在酸蚀陷阱风险，直角易引起高频反射；系统会在异网间距安全区内自动倒角并跳过焊盘/过孔锚点。"
+            title = f"安全 45° 自动倒角，修复 {right_cnt} 处直角与 {free_acute} 处锐角拐点"
+            reason = "在异网间距安全区内自动切 45° 斜角，自动避让异网焊盘/过孔并跳过多分支分叉节点。"
         elif include_acute:
-            title = f"安全 45° 自动倒角，消除 {acute_cnt} 处锐角酸蚀陷阱"
-            reason = "优先修复锐角拐点，碰撞预检不安全的拐点会自动安全跳过。"
+            title = f"安全 45° 自动倒角，消除 {free_acute} 处锐角拐点"
+            reason = "优先修复 2 线锐角酸蚀陷阱，碰撞预检不安全的区域会自动跳过。"
         else:
             title = f"安全 45° 自动倒角，修复 {right_cnt} 处直角走线"
             reason = "已自动选择「仅倒直角」模式，在碰撞安全区内自动切 45° 斜角。"
@@ -92,7 +95,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "fix_m2_chamfer",
                 "module": "M2",
-                "priority": "P0" if acute_cnt > 0 else "P1",
+                "priority": "P0" if include_acute else "P1",
                 "mode": "auto",
                 "title": title,
                 "reason": reason,
@@ -102,6 +105,22 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
                     "options": {"include_acute": include_acute},
                     "dry_run": True,
                     "button_label": "一键预览 45° 倒角",
+                },
+            }
+        )
+    elif ang_total > 0:
+        recs.append(
+            {
+                "id": "advise_m2_angles",
+                "module": "M2",
+                "priority": "P1",
+                "mode": "manual",
+                "title": f"人工复核 {branch_cnt or ang_total} 处分叉锐角（酸蚀陷阱）",
+                "reason": "当前无自由 2 线直角拐点，检出项均为 3 线以上 T/Y 型分叉锐角，不宜自动切角；建议改为 90° T 型引出或补充泪滴。",
+                "action": {
+                    "kind": "advise",
+                    "focus": "M2",
+                    "button_label": "生成锐角整改建议",
                 },
             }
         )
@@ -193,6 +212,29 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
 def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str, list[str], dict[str, Any]]:
     """Build exact, zero-hallucination remediation steps from real board audit data."""
     focus_u = focus.upper()
+    if focus_u == "M2":
+        ang = board.get("M2_right_acute_angles") or {}
+        samples = ang.get("samples") or []
+        steps: list[str] = []
+        for item in samples[:10]:
+            net = item.get("net") or "未命名网络"
+            layer = item.get("layerId")
+            x_mil, y_mil = item.get("x_mil"), item.get("y_mil")
+            deg = item.get("angle_deg")
+            if item.get("is_branch"):
+                steps.append(
+                    f"【分叉锐角 {deg}°】{net}（层 {layer}，坐标 {x_mil}, {y_mil} mil）："
+                    "多线 Y 型分叉存在蚀刻酸角风险，建议将分支线改为垂直 90° T 型引出后再走 45° 斜线，或在该分叉处补加泪滴/铜箔倒圆。"
+                )
+            else:
+                steps.append(
+                    f"【自由拐点 {deg}°】{net}（层 {layer}，坐标 {x_mil}, {y_mil} mil）："
+                    "可执行 45° 自动倒角或手动拉出 45° 过渡短线。"
+                )
+        if not steps:
+            steps.append("当前未检测到直角/锐角走线违例。")
+        return "走线直角与锐角整改方案", steps, {"M2_right_acute_angles": ang}
+
     if focus_u == "M3":
         dec = board.get("M3_decoupling_audit") or {}
         samples = dec.get("samples") or []

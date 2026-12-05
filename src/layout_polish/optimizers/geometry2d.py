@@ -156,8 +156,45 @@ def segment_intersection_point(
     return None
 
 
+def sample_two_point_arc(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    angle_deg: float,
+    segments: int = 8,
+) -> list[tuple[float, float]]:
+    """Sample intermediate + endpoint vertices along a 2-point circular arc (CCW positive)."""
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord <= 1e-9 or abs(angle_deg) <= 1e-6 or abs(angle_deg) >= 359.999:
+        return [(ex, ey)]
+    half_rad = math.radians(angle_deg) * 0.5
+    tan_half = math.tan(half_rad)
+    if abs(tan_half) <= 1e-9:
+        return [(ex, ey)]
+    # Left normal of chord (-dy/c, dx/c); signed height h locates circle center accurately for all (-360, 360)
+    h = (chord * 0.5) / tan_half
+    mx, my = (sx + ex) * 0.5, (sy + ey) * 0.5
+    cx = mx + (-dy / chord) * h
+    cy = my + (dx / chord) * h
+    radius = math.hypot(sx - cx, sy - cy)
+    start_ang = math.atan2(sy - cy, sx - cx)
+    sweep_rad = math.radians(angle_deg)
+    steps = max(2, min(segments, max(2, int(math.ceil(abs(angle_deg) / 15.0)))))
+    pts = [
+        (
+            cx + radius * math.cos(start_ang + sweep_rad * (k / steps)),
+            cy + radius * math.sin(start_ang + sweep_rad * (k / steps)),
+        )
+        for k in range(1, steps)
+    ]
+    pts.append((ex, ey))
+    return pts
+
+
 def _extract_polygon_vertices(sub_path: list[Any]) -> list[tuple[float, float]]:
-    """Extract ordered 2D polygon vertices from an EasyEDA path token list."""
+    """Extract ordered 2D polygon vertices from an EasyEDA path token list (L / M / ARC / CARC)."""
     pts: list[tuple[float, float]] = []
     i = 0
     n = len(sub_path)
@@ -174,9 +211,19 @@ def _extract_polygon_vertices(sub_path: list[Any]) -> list[tuple[float, float]]:
                 while i + 1 < n and isinstance(sub_path[i], (int, float)) and isinstance(sub_path[i + 1], (int, float)):
                     pts.append((float(sub_path[i]), float(sub_path[i + 1])))
                     i += 2
-            elif cmd == "ARC" and i + 3 < n and isinstance(sub_path[i + 2], (int, float)) and isinstance(sub_path[i + 3], (int, float)):
-                # EasyEDA path arc: ['ARC', angle, endX, endY] -> approximate with endpoint
-                pts.append((float(sub_path[i + 2]), float(sub_path[i + 3])))
+            elif (
+                cmd in ("ARC", "CARC")
+                and i + 3 < n
+                and isinstance(sub_path[i + 1], (int, float))
+                and isinstance(sub_path[i + 2], (int, float))
+                and isinstance(sub_path[i + 3], (int, float))
+            ):
+                ang = float(sub_path[i + 1])
+                ex, ey = float(sub_path[i + 2]), float(sub_path[i + 3])
+                if pts:
+                    pts.extend(sample_two_point_arc(pts[-1][0], pts[-1][1], ex, ey, ang))
+                else:
+                    pts.append((ex, ey))
                 i += 4
             else:
                 i += 1
@@ -290,11 +337,162 @@ def _iter_pour_polygons(pour_path: Any) -> list[list[tuple[float, float]]]:
 
 
 def decode_outline_polygons(outline_paths: list[Any]) -> list[list[tuple[float, float]]]:
-    """Decode `PcbModel.board_outline` entries into closed 2D polygon vertex lists."""
+    """Decode `PcbModel.board_outline` / `board_cutouts` entries into closed 2D polygon vertex lists."""
     polys: list[list[tuple[float, float]]] = []
     for path in outline_paths:
-        polys.extend(_iter_pour_polygons(path))
+        if isinstance(path, list) and path and isinstance(path[0], tuple):
+            # Already-decoded vertex list (e.g., stitched layer-11 outline polygon)
+            if len(path) >= 3:
+                polys.append([(float(p[0]), float(p[1])) for p in path])
+        else:
+            polys.extend(_iter_pour_polygons(path))
     return polys
+
+
+def stitch_segments_to_polygons(
+    polylines: list[list[tuple[float, float]]],
+    tol: float = 1.5,
+) -> list[list[tuple[float, float]]]:
+    """Stitch unordered open 2D line/arc polylines (e.g. Layer 11 BoardOutLine) into closed polygons."""
+    remaining = [list(pl) for pl in polylines if len(pl) >= 2]
+    loops: list[list[tuple[float, float]]] = []
+    tol_sq = tol * tol
+
+    def _close(a: tuple[float, float], b: tuple[float, float]) -> bool:
+        return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 <= tol_sq
+
+    while remaining:
+        chain = remaining.pop(0)
+        progressed = True
+        while progressed and not (len(chain) >= 3 and _close(chain[0], chain[-1])):
+            progressed = False
+            for idx, seg in enumerate(remaining):
+                if _close(chain[-1], seg[0]):
+                    chain.extend(seg[1:])
+                    remaining.pop(idx)
+                    progressed = True
+                    break
+                if _close(chain[-1], seg[-1]):
+                    chain.extend(reversed(seg[:-1]))
+                    remaining.pop(idx)
+                    progressed = True
+                    break
+                if _close(chain[0], seg[-1]):
+                    chain = seg[:-1] + chain
+                    remaining.pop(idx)
+                    progressed = True
+                    break
+                if _close(chain[0], seg[0]):
+                    chain = list(reversed(seg[1:])) + chain
+                    remaining.pop(idx)
+                    progressed = True
+                    break
+        if len(chain) >= 3 and _close(chain[0], chain[-1]):
+            cleaned = chain[:-1] if _close(chain[0], chain[-1]) else chain
+            if len(cleaned) >= 3:
+                loops.append(cleaned)
+    return loops
+
+
+def polygon_area(polygon: list[tuple[float, float]]) -> float:
+    """Compute unsigned area (in mil^2) of a closed 2D polygon via the shoelace formula."""
+    n = len(polygon)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def classify_board_polygons(
+    polygons: list[list[tuple[float, float]]],
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+    """Split decoded layer-11/outline polygons into `(outer_outlines, inner_cutouts)` by containment."""
+    if len(polygons) <= 1:
+        return (list(polygons), [])
+    ordered = sorted(polygons, key=polygon_area, reverse=True)
+    outers: list[list[tuple[float, float]]] = []
+    cutouts: list[list[tuple[float, float]]] = []
+    for poly in ordered:
+        # A polygon strictly enclosed by a larger outer outline is a board cutout / internal slot
+        is_hole = any(
+            all(point_in_polygon(vx, vy, outer, margin=0.0) for vx, vy in poly)
+            for outer in outers
+        )
+        if is_hole:
+            cutouts.append(poly)
+        else:
+            outers.append(poly)
+    return (outers, cutouts)
+
+
+def box_intersects_polygon(
+    box: tuple[float, float, float, float],
+    polygon: list[tuple[float, float]],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if AABB `box` overlaps (or comes within `margin` of) closed `polygon` (e.g. cutout)."""
+    n = len(polygon)
+    if n < 3:
+        return False
+    x1, y1, x2, y2 = box
+    ex1, ey1, ex2, ey2 = x1 - margin, y1 - margin, x2 + margin, y2 + margin
+    # Fast AABB rejection
+    px_min = min(p[0] for p in polygon)
+    px_max = max(p[0] for p in polygon)
+    py_min = min(p[1] for p in polygon)
+    py_max = max(p[1] for p in polygon)
+    if px_max < ex1 or px_min > ex2 or py_max < ey1 or py_min > ey2:
+        return False
+    # Any box corner (or box center) inside polygon
+    bcx, bcy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+    for cx, cy in ((bcx, bcy), (x1, y1), (x2, y1), (x2, y2), (x1, y2)):
+        if point_in_polygon(cx, cy, polygon, margin=margin):
+            return True
+    # Any polygon vertex inside expanded box
+    for vx, vy in polygon:
+        if ex1 < vx < ex2 and ey1 < vy < ey2:
+            return True
+    # Edge proximity / intersection
+    box_edges = ((x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1))
+    for i in range(n):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        if max(px1, px2) < ex1 or min(px1, px2) > ex2 or max(py1, py2) < ey1 or min(py1, py2) > ey2:
+            continue
+        for bx1, by1, bx2, by2 in box_edges:
+            if margin > 0.0:
+                if segment_to_segment_distance(bx1, by1, bx2, by2, px1, py1, px2, py2) < margin - 1e-9:
+                    return True
+            elif segments_intersect(bx1, by1, bx2, by2, px1, py1, px2, py2):
+                return True
+    return False
+
+
+def min_box_to_polygon_edge_distance(
+    box: tuple[float, float, float, float],
+    polygon: list[tuple[float, float]],
+) -> float:
+    """Return exact minimum Euclidean distance from AABB `box` edges to edges of `polygon`."""
+    n = len(polygon)
+    if n < 3:
+        return float("inf")
+    x1, y1, x2, y2 = box
+    box_edges = ((x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1))
+    best = float("inf")
+    for i in range(n):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        for bx1, by1, bx2, by2 in box_edges:
+            d = segment_to_segment_distance(bx1, by1, bx2, by2, px1, py1, px2, py2)
+            if d < best:
+                best = d
+                if best <= 0.0:
+                    return 0.0
+    return best
 
 
 def aabb_intersects_aabb(

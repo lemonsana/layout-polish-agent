@@ -16,9 +16,12 @@ def _audit_summary(res: dict[str, Any]) -> str:
         diffs = b["M4_diff_pairs"]
         gnd = b["M5_ground_system"]
         warn_pairs = sum(1 for d in diffs if d.get("status") != "OK")
+        silk_tags = [f"非标准朝向 {silk['non_standard_angle_count']}"]
+        if silk.get("out_of_board_count"):
+            silk_tags.insert(0, f"出板框 {silk['out_of_board_count']}")
         parts.append(
             f"「{b.get('pcb_title') or res.get('project')}」：丝印冲突 {silk['total_conflict_count']} 处"
-            f"（非标准朝向 {silk['non_standard_angle_count']}）、直角/锐角 {ang['total']} 处、"
+            f"（{'、'.join(silk_tags)}）、直角/锐角 {ang['total']} 处、"
             f"去耦告警 {dec['issue_count']} 条、差分对 {len(diffs)} 组（异常 {warn_pairs}）、"
             f"多地告警 {len(gnd.get('warnings', []))} 条"
         )
@@ -29,8 +32,11 @@ def _silk_summary(res: dict[str, Any]) -> str:
     parts = []
     for b in res.get("boards", []):
         s = b["summary"]
+        bf_oob = int((b.get("before") or {}).get("out_of_board_count") or 0)
+        af_oob = int((b.get("after") or {}).get("out_of_board_count") or 0)
+        oob_txt = f"（含出板框 {bf_oob} → {af_oob}）" if (bf_oob > 0 or af_oob > 0) else ""
         parts.append(
-            f"冲突 {s['before_conflicts']} → {s['after_conflicts']}（下降 {s['conflict_reduction_pct']}%），"
+            f"冲突 {s['before_conflicts']} → {s['after_conflicts']}{oob_txt}（下降 {s['conflict_reduction_pct']}%），"
             f"挪动 {s['applied_count']} 个位号，跳过 {s['skipped_count']} 个"
         )
     head = "丝印重排预览（未写盘）" if res.get("dry_run") else "丝印重排已写回"
@@ -40,10 +46,17 @@ def _silk_summary(res: dict[str, Any]) -> str:
 def _chamfer_summary(res: dict[str, Any]) -> str:
     parts = []
     for b in res.get("boards", []):
-        parts.append(
-            f"拐点 {b['before']['total']} → {b['after']['total']}，"
-            f"倒角 {b['summary']['applied_count']} 处，安全跳过 {b['summary']['skipped_count']} 处"
-        )
+        applied = b["summary"]["applied_count"]
+        skipped = b["summary"]["skipped_count"]
+        if applied == 0 and skipped > 0:
+            parts.append(f"无可直接自动倒角的自由拐点（已安全跳过 {skipped} 处多分支/冲突节点）")
+        elif applied == 0 and skipped == 0:
+            parts.append("板面无直角/锐角走线问题，无需倒角")
+        else:
+            parts.append(
+                f"拐点 {b['before']['total']} → {b['after']['total']}，"
+                f"倒角 {applied} 处，安全跳过 {skipped} 处"
+            )
     head = "45° 倒角预览（未写盘）" if res.get("dry_run") else "45° 倒角已写回"
     return f"{head}：" + "；".join(parts) + "。"
 

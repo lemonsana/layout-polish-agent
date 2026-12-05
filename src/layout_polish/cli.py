@@ -50,6 +50,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         max_decouple_mm=args.max_decouple_mm,
         max_gnd_via_mm=args.max_gnd_via_mm,
         max_skew_mm=args.max_skew_mm,
+        board_margin_mil=args.board_margin_mil,
     )
     _emit(report, args.out)
     return 0
@@ -216,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_aud.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
     p_aud.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_aud.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 
@@ -236,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--pad-margin-mil", type=float, default=2.0, help="丝印距焊盘最小安全间距（mil，默认 2.0）")
     p_sk.add_argument("--via-margin-mil", type=float, default=1.0, help="丝印距过孔最小安全间距（mil，默认 1.0）")
     p_sk.add_argument("--silk-margin-mil", type=float, default=2.0, help="丝印互距最小安全间距（mil，默认 2.0）")
-    p_sk.add_argument("--board-margin-mil", type=float, default=2.0, help="丝印距板框最小内缩间距（mil，默认 2.0）")
+    p_sk.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小内缩间距（mil，默认 8.0）")
     p_sk.add_argument("--min-font-size-mil", type=float, default=31.5, help="嘉立创最小可读字高（mil，默认 31.5）")
     p_sk.add_argument("--min-stroke-mil", type=float, default=5.5, help="嘉立创最小可读线宽（mil，默认 5.5）")
     p_sk.add_argument("--font-size-mil", type=float, default=None, help="可选：全局统一目标字高（mil）")

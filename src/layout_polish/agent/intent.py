@@ -29,6 +29,7 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
             "--max-decouple-mm": ("max_decouple_mm", "float", None),
             "--max-gnd-via-mm": ("max_gnd_via_mm", "float", None),
             "--max-skew-mm": ("max_skew_mm", "float", None),
+            "--board-margin-mil": ("board_margin_mil", "float", None),
         },
     },
     "silkscreen": {
@@ -231,8 +232,8 @@ _RULES: list[tuple[str, str]] = [
     ("doctor", r"(doctor|连接状态|连上|客户端状态|运行模式|诊断.*(客户端|连接|EDA))"),
     ("validate", r"(校验|validate|格式检查|文件完整)"),
     ("chamfer", r"(倒角|chamfer|45\s*[°度]|(直角|锐角).*" + _FIX_VERBS + "|" + _FIX_VERBS + r".*(直角|锐角))"),
-    ("silkscreen", r"((丝印|位号).*" + _FIX_VERBS + "|" + _FIX_VERBS + r".*(丝印|位号)|silkscreen)"),
-    ("audit", r"(体检|检查|审查|audit|扫描|问题|DRC|去耦|差分|地平面|多地|丝印|直角|锐角|线长)"),
+    ("silkscreen", r"((丝印|位号|板框|出框).*" + _FIX_VERBS + "|" + _FIX_VERBS + r".*(丝印|位号|板框|出框)|silkscreen)"),
+    ("audit", r"(体检|检查|审查|audit|扫描|问题|DRC|去耦|差分|地平面|多地|丝印|板框|出框|直角|锐角|线长)"),
 ]
 
 

@@ -160,10 +160,77 @@ class TestSilkscreenGeometryAndGrid(unittest.TestCase):
         for origin in origins:
             for mirror in (False, True):
                 for angle in (0.0, 90.0):
-                    ax, ay = anchor_for_bbox_center(320.0, 480.0, "U12", angle, 45.0, origin=origin, mirror=mirror)
-                    box = silkscreen_bbox_for_pose("U12", ax, ay, angle, 45.0, origin=origin, mirror=mirror)
-                    self.assertAlmostEqual((box[0] + box[2]) * 0.5, 320.0, places=5)
-                    self.assertAlmostEqual((box[1] + box[3]) * 0.5, 480.0, places=5)
+                    for sw in (0.0, 6.0):
+                        ax, ay = anchor_for_bbox_center(320.0, 480.0, "U12", angle, 45.0, origin=origin, mirror=mirror)
+                        box = silkscreen_bbox_for_pose(
+                            "U12", ax, ay, angle, 45.0, origin=origin, mirror=mirror, stroke_width=sw
+                        )
+                        self.assertAlmostEqual((box[0] + box[2]) * 0.5, 320.0, places=5)
+                        self.assertAlmostEqual((box[1] + box[3]) * 0.5, 480.0, places=5)
+
+    def test_ink_overhang_board_cutout_and_layer11_line_arc_outline(self) -> None:
+        # 1) Ink overhang (stroke_width / 2 = 3 mil): centerline y=2.0 dips to y=-1.0 -> out of board!
+        pcb = PcbModel(
+            pcb_path=Path("edge_cases.epcb2"),
+            title="EdgeCases",
+            board_outline=[["R", 0.0, 800.0, 800.0, 800.0, 0.0, 0.0]],
+            board_cutouts=[["R", 300.0, 500.0, 200.0, 200.0, 0.0, 0.0]],
+        )
+        # R7 grazing bottom edge y=0 (centerline y=2, ink bottom y=-1.0 < 0)
+        c_edge = _make_comp("c_r7", "R7", 150.0, 70.0, silk_x=130.0, silk_y=2.0, stroke_width=6.0)
+        # R8 inside inner board cutout [300..500, 300..500]
+        c_cut = _make_comp("c_r8", "R8", 560.0, 400.0, silk_x=380.0, silk_y=390.0, stroke_width=6.0)
+        pcb.components[c_edge.comp_id] = c_edge
+        pcb.components[c_cut.comp_id] = c_cut
+
+        aud0 = audit_silkscreen(pcb, board_margin_mil=0.0)
+        self.assertEqual({e["designator"] for e in aud0.out_of_board}, {"R7", "R8"})
+
+        aud_default = audit_silkscreen(pcb)  # default 8.0 mil margin
+        self.assertEqual(len(aud_default.out_of_board), 2)
+        details = {e["designator"]: e["detail"] for e in aud_default.out_of_board}
+        self.assertIn("超出板框", details["R7"])
+        self.assertIn("挖槽", details["R8"])
+
+        rep = optimize_silkscreen(pcb, dry_run=True)
+        self.assertEqual(rep.after.out_of_board, [])
+        self.assertEqual(rep.after.total_conflicts, 0)
+
+        # 2) Discrete Layer-11 LINE + ARC + TPcbBoard parsing from real .epcb2 log text
+        with tempfile.TemporaryDirectory() as td:
+            epcb = Path(td) / "line_arc_board.epcb2"
+            lines = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb1"}|',
+                '{"type":"LINE","ticket":2,"id":"l1"}||{"layerId":11,"netName":"","startX":50,"startY":0,"endX":600,"endY":0,"width":10}|',
+                '{"type":"LINE","ticket":3,"id":"l2"}||{"layerId":11,"netName":"","startX":600,"startY":0,"endX":600,"endY":600,"width":10}|',
+                '{"type":"LINE","ticket":4,"id":"l3"}||{"layerId":11,"netName":"","startX":600,"startY":600,"endX":0,"endY":600,"width":10}|',
+                '{"type":"LINE","ticket":5,"id":"l4"}||{"layerId":11,"netName":"","startX":0,"startY":600,"endX":0,"endY":50,"width":10}|',
+                '{"type":"ARC","ticket":6,"id":"a1"}||{"layerId":11,"startX":0,"startY":50,"endX":50,"endY":0,"angle":90,"width":10}|',
+                '{"type":"COMPONENT","ticket":7,"id":"comp1"}||{"layerId":1,"x":200,"y":100,"angle":0,"attrs":{}}|',
+                '{"type":"ATTR","ticket":8,"id":"comp1e1"}||{"parentId":"comp1","layerId":3,"x":180,"y":1,"key":"Designator","value":"R7","valueVisible":true,"fontSize":45,"strokeWidth":6,"origin":"LEFT_BOTTOM","angle":0,"mirror":false,"locked":false}|',
+            ]
+            epcb.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            loaded = load_pcb_file(epcb)
+            self.assertEqual(len(loaded.board_outline), 1)
+            aud_l11 = audit_silkscreen(loaded)
+            self.assertEqual(len(aud_l11.out_of_board), 1)
+            self.assertEqual(aud_l11.out_of_board[0]["designator"], "R7")
+
+            # Verify TPcbBoard singleton record with outer contour + cutout
+            epcb_b = Path(td) / "board_rec.epcb2"
+            lines_b = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb2"}|',
+                '{"type":"BOARD","ticket":2,"id":"BOARD"}||{"path":[["R",0,600,600,600,0,0],["R",200,400,150,150,0,0]]}|',
+                '{"type":"COMPONENT","ticket":3,"id":"comp2"}||{"layerId":1,"x":420,"y":320,"angle":0,"attrs":{}}|',
+                '{"type":"ATTR","ticket":4,"id":"comp2e1"}||{"parentId":"comp2","layerId":3,"x":230,"y":300,"key":"Designator","value":"R8","valueVisible":true,"fontSize":45,"strokeWidth":6,"origin":"LEFT_BOTTOM","angle":0,"mirror":false,"locked":false}|',
+            ]
+            epcb_b.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+            loaded_b = load_pcb_file(epcb_b)
+            self.assertEqual(len(loaded_b.board_outline), 1)
+            self.assertEqual(len(loaded_b.board_cutouts), 1)
+            aud_b = audit_silkscreen(loaded_b)
+            self.assertEqual(len(aud_b.out_of_board), 1)
+            self.assertIn("挖槽", aud_b.out_of_board[0]["detail"])
 
     def test_device_to_footprint_mounting_holes_loaded(self) -> None:
         proj = load_eprj3_project(ROOT / "samples" / "stm32f405_board")

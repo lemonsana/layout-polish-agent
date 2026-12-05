@@ -9,6 +9,7 @@
     max_gnd_via_mm: 3.0,
     max_skew_mm: 2.0,
     pad_margin_mil: 2.0,
+    board_margin_mil: 8.0,
     repack_all: false,
     right_angle_only: false,
   };
@@ -387,10 +388,15 @@
         max_decouple_mm: p.max_decouple_mm,
         max_gnd_via_mm: p.max_gnd_via_mm,
         max_skew_mm: p.max_skew_mm,
+        board_margin_mil: p.board_margin_mil,
       };
     }
     if (cmd === "silkscreen") {
-      return { pad_margin_mil: p.pad_margin_mil, repack_all: Boolean(p.repack_all) };
+      return {
+        pad_margin_mil: p.pad_margin_mil,
+        board_margin_mil: p.board_margin_mil,
+        repack_all: Boolean(p.repack_all),
+      };
     }
     if (cmd === "chamfer") {
       return { include_acute: !p.right_angle_only };
@@ -784,6 +790,7 @@
         ["max_gnd_via_mm", "电容地过孔最大距离 (mm)", 0.5],
         ["max_skew_mm", "差分对允许线长差 (mm)", 0.5],
         ["pad_margin_mil", "丝印距焊盘间距 (mil)", 0.5],
+        ["board_margin_mil", "丝印距板框间距 (mil)", 1.0],
       ];
       numFields.forEach(([key, label, step]) => {
         const row = document.createElement("label");

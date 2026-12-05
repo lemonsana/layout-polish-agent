@@ -26,6 +26,19 @@
     MISSING_SEGMENT: "图元缺失",
   };
 
+  const SILK_REASON_LABELS = {
+    PAD_OVERLAP: "压焊盘",
+    VIA_OVERLAP: "压过孔",
+    SILK_OVERLAP: "丝印互叠",
+    OUT_OF_BOARD: "出板框",
+    NON_STANDARD_ANGLE: "倒字朝向",
+    UNDERSIZED_TEXT: "字号过小",
+    FONT_NORMALIZED: "统一字高",
+    STROKE_NORMALIZED: "统一线宽",
+    NEIGHBOR_NUDGE: "邻域避让",
+    REPACK: "全局重排",
+  };
+
   const DIFF_STATUS_LABELS = {
     OK: "通过",
     WARN: "线长超差",
@@ -99,27 +112,45 @@
     const silkConf = silk.total_conflict_count || 0;
     const silkIssues = silk.total_issue_count || 0;
     if (silkIssues > 0) {
+      const silkParts = [];
+      if (silk.pad_overlap_count) silkParts.push("压焊盘 " + silk.pad_overlap_count);
+      if (silk.via_overlap_count) silkParts.push("压过孔 " + silk.via_overlap_count);
+      if (silk.silk_overlap_count) silkParts.push("丝印互叠 " + silk.silk_overlap_count);
+      if (silk.out_of_board_count) silkParts.push("出板框 " + silk.out_of_board_count);
+      if (silk.non_standard_angle_count) silkParts.push("倒字朝向 " + silk.non_standard_angle_count);
+      if (silk.undersized_text_count) silkParts.push("字号偏小 " + silk.undersized_text_count);
       recs.push({
         mode: "auto",
         priority: silkConf > 0 ? "P0" : "P1",
         title: silkConf > 0 ? "自动重排丝印，消除 " + silkConf + " 处空间冲突" : "统一规范 " + silkIssues + " 处丝印朝向与字号",
-        reason: "可自动无碰撞重排并统一 0°/90° 朝向。",
+        reason: (silkParts.length ? "检测到 " + silkParts.join(" · ") + "，" : "") + "可自动无碰撞重排并统一 0°/90° 朝向。",
         action: { kind: "run", command: "silkscreen", options: {}, dry_run: true, button_label: "一键预览丝印重排" },
       });
     }
     const angTot = ang.total || 0;
     const acuteCnt = ang.acute_count || 0;
     const rightCnt = ang.right_angle_count || 0;
-    if (angTot > 0) {
-      const includeAcute = acuteCnt > 0;
+    const chamferableCnt = ang.chamferable_count !== undefined ? ang.chamferable_count : angTot;
+    const branchCnt = ang.branch_acute_count || Math.max(0, angTot - chamferableCnt);
+    if (chamferableCnt > 0) {
+      const freeAcute = Math.max(0, chamferableCnt - rightCnt);
+      const includeAcute = freeAcute > 0;
       recs.push({
         mode: "auto",
         priority: includeAcute ? "P0" : "P1",
         title: includeAcute
-          ? "安全 45° 自动倒角，处理 " + acuteCnt + " 处锐角与 " + rightCnt + " 处直角"
+          ? "安全 45° 自动倒角，修复 " + rightCnt + " 处直角与 " + freeAcute + " 处锐角拐点"
           : "安全 45° 自动倒角，修复 " + rightCnt + " 处直角走线",
-        reason: "在异网间距安全区内自动切 45° 斜角，自动跳过焊盘/过孔锚点。",
+        reason: "在异网间距安全区内自动切 45° 斜角，自动避让异网焊盘/过孔并跳过多分支分叉节点。",
         action: { kind: "run", command: "chamfer", options: { include_acute: includeAcute }, dry_run: true, button_label: "一键预览 45° 倒角" },
+      });
+    } else if (angTot > 0) {
+      recs.push({
+        mode: "manual",
+        priority: "P1",
+        title: "人工复核 " + (branchCnt || angTot) + " 处分叉锐角（酸蚀陷阱）",
+        reason: "当前无自由 2 线直角拐点，检出项均为 3 线以上分叉锐角，不宜自动倒角；建议改为 T 型引出或补泪滴。",
+        action: { kind: "advise", focus: "M2", button_label: "生成锐角整改建议" },
       });
     }
     if ((dec.issue_count || 0) > 0) {
@@ -194,19 +225,39 @@
 
       const list = el("div", "metric-list");
       const silkConf = silk.total_conflict_count || 0;
+      const silkAngleCnt = silk.non_standard_angle_count || 0;
+      const silkSmallCnt = silk.undersized_text_count || 0;
+      const silkPill =
+        silkConf > 0
+          ? silkConf + " 冲突"
+          : silkAngleCnt > 0
+            ? silkAngleCnt + " 倒字"
+            : silkSmallCnt > 0
+              ? silkSmallCnt + " 字偏小"
+              : "通过";
+      const silkTone = silkConf > 0 ? "err" : (silkAngleCnt > 0 || silkSmallCnt > 0) ? "warn" : "ok";
       list.appendChild(
         metricRow(
           "丝印冲突",
-          "压焊盘 " + (silk.pad_overlap_count || 0) + " · 压过孔 " + (silk.via_overlap_count || 0) + " · 互叠 " + (silk.silk_overlap_count || 0),
-          silkConf > 0 ? silkConf + " 冲突" : (silk.non_standard_angle_count || 0) > 0 ? silk.non_standard_angle_count + " 倒字" : "通过",
-          silkConf > 0 ? "err" : (silk.non_standard_angle_count || 0) > 0 ? "warn" : "ok"
+          "压焊盘 " + (silk.pad_overlap_count || 0)
+            + " · 压过孔 " + (silk.via_overlap_count || 0)
+            + " · 互叠 " + (silk.silk_overlap_count || 0)
+            + " · 出板框 " + (silk.out_of_board_count || 0),
+          silkPill,
+          silkTone
         )
       );
       const angTot = ang.total || 0;
+      const angChamf = ang.chamferable_count !== undefined ? ang.chamferable_count : angTot;
+      const angBranch = ang.branch_acute_count || 0;
+      const angSub =
+        angBranch > 0
+          ? "直角 " + (ang.right_angle_count || 0) + " · 锐角 " + (ang.acute_count || 0) + "（可倒角 " + angChamf + " · 分叉 " + angBranch + "）"
+          : "直角 " + (ang.right_angle_count || 0) + " · 锐角 " + (ang.acute_count || 0);
       list.appendChild(
         metricRow(
           "直角/锐角走线",
-          "直角 " + (ang.right_angle_count || 0) + " · 锐角 " + (ang.acute_count || 0),
+          angSub,
           angTot > 0 ? angTot + " 处" : "通过",
           angTot > 0 ? "warn" : "ok"
         )
@@ -240,11 +291,17 @@
       card.appendChild(list);
 
       const detailLines = [];
+      ((silk.samples || {}).out_of_board || []).slice(0, 4).forEach((s) => {
+        detailLines.push("[丝印出板框] " + s.designator + "：" + (s.detail || "超出板框安全边界"));
+      });
       ((silk.samples || {}).pad_overlaps || []).slice(0, 4).forEach((s) => {
         detailLines.push("[丝印压焊盘] " + s.designator + " 压住 " + (s.pad || "焊盘"));
       });
       ((silk.samples || {}).via_overlaps || []).slice(0, 3).forEach((s) => {
         detailLines.push("[丝印压过孔] " + s.designator);
+      });
+      ((silk.samples || {}).silk_overlaps || []).slice(0, 3).forEach((s) => {
+        detailLines.push("[丝印互叠] " + s.a + " 与 " + s.b + " 重叠");
       });
       (dec.samples || []).slice(0, 5).forEach((d) => {
         const kind = DECOUPLE_LABELS[d.issue] || d.issue || "去耦告警";
@@ -389,10 +446,18 @@
       card.appendChild(head);
 
       const list = el("div", "metric-list");
+      const bf = b.before || {};
+      const af = b.after || {};
+      const confSub =
+        "下降 " + (s.conflict_reduction_pct ?? 0) + "%"
+        + "（焊盘 " + (bf.pad_overlap_count ?? 0) + "→" + (af.pad_overlap_count ?? 0)
+        + " · 过孔 " + (bf.via_overlap_count ?? 0) + "→" + (af.via_overlap_count ?? 0)
+        + " · 互叠 " + (bf.silk_overlap_count ?? 0) + "→" + (af.silk_overlap_count ?? 0)
+        + " · 出板框 " + (bf.out_of_board_count ?? 0) + "→" + (af.out_of_board_count ?? 0) + "）";
       list.appendChild(
         metricRow(
           "空间冲突",
-          "下降 " + (s.conflict_reduction_pct ?? 0) + "%",
+          confSub,
           (s.before_conflicts ?? 0) + " → " + (s.after_conflicts ?? 0),
           (s.after_conflicts ?? 0) === 0 ? "ok" : "warn"
         )
@@ -423,7 +488,11 @@
       const lines = (b.applied || []).slice(0, 12).map((a) => {
         const bf = a.from || {};
         const af = a.to || {};
-        return a.designator + "：挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°";
+        const rs = (a.reasons || []).map((r) => SILK_REASON_LABELS[r] || r).join("/");
+        return (
+          a.designator + (rs ? " [" + rs + "]" : "")
+          + "：挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°"
+        );
       });
       const det = detailsList("挪动明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 项）", lines);
       if (det) card.appendChild(det);
@@ -468,11 +537,14 @@
         metricRow("直角/锐角拐点", "直角 " + (bf.right_angle_count ?? 0) + " → " + (af.right_angle_count ?? 0), (bf.total ?? 0) + " → " + (af.total ?? 0), "accent")
       );
       const skipText = formatCounts(s.skip_reasons, CHAMFER_SKIP_LABELS);
-      list.appendChild(metricRow("处理统计", skipText || "已完成碰撞安全预检", "倒角 " + (s.applied_count ?? 0) + " · 跳过 " + (s.skipped_count ?? 0), "ok"));
+      list.appendChild(metricRow("处理统计", skipText || "已完成碰撞安全预检", "倒角 " + (s.applied_count ?? 0) + " · 跳过 " + (s.skipped_count ?? 0), (s.applied_count || 0) > 0 ? "ok" : "warn"));
       const wbRow = renderWriteBackStatus(b.writeback);
       if (wbRow) list.appendChild(wbRow);
       card.appendChild(list);
 
+      if ((s.applied_count || 0) === 0 && (s.skipped_count || 0) > 0) {
+        card.appendChild(el("div", "metric-sub", "说明：板面走线已较规整，当前检出项属于多分支分叉节点或狭窄冲突区，为防断网/短路已安全跳过。"));
+      }
       if (b.writeback && b.writeback.snapshot_path) {
         card.appendChild(el("div", "metric-sub", "备份文件：" + b.writeback.snapshot_path));
       }
@@ -482,6 +554,14 @@
       });
       const det = detailsList("倒角明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 处）", lines);
       if (det) card.appendChild(det);
+
+      const skipLines = (b.skipped || []).slice(0, 12).map((sk) => {
+        const pt = Array.isArray(sk.corner_mil) ? sk.corner_mil[0] + ", " + sk.corner_mil[1] : "";
+        const label = CHAMFER_SKIP_LABELS[sk.reason_code] || sk.reason_code;
+        return "[" + label + "] " + (sk.net || "走线") + "（层 " + sk.layerId + "，" + pt + "）：" + (sk.detail || "");
+      });
+      const skipDet = detailsList("跳过原因明细（展示前 " + skipLines.length + " / 共 " + (b.skipped || []).length + " 处）", skipLines);
+      if (skipDet) card.appendChild(skipDet);
 
       if (meta.pending_write && (s.applied_count || 0) > 0) {
         card.appendChild(renderConfirmBar(meta, actions));

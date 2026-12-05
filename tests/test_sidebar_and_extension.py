@@ -74,10 +74,10 @@ def _http_request(
 
 class TestIntentRouting(unittest.TestCase):
     def test_slash_parsing_and_flags(self) -> None:
-        it = parse_slash_command("/audit @stm32f405_board --max-skew-mm 1.5 --max-decouple-mm 4.0")
+        it = parse_slash_command("/audit @stm32f405_board --max-skew-mm 1.5 --max-decouple-mm 4.0 --board-margin-mil 10")
         self.assertEqual(it.command, "audit")
         self.assertEqual(it.project_hint, "stm32f405_board")
-        self.assertEqual(it.options, {"max_skew_mm": 1.5, "max_decouple_mm": 4.0})
+        self.assertEqual(it.options, {"max_skew_mm": 1.5, "max_decouple_mm": 4.0, "board_margin_mil": 10.0})
         self.assertEqual(it.errors, [])
 
         it2 = parse_slash_command("/silkscreen --repack-all --seed 7")
@@ -110,6 +110,8 @@ class TestIntentRouting(unittest.TestCase):
         self.assertEqual(route_by_rules("帮我体检一下 @usb_hub_board 的去耦和差分线").command, "audit")
         self.assertEqual(route_by_rules("帮我体检一下 @usb_hub_board 的去耦和差分线").project_hint, "usb_hub_board")
         self.assertEqual(route_by_rules("自动重排所有丝印位号").command, "silkscreen")
+        self.assertEqual(route_by_rules("把超出板框的丝印处理一下").command, "silkscreen")
+        self.assertEqual(route_by_rules("检查丝印有没有超出板框").command, "audit")
         self.assertEqual(route_by_rules("把直角走线做 45 度倒角修复").command, "chamfer")
         self.assertEqual(route_by_rules("校验一下工程格式是否完整").command, "validate")
         self.assertEqual(route_by_rules("看看嘉立创客户端连上了没").command, "doctor")
@@ -156,6 +158,12 @@ class TestSidebarBridgeServer(unittest.TestCase):
             c, _, b = _http_request(self.base_url, asset)
             self.assertEqual(c, 200, asset)
             self.assertGreater(len(b), 100)
+            if asset == "/static/renderers.js":
+                txt = b.decode("utf-8")
+                self.assertIn("出板框", txt)
+                self.assertIn("[丝印出板框]", txt)
+            if asset == "/static/app.js":
+                self.assertIn("board_margin_mil", b.decode("utf-8"))
 
         code_trav, _, _ = _http_request(self.base_url, "/static/../../pyproject.toml")
         self.assertEqual(code_trav, 404)
@@ -225,13 +233,46 @@ class TestSidebarBridgeServer(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["command"], "audit")
         self.assertFalse(data["pending_write"])
+        self.assertIn("出板框", data["reply"])
         board = data["result"]["boards"][0]
-        self.assertEqual(board["M1_silkscreen_audit"]["total_conflict_count"], 33)
-        self.assertEqual(board["M2_right_acute_angles"]["total"], 44)
-        # Smart next-step recommendations auto-map M1/M2 fixes and M3 advice
+        self.assertGreater(board["M1_silkscreen_audit"]["out_of_board_count"], 0)
+        self.assertEqual(board["M2_right_acute_angles"]["total"], 7)
+        self.assertEqual(board["M2_right_acute_angles"]["right_angle_count"], 0)
+        self.assertEqual(board["M2_right_acute_angles"]["chamferable_count"], 0)
+        self.assertEqual(board["M2_right_acute_angles"]["branch_acute_count"], 7)
+        # Smart next-step recommendations map M2 branch-only acutes to manual advice (not empty auto-chamfer)
         rec_ids = [r["id"] for r in board.get("recommendations", [])]
-        self.assertEqual(rec_ids[:3], ["fix_m1_silkscreen", "fix_m2_chamfer", "advise_m3_decoupling"])
-        self.assertEqual(board["recommendations"][1]["action"]["options"], {"include_acute": True})
+        self.assertIn("advise_m2_angles", rec_ids)
+        self.assertNotIn("fix_m2_chamfer", rec_ids)
+        self.assertIn("advise_m3_decoupling", rec_ids)
+
+        # On usb_hub_board (which has a real free 90° bend), recommender emits auto fix_m2_chamfer
+        c_uh, _, raw_uh = _http_request(
+            self.base_url,
+            "/api/chat",
+            method="POST",
+            payload={"message": "/audit @usb_hub_board", "model": "rules", "yolo": False},
+        )
+        self.assertEqual(c_uh, 200)
+        uh_board = json.loads(raw_uh)["result"]["boards"][0]
+        self.assertEqual(uh_board["M2_right_acute_angles"]["right_angle_count"], 1)
+        self.assertEqual(uh_board["M2_right_acute_angles"]["chamferable_count"], 1)
+        uh_recs = {r["id"]: r for r in uh_board.get("recommendations", [])}
+        self.assertIn("fix_m2_chamfer", uh_recs)
+        self.assertEqual(uh_recs["fix_m2_chamfer"]["action"]["options"], {"include_acute": False})
+
+        # Targeted /api/advise endpoint for M2 branch acutes (deterministic offline mode)
+        c_m2, _, raw_m2 = _http_request(
+            self.base_url,
+            "/api/advise",
+            method="POST",
+            payload={"project": "stm32f405_board", "focus": "M2", "model": "rules"},
+        )
+        self.assertEqual(c_m2, 200)
+        adv_m2 = json.loads(raw_m2)
+        self.assertTrue(adv_m2["ok"])
+        self.assertGreater(len(adv_m2["result"]["steps"]), 0)
+        self.assertIn("分叉锐角", adv_m2["result"]["steps"][0])
 
         # Targeted /api/advise endpoint (deterministic offline mode)
         c_adv, _, raw_adv = _http_request(

@@ -6,7 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from layout_polish.parser.eprj3_loader import PcbModel, TrackSegment
+from layout_polish.optimizers.geometry2d import point_inside_pad
+from layout_polish.parser.eprj3_loader import PadWorld, PcbModel, TrackSegment
 
 
 @dataclass
@@ -16,8 +17,9 @@ class CornerIssue:
     x: float
     y: float
     angle_deg: float
-    severity: str  # "ACUTE" (<85°) or "RIGHT_ANGLE" (85°..95°)
+    severity: str  # "ACUTE" (<82°) or "RIGHT_ANGLE" (82°..95°)
     line_ids: tuple[str, str]
+    is_branch: bool = False  # True when degree >= 3 (T/Y-branch acute junction, not auto-chamferable)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -28,6 +30,8 @@ class CornerIssue:
             "angle_deg": round(self.angle_deg, 1),
             "severity": self.severity,
             "line_ids": list(self.line_ids),
+            "is_branch": self.is_branch,
+            "auto_chamferable": not self.is_branch,
         }
 
 
@@ -35,9 +39,35 @@ def _pt_key(x: float, y: float, grid: float = 0.5) -> tuple[int, int]:
     return (round(x / grid), round(y / grid))
 
 
-def check_right_angles(pcb: PcbModel, min_seg_mil: float = 3.0) -> list[CornerIssue]:
-    """Detect all <= 95° corners between connected copper tracks of the same net & layer."""
-    # Map (layer_id, net_name, vertex_key) -> list of (TrackSegment, outgoing_dx, outgoing_dy)
+def _is_on_pad_or_via(
+    vx: float,
+    vy: float,
+    layer_id: int,
+    pads: list[PadWorld],
+    vias: list[Any],
+    margin: float = 1.0,
+) -> bool:
+    for pad in pads:
+        if (pad.is_through_hole or pad.layer_id == layer_id) and point_inside_pad(vx, vy, pad, margin):
+            return True
+    for via in vias:
+        if math.hypot(via.x - vx, via.y - vy) <= via.diameter * 0.5 + margin:
+            return True
+    return False
+
+
+def check_right_angles(
+    pcb: PcbModel,
+    min_seg_mil: float = 3.0,
+    *,
+    ignore_pad_via_hubs: bool = True,
+) -> list[CornerIssue]:
+    """Detect <= 95° corners between connected copper tracks of the same net & layer.
+
+    When `ignore_pad_via_hubs=True` (default), vertices sitting on a pad or via are excluded
+    because traces entering a pad/via at 90°/45° are enclosed in copper rather than trace bends.
+    """
+    # Map (layer_id, net_name, vertex_key) -> list of (TrackSegment, outgoing_dx, outgoing_dy, vx, vy)
     vertex_map: dict[tuple[int, str, tuple[int, int]], list[tuple[TrackSegment, float, float, float, float]]] = {}
 
     for seg in pcb.tracks:
@@ -50,14 +80,18 @@ def check_right_angles(pcb: PcbModel, min_seg_mil: float = 3.0) -> list[CornerIs
         vertex_map.setdefault(k1, []).append((seg, dx, dy, seg.x1, seg.y1))
         vertex_map.setdefault(k2, []).append((seg, -dx, -dy, seg.x2, seg.y2))
 
+    all_pads: list[PadWorld] = [p for c in pcb.components.values() for p in c.pads] if ignore_pad_via_hubs else []
     issues: list[CornerIssue] = []
     seen_pairs: set[tuple[str, str]] = set()
 
     for (layer_id, net_name, _vk), entries in vertex_map.items():
         # Skip T-junctions / star pads (degree >= 3) from pure right-angle bend warnings
-        # unless two branches form an acute acid-trap angle (< 80 deg)
+        # unless two branches form an acute acid-trap angle (< 82 deg)
         n = len(entries)
         if n < 2:
+            continue
+        vx0, vy0 = entries[0][3], entries[0][4]
+        if ignore_pad_via_hubs and _is_on_pad_or_via(vx0, vy0, layer_id, all_pads, pcb.vias):
             continue
         is_tee = n >= 3
         for i in range(n):
@@ -88,6 +122,7 @@ def check_right_angles(pcb: PcbModel, min_seg_mil: float = 3.0) -> list[CornerIs
                             angle_deg=angle,
                             severity="ACUTE",
                             line_ids=pair_key,
+                            is_branch=is_tee,
                         )
                     )
                 elif not is_tee and 82.0 <= angle <= 95.0:
@@ -101,6 +136,7 @@ def check_right_angles(pcb: PcbModel, min_seg_mil: float = 3.0) -> list[CornerIs
                             angle_deg=angle,
                             severity="RIGHT_ANGLE",
                             line_ids=pair_key,
+                            is_branch=False,
                         )
                     )
 

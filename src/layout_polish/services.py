@@ -39,6 +39,7 @@ def build_audit_report(
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
     max_skew_mm: float = 2.0,
+    board_margin_mil: float = 8.0,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on every PCB."""
     proj = load_eprj3_project(project)
@@ -49,7 +50,7 @@ def build_audit_report(
         "boards": [],
     }
     for pcb in proj.pcbs:
-        silk = audit_silkscreen(pcb)
+        silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
         decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
         diffs = check_diff_pairs(pcb, warn_skew_mm=max_skew_mm)
@@ -68,6 +69,8 @@ def build_audit_report(
                 "total": len(angles),
                 "acute_count": sum(1 for a in angles if a.severity == "ACUTE"),
                 "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
+                "chamferable_count": sum(1 for a in angles if not a.is_branch),
+                "branch_acute_count": sum(1 for a in angles if a.is_branch),
                 "samples": [a.to_dict() for a in angles[:10]],
             },
             "M3_decoupling_audit": decouple.to_dict(),
