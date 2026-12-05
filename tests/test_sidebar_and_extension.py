@@ -443,6 +443,77 @@ class TestSidebarBridgeServer(unittest.TestCase):
             self.assertEqual(code2, 200)
             self.assertFalse(json.loads(raw2)["configured"])
 
+    def test_gemini_featured_model_overrides_and_ping(self) -> None:
+        env_clean = {
+            "GEMINI_API_KEY": "",
+            "GOOGLE_API_KEY": "",
+            "GEMINI_MODEL": "",
+            "GEMINI_BASE_URL": "",
+        }
+        with mock.patch.dict("os.environ", env_clean, clear=False):
+            code0, _, raw0 = _http_request(self.base_url, "/api/models")
+            self.assertEqual(code0, 200)
+            mdata = json.loads(raw0)
+            self.assertEqual(mdata["recommended_vendor"], "Google-Gemini")
+            self.assertEqual(mdata["models"][1]["id"], "Google-Gemini")
+            self.assertTrue(mdata["models"][1]["recommended"])
+
+            # Save Gemini key + custom model + relay base_url
+            code1, _, raw1 = _http_request(
+                self.base_url,
+                "/api/models/key",
+                method="POST",
+                payload={
+                    "vendor": "Google-Gemini",
+                    "api_key": "AIza-dummy-gemini-key",
+                    "model": "gemini-2.5-pro",
+                    "base_url": "https://relay.example.com/v1",
+                },
+            )
+            self.assertEqual(code1, 200)
+            r1 = json.loads(raw1)
+            self.assertTrue(r1["configured"])
+            self.assertEqual(r1["model"], "gemini-2.5-pro")
+            self.assertEqual(r1["base_url"], "https://relay.example.com/v1")
+            self.assertNotIn("AIza-dummy-gemini-key", raw1.decode("utf-8"))
+
+            # Updating only model without passing api_key preserves saved key
+            code2, _, raw2 = _http_request(
+                self.base_url,
+                "/api/models/key",
+                method="POST",
+                payload={"vendor": "Google-Gemini", "model": "gemini-2.5-flash"},
+            )
+            self.assertEqual(code2, 200)
+            r2 = json.loads(raw2)
+            self.assertTrue(r2["configured"])
+            self.assertEqual(r2["model"], "gemini-2.5-flash")
+
+            # Connectivity test endpoint (/api/models/test)
+            fake_pong = {"vendor": "Google-Gemini", "model": "gemini-2.5-flash", "content": "OK", "usage": None}
+            with mock.patch("layout_polish.agent.llm_client.call_chat_completion", return_value=fake_pong):
+                code3, _, raw3 = _http_request(
+                    self.base_url,
+                    "/api/models/test",
+                    method="POST",
+                    payload={"vendor": "Google-Gemini"},
+                )
+            self.assertEqual(code3, 200)
+            r3 = json.loads(raw3)
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["vendor"], "Google-Gemini")
+            self.assertEqual(r3["reply"], "OK")
+
+            # Clearing all Gemini fields resets cleanly
+            code4, _, raw4 = _http_request(
+                self.base_url,
+                "/api/models/key",
+                method="POST",
+                payload={"vendor": "Google-Gemini", "api_key": "", "model": "", "base_url": ""},
+            )
+            self.assertEqual(code4, 200)
+            self.assertFalse(json.loads(raw4)["configured"])
+
     def test_chunked_transfer_encoding_post_supported(self) -> None:
         """JLCEDA Pro's `eda.sys_ClientUrl.request` sends POST bodies as HTTP chunked encoding."""
         import http.client

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+RECOMMENDED_VENDOR = "Google-Gemini"
 
 
 def default_env_file() -> Path:
@@ -52,7 +55,7 @@ def save_env_key(env_var: str, value: str, env_path: Path | None = None) -> Path
     if not clean_key or any(c in clean_key for c in "=\r\n "):
         raise ValueError(f"非法的环境变量名：{env_var!r}")
     if any(c in clean_val for c in "\r\n"):
-        raise ValueError("API Key 不能包含换行符")
+        raise ValueError("配置值不能包含换行符")
 
     lines: list[str] = []
     if target.is_file():
@@ -86,9 +89,32 @@ class ModelEndpoint:
     model: str
     base_url: str
     api_key_env: str
+    fallback_key_envs: tuple[str, ...] = ()
+
+    @property
+    def env_prefix(self) -> str:
+        if self.api_key_env.endswith("_API_KEY"):
+            return self.api_key_env[: -len("_API_KEY")]
+        return self.api_key_env
+
+    @property
+    def base_url_env(self) -> str:
+        return f"{self.env_prefix}_BASE_URL"
+
+    @property
+    def model_env(self) -> str:
+        return f"{self.env_prefix}_MODEL"
 
 
+# Featured example model (Google-Gemini) is placed first for the JLCEDA sidebar plugin.
 DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
+    ModelEndpoint(
+        "Google-Gemini",
+        "gemini-2.5-flash",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GEMINI_API_KEY",
+        fallback_key_envs=("GOOGLE_API_KEY",),
+    ),
     ModelEndpoint("DeepSeek", "deepseek-chat", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
     ModelEndpoint("Alibaba-Qwen", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
     ModelEndpoint("Zhipu-GLM", "glm-4-plus", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"),
@@ -96,9 +122,69 @@ DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
     ModelEndpoint("ByteDance-Doubao", "doubao-pro-32k", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
     ModelEndpoint("MiniMax", "MiniMax-Text-01", "https://api.minimax.chat/v1", "MINIMAX_API_KEY"),
     ModelEndpoint("OpenAI", "gpt-4o-mini", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ModelEndpoint("Google-Gemini", "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
     ModelEndpoint("Ollama-Local", "qwen2.5:14b", "http://127.0.0.1:11434/v1", "OLLAMA_API_KEY"),
 ]
+
+
+def get_preset_endpoint(vendor: str) -> ModelEndpoint | None:
+    """Return the static preset definition for ``vendor`` (case-insensitive match supported)."""
+    target = vendor.strip()
+    for ep in DEFAULT_VENDOR_PRESETS:
+        if ep.vendor == target or ep.vendor.lower() == target.lower():
+            return ep
+    return None
+
+
+def get_endpoint_api_key(endpoint: ModelEndpoint) -> str:
+    """Read the primary or fallback API key from ``os.environ``."""
+    for env_name in (endpoint.api_key_env, *endpoint.fallback_key_envs):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def is_endpoint_configured(endpoint: ModelEndpoint) -> bool:
+    return endpoint.vendor == "Ollama-Local" or bool(get_endpoint_api_key(endpoint))
+
+
+def resolve_endpoint(vendor: str) -> ModelEndpoint | None:
+    """Resolve ``vendor`` applying optional ``<PREFIX>_BASE_URL`` / ``<PREFIX>_MODEL`` env overrides."""
+    preset = get_preset_endpoint(vendor)
+    if preset is None:
+        return None
+    base_url = (os.environ.get(preset.base_url_env) or "").strip() or preset.base_url
+    model = (os.environ.get(preset.model_env) or "").strip() or preset.model
+    return ModelEndpoint(
+        vendor=preset.vendor,
+        model=model,
+        base_url=base_url,
+        api_key_env=preset.api_key_env,
+        fallback_key_envs=preset.fallback_key_envs,
+    )
+
+
+def _extract_http_error_detail(err: urllib.error.HTTPError) -> str:
+    try:
+        raw = err.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        raw = ""
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("error"), dict) and parsed["error"].get("message"):
+                    return str(parsed["error"]["message"])
+                if parsed.get("message"):
+                    return str(parsed["message"])
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                e0 = parsed[0].get("error")
+                if isinstance(e0, dict) and e0.get("message"):
+                    return str(e0["message"])
+        except Exception:
+            pass
+        return raw[:260]
+    return str(err.reason or err)
 
 
 def call_chat_completion(
@@ -109,7 +195,7 @@ def call_chat_completion(
     timeout: int = 60,
 ) -> dict[str, Any]:
     """Send a chat completion request using only Python stdlib (`urllib`)."""
-    api_key = os.environ.get(endpoint.api_key_env, "")
+    api_key = get_endpoint_api_key(endpoint)
     if not api_key and endpoint.vendor != "Ollama-Local":
         raise RuntimeError(f"未配置环境变量 {endpoint.api_key_env}（厂商：{endpoint.vendor}）")
 
@@ -130,7 +216,37 @@ def call_chat_completion(
         headers["Authorization"] = f"Bearer {api_key}"
 
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        detail = _extract_http_error_detail(err)
+        raise RuntimeError(f"{endpoint.vendor} 请求失败 (HTTP {err.code})：{detail}") from err
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        hint = ""
+        if "generativelanguage.googleapis.com" in endpoint.base_url:
+            hint = "（若使用官方 Gemini 接口，请确认代理节点可正常访问 Google，或在设置中改填兼容 OpenAI 的中转 Base URL）"
+        raise RuntimeError(f"{endpoint.vendor} 网络连接失败：{err}{hint}") from err
+
     content = data["choices"][0]["message"]["content"]
     return {"vendor": endpoint.vendor, "model": endpoint.model, "content": content, "usage": data.get("usage")}
+
+
+def test_endpoint(endpoint: ModelEndpoint, timeout: int = 20) -> dict[str, Any]:
+    """Run a lightweight connectivity ping against ``endpoint``."""
+    t0 = time.perf_counter()
+    res = call_chat_completion(
+        endpoint,
+        system_prompt="You are a connectivity check. Reply with only OK.",
+        user_prompt="Reply OK.",
+        temperature=0.0,
+        timeout=timeout,
+    )
+    return {
+        "ok": True,
+        "vendor": endpoint.vendor,
+        "model": endpoint.model,
+        "base_url": endpoint.base_url,
+        "latency_ms": round((time.perf_counter() - t0) * 1000),
+        "reply": str(res.get("content") or "").strip()[:80],
+    }

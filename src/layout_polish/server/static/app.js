@@ -106,6 +106,8 @@
     serverInput: $("input-server-url"),
     vendorSelect: $("select-vendor"),
     apiKeyInput: $("input-api-key"),
+    modelNameInput: $("input-model-name"),
+    baseUrlInput: $("input-base-url"),
     keyStatusMsg: $("key-status-msg"),
     canvas: $("canvas"),
     welcome: $("welcome"),
@@ -212,6 +214,12 @@
       commandsCache = cmdRes.commands || [];
       modelsCache = modRes.models || modelsCache;
       projectsCache = projRes.projects || [];
+      const recVendor = modRes.recommended_vendor || "Google-Gemini";
+      const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
+      if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
+        state.model = recModel.id;
+        saveState();
+      }
       populateVendorSelect();
       if (projectsCache.length) {
         const cur = state.project;
@@ -235,6 +243,25 @@
     }
   }
 
+  function syncVendorAdvancedInputs() {
+    if (!dom.vendorSelect) return;
+    const cur = modelsCache.find((m) => m.id === dom.vendorSelect.value);
+    if (!cur) return;
+    if (dom.modelNameInput) {
+      dom.modelNameInput.placeholder = "默认 " + (cur.default_model || cur.model || "");
+      dom.modelNameInput.value = cur.model && cur.default_model && cur.model !== cur.default_model ? cur.model : "";
+    }
+    if (dom.baseUrlInput) {
+      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "接口地址 Base URL（可选）";
+      dom.baseUrlInput.value = cur.base_url && cur.default_base_url && cur.base_url !== cur.default_base_url ? cur.base_url : "";
+    }
+    if (dom.apiKeyInput) {
+      dom.apiKeyInput.placeholder = cur.configured
+        ? "已配置 Key（留空保存保留原 Key，或填新 Key 覆盖）"
+        : "粘贴 " + (cur.env || "API Key");
+    }
+  }
+
   function populateVendorSelect() {
     if (!dom.vendorSelect) return;
     const prev = dom.vendorSelect.value;
@@ -242,14 +269,20 @@
     modelsCache.filter((m) => m.id !== "rules").forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.label + (m.configured ? " ✓" : "");
+      const tags = [];
+      if (m.recommended) tags.push("案例");
+      if (m.configured) tags.push("✓");
+      opt.textContent = m.label + (tags.length ? " (" + tags.join(" ") + ")" : "");
       dom.vendorSelect.appendChild(opt);
     });
     if (prev && Array.from(dom.vendorSelect.options).some((o) => o.value === prev)) {
       dom.vendorSelect.value = prev;
-    } else if (state.model !== "rules") {
+    } else if (state.model !== "rules" && Array.from(dom.vendorSelect.options).some((o) => o.value === state.model)) {
       dom.vendorSelect.value = state.model;
+    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "Google-Gemini")) {
+      dom.vendorSelect.value = "Google-Gemini";
     }
+    syncVendorAdvancedInputs();
   }
 
   // ---- Rendering ----
@@ -743,19 +776,24 @@
         main.className = "pop-item-main";
         const nm = document.createElement("span");
         nm.className = "pop-item-name";
-        nm.textContent = m.id === "rules" ? m.label + "（本地离线）" : m.label + "（" + m.model + "）";
+        nm.textContent = m.id === "rules"
+          ? m.label + "（本地离线）"
+          : m.label + "（" + m.model + "）" + (m.recommended ? " · 案例推荐" : "");
         const ds = document.createElement("span");
         ds.className = "pop-item-desc";
-        ds.textContent = m.configured ? "已就绪" : "需配置环境变量 " + (m.env || "");
+        ds.textContent = m.configured
+          ? (m.id === "rules" ? "已就绪" : "已就绪 · " + (m.base_url || ""))
+          : "点击右上角设置填写 " + (m.env || "");
         main.appendChild(nm);
         main.appendChild(ds);
         btn.appendChild(main);
         const tg = document.createElement("span");
-        tg.className = "badge " + (m.configured ? "ok" : "");
-        tg.textContent = m.id === state.model ? "当前" : (m.configured ? "可用" : "未配 Key");
+        tg.className = "badge " + (m.configured ? "ok" : (m.recommended ? "accent" : ""));
+        tg.textContent = m.id === state.model ? "当前" : (m.configured ? "可用" : (m.recommended ? "推荐" : "未配 Key"));
         btn.appendChild(tg);
         btn.addEventListener("click", () => {
           state.model = m.id;
+          state.modelManuallyChosen = true;
           saveState();
           renderTopbar();
           closePopover();
@@ -997,27 +1035,74 @@
     const v = dom.serverInput.value.trim();
     if (v) { state.serverUrl = v; saveState(); dom.settingsDrawer.classList.add("hidden"); refreshMetadata(); }
   });
+  if (dom.vendorSelect) {
+    dom.vendorSelect.addEventListener("change", () => syncVendorAdvancedInputs());
+  }
   $("btn-save-key").addEventListener("click", async () => {
     const vendor = dom.vendorSelect ? dom.vendorSelect.value : "";
     const apiKey = dom.apiKeyInput ? dom.apiKeyInput.value.trim() : "";
+    const modelName = dom.modelNameInput ? dom.modelNameInput.value.trim() : "";
+    const baseUrl = dom.baseUrlInput ? dom.baseUrlInput.value.trim() : "";
     if (!vendor) return;
+    const cur = modelsCache.find((m) => m.id === vendor);
+    const payload = { vendor, model: modelName, base_url: baseUrl };
+    if (apiKey || !(cur && cur.configured)) {
+      payload.api_key = apiKey;
+    }
     dom.keyStatusMsg.textContent = "正在保存到本机 .env...";
     try {
-      const res = await apiRequest("/api/models/key", "POST", { vendor, api_key: apiKey });
+      const res = await apiRequest("/api/models/key", "POST", payload);
       dom.apiKeyInput.value = "";
       if (res.configured) {
         state.model = vendor;
+        state.modelManuallyChosen = true;
         saveState();
-        dom.keyStatusMsg.textContent = "已保存并切换到 " + vendor + "（仅存本机 .env）";
+        dom.keyStatusMsg.textContent = "已保存并切换到 " + vendor + "（" + (res.model || "") + "，仅存本机 .env）";
       } else {
         if (state.model === vendor) { state.model = "rules"; saveState(); }
-        dom.keyStatusMsg.textContent = "已清除 " + vendor + " 的 API Key";
+        dom.keyStatusMsg.textContent = "已更新 " + vendor + " 配置（尚未填写 API Key）";
       }
       await refreshMetadata();
     } catch (err) {
       dom.keyStatusMsg.textContent = "保存失败：" + (err.message || String(err));
     }
   });
+  const btnClearKey = $("btn-clear-key");
+  if (btnClearKey) {
+    btnClearKey.addEventListener("click", async () => {
+      const vendor = dom.vendorSelect ? dom.vendorSelect.value : "";
+      if (!vendor) return;
+      dom.keyStatusMsg.textContent = "正在清除 " + vendor + " 配置...";
+      try {
+        await apiRequest("/api/models/key", "POST", { vendor, api_key: "", model: "", base_url: "" });
+        dom.apiKeyInput.value = "";
+        if (dom.modelNameInput) dom.modelNameInput.value = "";
+        if (dom.baseUrlInput) dom.baseUrlInput.value = "";
+        if (state.model === vendor) { state.model = "rules"; saveState(); }
+        dom.keyStatusMsg.textContent = "已清除 " + vendor + " 的 API Key 与自定义项";
+        await refreshMetadata();
+      } catch (err) {
+        dom.keyStatusMsg.textContent = "清除失败：" + (err.message || String(err));
+      }
+    });
+  }
+  const btnTestKey = $("btn-test-key");
+  if (btnTestKey) {
+    btnTestKey.addEventListener("click", async () => {
+      const vendor = dom.vendorSelect ? dom.vendorSelect.value : "";
+      if (!vendor) return;
+      dom.keyStatusMsg.textContent = "正在测试 " + vendor + " 连通性...";
+      btnTestKey.disabled = true;
+      try {
+        const res = await apiRequest("/api/models/test", "POST", { vendor });
+        dom.keyStatusMsg.textContent = "✓ " + res.vendor + " (" + res.model + ") 连通正常 · " + res.latency_ms + " ms";
+      } catch (err) {
+        dom.keyStatusMsg.textContent = "✗ 测试失败：" + (err.message || String(err));
+      } finally {
+        btnTestKey.disabled = false;
+      }
+    });
+  }
   $("btn-theme").addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     saveState();

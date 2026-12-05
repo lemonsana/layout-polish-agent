@@ -42,11 +42,17 @@
           </div>
         </div>
         <div class="drawer-row" style="margin-top: 8px;">
-          <label for="input-api-key">大模型 API Key（仅保存在本机 .env，不上传 Git）</label>
+          <label for="input-api-key">大模型配置（推荐案例模型：Google-Gemini；仅保存在本机 .env，不上传 Git）</label>
           <div class="drawer-inline">
             <select id="select-vendor" class="drawer-select" aria-label="模型厂商"></select>
-            <input id="input-api-key" type="password" placeholder="粘贴 API Key（留空保存即清除）" />
+            <input id="input-api-key" type="password" placeholder="粘贴 API Key（已有 Key 时留空可只改模型/地址）" />
             <button id="btn-save-key" class="btn-primary-sm" type="button">保存</button>
+            <button id="btn-test-key" class="btn-secondary-sm" type="button" title="发送轻量请求验证连通性">测试</button>
+          </div>
+          <div class="drawer-inline" style="margin-top: 6px;">
+            <input id="input-model-name" type="text" placeholder="模型名（可选，默认 gemini-2.5-flash）" style="max-width: 170px;" />
+            <input id="input-base-url" type="text" placeholder="接口地址 Base URL（可选，支持中转站）" />
+            <button id="btn-clear-key" class="btn-secondary-sm" type="button" title="清除当前厂商的 API Key 与自定义配置">清除</button>
           </div>
           <p id="key-status-msg" class="drawer-hint"></p>
         </div>

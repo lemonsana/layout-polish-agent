@@ -32,7 +32,17 @@ from layout_polish.agent.intent import (
     route_by_rules,
     route_with_llm,
 )
-from layout_polish.agent.llm_client import DEFAULT_VENDOR_PRESETS, ModelEndpoint, load_local_env, save_env_key
+from layout_polish.agent.llm_client import (
+    DEFAULT_VENDOR_PRESETS,
+    RECOMMENDED_VENDOR,
+    ModelEndpoint,
+    get_preset_endpoint,
+    is_endpoint_configured,
+    load_local_env,
+    resolve_endpoint,
+    save_env_key,
+    test_endpoint,
+)
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 
@@ -68,32 +78,65 @@ class SidebarBackend:
 
     def models(self) -> dict[str, Any]:
         load_local_env(self.env_path)
-        items = [{"id": RULES_MODEL_ID, "label": "规则引擎", "model": "offline", "configured": True}]
-        for ep in DEFAULT_VENDOR_PRESETS:
-            local = ep.vendor == "Ollama-Local"
+        items: list[dict[str, Any]] = [
+            {"id": RULES_MODEL_ID, "label": "规则引擎", "model": "offline", "configured": True}
+        ]
+        for preset in DEFAULT_VENDOR_PRESETS:
+            ep = resolve_endpoint(preset.vendor) or preset
             items.append(
                 {
                     "id": ep.vendor,
                     "label": ep.vendor,
                     "model": ep.model,
-                    "configured": local or bool(os.environ.get(ep.api_key_env)),
+                    "default_model": preset.model,
+                    "base_url": ep.base_url,
+                    "default_base_url": preset.base_url,
+                    "configured": is_endpoint_configured(ep),
+                    "recommended": ep.vendor == RECOMMENDED_VENDOR,
                     "env": ep.api_key_env,
+                    "model_env": ep.model_env,
+                    "base_url_env": ep.base_url_env,
                 }
             )
-        return {"ok": True, "models": items}
+        return {"ok": True, "recommended_vendor": RECOMMENDED_VENDOR, "models": items}
 
-    def set_model_key(self, vendor: str, api_key: str) -> dict[str, Any]:
-        """Save an API key to local gitignored `.env` without echoing the secret back."""
+    def set_model_key(
+        self,
+        vendor: str,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Save API key (and optional Base URL / Model overrides) into local gitignored `.env`."""
+        preset = get_preset_endpoint(vendor.strip())
+        if preset is None:
+            raise ValueError(f"未找到模型厂商：{vendor}")
+        if api_key is not None:
+            save_env_key(preset.api_key_env, api_key, env_path=self.env_path)
+        if base_url is not None:
+            clean_url = base_url.strip()
+            save_env_key(preset.base_url_env, "" if clean_url == preset.base_url else clean_url, env_path=self.env_path)
+        if model is not None:
+            clean_model = model.strip()
+            save_env_key(preset.model_env, "" if clean_model == preset.model else clean_model, env_path=self.env_path)
+        resolved = resolve_endpoint(preset.vendor) or preset
+        return {
+            "ok": True,
+            "vendor": resolved.vendor,
+            "env": resolved.api_key_env,
+            "model": resolved.model,
+            "base_url": resolved.base_url,
+            "configured": is_endpoint_configured(resolved),
+        }
+
+    def test_model(self, vendor: str) -> dict[str, Any]:
+        """Verify live connectivity to ``vendor`` using currently saved `.env` / environment config."""
+        load_local_env(self.env_path)
         ep = _find_endpoint(vendor.strip())
         if ep is None:
             raise ValueError(f"未找到模型厂商：{vendor}")
-        save_env_key(ep.api_key_env, api_key, env_path=self.env_path)
-        return {
-            "ok": True,
-            "vendor": ep.vendor,
-            "env": ep.api_key_env,
-            "configured": ep.vendor == "Ollama-Local" or bool(os.environ.get(ep.api_key_env)),
-        }
+        return test_endpoint(ep)
 
     def projects(self, include_sessions: bool = True) -> dict[str, Any]:
         items = services.discover_projects(
@@ -245,7 +288,7 @@ class SidebarBackend:
 
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
-    return next((ep for ep in DEFAULT_VENDOR_PRESETS if ep.vendor == model_id), None)
+    return resolve_endpoint(model_id)
 
 
 def origin_allowed(origin: str | None, extra: list[str]) -> bool:
@@ -387,8 +430,12 @@ def make_handler(backend: SidebarBackend, allow_origins: list[str], bound_host: 
                 "/api/advise": lambda: backend.advise(payload),
                 "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
                 "/api/models/key": lambda: backend.set_model_key(
-                    str(payload.get("vendor", "")), str(payload.get("api_key", ""))
+                    str(payload.get("vendor", "")),
+                    None if "api_key" not in payload or payload.get("api_key") is None else str(payload.get("api_key", "")),
+                    base_url=None if "base_url" not in payload or payload.get("base_url") is None else str(payload.get("base_url", "")),
+                    model=None if "model" not in payload or payload.get("model") is None else str(payload.get("model", "")),
                 ),
+                "/api/models/test": lambda: backend.test_model(str(payload.get("vendor", ""))),
             }
             if path in routes:
                 self._dispatch(routes[path])
