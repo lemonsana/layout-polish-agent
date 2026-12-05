@@ -110,7 +110,7 @@ class ModelEndpoint:
 DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
     ModelEndpoint(
         "Google-Gemini",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "GEMINI_API_KEY",
         fallback_key_envs=("GOOGLE_API_KEY",),

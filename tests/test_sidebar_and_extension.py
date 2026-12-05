@@ -482,15 +482,15 @@ class TestSidebarBridgeServer(unittest.TestCase):
                 self.base_url,
                 "/api/models/key",
                 method="POST",
-                payload={"vendor": "Google-Gemini", "model": "gemini-2.5-flash"},
+                payload={"vendor": "Google-Gemini", "model": "gemini-3.5-flash-lite"},
             )
             self.assertEqual(code2, 200)
             r2 = json.loads(raw2)
             self.assertTrue(r2["configured"])
-            self.assertEqual(r2["model"], "gemini-2.5-flash")
+            self.assertEqual(r2["model"], "gemini-3.5-flash-lite")
 
             # Connectivity test endpoint (/api/models/test)
-            fake_pong = {"vendor": "Google-Gemini", "model": "gemini-2.5-flash", "content": "OK", "usage": None}
+            fake_pong = {"vendor": "Google-Gemini", "model": "gemini-3.5-flash-lite", "content": "OK", "usage": None}
             with mock.patch("layout_polish.agent.llm_client.call_chat_completion", return_value=fake_pong):
                 code3, _, raw3 = _http_request(
                     self.base_url,
