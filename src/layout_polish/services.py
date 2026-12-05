@@ -1,8 +1,7 @@
-"""Shared high-level operations reused by the CLI and the sidebar bridge server.
+"""Shared high-level orchestration helpers for LayoutPolish CLI Agent and Skill workflows.
 
 Every function returns a JSON-serialisable ``dict`` built from real `.eprj3` data
-and real engine output (no fabricated metrics), so the CLI and the sidebar UI
-always show identical numbers.
+and real engine output (no fabricated metrics).
 """
 
 from __future__ import annotations

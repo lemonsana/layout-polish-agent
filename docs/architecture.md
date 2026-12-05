@@ -57,15 +57,10 @@ flowchart TD
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
 
-### 2.5 `agent/`（多厂商大模型语义层与指令路由）
-- `llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 客户端，预置多家国内外厂商及本地 Ollama 端点，API Key 仅从环境变量读取。
-- `intent.py` & `summarize.py`：侧边栏指令路由器（斜杠命令 `/audit` / `/silkscreen` / `/chamfer` / `/validate` / `/doctor`、规则引擎离线关键词路由、可选多厂商 LLM 意图路由与确定性中文摘要生成）。
-
-### 2.6 `server/` & `extensions/lceda-sidebar/`（侧边栏本地桥接服务与 EDA 扩展）
-- `services.py`：CLI 与侧边栏共用的高层服务编排层，保证 CLI 与 UI 输出完全同源。
-- `server/app.py`：纯标准库 `ThreadingHTTPServer` 本地桥接服务（默认仅绑定 `127.0.0.1:8765`，内置 `Host` 防 DNS Rebinding 与 JLCEDA/本地 Origin CORS 守卫、写回互斥锁），提供 `/api/health`、`/api/commands`、`/api/models`、`/api/projects`、`/api/projects/add`、`/api/chat`、`/api/run` 及静态预览页面。
-- `server/static/`：Claudian 风格深色/浅色侧边栏前端（`index.html` / `style.css` / `renderers.js` / `app.js`），自动适配 `eda.sys_ClientUrl.request` 与浏览器 `fetch`，支持多标签会话、`/` 与 `@` 自动补全、结构化 M1–M5 诊断卡片、默认 `dry-run` 预览 + 确认写回与 `YOLO` 开关。
-- `extensions/lceda-sidebar/` & `server/extension_pack.py` & `server/autostart.py` & `server/desktop_dock.py`：提供两种侧边栏形态：① 嘉立创 EDA 专业版内置扩展（`onStartupFinished: true`、`Alt+Shift+L`、自动收起原生右面板并贴右满高停靠、支持 `eda.sys_ClientUrl` 分块 `POST` 与本地 `.env` Key 配置）；② Windows 桌面无缝并排分栏模式（`layout-polish dock` / `install-dock-shortcut`，基于 Edge `--app` 无边框应用窗口与 `DWMWA_EXTENDED_FRAME_BOUNDS` 阴影补偿，实现 100% 不遮挡 PCB 画布的左右无缝分屏与最小化自动联动还原）；配套纯标准库 `.eext` 打包器与 UTF-16 无黑框静默自启。
+### 2.5 `agent/` & `services.py`（多厂商大模型语义层与高层编排）
+- `services.py`：面向 CLI Agent 与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_silkscreen`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
+- `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、清晰 HTTP 错误解析与 `test_endpoint()` 连通性检测。
+- `agent/recommender.py`：严格遵循 ADR-001 的确定性下一步动作推荐与零幻觉改板建议生成器（`layout-polish advise`），基于真实引擎数据可选调用 Gemini 或其他厂商输出逐脚中文整改步骤。
 
 ---
 
@@ -106,7 +101,7 @@ flowchart TD
 - **决策**：① 严格按官方 `lceda-pro doc format` 核实并修正 `'R'` 槽位（`sub[5]=rot`, `sub[6]=cornerRadius`）与 9 种 `EAlign` + `mirror` 锚点映射，在 `eprj3_loader.py` 补齐 `DEVICE → FOOTPRINT` 回退解析与 `STRING` 丝印加载；② `audit_silkscreen` 与 `optimize_silkscreen` 共享同一 `SilkscreenObstacleMap`（旋转焊盘 SAT + 圆形过孔 + 圆角/多边形板框内含 + 固定丝印），保证求解结果与落盘重载审计 100% 一致；③ 采用“静态硬可行过滤 + 多目标候选位评分（贴近所属器件、归属无歧义、避让本体、0°/90° 朝向与字高/线宽规范、已净位号最小扰动）→ MRV 贪心 + 确定性 SA（单项/双项交换）+ 1-opt/2-opt 局部修复 + 残余冲突活网扩展”的求解架构，且仅对完全无硬碰撞的解经 `Epcb2Writer` 原地更新 `ATTR`（保留 `groupID` 等原字段），不可解或锁定图元优雅跳过。
 - **收益**：在全部 3 套真实板卡上实现丝印冲突 100% 归零（零字号缩水、中位距器件 `5.0 mil`、求解耗时 ~1s），写回全部通过 `lceda-pro format validate` 零新增 ERROR 门禁与无头打开复验。
 
-### ADR-008：嘉立创 EDA 侧边栏采用「原生 IFrame 扩展 + 本机标准库 HTTP 桥接 + 单文件内联」架构
-- **背景**：嘉立创 EDA 专业版扩展运行在受限沙箱中（禁止原生 `fetch()`，需经 `eda.sys_ClientUrl.request` 通信；右侧系统面板标签枚举 `ESYS_RightPanelTab` 为固定枚举，不支持第三方注入，而 `eda.sys_IFrame.openIFrame/modifyIFrame/hideIFrame/showIFrame` 支持按视口尺寸精确停靠在右侧）；同时项目需保持零 Node.js / 零第三方 Python 依赖约束（ADR-002）。
-- **决策**：① 通过标准 `extension.json`（`headerMenus` 注册于 `home`/`sch`/`pcb`）与 `edaEsbuildExportName` IIFE 入口，结合 `eda.sys_Window.getViewportSize()` 将侧边栏精确停靠在编辑器右侧，并用 `hideIFrame`/`showIFrame` 切换显隐以保留多标签会话状态；② 后端由 `layout-polish serve` 提供纯标准库 `127.0.0.1` HTTP 桥接（严格校验 `Host` 与 JLCEDA/本地 `Origin` 防止跨站驱动写盘），前端自动优先走 `eda.sys_ClientUrl.request` 并回退 `fetch`，实现 EDA 侧边栏与独立浏览器预览共用一套代码；③ 写回类操作默认走 `dry_run=True` 预览 +「确认写回」二次确认，打开 `YOLO` 开关后直接写回（依然强制走 ADR-004 快照 + `format validate` 门禁）；④ `layout-polish build-extension` 用纯 Python `zipfile` 将静态资源内联进 `iframe/index.html` 生成标准 `.eext` 扩展包。
-- **收益**：无需 Node.js 工具链即可一键产出 `.eext` 扩展包，既在嘉立创 EDA 内部无缝唤出侧边栏，也可在浏览器单独打开调试，且所有检测数值与 CLI 100% 一致。
+### ADR-008（已回退 / 聚焦纯 CLI Agent + Skill 路线）
+- **背景**：曾尝试提供嘉立创内置 `.eext` 侧边栏与 Windows 桌面分栏本地 HTTP 服务，但受限于 EDA 扩展沙箱交互限制与额外常驻进程维护负担，实际体验不如纯 CLI Agent + 宿主 Skill 简洁可靠。
+- **决策**：移除 `server/`、`extensions/lceda-sidebar/` 与开机自启脚本，保留 `services.py`、`agent/llm_client.py`（案例默认模型 `Google-Gemini / gemini-3.5-flash-lite`）与 `agent/recommender.py`，通过纯 CLI（`audit`/`silkscreen`/`chamfer`/`advise`/`test-model`/`validate`）直接服务终端用户与各类 AI Agent 宿主。
+- **收益**：零后台常驻进程、零跨平台窗口兼容包袱，聚焦赛事核心的 `.eprj3` 工程深度接入、确定性算法与多厂商大模型横评。
