@@ -283,6 +283,13 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                 geom_res = json.loads(body.decode("utf-8"))
                 self.assertTrue(geom_res["ok"])
                 self.assertGreater(geom_res["audit"]["M1_silkscreen_audit"]["total_conflict_count"], 0)
+                recs = geom_res["audit"].get("recommendations") or []
+                self.assertGreater(len(recs), 0)
+                first_rec = recs[0]
+                self.assertIsInstance(first_rec.get("title"), str)
+                self.assertIsInstance(first_rec.get("reason"), str)
+                self.assertIsInstance(first_rec.get("action"), dict)
+                self.assertIn("kind", first_rec["action"])
 
                 st, _h, body = _http_request(
                     base,
@@ -399,11 +406,23 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                 sock.close()
 
     def test_bundle_root_and_png_to_ico_builder(self) -> None:
+        import inspect
+
         sys.path.insert(0, str(ROOT / "scripts"))
         try:
-            from build_studio_exe import png_to_ico  # type: ignore[import-not-found]
+            from build_studio_exe import _build_arg_parser, build_studio_exe, png_to_ico  # type: ignore[import-not-found]
         finally:
             sys.path.pop(0)
+
+        sig = inspect.signature(build_studio_exe)
+        self.assertTrue(sig.parameters["onedir"].default)
+        parser = _build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertTrue(default_args.onedir)
+        onefile_args = parser.parse_args(["--onefile", "--dist-dir", str(ROOT / "dist"), "--zip"])
+        self.assertFalse(onefile_args.onedir)
+        self.assertTrue(onefile_args.zip)
+        self.assertEqual(onefile_args.dist_dir, ROOT / "dist")
 
         self.assertTrue(any(d.name == "samples" for d in default_samples_dirs()))
         with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(

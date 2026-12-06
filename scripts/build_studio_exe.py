@@ -87,8 +87,10 @@ def stage_public_samples(staging_dir: Path) -> Path:
 def build_studio_exe(
     *,
     skip_frontend_build: bool = False,
-    onedir: bool = False,
+    onedir: bool = True,
     name: str = "LayoutPolishStudio",
+    dist_dir: Path | None = None,
+    create_zip: bool = False,
 ) -> Path:
     if not skip_frontend_build:
         studio_dir = REPO_ROOT / "studio"
@@ -116,7 +118,8 @@ def build_studio_exe(
     )
 
     sep = ";" if os.name == "nt" else ":"
-    dist_dir = REPO_ROOT / "dist"
+    resolved_dist_dir = Path(dist_dir).resolve() if dist_dir is not None else (REPO_ROOT / "dist")
+    resolved_dist_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable,
         "-m",
@@ -131,7 +134,7 @@ def build_studio_exe(
         "--icon",
         str(ico_path),
         "--distpath",
-        str(dist_dir),
+        str(resolved_dist_dir),
         "--workpath",
         str(build_dir / "work"),
         "--specpath",
@@ -158,27 +161,62 @@ def build_studio_exe(
     ]
     subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
 
-    out_exe = (dist_dir / name / f"{name}.exe") if onedir else (dist_dir / f"{name}.exe")
+    bundle_dir = resolved_dist_dir / name
+    out_exe = (bundle_dir / f"{name}.exe") if onedir else (resolved_dist_dir / f"{name}.exe")
     if not out_exe.is_file():
         raise FileNotFoundError(f"打包完成但未找到目标可执行文件：{out_exe}")
+    if onedir:
+        internal_dir = bundle_dir / "_internal"
+        if not (internal_dir / "layout_polish" / "studio" / "web_dist" / "index.html").is_file():
+            raise FileNotFoundError(
+                f"绿色目录版缺少前端静态资源：{internal_dir / 'layout_polish' / 'studio' / 'web_dist' / 'index.html'}"
+            )
+        if not (internal_dir / "samples").is_dir():
+            raise FileNotFoundError(f"绿色目录版缺少示例板卡目录：{internal_dir / 'samples'}")
     subsystem = check_pe_gui_subsystem(out_exe)
     if subsystem != 2:
         raise RuntimeError(f"可执行文件非 Windows GUI 子系统（期望 2，实际 {subsystem}）")
     size_mb = out_exe.stat().st_size / (1024 * 1024)
     print(f"[build_studio_exe] OK: {out_exe} ({size_mb:.1f} MB, PE Subsystem={subsystem} GUI)")
+
+    if create_zip:
+        archive_base = resolved_dist_dir / f"{name}-win64-portable"
+        if onedir:
+            zip_path = Path(
+                shutil.make_archive(str(archive_base), "zip", root_dir=str(resolved_dist_dir), base_dir=name)
+            )
+        else:
+            import zipfile
+
+            zip_path = Path(f"{archive_base}.zip")
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(out_exe, arcname=out_exe.name)
+        print(f"[build_studio_exe] ZIP: {zip_path}")
+
     return out_exe
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="打包零黑框双击运行的 LayoutPolishStudio.exe")
     parser.add_argument("--skip-frontend-build", action="store_true", help="跳过 studio/ npm run build")
-    parser.add_argument("--onedir", action="store_true", help="生成目录版而非单文件 exe")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--onedir", dest="onedir", action="store_true", help="生成免临时解压目录版（默认）")
+    mode_group.add_argument("--onefile", dest="onedir", action="store_false", help="生成单文件 .exe")
+    parser.set_defaults(onedir=True)
+    parser.add_argument("--dist-dir", type=Path, default=None, help="自定义输出目录（默认 REPO_ROOT/dist）")
+    parser.add_argument("--zip", action="store_true", help="同时生成 win64 便携 ZIP 归档")
     parser.add_argument("--name", default="LayoutPolishStudio", help="输出文件名（默认 LayoutPolishStudio）")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
     build_studio_exe(
         skip_frontend_build=args.skip_frontend_build,
         onedir=args.onedir,
         name=args.name,
+        dist_dir=args.dist_dir,
+        create_zip=args.zip,
     )
     return 0
 

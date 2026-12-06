@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Columns2,
   Crosshair,
+  Eye,
   Maximize2,
   MoveHorizontal,
+  RefreshCw,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -23,6 +26,11 @@ interface PcbViewportProps {
   diffMeta: DiffMeta | null;
   compareLabel?: string;
   viewportMode: ViewportMode;
+  onChangeViewportMode?: (mode: ViewportMode) => void;
+  onExitCompare?: () => void;
+  onRefreshAudit?: () => void;
+  hasProject?: boolean;
+  projectName?: string;
   layers: LayerVisibility;
   activeModule: ModuleId;
   selectedOverlay: OverlayItem | null;
@@ -539,6 +547,11 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   diffMeta,
   compareLabel,
   viewportMode,
+  onChangeViewportMode,
+  onExitCompare,
+  onRefreshAudit,
+  hasProject,
+  projectName,
   layers,
   activeModule,
   selectedOverlay,
@@ -664,110 +677,155 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   const zoomPct = Math.round((baseViewBox.w / Math.max(1, viewBox.w)) * 100);
 
   return (
-    <main className="flex flex-1 flex-col py-2.5 pr-2.5 pl-0.5 overflow-hidden">
-      <div className="relative flex flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-200/90 bg-[#0C1017] shadow-sm dark:border-zinc-800/90">
-        {/* Top-right quiet zoom pill */}
-        <div className="pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-0.5 rounded-xl border border-zinc-800 bg-zinc-950/85 px-1.5 py-1 shadow-lg backdrop-blur">
-          <button
-            type="button"
-            onClick={() => zoomBy(0.8)}
-            className="rounded-lg p-1 text-zinc-300 hover:bg-zinc-800"
-            title="放大"
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </button>
-          <span className="min-w-[42px] text-center font-mono text-[11px] text-zinc-300">
-            {zoomPct}%
-          </span>
-          <button
-            type="button"
-            onClick={() => zoomBy(1.25)}
-            className="rounded-lg p-1 text-zinc-300 hover:bg-zinc-800"
-            title="缩小"
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={fitView}
-            className="rounded-lg p-1 text-zinc-300 hover:bg-zinc-800"
-            title="适配全板"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* Compare summary pill */}
-        {hasCompare && compareLabel && (
-          <div className="pointer-events-none absolute left-3 top-3 z-20 rounded-xl border border-emerald-500/30 bg-zinc-950/85 px-3 py-1 text-[11px] font-medium text-emerald-300 backdrop-blur">
-            {compareLabel}
+    <main className="relative flex h-full w-full flex-col overflow-hidden bg-[#0C1017]">
+      {/* Top-center floating frosted-glass compare pill (only visible when comparing) */}
+      {hasCompare && (
+        <div className="pointer-events-auto absolute left-1/2 top-3 z-20 flex -translate-x-1/2 flex-col items-center gap-1.5">
+          <div className="studio-hud-glass flex items-center gap-1 rounded-xl p-1">
+            <button
+              type="button"
+              onClick={() => onChangeViewportMode?.("inspect")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                effectiveMode === "inspect"
+                  ? "bg-white text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Eye className="h-3 w-3" />
+              红线体检
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeViewportMode?.("split")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                effectiveMode === "split"
+                  ? "bg-white text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <MoveHorizontal className="h-3 w-3" />
+              拉杆对比
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeViewportMode?.("side-by-side")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                effectiveMode === "side-by-side"
+                  ? "bg-white text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Columns2 className="h-3 w-3" />
+              双栏对比
+            </button>
+            <button
+              type="button"
+              onClick={() => onExitCompare?.()}
+              className="rounded-lg px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/10 hover:text-rose-400"
+            >
+              退出
+            </button>
           </div>
-        )}
+          {compareLabel && (
+            <div className="pointer-events-none rounded-lg border border-emerald-500/30 bg-zinc-950/75 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 backdrop-blur-xl">
+              {compareLabel}
+            </div>
+          )}
+        </div>
+      )}
 
-        {/* CAD SVG Canvas */}
-        <div
-          ref={containerRef}
-          onWheel={handleWheel}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
-          className={`relative flex-1 select-none overflow-hidden ${
-            panState ? "cursor-grabbing" : "cursor-grab"
-          }`}
-          style={{
-            backgroundImage:
-              "radial-gradient(circle at 1px 1px, rgba(161,161,170,0.12) 1px, transparent 0)",
-            backgroundSize: "24px 24px",
-          }}
+      {/* Top-right floating frosted-glass control capsule (Refresh + Zoom) */}
+      <div className="studio-hud-glass pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-0.5 rounded-xl px-1.5 py-1">
+        {onRefreshAudit && (
+          <>
+            <button
+              type="button"
+              disabled={!hasProject || loading}
+              onClick={onRefreshAudit}
+              title="重新扫描 M1–M5"
+              className="rounded-lg p-1 text-zinc-300 transition hover:bg-white/10 hover:text-white disabled:opacity-40"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <div className="mx-0.5 h-3.5 w-px bg-white/15" />
+          </>
+        )}
+        <button
+          type="button"
+          onClick={() => zoomBy(0.8)}
+          className="rounded-lg p-1 text-zinc-300 transition hover:bg-white/10 hover:text-white"
+          title="放大"
         >
-          {!primaryGeom ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-400">
-              <Crosshair className="h-7 w-7 text-zinc-500" />
-              <p className="text-xs font-medium">
-                {loading ? "正在加载 PCB 几何与体检数据..." : "请在左侧工作区选择工程或拖入 .epro2"}
-              </p>
-            </div>
-          ) : effectiveMode === "side-by-side" && compareBefore && compareAfter ? (
-            <div className="grid h-full w-full grid-cols-2 divide-x divide-zinc-800">
-              <div className="relative h-full w-full">
-                <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-rose-300">
-                  Before（改造前）
-                </div>
-                <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-                  <BoardSvgContent
-                    geom={compareBefore}
-                    viewBox={viewBox}
-                    layers={layers}
-                    activeModule={activeModule}
-                    selectedOverlay={selectedOverlay}
-                    onSelectOverlay={onSelectOverlay}
-                    onHoverInfo={setHoverInfo}
-                  />
-                </svg>
-              </div>
-              <div className="relative h-full w-full">
-                <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                  After（改造后）
-                </div>
-                <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-                  <BoardSvgContent
-                    geom={compareAfter}
-                    viewBox={viewBox}
-                    layers={layers}
-                    activeModule={activeModule}
-                    selectedOverlay={selectedOverlay}
-                    onSelectOverlay={onSelectOverlay}
-                    onHoverInfo={setHoverInfo}
-                    diffMeta={diffMeta}
-                    showDiffHighlights
-                  />
-                </svg>
-              </div>
-            </div>
-          ) : effectiveMode === "split" && compareBefore && compareAfter ? (
+          <ZoomIn className="h-3.5 w-3.5" />
+        </button>
+        <span className="min-w-[42px] text-center font-mono text-[11px] text-zinc-200">
+          {zoomPct}%
+        </span>
+        <button
+          type="button"
+          onClick={() => zoomBy(1.25)}
+          className="rounded-lg p-1 text-zinc-300 transition hover:bg-white/10 hover:text-white"
+          title="缩小"
+        >
+          <ZoomOut className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={fitView}
+          className="rounded-lg p-1 text-zinc-300 transition hover:bg-white/10 hover:text-white"
+          title="适配全板"
+        >
+          <Maximize2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {/* Full-bleed CAD SVG Canvas */}
+      <div
+        ref={containerRef}
+        onWheel={handleWheel}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+        className={`relative flex-1 select-none overflow-hidden ${
+          panState ? "cursor-grabbing" : "cursor-grab"
+        }`}
+        style={{
+          backgroundImage:
+            "radial-gradient(circle at 1px 1px, rgba(161,161,170,0.12) 1px, transparent 0)",
+          backgroundSize: "24px 24px",
+        }}
+      >
+        {!primaryGeom ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-400">
+            <Crosshair className="h-7 w-7 text-zinc-500" />
+            <p className="text-xs font-medium">
+              {loading ? "正在加载 PCB 几何与体检数据..." : "请在左侧工作区选择工程或拖入 .epro2"}
+            </p>
+          </div>
+        ) : effectiveMode === "side-by-side" && compareBefore && compareAfter ? (
+          <div className="grid h-full w-full grid-cols-2 divide-x divide-zinc-800">
             <div className="relative h-full w-full">
-              <svg className="absolute inset-0 h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+              <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-rose-300">
+                Before（改造前）
+              </div>
+              <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+                <BoardSvgContent
+                  geom={compareBefore}
+                  viewBox={viewBox}
+                  layers={layers}
+                  activeModule={activeModule}
+                  selectedOverlay={selectedOverlay}
+                  onSelectOverlay={onSelectOverlay}
+                  onHoverInfo={setHoverInfo}
+                />
+              </svg>
+            </div>
+            <div className="relative h-full w-full">
+              <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                After（改造后）
+              </div>
+              <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
                 <BoardSvgContent
                   geom={compareAfter}
                   viewBox={viewBox}
@@ -780,80 +838,93 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                   showDiffHighlights
                 />
               </svg>
-              <div
-                className="pointer-events-none absolute inset-0"
-                style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
-              >
-                <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-                  <BoardSvgContent
-                    geom={compareBefore}
-                    viewBox={viewBox}
-                    layers={layers}
-                    activeModule={activeModule}
-                    selectedOverlay={selectedOverlay}
-                    onSelectOverlay={onSelectOverlay}
-                    onHoverInfo={setHoverInfo}
-                  />
-                </svg>
-              </div>
-              <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-rose-300">
-                Before（改造前）
-              </div>
-              <div className="pointer-events-none absolute bottom-3 right-3 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                After（改造后）
-              </div>
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                onMouseDown={(e) => {
-                  e.stopPropagation();
-                  setDraggingSplit(true);
-                }}
-                style={{ left: `${splitPct}%` }}
-                className="absolute inset-y-0 z-10 w-0.5 -translate-x-1/2 cursor-ew-resize bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.75)]"
-              >
-                <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-emerald-300 bg-zinc-950 text-emerald-300 shadow">
-                  <MoveHorizontal className="h-3.5 w-3.5" />
-                </div>
-              </div>
             </div>
-          ) : (
-            <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+          </div>
+        ) : effectiveMode === "split" && compareBefore && compareAfter ? (
+          <div className="relative h-full w-full">
+            <svg className="absolute inset-0 h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
               <BoardSvgContent
-                geom={primaryGeom}
+                geom={compareAfter}
                 viewBox={viewBox}
                 layers={layers}
                 activeModule={activeModule}
                 selectedOverlay={selectedOverlay}
                 onSelectOverlay={onSelectOverlay}
                 onHoverInfo={setHoverInfo}
+                diffMeta={diffMeta}
+                showDiffHighlights
               />
             </svg>
+            <div
+              className="pointer-events-none absolute inset-0"
+              style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+            >
+              <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+                <BoardSvgContent
+                  geom={compareBefore}
+                  viewBox={viewBox}
+                  layers={layers}
+                  activeModule={activeModule}
+                  selectedOverlay={selectedOverlay}
+                  onSelectOverlay={onSelectOverlay}
+                  onHoverInfo={setHoverInfo}
+                />
+              </svg>
+            </div>
+            <div className="pointer-events-none absolute bottom-3 right-3 hidden rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-emerald-300" />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                setDraggingSplit(true);
+              }}
+              style={{ left: `${splitPct}%` }}
+              className="absolute inset-y-0 z-10 w-0.5 -translate-x-1/2 cursor-ew-resize bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.75)]"
+            >
+              <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-emerald-300 bg-zinc-950 text-emerald-300 shadow">
+                <MoveHorizontal className="h-3.5 w-3.5" />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+            <BoardSvgContent
+              geom={primaryGeom}
+              viewBox={viewBox}
+              layers={layers}
+              activeModule={activeModule}
+              selectedOverlay={selectedOverlay}
+              onSelectOverlay={onSelectOverlay}
+              onHoverInfo={setHoverInfo}
+            />
+          </svg>
+        )}
+      </div>
+
+      {/* Bottom-right floating frosted-glass HUD pill (never collides with left glass sidebar) */}
+      <div className="studio-hud-glass pointer-events-none absolute bottom-3 right-3 z-20 flex max-w-[60vw] items-center gap-3 rounded-xl px-3 py-1.5 text-[11px] text-zinc-300">
+        <div className="truncate">
+          {hoverInfo ? (
+            <span className="font-medium text-amber-300">{hoverInfo}</span>
+          ) : primaryGeom ? (
+            <span>
+              {projectName ? `${projectName} · ` : ""}
+              {primaryGeom.pcb_title} · {primaryGeom.stats.components} 器件 ·{" "}
+              {primaryGeom.stats.tracks} 走线 · {primaryGeom.stats.vias} 过孔
+            </span>
+          ) : (
+            <span>就绪</span>
           )}
         </div>
-
-        {/* Calm Obsidian HUD footer */}
-        <footer className="flex h-7 shrink-0 items-center justify-between border-t border-zinc-800/80 bg-[#0A0D13] px-3 text-[11px] text-zinc-400">
-          <div className="truncate">
-            {hoverInfo ? (
-              <span className="font-medium text-amber-300">{hoverInfo}</span>
-            ) : primaryGeom ? (
-              <span>
-                {primaryGeom.pcb_title} · {primaryGeom.stats.components} 器件 · {primaryGeom.stats.tracks} 走线 ·{" "}
-                {primaryGeom.stats.vias} 过孔
-              </span>
-            ) : (
-              <span>就绪</span>
-            )}
-          </div>
-          <div className="shrink-0 font-mono text-[10px] text-zinc-500">
-            {cursorCoord
-              ? `X:${cursorCoord.x.toFixed(1)} Y:${cursorCoord.y.toFixed(1)} mil (${(
-                  cursorCoord.x * 0.0254
-                ).toFixed(2)}, ${(cursorCoord.y * 0.0254).toFixed(2)} mm)`
-              : "滚轮缩放 · 拖拽平移"}
-          </div>
-        </footer>
+        <span className="h-3 w-px shrink-0 bg-white/15" />
+        <div className="shrink-0 font-mono text-[10px] text-zinc-400">
+          {cursorCoord
+            ? `X:${cursorCoord.x.toFixed(1)} Y:${cursorCoord.y.toFixed(1)} mil (${(
+                cursorCoord.x * 0.0254
+              ).toFixed(2)}, ${(cursorCoord.y * 0.0254).toFixed(2)} mm)`
+            : "滚轮缩放 · 拖拽平移"}
+        </div>
       </div>
     </main>
   );

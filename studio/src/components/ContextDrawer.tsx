@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   Check,
   ChevronRight,
   Clock,
@@ -27,12 +28,15 @@ import type {
   PreviewResponse,
   ProjectEntry,
   RailTab,
+  RecommendationItem,
   SnapshotItem,
 } from "../types/studio";
 
 interface ContextDrawerProps {
   open: boolean;
   activeTab: RailTab;
+  projectName: string;
+  pcbTitle: string;
   // Workspace
   projects: ProjectEntry[];
   selectedProject: string;
@@ -54,6 +58,8 @@ interface ContextDrawerProps {
   selectedOverlay: OverlayItem | null;
   onSelectOverlay: (ov: OverlayItem) => void;
   // Optimize
+  optCommand: "silkscreen" | "pin-labels" | "chamfer";
+  onChangeOptCommand: (cmd: "silkscreen" | "pin-labels" | "chamfer") => void;
   onRunPreview: (
     command: "silkscreen" | "pin-labels" | "chamfer",
     options: Record<string, unknown>
@@ -71,9 +77,14 @@ interface ContextDrawerProps {
   models: ModelVendor[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
-  onRunAdvise: (focus: "M2" | "M3" | "M4" | "M5") => Promise<string>;
-  onSendChat: (msg: string) => Promise<string>;
+  adviseFocus: "M2" | "M3" | "M4" | "M5";
+  onChangeAdviseFocus: (focus: "M2" | "M3" | "M4" | "M5") => void;
+  chatHistory: ChatMessage[];
+  onAdviseInChat: (focus: "M2" | "M3" | "M4" | "M5") => Promise<void>;
+  onChatPrompt: (msg: string) => Promise<void>;
   onGenerateReport: () => void;
+  onQuickRecommendation: (rec: RecommendationItem) => void;
+  validateNotice?: string | null;
   busy: boolean;
   projectLoaded: boolean;
 }
@@ -100,6 +111,8 @@ const LAYER_ITEMS: Array<{
 export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   open,
   activeTab,
+  projectName,
+  pcbTitle,
   projects,
   selectedProject,
   onSelectProject,
@@ -118,6 +131,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   onChangeActiveModule,
   selectedOverlay,
   onSelectOverlay,
+  optCommand,
+  onChangeOptCommand,
   onRunPreview,
   onRunApply,
   lastPreview,
@@ -127,9 +142,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   models,
   selectedModel,
   onSelectModel,
-  onRunAdvise,
-  onSendChat,
+  adviseFocus,
+  onChangeAdviseFocus,
+  chatHistory,
+  onAdviseInChat,
+  onChatPrompt,
   onGenerateReport,
+  onQuickRecommendation,
+  validateNotice,
   busy,
   projectLoaded,
 }) => {
@@ -138,7 +158,6 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
 
   // Optimize parameters
-  const [optCommand, setOptCommand] = useState<"silkscreen" | "pin-labels" | "chamfer">("silkscreen");
   const [padMarginMil, setPadMarginMil] = useState(2.0);
   const [silkMarginMil, setSilkMarginMil] = useState(2.0);
   const [boardMarginMil, setBoardMarginMil] = useState(8.0);
@@ -156,17 +175,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [rightAngleOnly, setRightAngleOnly] = useState(false);
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
 
-  // AI chat
-  const [adviseFocus, setAdviseFocus] = useState<"M2" | "M3" | "M4" | "M5">("M3");
   const [chatInput, setChatInput] = useState("");
-  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([
-    {
-      id: "welcome",
-      role: "assistant",
-      content:
-        "我是 LayoutPolish AI 副驾驶。可一键生成基于真实 PCB 体检数据的逐脚改板方案，或输入 `/audit`、`/silkscreen` 等命令。",
-    },
-  ]);
 
   const filteredOverlays = useMemo(() => {
     return overlays.filter((o) => {
@@ -223,27 +232,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     };
   };
 
-  const handleAdvise = async () => {
-    if (!projectLoaded || busy) return;
-    const text = await onRunAdvise(adviseFocus);
-    setChatHistory((prev) => [
-      ...prev,
-      { id: `${Date.now()}-u`, role: "user", content: `生成 ${adviseFocus} 逐脚整改方案` },
-      { id: `${Date.now()}-a`, role: "assistant", content: text, meta: selectedModel },
-    ]);
-  };
-
   const handleChatSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const msg = chatInput.trim();
     if (!msg || busy) return;
     setChatInput("");
-    setChatHistory((prev) => [...prev, { id: `${Date.now()}-u`, role: "user", content: msg }]);
-    const reply = await onSendChat(msg);
-    setChatHistory((prev) => [
-      ...prev,
-      { id: `${Date.now()}-a`, role: "assistant", content: reply, meta: selectedModel },
-    ]);
+    await onChatPrompt(msg);
   };
 
   const m1 = audit?.M1_silkscreen_audit;
@@ -260,683 +254,754 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     { id: "M5", label: "地网", value: m5 ? `${m5.issue_count}` : "-", warn: Boolean(m5 && m5.issue_count > 0) },
   ];
 
+  const recommendations = Array.isArray(audit?.recommendations) ? audit.recommendations : [];
+
   return (
-    <aside className="flex w-[320px] shrink-0 flex-col py-2.5 pr-2">
-      <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-200/90 bg-white dark:border-zinc-800/90 dark:bg-[#1C1C1F]">
-        {/* Tab 1: Workspace (Qoder Image 3 minimalist style) */}
-        {activeTab === "workspace" && (
-          <div className="flex-1 space-y-5 overflow-y-auto p-3.5">
-            <div>
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className="text-[11px] font-medium text-zinc-400">工作区</span>
-                <button
-                  type="button"
-                  onClick={onOpenFolder}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                >
-                  <FolderOpen className="h-3 w-3" />
-                  打开目录
-                </button>
-              </div>
-
-              <div className="space-y-0.5">
-                {projects.map((p) => {
-                  const active = p.path === selectedProject;
-                  return (
-                    <div key={p.path}>
-                      <button
-                        type="button"
-                        onClick={() => onSelectProject(p.path)}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] transition ${
-                          active
-                            ? "bg-[#ECECEE] font-medium text-zinc-900 dark:bg-[#2B2B30] dark:text-zinc-100"
-                            : "text-zinc-600 hover:bg-zinc-100/80 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800/50 dark:hover:text-zinc-100"
-                        }`}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Folder className="h-4 w-4 shrink-0 text-emerald-600/80 dark:text-emerald-400/80" />
-                          <span className="truncate">{p.name}</span>
-                        </span>
-                        <span className="ml-2 shrink-0 text-[10px] text-zinc-400">{p.source}</span>
-                      </button>
-
-                      {/* Multi-PCB sub-items */}
-                      {active && pcbTitles.length > 1 && (
-                        <div className="ml-6 mt-1 space-y-0.5 border-l border-zinc-200 pl-2 dark:border-zinc-800">
-                          {pcbTitles.map((title, idx) => (
-                            <button
-                              key={`${title}-${idx}`}
-                              type="button"
-                              onClick={() => onSelectPcbIndex(idx)}
-                              className={`block w-full rounded-md px-2 py-1 text-left text-xs transition ${
-                                idx === pcbIndex
-                                  ? "bg-zinc-900 text-white dark:bg-zinc-200 dark:text-zinc-950"
-                                  : "text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                              }`}
-                            >
-                              {title}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Quiet dropzone + manual path */}
-            <div className="space-y-2 border-t border-zinc-100 pt-4 dark:border-zinc-800/80">
-              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-dashed border-zinc-300 bg-zinc-50/70 px-3 py-2.5 transition hover:border-zinc-400 dark:border-zinc-700 dark:bg-zinc-900/40 dark:hover:border-zinc-500">
-                <UploadCloud className="h-4 w-4 shrink-0 text-zinc-500" />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-zinc-700 dark:text-zinc-200">
-                    导入或拖放 `.epro2`
-                  </div>
-                  <div className="text-[10px] text-zinc-400">自动解包并脱敏进入工作区</div>
-                </div>
-                <input
-                  type="file"
-                  accept=".epro2,.zip"
-                  className="hidden"
-                  onChange={(e) => onImportFiles(e.target.files)}
-                />
-              </label>
-
-              <form onSubmit={handleAddPath} className="flex gap-1.5">
-                <input
-                  type="text"
-                  value={pathInput}
-                  onChange={(e) => setPathInput(e.target.value)}
-                  placeholder="粘贴 .eprj3 路径回车挂载..."
-                  className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-                />
-              </form>
-              {pathError && <p className="text-[11px] text-rose-500">{pathError}</p>}
-            </div>
-
-            {/* Snapshot timeline */}
-            <div className="border-t border-zinc-100 pt-4 dark:border-zinc-800/80">
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className="text-[11px] font-medium text-zinc-400">
-                  快照时间线 ({snapshots.length})
-                </span>
-                {selectedSnapshot && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectSnapshot(null)}
-                    className="text-[11px] font-medium text-zinc-600 underline dark:text-zinc-300"
-                  >
-                    退出对比
-                  </button>
-                )}
-              </div>
-              {snapshots.length === 0 ? (
-                <p className="px-1 text-[11px] leading-relaxed text-zinc-400">
-                  写回优化后将在此生成 `.epcb2.bak` 可对比快照。
-                </p>
-              ) : (
-                <div className="space-y-1">
-                  {snapshots.map((snap) => {
-                    const active = selectedSnapshot === snap.id;
-                    return (
-                      <button
-                        key={snap.id}
-                        type="button"
-                        onClick={() => onSelectSnapshot(active ? null : snap.id)}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${
-                          active
-                            ? "bg-[#ECECEE] font-medium text-zinc-900 dark:bg-[#2B2B30] dark:text-zinc-100"
-                            : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800/60"
-                        }`}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                          <span className="truncate">{snap.mtime_iso.replace("T", " ")}</span>
-                        </span>
-                        <span className="ml-2 shrink-0 font-mono text-[10px] text-zinc-400">
-                          {(snap.size_bytes / 1024).toFixed(0)}K
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+    <div className="flex h-full w-[308px] flex-col overflow-hidden rounded-r-2xl border-l border-black/[0.07] dark:border-white/[0.08]">
+      {/* Compact drawer context strip (replaces removed TopBar breadcrumb) */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-black/[0.06] px-3.5 dark:border-white/[0.07]">
+        <div className="flex min-w-0 items-center gap-1.5 text-xs">
+          <span className="font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            LayoutPolish
+          </span>
+          {projectName && (
+            <>
+              <ChevronRight className="h-3 w-3 shrink-0 text-zinc-400" />
+              <span className="truncate text-zinc-600 dark:text-zinc-300">{projectName}</span>
+            </>
+          )}
+        </div>
+        {pcbTitle && (
+          <span className="ml-2 shrink-0 rounded-md bg-black/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 dark:bg-white/[0.09] dark:text-zinc-300">
+            {pcbTitle}
+          </span>
         )}
+      </div>
 
-        {/* Tab 2: Audit M1-M5 */}
-        {activeTab === "audit" && (
-          <div className="flex flex-1 flex-col overflow-hidden">
-            <div className="border-b border-zinc-100 p-3 dark:border-zinc-800/80">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                  M1–M5 工程体检
-                </span>
-                <span className="text-[11px] text-zinc-400">{filteredOverlays.length} 项</span>
-              </div>
-              <div className="grid grid-cols-5 gap-1">
-                {cards.map((c) => {
-                  const active = activeModule === c.id;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => onChangeActiveModule(active ? "ALL" : c.id)}
-                      className={`rounded-lg border py-1.5 text-center transition ${
-                        active
-                          ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-200 dark:bg-zinc-100 dark:text-zinc-950"
-                          : "border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300"
-                      }`}
-                    >
-                      <div className="text-[10px] opacity-70">{c.label}</div>
-                      <div
-                        className={`font-mono text-xs font-semibold ${
-                          !active && c.warn ? "text-amber-600 dark:text-amber-400" : ""
-                        }`}
-                      >
-                        {c.value}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="mt-2 flex items-center justify-between">
-                <div className="flex gap-1">
-                  {(["ALL", "ERROR", "WARN"] as const).map((sev) => (
-                    <button
-                      key={sev}
-                      type="button"
-                      onClick={() => setSeverityFilter(sev)}
-                      className={`rounded-md px-2 py-0.5 text-[11px] transition ${
-                        severityFilter === sev
-                          ? "bg-zinc-200 font-medium text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
-                          : "text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800/50"
-                      }`}
-                    >
-                      {sev === "ALL" ? "全部" : sev}
-                    </button>
-                  ))}
-                </div>
-                {activeModule !== "ALL" && (
-                  <button
-                    type="button"
-                    onClick={() => onChangeActiveModule("ALL")}
-                    className="text-[11px] text-zinc-500 underline"
-                  >
-                    显示全部
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
-              {filteredOverlays.length === 0 ? (
-                <div className="flex h-40 flex-col items-center justify-center gap-1.5 text-xs text-zinc-400">
-                  <ShieldCheck className="h-5 w-5 text-emerald-500" />
-                  <span>当前范围无告警</span>
-                </div>
-              ) : (
-                filteredOverlays.map((ov) => {
-                  const selected = selectedOverlay?.id === ov.id;
-                  return (
-                    <button
-                      key={ov.id}
-                      type="button"
-                      onClick={() => onSelectOverlay(ov)}
-                      className={`w-full rounded-xl border p-2.5 text-left transition ${
-                        selected
-                          ? "border-zinc-900 bg-[#ECECEE] dark:border-zinc-400 dark:bg-[#2B2B30]"
-                          : "border-transparent bg-zinc-50/70 hover:border-zinc-200 dark:bg-zinc-900/40 dark:hover:border-zinc-800"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between text-[10px] text-zinc-500">
-                        <span className="flex items-center gap-1.5 font-medium">
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              ov.severity === "ERROR"
-                                ? "bg-rose-500"
-                                : ov.severity === "WARN"
-                                  ? "bg-amber-500"
-                                  : "bg-sky-500"
-                            }`}
-                          />
-                          {ov.module} · {ov.severity}
-                        </span>
-                        {ov.x !== null && ov.y !== null && (
-                          <span className="inline-flex items-center gap-0.5 font-mono">
-                            <Crosshair className="h-2.5 w-2.5" />
-                            {ov.x.toFixed(0)},{ov.y.toFixed(0)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                        {ov.title}
-                      </div>
-                      <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                        {ov.detail}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Tab 3: Optimize */}
-        {activeTab === "optimize" && (
-          <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-              参数调优与安全写回
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
-              {(
-                [
-                  ["silkscreen", "丝印重排"],
-                  ["pin-labels", "排针标脚"],
-                  ["chamfer", "45° 倒角"],
-                ] as const
-              ).map(([cmd, label]) => (
-                <button
-                  key={cmd}
-                  type="button"
-                  onClick={() => {
-                    setOptCommand(cmd);
-                    setConfirmApplyOpen(false);
-                  }}
-                  className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
-                    optCommand === cmd
-                      ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
-                      : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-900/40">
-              {optCommand === "silkscreen" && (
-                <>
-                  <SliderField label="焊盘安全距 (mil)" value={padMarginMil} min={0.5} max={8} step={0.5} onChange={setPadMarginMil} />
-                  <SliderField label="丝印互距 (mil)" value={silkMarginMil} min={0.5} max={8} step={0.5} onChange={setSilkMarginMil} />
-                  <SliderField label="板框内缩 (mil)" value={boardMarginMil} min={2} max={20} step={1} onChange={setBoardMarginMil} />
-                  <SliderField label="最小字高 (mil)" value={minFontMil} min={24} max={48} step={0.5} onChange={setMinFontMil} />
-                  <SliderField label="最小线宽 (mil)" value={minStrokeMil} min={4} max={10} step={0.5} onChange={setMinStrokeMil} />
-                  <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
-                    <span>重排全部可动位号</span>
-                    <input type="checkbox" checked={repackAll} onChange={(e) => setRepackAll(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-200" />
-                  </label>
-                  <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
-                    <span>拥挤区微缩字号兜底</span>
-                    <input type="checkbox" checked={allowFontShrink} onChange={(e) => setAllowFontShrink(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-200" />
-                  </label>
-                </>
-              )}
-
-              {optCommand === "pin-labels" && (
-                <>
-                  <SliderField label="标脚字高 (mil)" value={pinFontMil} min={24} max={48} step={0.5} onChange={setPinFontMil} />
-                  <SliderField label="标脚线宽 (mil)" value={pinStrokeMil} min={4} max={10} step={0.5} onChange={setPinStrokeMil} />
-                  <SliderField label="焊盘间距 (mil)" value={padMarginMil} min={0.5} max={8} step={0.5} onChange={setPadMarginMil} />
-                  <SliderField label="板框内缩 (mil)" value={boardMarginMil} min={2} max={20} step={1} onChange={setBoardMarginMil} />
-                  <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">限定位号（可选，逗号分隔）</label>
-                    <input
-                      type="text"
-                      value={pinDesignators}
-                      onChange={(e) => setPinDesignators(e.target.value)}
-                      placeholder="留空则扫描全部接口"
-                      className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-                    />
-                  </div>
-                </>
-              )}
-
-              {optCommand === "chamfer" && (
-                <>
-                  <SliderField label="异网安全距 (mil)" value={minClearanceMil} min={3} max={15} step={0.5} onChange={setMinClearanceMil} />
-                  <SliderField label="最小切边 (mil)" value={minChamferMil} min={2} max={15} step={0.5} onChange={setMinChamferMil} />
-                  <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
-                    <span>仅修复直角 (跳过锐角)</span>
-                    <input type="checkbox" checked={rightAngleOnly} onChange={(e) => setRightAngleOnly(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-200" />
-                  </label>
-                </>
-              )}
-            </div>
-
-            <div className="space-y-2">
+      {/* Tab 1: Workspace */}
+      {activeTab === "workspace" && (
+        <div className="flex-1 space-y-5 overflow-y-auto p-3.5">
+          <div>
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">工作区</span>
               <button
                 type="button"
-                disabled={!projectLoaded || busy}
-                onClick={() => onRunPreview(optCommand, currentOptions())}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-900 px-3 py-2 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+                onClick={onOpenFolder}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-600 transition hover:bg-black/[0.06] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-zinc-100"
               >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                预演拉杆对比 (Dry-Run)
-              </button>
-
-              {!confirmApplyOpen ? (
-                <button
-                  type="button"
-                  disabled={!projectLoaded || busy}
-                  onClick={() => setConfirmApplyOpen(true)}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-300 bg-white px-3 py-2 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-45 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                  安全写回磁盘 (.epcb2)
-                </button>
-              ) : (
-                <div className="space-y-2 rounded-xl border border-zinc-300 bg-zinc-50 p-3 text-xs dark:border-zinc-700 dark:bg-zinc-900">
-                  <p className="text-zinc-600 dark:text-zinc-300">
-                    写前自动创建 `.epcb2.bak` 快照，写后运行 `lceda-pro format validate` 校验。确认写入？
-                  </p>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        setConfirmApplyOpen(false);
-                        await onRunApply(optCommand, currentOptions());
-                      }}
-                      className="flex-1 rounded-lg bg-zinc-900 py-1.5 font-medium text-white dark:bg-zinc-100 dark:text-zinc-950"
-                    >
-                      确认写回
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmApplyOpen(false)}
-                      className="rounded-lg border border-zinc-300 px-3 py-1.5 text-zinc-600 dark:border-zinc-700 dark:text-zinc-300"
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {lastPreview && (
-              <div className="space-y-1.5 rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
-                <div className="flex items-center justify-between font-medium text-zinc-800 dark:text-zinc-100">
-                  <span>预演结果 ({lastPreview.command})</span>
-                  <span className="font-mono text-[11px] text-zinc-400">{lastPreview.elapsed_ms}ms</span>
-                </div>
-                <div className="grid grid-cols-2 gap-1 text-[11px] text-zinc-500">
-                  <div>挪动位号：{lastPreview.diff_meta.summary.moved_count}</div>
-                  <div>新增标脚：{lastPreview.diff_meta.summary.added_strings_count}</div>
-                  <div>缩短走线：{lastPreview.diff_meta.summary.modified_tracks_count}</div>
-                  <div>新增倒角：{lastPreview.diff_meta.summary.added_tracks_count}</div>
-                </div>
-                {lastPreview.summary && "before_conflicts" in lastPreview.summary && (
-                  <div className="rounded-lg bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">
-                    冲突 {String(lastPreview.summary.before_conflicts)} →{" "}
-                    <span className="font-bold text-emerald-500">
-                      {String(lastPreview.summary.after_conflicts)}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {lastApply && (
-              <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs">
-                <div className="flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
-                  <Check className="h-3.5 w-3.5" />
-                  写回完成 · 快照已保存 ({lastApply.elapsed_ms}ms)
-                </div>
-                {lastApply.warnings.map((w, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-300"
-                  >
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{w}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Tab 4: Layers */}
-        {activeTab === "layers" && (
-          <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">图层控制</div>
-
-            <div className="grid grid-cols-3 gap-1">
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeLayers({
-                    board: true,
-                    poursL2: true,
-                    poursInner: true,
-                    poursL1: true,
-                    tracksL2: true,
-                    tracksInner: true,
-                    tracksL1: true,
-                    pads: true,
-                    vias: true,
-                    footprintOutlines: true,
-                    silkscreen: true,
-                    overlays: true,
-                    pourOpacity: 0.24,
-                  })
-                }
-                className="rounded-lg border border-zinc-200 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                全层
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeLayers({
-                    ...layers,
-                    board: true,
-                    poursL2: false,
-                    poursInner: false,
-                    poursL1: false,
-                    tracksL2: false,
-                    tracksInner: false,
-                    tracksL1: false,
-                    pads: true,
-                    vias: true,
-                    footprintOutlines: true,
-                    silkscreen: true,
-                    overlays: true,
-                  })
-                }
-                className="rounded-lg border border-zinc-200 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                丝印审视
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeLayers({
-                    ...layers,
-                    board: true,
-                    poursL2: true,
-                    poursInner: true,
-                    poursL1: true,
-                    tracksL2: true,
-                    tracksInner: true,
-                    tracksL1: true,
-                    pads: true,
-                    vias: true,
-                    footprintOutlines: false,
-                    silkscreen: false,
-                    overlays: true,
-                    pourOpacity: 0.36,
-                  })
-                }
-                className="rounded-lg border border-zinc-200 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                电源地网
+                <FolderOpen className="h-3 w-3" />
+                打开目录
               </button>
             </div>
 
-            <SliderField
-              label="铺铜透明度"
-              value={Math.round(layers.pourOpacity * 100)}
-              min={5}
-              max={75}
-              step={5}
-              onChange={(v) => onChangeLayers({ ...layers, pourOpacity: v / 100 })}
-            />
-
-            <div className="space-y-1">
-              {LAYER_ITEMS.map((item) => {
-                const on = layers[item.key];
+            <div className="space-y-0.5">
+              {projects.map((p) => {
+                const active = p.path === selectedProject;
                 return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => onChangeLayers({ ...layers, [item.key]: !on })}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
-                      on
-                        ? "bg-zinc-100/80 text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-                        : "text-zinc-400 hover:bg-zinc-100/40 dark:hover:bg-zinc-900/40"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <span
-                        className="h-2.5 w-2.5 rounded-sm"
-                        style={{ backgroundColor: item.color, opacity: on ? 1 : 0.3 }}
-                      />
-                      <span>{item.label}</span>
-                    </span>
-                    {on ? <Eye className="h-3.5 w-3.5 text-zinc-400" /> : <EyeOff className="h-3.5 w-3.5 text-zinc-400" />}
-                  </button>
+                  <div key={p.path}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectProject(p.path)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] transition ${
+                        active
+                          ? "bg-black/[0.08] font-medium text-zinc-950 dark:bg-white/[0.11] dark:text-zinc-50"
+                          : "text-zinc-700 hover:bg-black/[0.045] hover:text-zinc-950 dark:text-zinc-300 dark:hover:bg-white/[0.06] dark:hover:text-zinc-100"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Folder className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="truncate">{p.name}</span>
+                      </span>
+                      <span className="ml-2 shrink-0 text-[10px] text-zinc-500 dark:text-zinc-400">
+                        {p.source}
+                      </span>
+                    </button>
+
+                    {/* Multi-PCB sub-items */}
+                    {active && pcbTitles.length > 1 && (
+                      <div className="ml-6 mt-1 space-y-0.5 border-l border-black/[0.1] pl-2 dark:border-white/[0.1]">
+                        {pcbTitles.map((title, idx) => (
+                          <button
+                            key={`${title}-${idx}`}
+                            type="button"
+                            onClick={() => onSelectPcbIndex(idx)}
+                            className={`block w-full rounded-md px-2 py-1 text-left text-xs transition ${
+                              idx === pcbIndex
+                                ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                                : "text-zinc-600 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.07]"
+                            }`}
+                          >
+                            {title}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
           </div>
-        )}
 
-        {/* Tab 5: AI Copilot */}
-        {activeTab === "ai" && (
-          <div className="flex flex-1 flex-col overflow-hidden">
-            <div className="space-y-2 border-b border-zinc-100 p-3 dark:border-zinc-800/80">
-              <div className="flex items-center gap-1.5">
-                <select
-                  aria-label="选择模型"
-                  value={selectedModel}
-                  onChange={(e) => onSelectModel(e.target.value)}
-                  className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} {m.configured ? "✓" : "(待配Key)"}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="改板模块"
-                  value={adviseFocus}
-                  onChange={(e) => setAdviseFocus(e.target.value as "M2" | "M3" | "M4" | "M5")}
-                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-                >
-                  <option value="M2">M2 拐角</option>
-                  <option value="M3">M3 去耦</option>
-                  <option value="M4">M4 差分</option>
-                  <option value="M5">M5 地网</option>
-                </select>
+          {/* Quiet dropzone + manual path */}
+          <div className="space-y-2 border-t border-black/[0.06] pt-4 dark:border-white/[0.07]">
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-dashed border-black/[0.18] bg-black/[0.03] px-3 py-2.5 transition hover:border-black/[0.35] dark:border-white/[0.16] dark:bg-white/[0.04] dark:hover:border-white/[0.3]">
+              <UploadCloud className="h-4 w-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-zinc-800 dark:text-zinc-100">
+                  导入或拖放 `.epro2`
+                </div>
+                <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                  自动解包并脱敏进入工作区
+                </div>
               </div>
+              <input
+                type="file"
+                accept=".epro2,.zip"
+                className="hidden"
+                onChange={(e) => onImportFiles(e.target.files)}
+              />
+            </label>
+
+            <form onSubmit={handleAddPath} className="flex gap-1.5">
+              <input
+                type="text"
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                placeholder="粘贴 .eprj3 路径回车挂载..."
+                className="min-w-0 flex-1 rounded-lg border border-black/[0.1] bg-black/[0.035] px-2.5 py-1.5 text-xs outline-none focus:border-zinc-500 dark:border-white/[0.1] dark:bg-white/[0.05] dark:text-zinc-100"
+              />
+            </form>
+            {pathError && <p className="text-[11px] text-rose-500">{pathError}</p>}
+          </div>
+
+          {/* Snapshot timeline */}
+          <div className="border-t border-black/[0.06] pt-4 dark:border-white/[0.07]">
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                快照时间线 ({snapshots.length})
+              </span>
+              {selectedSnapshot && (
+                <button
+                  type="button"
+                  onClick={() => onSelectSnapshot(null)}
+                  className="text-[11px] font-medium text-zinc-700 underline dark:text-zinc-300"
+                >
+                  退出对比
+                </button>
+              )}
+            </div>
+            {snapshots.length === 0 ? (
+              <p className="px-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                写回优化后将在此生成 `.epcb2.bak` 可对比快照。
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {snapshots.map((snap) => {
+                  const active = selectedSnapshot === snap.id;
+                  return (
+                    <button
+                      key={snap.id}
+                      type="button"
+                      onClick={() => onSelectSnapshot(active ? null : snap.id)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                        active
+                          ? "bg-black/[0.08] font-medium text-zinc-950 dark:bg-white/[0.11] dark:text-zinc-50"
+                          : "text-zinc-700 hover:bg-black/[0.045] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                        <span className="truncate">{snap.mtime_iso.replace("T", " ")}</span>
+                      </span>
+                      <span className="ml-2 shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                        {(snap.size_bytes / 1024).toFixed(0)}K
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Audit M1-M5 */}
+      {activeTab === "audit" && (
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="border-b border-black/[0.06] p-3 dark:border-white/[0.07]">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                M1–M5 工程体检
+              </span>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {filteredOverlays.length} 项
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1">
+              {cards.map((c) => {
+                const active = activeModule === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => onChangeActiveModule(active ? "ALL" : c.id)}
+                    className={`rounded-lg border py-1.5 text-center transition ${
+                      active
+                        ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950"
+                        : "border-black/[0.08] bg-black/[0.035] text-zinc-700 hover:border-black/[0.16] dark:border-white/[0.09] dark:bg-white/[0.05] dark:text-zinc-200"
+                    }`}
+                  >
+                    <div className="text-[10px] opacity-75">{c.label}</div>
+                    <div
+                      className={`font-mono text-xs font-semibold ${
+                        !active && c.warn ? "text-amber-500 dark:text-amber-400" : ""
+                      }`}
+                    >
+                      {c.value}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-2 flex items-center justify-between">
+              <div className="flex gap-1">
+                {(["ALL", "ERROR", "WARN"] as const).map((sev) => (
+                  <button
+                    key={sev}
+                    type="button"
+                    onClick={() => setSeverityFilter(sev)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      severityFilter === sev
+                        ? "bg-black/[0.09] font-medium text-zinc-950 dark:bg-white/[0.13] dark:text-white"
+                        : "text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    {sev === "ALL" ? "全部" : sev}
+                  </button>
+                ))}
+              </div>
+              {activeModule !== "ALL" && (
+                <button
+                  type="button"
+                  onClick={() => onChangeActiveModule("ALL")}
+                  className="text-[11px] text-zinc-500 underline dark:text-zinc-400"
+                >
+                  显示全部
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
+            {filteredOverlays.length === 0 ? (
+              <div className="flex h-40 flex-col items-center justify-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                <ShieldCheck className="h-5 w-5 text-emerald-500" />
+                <span>当前范围无告警</span>
+              </div>
+            ) : (
+              filteredOverlays.map((ov) => {
+                const selected = selectedOverlay?.id === ov.id;
+                return (
+                  <button
+                    key={ov.id}
+                    type="button"
+                    onClick={() => onSelectOverlay(ov)}
+                    className={`w-full rounded-xl border p-2.5 text-left transition ${
+                      selected
+                        ? "border-zinc-900 bg-black/[0.08] dark:border-zinc-300 dark:bg-white/[0.11]"
+                        : "border-transparent bg-black/[0.03] hover:border-black/[0.1] dark:bg-white/[0.04] dark:hover:border-white/[0.1]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400">
+                      <span className="flex items-center gap-1.5 font-medium">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            ov.severity === "ERROR"
+                              ? "bg-rose-500"
+                              : ov.severity === "WARN"
+                                ? "bg-amber-500"
+                                : "bg-sky-500"
+                          }`}
+                        />
+                        {ov.module} · {ov.severity}
+                      </span>
+                      {ov.x !== null && ov.y !== null && (
+                        <span className="inline-flex items-center gap-0.5 font-mono">
+                          <Crosshair className="h-2.5 w-2.5" />
+                          {ov.x.toFixed(0)},{ov.y.toFixed(0)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                      {ov.title}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                      {ov.detail}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Optimize */}
+      {activeTab === "optimize" && (
+        <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+          <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+            参数调优与安全写回
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]">
+            {(
+              [
+                ["silkscreen", "丝印重排"],
+                ["pin-labels", "排针标脚"],
+                ["chamfer", "45° 倒角"],
+              ] as const
+            ).map(([cmd, label]) => (
+              <button
+                key={cmd}
+                type="button"
+                onClick={() => {
+                  onChangeOptCommand(cmd);
+                  setConfirmApplyOpen(false);
+                }}
+                className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                  optCommand === cmd
+                    ? "bg-white text-zinc-950 shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                    : "text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-black/[0.07] bg-black/[0.03] p-3 dark:border-white/[0.08] dark:bg-white/[0.04]">
+            {optCommand === "silkscreen" && (
+              <>
+                <SliderField label="焊盘安全距 (mil)" value={padMarginMil} min={0.5} max={8} step={0.5} onChange={setPadMarginMil} />
+                <SliderField label="丝印互距 (mil)" value={silkMarginMil} min={0.5} max={8} step={0.5} onChange={setSilkMarginMil} />
+                <SliderField label="板框内缩 (mil)" value={boardMarginMil} min={2} max={20} step={1} onChange={setBoardMarginMil} />
+                <SliderField label="最小字高 (mil)" value={minFontMil} min={24} max={48} step={0.5} onChange={setMinFontMil} />
+                <SliderField label="最小线宽 (mil)" value={minStrokeMil} min={4} max={10} step={0.5} onChange={setMinStrokeMil} />
+                <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+                  <span>重排全部可动位号</span>
+                  <input type="checkbox" checked={repackAll} onChange={(e) => setRepackAll(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-100" />
+                </label>
+                <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+                  <span>拥挤区微缩字号兜底</span>
+                  <input type="checkbox" checked={allowFontShrink} onChange={(e) => setAllowFontShrink(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-100" />
+                </label>
+              </>
+            )}
+
+            {optCommand === "pin-labels" && (
+              <>
+                <SliderField label="标脚字高 (mil)" value={pinFontMil} min={24} max={48} step={0.5} onChange={setPinFontMil} />
+                <SliderField label="标脚线宽 (mil)" value={pinStrokeMil} min={4} max={10} step={0.5} onChange={setPinStrokeMil} />
+                <SliderField label="焊盘间距 (mil)" value={padMarginMil} min={0.5} max={8} step={0.5} onChange={setPadMarginMil} />
+                <SliderField label="板框内缩 (mil)" value={boardMarginMil} min={2} max={20} step={1} onChange={setBoardMarginMil} />
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-500 dark:text-zinc-400">
+                    限定位号（可选，逗号分隔）
+                  </label>
+                  <input
+                    type="text"
+                    value={pinDesignators}
+                    onChange={(e) => setPinDesignators(e.target.value)}
+                    placeholder="留空则扫描全部接口"
+                    className="w-full rounded-lg border border-black/[0.1] bg-black/[0.03] px-2.5 py-1.5 text-xs outline-none dark:border-white/[0.1] dark:bg-black/30 dark:text-zinc-100"
+                  />
+                </div>
+              </>
+            )}
+
+            {optCommand === "chamfer" && (
+              <>
+                <SliderField label="异网安全距 (mil)" value={minClearanceMil} min={3} max={15} step={0.5} onChange={setMinClearanceMil} />
+                <SliderField label="最小切边 (mil)" value={minChamferMil} min={2} max={15} step={0.5} onChange={setMinChamferMil} />
+                <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+                  <span>仅修复直角 (跳过锐角)</span>
+                  <input type="checkbox" checked={rightAngleOnly} onChange={(e) => setRightAngleOnly(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-100" />
+                </label>
+              </>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={!projectLoaded || busy}
+              onClick={() => onRunPreview(optCommand, currentOptions())}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-900 px-3 py-2 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+            >
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+              预演拉杆对比 (Dry-Run)
+            </button>
+
+            {!confirmApplyOpen ? (
               <button
                 type="button"
                 disabled={!projectLoaded || busy}
-                onClick={handleAdvise}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-zinc-900 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950"
+                onClick={() => setConfirmApplyOpen(true)}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-black/[0.12] bg-black/[0.03] px-3 py-2 text-xs font-medium text-zinc-800 transition hover:bg-black/[0.07] disabled:opacity-45 dark:border-white/[0.14] dark:bg-white/[0.05] dark:text-zinc-100 dark:hover:bg-white/[0.1]"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                生成 {adviseFocus} 改板方案
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                安全写回磁盘 (.epcb2)
               </button>
-            </div>
+            ) : (
+              <div className="space-y-2 rounded-xl border border-black/[0.12] bg-black/[0.04] p-3 text-xs dark:border-white/[0.12] dark:bg-white/[0.06]">
+                <p className="text-zinc-700 dark:text-zinc-300">
+                  写前自动创建 `.epcb2.bak` 快照，写后运行 `lceda-pro format validate` 校验。确认写入？
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setConfirmApplyOpen(false);
+                      await onRunApply(optCommand, currentOptions());
+                    }}
+                    className="flex-1 rounded-lg bg-zinc-900 py-1.5 font-medium text-white dark:bg-zinc-100 dark:text-zinc-950"
+                  >
+                    确认写回
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmApplyOpen(false)}
+                    className="rounded-lg border border-black/[0.12] px-3 py-1.5 text-zinc-700 dark:border-white/[0.14] dark:text-zinc-300"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
-            <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
-              {chatHistory.map((m) => (
+          {lastPreview && (
+            <div className="space-y-1.5 rounded-xl border border-black/[0.08] bg-black/[0.03] p-3 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]">
+              <div className="flex items-center justify-between font-medium text-zinc-900 dark:text-zinc-100">
+                <span>预演结果 ({lastPreview.command})</span>
+                <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {lastPreview.elapsed_ms}ms
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1 text-[11px] text-zinc-600 dark:text-zinc-400">
+                <div>挪动位号：{lastPreview.diff_meta.summary.moved_count}</div>
+                <div>新增标脚：{lastPreview.diff_meta.summary.added_strings_count}</div>
+                <div>缩短走线：{lastPreview.diff_meta.summary.modified_tracks_count}</div>
+                <div>新增倒角：{lastPreview.diff_meta.summary.added_tracks_count}</div>
+              </div>
+              {lastPreview.summary && "before_conflicts" in lastPreview.summary && (
+                <div className="rounded-lg bg-black/[0.04] px-2.5 py-1.5 font-mono text-[11px] text-zinc-800 dark:bg-black/35 dark:text-zinc-200">
+                  冲突 {String(lastPreview.summary.before_conflicts)} →{" "}
+                  <span className="font-bold text-emerald-500">
+                    {String(lastPreview.summary.after_conflicts)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {lastApply && (
+            <div className="space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
+              <div className="flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+                <Check className="h-3.5 w-3.5" />
+                写回完成 · 快照已保存 ({lastApply.elapsed_ms}ms)
+              </div>
+              {lastApply.warnings.map((w, idx) => (
                 <div
-                  key={m.id}
-                  className={`rounded-xl p-2.5 text-xs leading-relaxed ${
-                    m.role === "user"
-                      ? "ml-6 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
-                      : "mr-2 border border-zinc-200/80 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-200"
-                  }`}
+                  key={idx}
+                  className="flex items-start gap-1.5 rounded-lg bg-amber-500/15 p-2 text-[11px] text-amber-700 dark:text-amber-300"
                 >
-                  {m.meta && <div className="mb-1 text-[10px] opacity-60">{m.meta}</div>}
-                  <div className="whitespace-pre-wrap">{m.content}</div>
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{w}</span>
                 </div>
               ))}
             </div>
+          )}
+        </div>
+      )}
 
-            <form
-              onSubmit={handleChatSubmit}
-              className="flex items-center gap-1.5 border-t border-zinc-100 p-2.5 dark:border-zinc-800/80"
+      {/* Tab 4: Layers */}
+      {activeTab === "layers" && (
+        <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+          <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">图层控制</div>
+
+          <div className="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              onClick={() =>
+                onChangeLayers({
+                  board: true,
+                  poursL2: true,
+                  poursInner: true,
+                  poursL1: true,
+                  tracksL2: true,
+                  tracksInner: true,
+                  tracksL1: true,
+                  pads: true,
+                  vias: true,
+                  footprintOutlines: true,
+                  silkscreen: true,
+                  overlays: true,
+                  pourOpacity: 0.24,
+                })
+              }
+              className="rounded-lg border border-black/[0.1] py-1 text-[11px] font-medium text-zinc-700 hover:bg-black/[0.06] dark:border-white/[0.1] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
             >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="输入问题或 /audit ..."
-                className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-              />
-              <button
-                type="submit"
-                disabled={busy || !chatInput.trim()}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </form>
+              全层
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChangeLayers({
+                  ...layers,
+                  board: true,
+                  poursL2: false,
+                  poursInner: false,
+                  poursL1: false,
+                  tracksL2: false,
+                  tracksInner: false,
+                  tracksL1: false,
+                  pads: true,
+                  vias: true,
+                  footprintOutlines: true,
+                  silkscreen: true,
+                  overlays: true,
+                })
+              }
+              className="rounded-lg border border-black/[0.1] py-1 text-[11px] font-medium text-zinc-700 hover:bg-black/[0.06] dark:border-white/[0.1] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
+            >
+              丝印审视
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChangeLayers({
+                  ...layers,
+                  board: true,
+                  poursL2: true,
+                  poursInner: true,
+                  poursL1: true,
+                  tracksL2: true,
+                  tracksInner: true,
+                  tracksL1: true,
+                  pads: true,
+                  vias: true,
+                  footprintOutlines: false,
+                  silkscreen: false,
+                  overlays: true,
+                  pourOpacity: 0.36,
+                })
+              }
+              className="rounded-lg border border-black/[0.1] py-1 text-[11px] font-medium text-zinc-700 hover:bg-black/[0.06] dark:border-white/[0.1] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
+            >
+              电源地网
+            </button>
           </div>
-        )}
 
-        {/* Tab 6: Report & Recommendations */}
-        {activeTab === "report" && (
-          <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-              红线诊断报告与建议
+          <SliderField
+            label="铺铜透明度"
+            value={Math.round(layers.pourOpacity * 100)}
+            min={5}
+            max={75}
+            step={5}
+            onChange={(v) => onChangeLayers({ ...layers, pourOpacity: v / 100 })}
+          />
+
+          <div className="space-y-1">
+            {LAYER_ITEMS.map((item) => {
+              const on = layers[item.key];
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => onChangeLayers({ ...layers, [item.key]: !on })}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
+                    on
+                      ? "bg-black/[0.05] text-zinc-900 dark:bg-white/[0.07] dark:text-zinc-100"
+                      : "text-zinc-400 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <span
+                      className="h-2.5 w-2.5 rounded-sm"
+                      style={{ backgroundColor: item.color, opacity: on ? 1 : 0.3 }}
+                    />
+                    <span>{item.label}</span>
+                  </span>
+                  {on ? <Eye className="h-3.5 w-3.5 text-zinc-400" /> : <EyeOff className="h-3.5 w-3.5 text-zinc-400" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 5: AI Copilot */}
+      {activeTab === "ai" && (
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="space-y-2 border-b border-black/[0.06] p-3 dark:border-white/[0.07]">
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="选择模型"
+                value={selectedModel}
+                onChange={(e) => onSelectModel(e.target.value)}
+                className="min-w-0 flex-1 rounded-lg border border-black/[0.1] bg-black/[0.04] px-2 py-1 text-xs outline-none dark:border-white/[0.1] dark:bg-zinc-900/90 dark:text-zinc-100"
+              >
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} {m.configured ? "✓" : "(待配Key)"}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="改板模块"
+                value={adviseFocus}
+                onChange={(e) => onChangeAdviseFocus(e.target.value as "M2" | "M3" | "M4" | "M5")}
+                className="rounded-lg border border-black/[0.1] bg-black/[0.04] px-2 py-1 text-xs outline-none dark:border-white/[0.1] dark:bg-zinc-900/90 dark:text-zinc-100"
+              >
+                <option value="M2">M2 拐角</option>
+                <option value="M3">M3 去耦</option>
+                <option value="M4">M4 差分</option>
+                <option value="M5">M5 地网</option>
+              </select>
             </div>
             <button
               type="button"
               disabled={!projectLoaded || busy}
-              onClick={onGenerateReport}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-900 px-3 py-2.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950"
+              onClick={() => void onAdviseInChat(adviseFocus)}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-zinc-900 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950"
             >
-              <FileCode2 className="h-4 w-4" />
-              {selectedSnapshot ? "导出快照前后对比 HTML 报告" : "生成并打开独立 SVG/HTML 报告"}
+              <Sparkles className="h-3.5 w-3.5" />
+              生成 {adviseFocus} 改板方案
             </button>
-
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium text-zinc-400">
-                引擎自动整改优先级
-              </div>
-              {(audit?.recommendations || []).length === 0 ? (
-                <p className="text-xs text-zinc-400">请先加载工程以查看引擎建议。</p>
-              ) : (
-                audit!.recommendations.map((rec, i) => (
-                  <div
-                    key={i}
-                    className="rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/40"
-                  >
-                    <div className="flex items-center justify-between text-[10px] text-zinc-500">
-                      <span className="font-semibold">{rec.priority} · {rec.module}</span>
-                    </div>
-                    <div className="mt-1 font-medium text-zinc-800 dark:text-zinc-100">{rec.action}</div>
-                    <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{rec.reason}</div>
-                  </div>
-                ))
-              )}
-            </div>
           </div>
-        )}
-      </div>
-    </aside>
+
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+            {chatHistory.map((m) => (
+              <div
+                key={m.id}
+                className={`rounded-xl p-2.5 text-xs leading-relaxed ${
+                  m.role === "user"
+                    ? "ml-6 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                    : "mr-2 border border-black/[0.07] bg-black/[0.035] text-zinc-800 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-200"
+                }`}
+              >
+                {m.meta && <div className="mb-1 text-[10px] opacity-60">{m.meta}</div>}
+                <div className="whitespace-pre-wrap">{m.content}</div>
+              </div>
+            ))}
+          </div>
+
+          <form
+            onSubmit={handleChatSubmit}
+            className="flex items-center gap-1.5 border-t border-black/[0.06] p-2.5 dark:border-white/[0.07]"
+          >
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="输入问题或 /audit ..."
+              className="min-w-0 flex-1 rounded-lg border border-black/[0.1] bg-black/[0.035] px-2.5 py-1.5 text-xs outline-none dark:border-white/[0.1] dark:bg-white/[0.05] dark:text-zinc-100"
+            />
+            <button
+              type="submit"
+              disabled={busy || !chatInput.trim()}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Tab 6: Report & Recommendations */}
+      {activeTab === "report" && (
+        <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+          <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+            红线诊断报告与建议
+          </div>
+          <button
+            type="button"
+            disabled={!projectLoaded || busy}
+            onClick={onGenerateReport}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-900 px-3 py-2.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950"
+          >
+            <FileCode2 className="h-4 w-4" />
+            {selectedSnapshot ? "导出快照前后对比 HTML 报告" : "生成并打开独立 SVG/HTML 报告"}
+          </button>
+
+          {validateNotice && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] leading-relaxed text-emerald-700 dark:text-emerald-300">
+              {validateNotice}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+              引擎自动整改优先级
+            </div>
+            {recommendations.length === 0 ? (
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                请先加载工程以查看引擎建议。
+              </p>
+            ) : (
+              recommendations.map((rec, i) => {
+                const actionObj =
+                  rec.action && typeof rec.action === "object" ? rec.action : null;
+                const heading =
+                  rec.title ||
+                  (typeof rec.action === "string"
+                    ? rec.action
+                    : `${rec.module} 整改建议`);
+                const buttonLabel = actionObj?.button_label;
+
+                return (
+                  <div
+                    key={rec.id || `${rec.module}-${i}`}
+                    className="rounded-xl border border-black/[0.08] bg-black/[0.03] p-2.5 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]"
+                  >
+                    <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400">
+                      <span className="font-semibold">
+                        {rec.priority} · {rec.module}
+                      </span>
+                      {rec.mode && (
+                        <span className="rounded bg-black/[0.06] px-1.5 py-0.5 text-[9px] uppercase dark:bg-white/[0.08]">
+                          {rec.mode === "auto" ? "可自动" : "人工/AI"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-medium text-zinc-900 dark:text-zinc-100">
+                      {heading}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                      {rec.reason}
+                    </div>
+                    {actionObj && buttonLabel && (
+                      <button
+                        type="button"
+                        disabled={!projectLoaded || busy}
+                        onClick={() => onQuickRecommendation(rec)}
+                        className="mt-2 inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+                      >
+                        {buttonLabel}
+                        <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -958,7 +1023,7 @@ const SliderField: React.FC<SliderFieldProps> = ({
   onChange,
 }) => (
   <div>
-    <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-600 dark:text-zinc-300">
+    <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-700 dark:text-zinc-300">
       <span>{label}</span>
       <span className="font-mono font-medium">{value}</span>
     </div>
@@ -969,7 +1034,7 @@ const SliderField: React.FC<SliderFieldProps> = ({
       step={step}
       value={value}
       onChange={(e) => onChange(Number(e.target.value))}
-      className="w-full accent-zinc-900 dark:accent-zinc-200"
+      className="w-full accent-zinc-900 dark:accent-zinc-100"
     />
   </div>
 );

@@ -5,10 +5,10 @@ import { ContextDrawer } from "./components/ContextDrawer";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
 import { SettingsModal } from "./components/SettingsModal";
-import { TopBar } from "./components/TopBar";
 import type {
   ApplyResponse,
   BoardAudit,
+  ChatMessage,
   DiffMeta,
   LayerVisibility,
   ModelVendor,
@@ -17,6 +17,7 @@ import type {
   PreviewResponse,
   ProjectEntry,
   RailTab,
+  RecommendationItem,
   SnapshotItem,
   StudioGeometry,
   ThemeMode,
@@ -52,9 +53,9 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem("lp_studio_theme");
-      return saved === "dark" ? "dark" : "light";
+      return saved === "light" ? "light" : "dark";
     } catch {
-      return "light";
+      return "dark";
     }
   });
   const [activeTab, setActiveTab] = useState<RailTab>("workspace");
@@ -77,6 +78,7 @@ export function App() {
   const [compareLabel, setCompareLabel] = useState<string>("");
   const [viewportMode, setViewportMode] = useState<ViewportMode>("inspect");
 
+  const [optCommand, setOptCommand] = useState<"silkscreen" | "pin-labels" | "chamfer">("silkscreen");
   const [lastPreview, setLastPreview] = useState<PreviewResponse | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResponse | null>(null);
 
@@ -87,10 +89,21 @@ export function App() {
 
   const [models, setModels] = useState<ModelVendor[]>([]);
   const [selectedModel, setSelectedModel] = useState("rules");
+  const [adviseFocus, setAdviseFocus] = useState<"M2" | "M3" | "M4" | "M5">("M3");
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      content:
+        "我是 LayoutPolish AI 副驾驶。可一键生成基于真实 PCB 体检数据的逐脚改板方案，或输入 `/audit`、`/silkscreen` 等命令。",
+    },
+  ]);
+
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [validateNotice, setValidateNotice] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -117,6 +130,7 @@ export function App() {
       if (!projectPath) return;
       setBusy(true);
       setBannerError(null);
+      setValidateNotice(null);
       try {
         const bundle = await studioApi.getGeometry(projectPath, {
           pcbIndex: boardIdx,
@@ -384,7 +398,11 @@ export function App() {
       if (steps.length === 0) return res.reply;
       const lines = [res.reply, ""];
       steps.slice(0, 12).forEach((s, idx) => {
-        lines.push(`${idx + 1}. ${s.target ? `[${s.target}] ` : ""}${s.action || ""} ${s.detail || ""}`);
+        if (typeof s === "string") {
+          lines.push(`${idx + 1}. ${s}`);
+        } else {
+          lines.push(`${idx + 1}. ${s.target ? `[${s.target}] ` : ""}${s.action || ""} ${s.detail || ""}`);
+        }
       });
       return lines.join("\n");
     } catch (err) {
@@ -394,31 +412,90 @@ export function App() {
     }
   };
 
-  const handleSendChat = async (msg: string): Promise<string> => {
+  const handleAdviseInChat = async (focus: "M2" | "M3" | "M4" | "M5") => {
+    if (!selectedProject || busy) return;
+    setAdviseFocus(focus);
+    const text = await handleRunAdvise(focus);
+    const stamp = Date.now();
+    setChatHistory((prev) => [
+      ...prev,
+      { id: `${stamp}-u`, role: "user", content: `生成 ${focus} 逐脚整改方案` },
+      { id: `${stamp}-a`, role: "assistant", content: text, meta: selectedModel },
+    ]);
+  };
+
+  const handleChatPrompt = async (msg: string) => {
+    if (!msg.trim() || busy) return;
+    const stamp = Date.now();
+    setChatHistory((prev) => [...prev, { id: `${stamp}-u`, role: "user", content: msg }]);
     setBusy(true);
+    let reply = "完成";
     try {
       const res = await studioApi.runChat({
         project: selectedProject || null,
         message: msg,
         model: selectedModel,
       });
-      return res.reply || "完成";
+      reply = res.reply || "完成";
     } catch (err) {
-      return `执行失败：${err instanceof Error ? err.message : String(err)}`;
+      reply = `执行失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
       setBusy(false);
+    }
+    setChatHistory((prev) => [
+      ...prev,
+      { id: `${Date.now()}-a`, role: "assistant", content: reply, meta: selectedModel },
+    ]);
+  };
+
+  const handleQuickRecommendation = async (rec: RecommendationItem) => {
+    const act = rec.action;
+    if (!act || typeof act !== "object" || busy || !selectedProject) return;
+
+    if (act.kind === "run") {
+      if (act.command === "silkscreen" || act.command === "pin-labels" || act.command === "chamfer") {
+        setOptCommand(act.command);
+        setActiveTab("optimize");
+        setDrawerOpen(true);
+        await handleRunPreview(act.command, act.options || {});
+        return;
+      }
+      if (act.command === "validate") {
+        setBusy(true);
+        setValidateNotice(null);
+        setBannerError(null);
+        try {
+          const res = await studioApi.runValidate(selectedProject);
+          const ok = Boolean(res.result?.ok ?? true);
+          const msg = String(res.result?.message || res.result?.stdout || "lceda-pro 格式校验完成");
+          setValidateNotice(ok ? `格式校验通过：${msg}` : `校验告警：${msg}`);
+        } catch (err) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+    }
+
+    if (act.kind === "advise") {
+      const focus = (act.focus || "M3").toUpperCase();
+      if (focus === "M2" || focus === "M3" || focus === "M4" || focus === "M5") {
+        setActiveTab("ai");
+        setDrawerOpen(true);
+        await handleAdviseInChat(focus);
+      }
     }
   };
 
   const currentProjectObj = projects.find((p) => p.path === selectedProject);
   const currentProjectName = currentProjectObj?.name || "";
   const currentPcbTitle = geometry?.pcb_title || pcbTitles[pcbIndex] || "";
-  const hasCompare = Boolean(compareBefore && compareAfter);
   const issueCount = geometry?.overlays?.length || 0;
 
   return (
     <div
-      className="relative flex h-full w-full flex-col bg-[#F5F5F7] text-zinc-900 dark:bg-[#141416] dark:text-zinc-100"
+      className="relative h-full w-full overflow-hidden bg-[#0C1017] text-zinc-900 dark:text-zinc-100"
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -432,12 +509,34 @@ export function App() {
         void handleImportFiles(e.dataTransfer.files);
       }}
     >
-      <TopBar
-        projectName={currentProjectName}
-        pcbTitle={currentPcbTitle}
-        drawerOpen={drawerOpen}
-        onToggleDrawer={() => setDrawerOpen((d) => !d)}
-        hasCompare={hasCompare}
+      {/* Razor-thin top progress indicator when busy */}
+      {busy && (
+        <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-[2px] overflow-hidden bg-white/10">
+          <div className="h-full w-1/3 animate-pulse bg-amber-400" />
+        </div>
+      )}
+
+      {/* Floating error toast */}
+      {bannerError && (
+        <div className="studio-glass fixed left-1/2 top-3 z-50 flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
+          <span className="truncate">{bannerError}</span>
+          <button
+            type="button"
+            onClick={() => setBannerError(null)}
+            className="shrink-0 font-medium underline"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* Full-bleed edge-to-edge PCB Canvas */}
+      <PcbViewport
+        geometry={geometry}
+        compareBefore={compareBefore}
+        compareAfter={compareAfter}
+        diffMeta={diffMeta}
+        compareLabel={compareLabel}
         viewportMode={viewportMode}
         onChangeViewportMode={setViewportMode}
         onExitCompare={() => {
@@ -448,90 +547,80 @@ export function App() {
           setViewportMode("inspect");
         }}
         onRefreshAudit={() => void loadBoard(selectedProject, pcbIndex, selectedSnapshot)}
-        onGenerateReport={() => void handleGenerateReport()}
-        onOpenSettings={() => setSettingsOpen(true)}
-        busy={busy}
         hasProject={Boolean(selectedProject)}
+        projectName={currentProjectName}
+        layers={layers}
+        activeModule={activeModule}
+        selectedOverlay={selectedOverlay}
+        onSelectOverlay={handleSelectOverlay}
+        focusTrigger={focusTrigger}
+        loading={busy}
       />
 
-      {bannerError && (
-        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-600 dark:text-rose-300">
-          <span>{bannerError}</span>
-          <button type="button" onClick={() => setBannerError(null)} className="underline">
-            关闭
-          </button>
+      {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
+      <aside className="pointer-events-auto absolute bottom-3 left-3 top-3 z-30 flex items-stretch">
+        <div className="studio-glass flex h-full rounded-2xl transition-all duration-200">
+          <FloatingRail
+            activeTab={activeTab}
+            drawerOpen={drawerOpen}
+            onToggleDrawer={() => setDrawerOpen((d) => !d)}
+            onSelectTab={handleSelectRailTab}
+            onOpenFolder={() => void handleOpenFolder()}
+            onImportEpro2={() => void handleImportEpro2Click()}
+            onOpenSettings={() => setSettingsOpen(true)}
+            theme={theme}
+            onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            bridgeOnline={bridgeOnline}
+            issueCount={issueCount}
+          />
+
+          <ContextDrawer
+            open={drawerOpen}
+            activeTab={activeTab}
+            projectName={currentProjectName}
+            pcbTitle={currentPcbTitle}
+            projects={projects}
+            selectedProject={selectedProject}
+            onSelectProject={(p) => void handleSelectProject(p)}
+            onOpenFolder={() => void handleOpenFolder()}
+            onAddProjectPath={handleAddProjectPath}
+            onImportFiles={(f) => void handleImportFiles(f)}
+            snapshots={snapshots}
+            selectedSnapshot={selectedSnapshot}
+            onSelectSnapshot={(id) => void handleSelectSnapshot(id)}
+            pcbTitles={pcbTitles}
+            pcbIndex={pcbIndex}
+            onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}
+            audit={audit}
+            overlays={geometry?.overlays || []}
+            activeModule={activeModule}
+            onChangeActiveModule={setActiveModule}
+            selectedOverlay={selectedOverlay}
+            onSelectOverlay={handleSelectOverlay}
+            optCommand={optCommand}
+            onChangeOptCommand={setOptCommand}
+            onRunPreview={handleRunPreview}
+            onRunApply={handleRunApply}
+            lastPreview={lastPreview}
+            lastApply={lastApply}
+            layers={layers}
+            onChangeLayers={setLayers}
+            models={models}
+            selectedModel={selectedModel}
+            onSelectModel={setSelectedModel}
+            adviseFocus={adviseFocus}
+            onChangeAdviseFocus={setAdviseFocus}
+            chatHistory={chatHistory}
+            onAdviseInChat={handleAdviseInChat}
+            onChatPrompt={handleChatPrompt}
+            onGenerateReport={() => void handleGenerateReport()}
+            onQuickRecommendation={(rec) => void handleQuickRecommendation(rec)}
+            validateNotice={validateNotice}
+            busy={busy}
+            projectLoaded={Boolean(selectedProject)}
+          />
         </div>
-      )}
-
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Qoder-style detached floating rounded pill sidebar */}
-        <FloatingRail
-          activeTab={activeTab}
-          drawerOpen={drawerOpen}
-          onSelectTab={handleSelectRailTab}
-          onOpenFolder={() => void handleOpenFolder()}
-          onImportEpro2={() => void handleImportEpro2Click()}
-          onOpenSettings={() => setSettingsOpen(true)}
-          theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-          bridgeOnline={bridgeOnline}
-          issueCount={issueCount}
-        />
-
-        {/* Single collapsible Obsidian/Qoder context drawer */}
-        <ContextDrawer
-          open={drawerOpen}
-          activeTab={activeTab}
-          projects={projects}
-          selectedProject={selectedProject}
-          onSelectProject={(p) => void handleSelectProject(p)}
-          onOpenFolder={() => void handleOpenFolder()}
-          onAddProjectPath={handleAddProjectPath}
-          onImportFiles={(f) => void handleImportFiles(f)}
-          snapshots={snapshots}
-          selectedSnapshot={selectedSnapshot}
-          onSelectSnapshot={(id) => void handleSelectSnapshot(id)}
-          pcbTitles={pcbTitles}
-          pcbIndex={pcbIndex}
-          onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}
-          audit={audit}
-          overlays={geometry?.overlays || []}
-          activeModule={activeModule}
-          onChangeActiveModule={setActiveModule}
-          selectedOverlay={selectedOverlay}
-          onSelectOverlay={handleSelectOverlay}
-          onRunPreview={handleRunPreview}
-          onRunApply={handleRunApply}
-          lastPreview={lastPreview}
-          lastApply={lastApply}
-          layers={layers}
-          onChangeLayers={setLayers}
-          models={models}
-          selectedModel={selectedModel}
-          onSelectModel={setSelectedModel}
-          onRunAdvise={handleRunAdvise}
-          onSendChat={handleSendChat}
-          onGenerateReport={() => void handleGenerateReport()}
-          busy={busy}
-          projectLoaded={Boolean(selectedProject)}
-        />
-
-        {/* Framed interactive PCB stage */}
-        <PcbViewport
-          geometry={geometry}
-          compareBefore={compareBefore}
-          compareAfter={compareAfter}
-          diffMeta={diffMeta}
-          compareLabel={compareLabel}
-          viewportMode={viewportMode}
-          layers={layers}
-          activeModule={activeModule}
-          selectedOverlay={selectedOverlay}
-          onSelectOverlay={handleSelectOverlay}
-          focusTrigger={focusTrigger}
-          loading={busy}
-        />
-      </div>
+      </aside>
 
       <SettingsModal
         open={settingsOpen}
@@ -541,9 +630,9 @@ export function App() {
       />
 
       {dragOver && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 border-4 border-dashed border-zinc-900 bg-white/80 backdrop-blur-sm dark:border-zinc-200 dark:bg-black/75">
-          <UploadCloud className="h-10 w-10 text-zinc-700 dark:text-zinc-200" />
-          <p className="text-sm font-medium text-zinc-800 dark:text-zinc-100">
+        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 border-4 border-dashed border-zinc-200 bg-black/75 backdrop-blur-sm">
+          <UploadCloud className="h-10 w-10 text-zinc-200" />
+          <p className="text-sm font-medium text-zinc-100">
             松开以导入 `.epro2` 工程并立即开始 PCB 体检
           </p>
         </div>

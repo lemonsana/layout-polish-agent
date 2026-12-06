@@ -174,7 +174,11 @@ class StudioApiClient {
     model: string;
   }): Promise<{
     reply: string;
-    result: { title: string; source: string; steps: Array<{ target?: string; action?: string; detail?: string }> };
+    result: {
+      title: string;
+      source: string;
+      steps: Array<string | { target?: string; action?: string; detail?: string }>;
+    };
     notices: string[];
   }> {
     return this.request("/api/advise", {
@@ -244,6 +248,13 @@ class StudioApiClient {
     return this.request("/api/run", {
       method: "POST",
       body: JSON.stringify({ command: "doctor", options: {} }),
+    });
+  }
+
+  async runValidate(project: string): Promise<{ result: Record<string, unknown> }> {
+    return this.request("/api/run", {
+      method: "POST",
+      body: JSON.stringify({ command: "validate", project, options: {} }),
     });
   }
 }

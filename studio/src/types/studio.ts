@@ -187,6 +187,25 @@ export interface StudioGeometry {
   overlays: OverlayItem[];
 }
 
+export interface RecommendationAction {
+  kind: "run" | "advise" | string;
+  command?: "silkscreen" | "pin-labels" | "chamfer" | "validate" | string;
+  focus?: "M2" | "M3" | "M4" | "M5" | string;
+  options?: Record<string, unknown>;
+  dry_run?: boolean;
+  button_label?: string;
+}
+
+export interface RecommendationItem {
+  id?: string;
+  priority: string;
+  module: string;
+  mode?: string;
+  title?: string;
+  reason: string;
+  action?: string | RecommendationAction;
+}
+
 export interface BoardAudit {
   pcb_title: string;
   stats: Record<string, number>;
@@ -239,12 +258,7 @@ export interface BoardAudit {
     error_count: number;
     warnings: string[];
   };
-  recommendations: Array<{
-    priority: string;
-    module: string;
-    action: string;
-    reason: string;
-  }>;
+  recommendations: RecommendationItem[];
 }
 
 export interface GeometryBundleResponse {
