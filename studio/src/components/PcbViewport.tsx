@@ -430,41 +430,41 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                       fill={col}
                       fillOpacity={isSelected ? 0.3 : 0.15}
                       stroke={col}
-                      strokeWidth={(isSelected ? 3.2 : 2) * strokeScale}
-                      strokeDasharray={`${5 * strokeScale},${3 * strokeScale}`}
-                    />
-                  )}
-                  {ov.segment && ov.segment.length === 4 && (
-                    <line
-                      x1={ov.segment[0]}
-                      y1={-ov.segment[1]}
-                      x2={ov.segment[2]}
-                      y2={-ov.segment[3]}
-                      stroke={col}
-                      strokeWidth={3.6 * strokeScale}
-                      strokeLinecap="round"
+                      strokeWidth={(isSelected ? 2.4 : 1.5) * unitsPerPx}
+                      strokeDasharray={`${5 * unitsPerPx},${3 * unitsPerPx}`}
                     />
                   )}
                   {ov.points && ov.points.length >= 2 && (
                     <path
                       d={ptsToD(ov.points, false)}
                       fill="none"
-                      stroke="#f43f5e"
-                      strokeWidth={4 * strokeScale}
-                      strokeDasharray={`${7 * strokeScale},${4 * strokeScale}`}
+                      stroke={col}
+                      strokeWidth={2 * unitsPerPx}
+                      strokeDasharray={`${6 * unitsPerPx},${4 * unitsPerPx}`}
                     />
                   )}
                   {ov.x !== null && ov.y !== null && (
-                    <circle
-                      cx={ov.x}
-                      cy={-ov.y}
-                      r={(isSelected ? 10 : ov.severity === "ERROR" ? 6 : 3.2) * unitsPerPx}
-                      fill={col}
-                      fillOpacity={isSelected ? 0.3 : ov.severity === "ERROR" ? 0.18 : 0.1}
-                      stroke={col}
-                      strokeOpacity={ov.severity === "ERROR" || isSelected ? 1 : 0.65}
-                      strokeWidth={1.5 * unitsPerPx}
-                    />
+                    <>
+                      <circle
+                        cx={ov.x}
+                        cy={-ov.y}
+                        r={(isSelected ? 10 : ov.severity === "ERROR" ? 7 : 4) * unitsPerPx}
+                        fill="none"
+                        stroke="#0C1017"
+                        strokeOpacity={0.9}
+                        strokeWidth={4.5 * unitsPerPx}
+                      />
+                      <circle
+                        cx={ov.x}
+                        cy={-ov.y}
+                        r={(isSelected ? 10 : ov.severity === "ERROR" ? 7 : 4) * unitsPerPx}
+                        fill={col}
+                        fillOpacity={isSelected ? 0.32 : ov.severity === "ERROR" ? 0.22 : 0.12}
+                        stroke={col}
+                        strokeOpacity={ov.severity === "ERROR" || isSelected ? 1 : 0.7}
+                        strokeWidth={1.8 * unitsPerPx}
+                      />
+                    </>
                   )}
                 </g>
               );
