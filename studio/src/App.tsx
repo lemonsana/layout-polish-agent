@@ -5,7 +5,6 @@ import { ContextDrawer } from "./components/ContextDrawer";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
 import { SettingsModal } from "./components/SettingsModal";
-import { TitleBar, useNativeShell } from "./components/TitleBar";
 import type {
   ApplyResponse,
   BoardAudit,
@@ -61,7 +60,6 @@ export function App() {
   });
   const [activeTab, setActiveTab] = useState<RailTab>("workspace");
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const nativeShell = useNativeShell();
 
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [projects, setProjects] = useState<ProjectEntry[]>([]);
@@ -497,7 +495,7 @@ export function App() {
 
   return (
     <div
-      className="flex h-full w-full flex-col overflow-hidden bg-[#0C1017] text-zinc-900 dark:text-zinc-100"
+      className="relative h-full w-full overflow-hidden bg-[#0C1017] text-zinc-900 dark:text-zinc-100"
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -511,9 +509,6 @@ export function App() {
         void handleImportFiles(e.dataTransfer.files);
       }}
     >
-      {nativeShell && <TitleBar />}
-
-      <div className="relative flex-1 overflow-hidden">
       {/* Razor-thin top progress indicator when busy */}
       {busy && (
         <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-[2px] overflow-hidden bg-white/10">
@@ -648,7 +643,6 @@ export function App() {
           </p>
         </div>
       )}
-      </div>
     </div>
   );
 }
