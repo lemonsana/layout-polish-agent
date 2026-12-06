@@ -1,21 +1,20 @@
 """2D spatial obstacle grid & collision evaluator for M1 PCB silkscreen layout.
 
 Shared single source of truth between `audit_silkscreen` and `solve_silkscreen_layout`,
-covering oriented copper pads, round vias, rounded/polygonal board outlines, standalone
-silkscreen `STRING` primitives, locked designators, and component body envelopes.
+covering oriented copper pads (including solder mask expansion and mounting holes),
+rounded/polygonal board outlines & cutouts, standalone silkscreen `STRING` primitives,
+locked designators, and component body envelopes (small vias are intentionally excluded).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
 
 from layout_polish.optimizers.geometry2d import (
     SpatialHash2D,
     aabb_distance,
     aabb_intersects_aabb,
-    aabb_intersects_circle,
     aabb_intersects_oriented_pad,
     aabb_overlap_area,
     box_inside_polygon,
@@ -26,7 +25,7 @@ from layout_polish.optimizers.geometry2d import (
     pad_world_aabb,
     point_to_segment_distance,
 )
-from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, SilkscreenItem, ViaItem
+from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, SilkscreenItem
 
 BBox = tuple[float, float, float, float]
 _SpatialHash2D = SpatialHash2D  # Backwards-compatible alias
@@ -52,13 +51,6 @@ class PadObstacle:
     aabb: BBox
     extra_margin_mil: float = 0.0
     is_mounting_hole: bool = False
-
-
-@dataclass(frozen=True)
-class ViaObstacle:
-    via_id: str
-    via: ViaItem
-    aabb: BBox
 
 
 @dataclass(frozen=True)
@@ -102,14 +94,13 @@ def component_body_bbox(comp: ComponentItem) -> BBox:
 
 
 class SilkscreenObstacleMap:
-    """2D obstacle map indexing pads, vias, board outlines, static silk texts, and component bodies."""
+    """2D obstacle map indexing pads, board outlines, static silk texts, and component bodies."""
 
     def __init__(
         self,
         pcb: PcbModel,
         *,
         pad_margin_mil: float = 2.0,
-        via_margin_mil: float = 1.0,
         silk_margin_mil: float = 2.0,
         board_margin_mil: float = 8.0,
         mounting_hole_margin_mil: float = 12.0,
@@ -118,7 +109,6 @@ class SilkscreenObstacleMap:
         locked_designators: list[SilkscreenItem] | None = None,
     ) -> None:
         self.pad_margin_mil = max(0.0, float(pad_margin_mil))
-        self.via_margin_mil = max(0.0, float(via_margin_mil))
         self.silk_margin_mil = max(0.0, float(silk_margin_mil))
         self.board_margin_mil = max(0.0, float(board_margin_mil))
         self.mounting_hole_margin_mil = max(0.0, float(mounting_hole_margin_mil))
@@ -129,7 +119,6 @@ class SilkscreenObstacleMap:
             1: SpatialHash2D(cell_size_mil),
             2: SpatialHash2D(cell_size_mil),
         }
-        self._via_grid = SpatialHash2D(cell_size_mil)
         self._static_silk_grids: dict[int, SpatialHash2D] = {
             3: SpatialHash2D(cell_size_mil),
             4: SpatialHash2D(cell_size_mil),
@@ -169,12 +158,6 @@ class SilkscreenObstacleMap:
                     self._pad_grids[2].insert(pbox, obs)
                 elif pad.layer_id in (1, 2):
                     self._pad_grids[pad.layer_id].insert(pbox, obs)
-
-        # Index vias (affect both top and bottom silkscreen)
-        for via in pcb.vias:
-            r = via.diameter * 0.5
-            vbox = (via.x - r, via.y - r, via.x + r, via.y + r)
-            self._via_grid.insert(vbox, ViaObstacle(via_id=via.via_id, via=via, aabb=vbox))
 
         # Index standalone silkscreen STRING primitives
         for st in pcb.silkscreen_texts:
@@ -240,17 +223,6 @@ class SilkscreenObstacleMap:
                 return obs
         return None
 
-    def find_via_overlap(
-        self,
-        box: BBox,
-        margin: float | None = None,
-    ) -> ViaObstacle | None:
-        m = self.via_margin_mil if margin is None else margin
-        for obs in self._via_grid.query(box, margin=m + 1.0):
-            if aabb_intersects_circle(box, obs.via.x, obs.via.y, obs.via.diameter * 0.5, margin=m):
-                return obs
-        return None
-
     def find_static_silk_overlap(
         self,
         box: BBox,
@@ -313,16 +285,13 @@ class SilkscreenObstacleMap:
         silk_layer_id: int,
         *,
         pad_margin: float | None = None,
-        via_margin: float | None = None,
         silk_margin: float | None = None,
         board_margin: float | None = None,
     ) -> bool:
-        """Fast boolean feasibility check against board outline, pads, vias, and static silkscreen."""
+        """Fast boolean feasibility check against board outline, pads, and static silkscreen."""
         if not self.is_inside_board(box, margin=board_margin):
             return True
         if self.find_pad_overlap(box, silk_layer_id, margin=pad_margin) is not None:
-            return True
-        if self.find_via_overlap(box, margin=via_margin) is not None:
             return True
         if self.find_static_silk_overlap(box, silk_layer_id, margin=silk_margin) is not None:
             return True
@@ -336,9 +305,6 @@ class SilkscreenObstacleMap:
         pad_hit = self.find_pad_overlap(box, silk_layer_id)
         if pad_hit is not None:
             return f"压焊盘 {pad_hit.label}"
-        via_hit = self.find_via_overlap(box)
-        if via_hit is not None:
-            return f"压过孔 {via_hit.via_id}"
         silk_hit = self.find_static_silk_overlap(box, silk_layer_id)
         if silk_hit is not None:
             return f"与固定丝印 {silk_hit.label} 重叠"
@@ -356,15 +322,6 @@ class SilkscreenObstacleMap:
 
         for obs in self._pad_grids[side].query(box, margin=cap_mil + self._max_pad_extra_margin):
             d = max(0.0, aabb_distance(box, obs.aabb) - obs.extra_margin_mil)
-            if d < best:
-                best = d
-                if best <= 0.0:
-                    return 0.0
-
-        for obs in self._via_grid.query(box, margin=cap_mil):
-            px = max(box[0], min(obs.via.x, box[2]))
-            py = max(box[1], min(obs.via.y, box[3]))
-            d = max(0.0, math.hypot(obs.via.x - px, obs.via.y - py) - obs.via.diameter * 0.5)
             if d < best:
                 best = d
                 if best <= 0.0:

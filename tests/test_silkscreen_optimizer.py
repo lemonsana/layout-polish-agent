@@ -492,6 +492,118 @@ class TestSilkscreenSyntheticSolver(unittest.TestCase):
             self.assertAlmostEqual(act.new_font_size, 40.0, places=3)
             self.assertAlmostEqual(act.new_stroke_width, 6.0, places=3)
 
+    def test_via_overlap_rule_removed_small_vias_do_not_displace_silkscreen(self) -> None:
+        pcb = PcbModel(
+            pcb_path=Path("via_ignored.epcb2"),
+            title="ViaIgnored",
+            board_outline=[["R", 0.0, 800.0, 800.0, 800.0, 0.0, 0.0]],
+        )
+        c1 = _make_comp("c1", "R1", 300.0, 300.0, silk_x=275.0, silk_y=325.0)
+        pcb.components[c1.comp_id] = c1
+        # Place a small via directly underneath R1's silkscreen text center
+        box = c1.silkscreen.approx_bbox()  # type: ignore[union-attr]
+        pcb.vias.append(ViaItem("v_under", "GND", (box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5, 24.0, 12.0))
+
+        aud = audit_silkscreen(pcb)
+        self.assertEqual(aud.total_conflicts, 0)
+        self.assertEqual(aud.total_issues, 0)
+
+        rep = optimize_silkscreen(pcb, dry_run=True)
+        self.assertEqual(rep.after.total_conflicts, 0)
+        self.assertEqual(len(rep.applied), 0)
+
+    def test_proximity_priority_hugs_component_and_pulls_far_label_close(self) -> None:
+        pcb = PcbModel(
+            pcb_path=Path("proximity.epcb2"),
+            title="Proximity",
+            board_outline=[["R", 0.0, 1000.0, 1000.0, 1000.0, 0.0, 0.0]],
+        )
+        # 1) R1 overlaps its pad; nearby pads restrict one side slightly, while far open area has high clearance
+        c1 = _make_comp("c1", "R1", 400.0, 400.0, silk_x=370.0, silk_y=390.0)
+        # 2) R2 is clean (no pad overlap), but stray 120 mil away from its body -> should be pulled close!
+        c2 = _make_comp("c2", "R2", 700.0, 400.0, silk_x=680.0, silk_y=550.0)
+        pcb.components[c1.comp_id] = c1
+        pcb.components[c2.comp_id] = c2
+
+        rep = optimize_silkscreen(pcb, dry_run=True)
+        self.assertEqual(rep.after.total_conflicts, 0)
+        by_des = {a.designator: a for a in rep.applied}
+        self.assertIn("R1", by_des)
+        self.assertIn("R2", by_des)
+        self.assertLessEqual(by_des["R1"].dist_to_comp_mil, 10.0)
+        self.assertLessEqual(by_des["R2"].dist_to_comp_mil, 10.0)
+        self.assertLessEqual(rep.after_max_dist_to_comp_mil, 10.0)
+
+    def test_unified_orientation_prefers_single_direction_with_tight_fallback(self) -> None:
+        # Case A: Vertical elongated components on a 0°-dominant board unify to 0°
+        pcb = PcbModel(
+            pcb_path=Path("orient.epcb2"),
+            title="Orient",
+            board_outline=[["R", 0.0, 1200.0, 1200.0, 1200.0, 0.0, 0.0]],
+        )
+        vert_pads = lambda cid, des, x, y: [
+            PadWorld(cid, des, f"{cid}_p1", "1", "N1", 1, x, y - 40.0, 30.0, 24.0, False, 0.0),
+            PadWorld(cid, des, f"{cid}_p2", "2", "N2", 1, x, y + 40.0, 30.0, 24.0, False, 0.0),
+        ]
+        # 4 horizontal reference resistors at 0° + 2 vertical elongated resistors at 90°/270°
+        for i in range(4):
+            pcb.components[f"ch{i}"] = _make_comp(f"ch{i}", f"R{i+1}", 200.0 + i * 160.0, 300.0, silk_x=180.0 + i * 160.0, silk_y=330.0, silk_angle=0.0)
+        pcb.components["cv1"] = _make_comp("cv1", "R10", 300.0, 600.0, silk_x=300.0, silk_y=600.0, silk_angle=90.0, pads=vert_pads("cv1", "R10", 300.0, 600.0))
+        pcb.components["cv2"] = _make_comp("cv2", "R11", 500.0, 600.0, silk_x=500.0, silk_y=600.0, silk_angle=270.0, pads=vert_pads("cv2", "R11", 500.0, 600.0))
+
+        rep0 = optimize_silkscreen(pcb, dry_run=True)
+        self.assertEqual(rep0.after.total_issues, 0)
+        self.assertEqual(rep0.preferred_angle_deg, 0.0)
+        self.assertEqual(rep0.after_unified_orientation_pct, 100.0)
+        for act in rep0.applied:
+            self.assertEqual(round(act.new_angle) % 360, 0)
+            self.assertLessEqual(act.dist_to_comp_mil, 12.0)
+
+        # Case B: Explicit preferred_angle_deg=90.0 unifies movable designators to 90°
+        rep90 = optimize_silkscreen(pcb, preferred_angle_deg=90.0, dry_run=True)
+        self.assertEqual(rep90.after.total_issues, 0)
+        self.assertEqual(rep90.preferred_angle_deg, 90.0)
+        self.assertEqual(rep90.after_unified_orientation_pct, 100.0)
+
+        # Case C: Ultra-narrow vertical corridor blocks 0° near component -> falls back to 90° right next to component
+        corridor = PcbModel(
+            pcb_path=Path("corridor.epcb2"),
+            title="Corridor",
+            board_outline=[["R", 0.0, 800.0, 800.0, 800.0, 0.0, 0.0]],
+        )
+        # Target resistor at (400, 400); huge pad blockers left/right/above/below leave a tall narrow vertical gap on the right
+        c_tgt = _make_comp(
+            "c_tgt", "R100", 400.0, 400.0,
+            silk_x=380.0, silk_y=390.0, silk_angle=0.0,
+            pads=vert_pads("c_tgt", "R100", 400.0, 400.0),
+        )
+        # Left wall pad and far-right wall pad create a ~65 mil wide vertical corridor at x=[420..485]
+        wall_left = ComponentItem(
+            "w_l", "W1", "fp", 1, 300.0, 400.0, 0.0,
+            pads=[PadWorld("w_l", "W1", "wp1", "1", "N", 1, 300.0, 400.0, 160.0, 400.0, False, 0.0)],
+        )
+        wall_right = ComponentItem(
+            "w_r", "W2", "fp", 1, 565.0, 400.0, 0.0,
+            pads=[PadWorld("w_r", "W2", "wp2", "1", "N", 1, 565.0, 400.0, 160.0, 400.0, False, 0.0)],
+        )
+        # Top and bottom walls box in y=[220..580] -> 0° R100 (~118 mil wide) cannot fit in x=[420..485] (65 mil wide), but 90° R100 (~53 mil wide) fits snugly!
+        wall_top = ComponentItem(
+            "w_t", "W3", "fp", 1, 430.0, 580.0, 0.0,
+            pads=[PadWorld("w_t", "W3", "wp3", "1", "N", 1, 430.0, 580.0, 400.0, 120.0, False, 0.0)],
+        )
+        wall_bot = ComponentItem(
+            "w_b", "W4", "fp", 1, 430.0, 220.0, 0.0,
+            pads=[PadWorld("w_b", "W4", "wp4", "1", "N", 1, 430.0, 220.0, 400.0, 120.0, False, 0.0)],
+        )
+        for comp in (c_tgt, wall_left, wall_right, wall_top, wall_bot):
+            corridor.components[comp.comp_id] = comp
+
+        rep_corr = optimize_silkscreen(corridor, preferred_angle_deg=0.0, dry_run=True)
+        self.assertEqual(rep_corr.after.total_conflicts, 0)
+        self.assertEqual(len(rep_corr.applied), 1)
+        self.assertEqual(round(rep_corr.applied[0].new_angle) % 360, 90)
+        self.assertLessEqual(rep_corr.applied[0].dist_to_comp_mil, 12.0)
+
 
 class TestSilkscreenRealBoards(unittest.TestCase):
     def _verify_headless_open(self, manifest_path: Path) -> None:
@@ -526,10 +638,12 @@ class TestSilkscreenRealBoards(unittest.TestCase):
                 validate=(LIVE_CLI is not None),
                 cli=LIVE_CLI,
             )
-            self.assertGreaterEqual(rep.before.total_conflicts, 25)
+            self.assertGreaterEqual(rep.before.total_conflicts, 10)
             self.assertEqual(rep.after.total_conflicts, 0)
             self.assertEqual(rep.after.total_issues, 0)
             self.assertEqual(rep.conflict_reduction_pct, 100.0)
+            self.assertGreaterEqual(rep.after_unified_orientation_pct, 95.0)
+            self.assertLessEqual(rep.after_max_dist_to_comp_mil, 15.0)
             self.assertEqual(len(rep.skipped), 0)
             self.assertIsNotNone(rep.writeback)
             assert rep.writeback is not None
@@ -564,11 +678,13 @@ class TestSilkscreenRealBoards(unittest.TestCase):
                 allow_preexisting_errors=True,
                 cli=LIVE_CLI,
             )
-            self.assertGreaterEqual(rep.before.total_conflicts, 25)
+            self.assertGreaterEqual(rep.before.total_conflicts, 15)
             self.assertGreaterEqual(len(rep.before.non_standard_angles), 5)
             self.assertEqual(rep.after.total_conflicts, 0)
             self.assertEqual(rep.after.total_issues, 0)
             self.assertEqual(rep.conflict_reduction_pct, 100.0)
+            self.assertGreaterEqual(rep.after_unified_orientation_pct, 95.0)
+            self.assertLessEqual(rep.after_max_dist_to_comp_mil, 15.0)
             self.assertIsNotNone(rep.writeback)
             assert rep.writeback is not None
             self.assertTrue(rep.writeback.changed)
@@ -611,6 +727,8 @@ class TestSilkscreenRealBoards(unittest.TestCase):
             self.assertEqual(board["after"]["total_conflict_count"], 0)
             self.assertEqual(board["after"]["total_issue_count"], 0)
             self.assertEqual(board["summary"]["conflict_reduction_pct"], 100.0)
+            self.assertGreaterEqual(board["summary"]["after_unified_orientation_pct"], 95.0)
+            self.assertLessEqual(board["summary"]["after_max_dist_to_comp_mil"], 15.0)
             self.assertIsNotNone(board["writeback"]["snapshot_path"])
             self.assertTrue(Path(board["writeback"]["snapshot_path"]).is_file())
             if LIVE_CLI is not None:

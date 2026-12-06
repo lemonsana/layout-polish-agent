@@ -41,8 +41,6 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
         parts = []
         if silk.get("pad_overlap_count"):
             parts.append(f"压焊盘 {silk['pad_overlap_count']}")
-        if silk.get("via_overlap_count"):
-            parts.append(f"压过孔 {silk['via_overlap_count']}")
         if silk.get("silk_overlap_count"):
             parts.append(f"丝印互叠 {silk['silk_overlap_count']}")
         if silk.get("out_of_board_count"):
@@ -62,7 +60,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
                     if silk_conflicts > 0
                     else f"统一规范 {silk_issues} 处丝印朝向与字号"
                 ),
-                "reason": "检测到 " + " · ".join(parts) + "，可自动无碰撞重排并统一 0°/90° 朝向。",
+                "reason": "检测到 " + " · ".join(parts) + "，可自动无碰撞重排，贴近所属器件并尽量统一朝向。",
                 "action": {
                     "kind": "run",
                     "command": "silkscreen",

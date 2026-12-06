@@ -335,7 +335,6 @@ def render_board_svg(
         flagged: dict[str, list[str]] = {}
         for kind, rows in (
             ("压焊盘", silk_audit.pad_overlaps),
-            ("压过孔", silk_audit.via_overlaps),
             ("互叠", silk_audit.silk_overlaps),
             ("出板框", silk_audit.out_of_board),
             ("非标角", silk_audit.non_standard_angles),

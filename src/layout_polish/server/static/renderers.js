@@ -28,10 +28,12 @@
 
   const SILK_REASON_LABELS = {
     PAD_OVERLAP: "压焊盘",
-    VIA_OVERLAP: "压过孔",
     SILK_OVERLAP: "丝印互叠",
     OUT_OF_BOARD: "出板框",
     NON_STANDARD_ANGLE: "倒字朝向",
+    ORIENTATION_UNIFIED: "统一朝向",
+    PROXIMITY_OPTIMIZED: "贴近器件",
+    BODY_AVOIDANCE: "避让器件本体",
     UNDERSIZED_TEXT: "字号过小",
     FONT_NORMALIZED: "统一字高",
     STROKE_NORMALIZED: "统一线宽",
@@ -174,7 +176,6 @@
     if (silkIssues > 0) {
       const silkParts = [];
       if (silk.pad_overlap_count) silkParts.push("压焊盘 " + silk.pad_overlap_count);
-      if (silk.via_overlap_count) silkParts.push("压过孔 " + silk.via_overlap_count);
       if (silk.silk_overlap_count) silkParts.push("丝印互叠 " + silk.silk_overlap_count);
       if (silk.out_of_board_count) silkParts.push("出板框 " + silk.out_of_board_count);
       if (silk.non_standard_angle_count) silkParts.push("倒字朝向 " + silk.non_standard_angle_count);
@@ -183,7 +184,7 @@
         mode: "auto",
         priority: silkConf > 0 ? "P0" : "P1",
         title: silkConf > 0 ? "自动重排丝印，消除 " + silkConf + " 处空间冲突" : "统一规范 " + silkIssues + " 处丝印朝向与字号",
-        reason: (silkParts.length ? "检测到 " + silkParts.join(" · ") + "，" : "") + "可自动无碰撞重排并统一 0°/90° 朝向。",
+        reason: (silkParts.length ? "检测到 " + silkParts.join(" · ") + "，" : "") + "可自动无碰撞重排，贴近所属器件并尽量统一朝向。",
         action: { kind: "run", command: "silkscreen", options: {}, dry_run: true, button_label: "一键预览丝印重排" },
       });
     }
@@ -312,7 +313,6 @@
         metricRow(
           "丝印冲突 (M1)",
           "压焊盘 " + (silk.pad_overlap_count || 0)
-            + " · 压过孔 " + (silk.via_overlap_count || 0)
             + " · 互叠 " + (silk.silk_overlap_count || 0)
             + " · 出板框 " + (silk.out_of_board_count || 0),
           silkPill,
@@ -392,14 +392,6 @@
           x_mil: s.x_mil,
           y_mil: s.y_mil,
           label: "M1 压焊盘 " + s.designator,
-        });
-      });
-      ((silk.samples || {}).via_overlaps || []).slice(0, 3).forEach((s) => {
-        detailLines.push({
-          text: "[丝印压过孔] " + s.designator,
-          x_mil: s.x_mil,
-          y_mil: s.y_mil,
-          label: "M1 压过孔 " + s.designator,
         });
       });
       ((silk.samples || {}).silk_overlaps || []).slice(0, 3).forEach((s) => {
@@ -812,7 +804,6 @@
       const confSub =
         "下降 " + (s.conflict_reduction_pct ?? 0) + "%"
         + "（焊盘 " + (bf.pad_overlap_count ?? 0) + "→" + (af.pad_overlap_count ?? 0)
-        + " · 过孔 " + (bf.via_overlap_count ?? 0) + "→" + (af.via_overlap_count ?? 0)
         + " · 互叠 " + (bf.silk_overlap_count ?? 0) + "→" + (af.silk_overlap_count ?? 0)
         + " · 出板框 " + (bf.out_of_board_count ?? 0) + "→" + (af.out_of_board_count ?? 0) + "）";
       list.appendChild(
@@ -831,6 +822,18 @@
           (s.after_issues ?? 0) === 0 ? "ok" : "warn"
         )
       );
+      if (s.after_unified_orientation_pct !== undefined && s.after_avg_dist_to_comp_mil !== undefined) {
+        const prefAng = Math.round(Number(s.preferred_angle_deg ?? 0));
+        list.appendChild(
+          metricRow(
+            "排版质量",
+            "朝向统一（" + prefAng + "°）："
+              + (s.before_unified_orientation_pct ?? 100) + "% → " + s.after_unified_orientation_pct + "%",
+            "均距 " + s.after_avg_dist_to_comp_mil + " mil · 最大 " + (s.after_max_dist_to_comp_mil ?? 0) + " mil",
+            (s.after_unified_orientation_pct ?? 0) >= 95 ? "ok" : "accent"
+          )
+        );
+      }
       list.appendChild(
         metricRow(
           "调整统计",
@@ -854,7 +857,7 @@
         const rs = (a.reasons || []).map((r) => SILK_REASON_LABELS[r] || r).join("/");
         return {
           text: a.designator + (rs ? " [" + rs + "]" : "")
-            + "：挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°",
+            + "：距器件 " + (a.dist_to_comp_mil ?? 0) + " mil，挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°",
           x_mil: af.x_mil ?? bf.x_mil,
           y_mil: af.y_mil ?? bf.y_mil,
           label: "M1 丝印 " + a.designator,
@@ -1056,7 +1059,7 @@
     const list = el("div", "metric-list");
     const fmtVal = (k) => (am ? (bm[k] ?? 0) + " → " + (am[k] ?? 0) : String(bm[k] ?? 0));
 
-    list.appendChild(metricRow("丝印冲突 (M1)", "焊盘 / 过孔 / 互叠 / 出板框", fmtVal("silk_conflicts"), (am ? am.silk_conflicts : bm.silk_conflicts) === 0 ? "ok" : "warn"));
+    list.appendChild(metricRow("丝印冲突 (M1)", "焊盘 / 互叠 / 出板框", fmtVal("silk_conflicts"), (am ? am.silk_conflicts : bm.silk_conflicts) === 0 ? "ok" : "warn"));
     list.appendChild(metricRow("直角/锐角 (M2)", "可倒角拐点 " + (am ? am.angles_chamferable : (bm.angles_chamferable ?? 0)) + " 处", fmtVal("angles_total"), "accent"));
     list.appendChild(metricRow("去耦与差分 (M3/M4)", "差分对 " + (bm.diff_pairs ?? 0) + " 组（超差 " + (bm.diff_warns ?? 0) + "）", "去耦 " + fmtVal("decouple_issues"), (bm.decouple_issues || 0) === 0 ? "ok" : "warn"));
     list.appendChild(metricRow("电源与地回流 (M5)", "电源模块 " + (bm.m5_power_modules ?? 0) + " · 跨缝 " + (bm.m5_split_crossings ?? 0) + " · 混排 " + (bm.m5_domain_mixing ?? 0), fmtVal("m5_issues") + " 项", (bm.m5_errors || 0) > 0 ? "err" : "accent"));

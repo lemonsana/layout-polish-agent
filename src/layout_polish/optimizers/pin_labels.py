@@ -4,7 +4,7 @@ Combines `.esch2` + AI semantic pin labels (`agent/pin_semantics.py`) with the s
 `SilkscreenObstacleMap` 2D obstacle grid and `Epcb2Writer` (snapshot backup + LF output +
 `lceda-pro format validate` zero-new-ERROR gate) to place crisp, readable `STRING` pin
 labels (`GND`, `3V3`, `SWDIO`, `SWCLK`, `SCL`, `SDA`, `TX`, `RX`, ...) without touching
-pads, vias, board edges, or existing silkscreen.
+pads, board edges, or existing silkscreen.
 """
 
 from __future__ import annotations
@@ -364,7 +364,6 @@ def generate_pin_labels(
     min_font_size_mil: float = 31.5,
     stroke_width_mil: float = 6.0,
     pad_margin_mil: float = 2.0,
-    via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
     board_margin_mil: float = 8.0,
     skip_existing: bool = True,
@@ -388,7 +387,6 @@ def generate_pin_labels(
     obs_map = SilkscreenObstacleMap(
         model,
         pad_margin_mil=pad_margin_mil,
-        via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
         locked_designators=existing_designators,

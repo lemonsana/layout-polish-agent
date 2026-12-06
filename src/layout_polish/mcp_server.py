@@ -137,7 +137,6 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
     }
     silk_margins = {
         "pad_margin_mil": {"type": "number", "default": 2.0},
-        "via_margin_mil": {"type": "number", "default": 1.0},
         "silk_margin_mil": {"type": "number", "default": 2.0},
         "board_margin_mil": {"type": "number", "default": 8.0},
     }
@@ -163,6 +162,11 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "target_font_size_mil": {"type": "number"},
                 "target_stroke_mil": {"type": "number"},
                 "allow_adaptive_font_shrink": {"type": "boolean", "default": True},
+                "preferred_angle_deg": {
+                    "type": "number",
+                    "enum": [0, 90],
+                    "description": "Optional unified silkscreen orientation in degrees (0 or 90; omit for auto-detect).",
+                },
                 "repack_all": {"type": "boolean", "default": False},
                 "seed": {"type": "integer", "default": 42},
             },

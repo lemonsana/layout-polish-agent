@@ -1,9 +1,11 @@
 """M1: PCB silkscreen 2D collision auditor & global collision-free auto-layout optimizer.
 
-Unifies 2D obstacle detection (oriented copper pads, round vias, rounded/polygonal board
-outlines, standalone silkscreen strings, and sibling designators) with multi-objective
-candidate scoring + SA/local-search optimization and safe `Epcb2Writer` writeback
-(snapshot backup + LF output + `lceda-pro format validate` zero-new-ERROR gate).
+Unifies 2D obstacle detection (oriented copper pads, rounded/polygonal board outlines
+& cutouts, standalone silkscreen strings, and sibling designators) with multi-objective
+candidate scoring (component proximity, unified orientation, ownership unambiguity,
+body avoidance, clearance, and stability) + SA/local-search optimization and safe
+`Epcb2Writer` writeback (snapshot backup + LF output + `lceda-pro format validate`
+zero-new-ERROR gate). Small vias are intentionally excluded from collision rules.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from typing import Any
 
 from layout_polish.bridge.lceda_cli import LcedaCli
 from layout_polish.optimizers.canvas_ops import build_silkscreen_canvas_ops
-from layout_polish.optimizers.geometry2d import aabb_intersects_aabb
+from layout_polish.optimizers.geometry2d import aabb_distance, aabb_intersects_aabb
 from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
 from layout_polish.optimizers.silkscreen_solver import (
     SilkscreenSolverConfig,
@@ -31,7 +33,6 @@ from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel, Silkscree
 class SilkscreenAuditReport:
     total_visible: int
     pad_overlaps: list[dict[str, Any]]
-    via_overlaps: list[dict[str, Any]]
     silk_overlaps: list[dict[str, Any]]
     non_standard_angles: list[dict[str, Any]]
     undersized_text: list[dict[str, Any]]
@@ -39,13 +40,8 @@ class SilkscreenAuditReport:
 
     @property
     def total_conflicts(self) -> int:
-        """Total spatial collision conflicts (pad + via + silk-to-silk + out-of-board)."""
-        return (
-            len(self.pad_overlaps)
-            + len(self.via_overlaps)
-            + len(self.silk_overlaps)
-            + len(self.out_of_board)
-        )
+        """Total spatial collision conflicts (pad + silk-to-silk + out-of-board)."""
+        return len(self.pad_overlaps) + len(self.silk_overlaps) + len(self.out_of_board)
 
     @property
     def total_issues(self) -> int:
@@ -56,7 +52,6 @@ class SilkscreenAuditReport:
         return {
             "total_visible_designators": self.total_visible,
             "pad_overlap_count": len(self.pad_overlaps),
-            "via_overlap_count": len(self.via_overlaps),
             "silk_overlap_count": len(self.silk_overlaps),
             "out_of_board_count": len(self.out_of_board),
             "total_conflict_count": self.total_conflicts,
@@ -65,7 +60,6 @@ class SilkscreenAuditReport:
             "total_issue_count": self.total_issues,
             "samples": {
                 "pad_overlaps": self.pad_overlaps[:8],
-                "via_overlaps": self.via_overlaps[:8],
                 "silk_overlaps": self.silk_overlaps[:8],
                 "out_of_board": self.out_of_board[:8],
             },
@@ -78,13 +72,12 @@ def audit_silkscreen(
     min_stroke_mil: float = 5.5,      # ~0.14mm JLC recommended silkscreen stroke
     *,
     pad_margin_mil: float = 2.0,
-    via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
     board_margin_mil: float = 8.0,
     mounting_hole_margin_mil: float = 12.0,
     use_solder_mask_expansion: bool = True,
 ) -> SilkscreenAuditReport:
-    """Audit visible PCB designators for pad/via/board/silk collisions and JLC DFM limits."""
+    """Audit visible PCB designators for pad/board/silk collisions and JLC DFM limits."""
     items: list[SilkscreenItem] = [
         c.silkscreen
         for c in pcb.components.values()
@@ -93,7 +86,6 @@ def audit_silkscreen(
     obs_map = SilkscreenObstacleMap(
         pcb,
         pad_margin_mil=pad_margin_mil,
-        via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
         mounting_hole_margin_mil=mounting_hole_margin_mil,
@@ -102,7 +94,6 @@ def audit_silkscreen(
     item_boxes = [(it, it.approx_bbox()) for it in items]
 
     pad_overlaps: list[dict[str, Any]] = []
-    via_overlaps: list[dict[str, Any]] = []
     silk_overlaps: list[dict[str, Any]] = []
     out_of_board: list[dict[str, Any]] = []
     non_standard_angles: list[dict[str, Any]] = []
@@ -115,12 +106,6 @@ def audit_silkscreen(
         if pad_hit is not None:
             pad_overlaps.append(
                 {"designator": it.designator, "pad": pad_hit.label, "layerId": it.layer_id, "x_mil": cx, "y_mil": cy}
-            )
-
-        via_hit = obs_map.find_via_overlap(box)
-        if via_hit is not None:
-            via_overlaps.append(
-                {"designator": it.designator, "via": via_hit.via_id, "layerId": it.layer_id, "x_mil": cx, "y_mil": cy}
             )
 
         if not obs_map.is_inside_board(box):
@@ -174,7 +159,6 @@ def audit_silkscreen(
     return SilkscreenAuditReport(
         total_visible=len(items),
         pad_overlaps=pad_overlaps,
-        via_overlaps=via_overlaps,
         silk_overlaps=silk_overlaps,
         non_standard_angles=non_standard_angles,
         undersized_text=undersized_text,
@@ -261,6 +245,12 @@ class SilkscreenOptimizeReport:
     conflict_reduction_pct: float = 100.0
     issue_reduction_pct: float = 100.0
     sa_steps_run: int = 0
+    preferred_angle_deg: float = 0.0
+    before_unified_orientation_pct: float = 100.0
+    after_unified_orientation_pct: float = 100.0
+    before_avg_dist_to_comp_mil: float = 0.0
+    after_avg_dist_to_comp_mil: float = 0.0
+    after_max_dist_to_comp_mil: float = 0.0
     writeback: WriteBackResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -281,6 +271,12 @@ class SilkscreenOptimizeReport:
                 "after_issues": self.after.total_issues,
                 "issue_reduction_pct": round(self.issue_reduction_pct, 2),
                 "sa_steps_run": self.sa_steps_run,
+                "preferred_angle_deg": round(self.preferred_angle_deg, 1),
+                "before_unified_orientation_pct": round(self.before_unified_orientation_pct, 2),
+                "after_unified_orientation_pct": round(self.after_unified_orientation_pct, 2),
+                "before_avg_dist_to_comp_mil": round(self.before_avg_dist_to_comp_mil, 2),
+                "after_avg_dist_to_comp_mil": round(self.after_avg_dist_to_comp_mil, 2),
+                "after_max_dist_to_comp_mil": round(self.after_max_dist_to_comp_mil, 2),
             },
             "applied": [a.to_dict() for a in self.applied],
             "skipped": [s.to_dict() for s in self.skipped],
@@ -293,8 +289,6 @@ def _collect_before_reasons(report: SilkscreenAuditReport) -> dict[str, list[str
     reasons: dict[str, list[str]] = {}
     for hit in report.pad_overlaps:
         reasons.setdefault(hit["designator"], []).append("PAD_OVERLAP")
-    for hit in report.via_overlaps:
-        reasons.setdefault(hit["designator"], []).append("VIA_OVERLAP")
     for hit in report.out_of_board:
         reasons.setdefault(hit["designator"], []).append("OUT_OF_BOARD")
     for hit in report.silk_overlaps:
@@ -319,7 +313,6 @@ def optimize_silkscreen(
     pcb: PcbModel | str | Path,
     *,
     pad_margin_mil: float = 2.0,
-    via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
     board_margin_mil: float = 8.0,
     mounting_hole_margin_mil: float = 12.0,
@@ -329,6 +322,7 @@ def optimize_silkscreen(
     target_font_size_mil: float | None = None,
     target_stroke_mil: float | None = None,
     allow_adaptive_font_shrink: bool = True,
+    preferred_angle_deg: float | None = None,
     max_search_radius_mil: float = 520.0,
     sa_iterations: int = 3200,
     seed: int = 42,
@@ -346,7 +340,6 @@ def optimize_silkscreen(
         "min_font_size_mil": min_font_size_mil,
         "min_stroke_mil": min_stroke_mil,
         "pad_margin_mil": pad_margin_mil,
-        "via_margin_mil": via_margin_mil,
         "silk_margin_mil": silk_margin_mil,
         "board_margin_mil": board_margin_mil,
         "mounting_hole_margin_mil": mounting_hole_margin_mil,
@@ -380,7 +373,6 @@ def optimize_silkscreen(
     obs_map = SilkscreenObstacleMap(
         model,
         pad_margin_mil=pad_margin_mil,
-        via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
         mounting_hole_margin_mil=mounting_hole_margin_mil,
@@ -389,7 +381,6 @@ def optimize_silkscreen(
     )
     cfg = SilkscreenSolverConfig(
         pad_margin_mil=pad_margin_mil,
-        via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
         min_font_size_mil=min_font_size_mil,
@@ -397,13 +388,14 @@ def optimize_silkscreen(
         target_font_size_mil=target_font_size_mil,
         target_stroke_mil=target_stroke_mil,
         allow_adaptive_font_shrink=allow_adaptive_font_shrink,
+        preferred_angle_deg=preferred_angle_deg,
         max_search_radius_mil=max_search_radius_mil,
         sa_iterations=sa_iterations,
         seed=seed,
         repack_all=repack_all,
     )
 
-    solver_res = solve_silkscreen_layout(movable_pairs, obs_map, cfg)
+    solver_res = solve_silkscreen_layout(movable_pairs, obs_map, cfg, locked_items=locked_items)
     applied: list[SilkscreenAction] = []
     unchanged_count = 0
     action_by_attr: dict[str, SilkscreenAction] = {}
@@ -427,12 +419,22 @@ def optimize_silkscreen(
 
         cand = out.chosen
         reasons = list(before_reasons.get(out.item.designator, []))
+        if round(out.item.angle) % 360 != round(cand.angle) % 360 and "NON_STANDARD_ANGLE" not in reasons:
+            reasons.append("ORIENTATION_UNIFIED")
         if target_font_size_mil is not None and abs(cand.font_size - out.item.font_size) > 1e-4:
             reasons.append("FONT_NORMALIZED")
         if target_stroke_mil is not None and abs(cand.stroke_width - out.item.stroke_width) > 1e-4:
             reasons.append("STROKE_NORMALIZED")
         if not reasons:
-            reasons.append("REPACK" if repack_all else "NEIGHBOR_NUDGE")
+            orig_box = out.item.approx_bbox()
+            orig_dist = aabb_distance(orig_box, obs_map.comp_bodies[out.comp.comp_id])
+            _, orig_other_ov, _ = obs_map.body_and_ambiguity_metrics(orig_box, out.comp.comp_id, out.item.layer_id)
+            if orig_other_ov > 0.10:
+                reasons.append("BODY_AVOIDANCE")
+            elif orig_dist > 20.0 and cand.dist_to_comp < orig_dist - 3.0:
+                reasons.append("PROXIMITY_OPTIMIZED")
+            else:
+                reasons.append("REPACK" if repack_all else "NEIGHBOR_NUDGE")
 
         action = SilkscreenAction(
             designator=out.item.designator,
@@ -501,6 +503,35 @@ def optimize_silkscreen(
         sim_pcb.components = sim_comps
         after_report = audit_silkscreen(sim_pcb, **audit_kwargs)
 
+    pref_deg = solver_res.preferred_angle_deg
+    pref_int = int(pref_deg)
+    before_angs: list[int] = []
+    after_angs: list[int] = []
+    before_dists: list[float] = []
+    after_dists: list[float] = []
+    for comp in model.components.values():
+        sk = comp.silkscreen
+        if sk is None or not sk.visible or not sk.designator:
+            continue
+        b_ang = round(sk.angle) % 360
+        b_dist = aabb_distance(sk.approx_bbox(), obs_map.comp_bodies[comp.comp_id])
+        before_angs.append(b_ang)
+        before_dists.append(b_dist)
+        act = action_by_attr.get(sk.attr_id)
+        if act is not None:
+            after_angs.append(round(act.new_angle) % 360)
+            after_dists.append(act.dist_to_comp_mil)
+        else:
+            after_angs.append(b_ang)
+            after_dists.append(b_dist)
+
+    n_vis = len(before_angs)
+    before_uni_pct = (sum(1 for a in before_angs if a == pref_int) * 100.0 / n_vis) if n_vis else 100.0
+    after_uni_pct = (sum(1 for a in after_angs if a == pref_int) * 100.0 / n_vis) if n_vis else 100.0
+    before_avg_dist = (sum(before_dists) / n_vis) if n_vis else 0.0
+    after_avg_dist = (sum(after_dists) / n_vis) if n_vis else 0.0
+    after_max_dist = max(after_dists) if after_dists else 0.0
+
     return SilkscreenOptimizeReport(
         pcb_path=str(model.pcb_path),
         dry_run=dry_run,
@@ -512,5 +543,11 @@ def optimize_silkscreen(
         conflict_reduction_pct=_reduction_pct(before_report.total_conflicts, after_report.total_conflicts),
         issue_reduction_pct=_reduction_pct(before_report.total_issues, after_report.total_issues),
         sa_steps_run=solver_res.sa_steps_run,
+        preferred_angle_deg=pref_deg,
+        before_unified_orientation_pct=before_uni_pct,
+        after_unified_orientation_pct=after_uni_pct,
+        before_avg_dist_to_comp_mil=before_avg_dist,
+        after_avg_dist_to_comp_mil=after_avg_dist,
+        after_max_dist_to_comp_mil=after_max_dist,
         writeback=writeback_res,
     )

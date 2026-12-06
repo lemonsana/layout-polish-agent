@@ -190,7 +190,7 @@ class TestCanvasOpsGeneration(unittest.TestCase):
         # M1 silkscreen dry_run generates deterministic modify_attributes + audit coordinates
         audit = audit_silkscreen(pcb)
         self.assertGreater(audit.total_conflicts, 0)
-        for sample_key in ("pad_overlaps", "via_overlaps", "silk_overlaps", "out_of_board"):
+        for sample_key in ("pad_overlaps", "silk_overlaps", "out_of_board"):
             for item in audit.to_dict()["samples"][sample_key]:
                 self.assertIn("x_mil", item)
                 self.assertIn("y_mil", item)

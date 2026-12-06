@@ -138,7 +138,6 @@ def _collect_checklist_rows(snap: BoardAuditSnapshot) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     for kind, items in (
         ("丝印压焊盘", snap.silk.pad_overlaps),
-        ("丝印压过孔", snap.silk.via_overlaps),
         ("丝印互叠", snap.silk.silk_overlaps),
         ("丝印出板框", snap.silk.out_of_board),
         ("非标准倒字", snap.silk.non_standard_angles),

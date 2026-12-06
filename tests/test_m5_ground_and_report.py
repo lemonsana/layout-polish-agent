@@ -380,7 +380,6 @@ class TestM5FaultMatrixAndBoundaries(unittest.TestCase):
                     total_conflicts=0,
                     total_issues=0,
                     pad_overlaps=[],
-                    via_overlaps=[],
                     silk_overlaps=[],
                     out_of_board=[],
                     non_standard_angles=[],

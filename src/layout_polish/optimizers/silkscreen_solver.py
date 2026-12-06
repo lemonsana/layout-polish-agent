@@ -16,6 +16,7 @@ from layout_polish.optimizers.silkscreen_candidates import (
     SilkscreenSolverConfig,
     expand_conflict_free_candidate,
     generate_candidates,
+    resolve_preferred_angle,
 )
 from layout_polish.optimizers.silkscreen_grid import BBox, SilkscreenObstacleMap
 from layout_polish.parser.eprj3_loader import ComponentItem, SilkscreenItem
@@ -41,6 +42,7 @@ class SolverResult:
     outcomes: list[SolverItemOutcome] = field(default_factory=list)
     residual_silk_conflicts: int = 0
     sa_steps_run: int = 0
+    preferred_angle_deg: float = 0.0
 
 
 def _pair_penalty(box_a: BBox, box_b: BBox, margin: float) -> float:
@@ -288,6 +290,8 @@ def _solve_layer_group(
     obs_map: SilkscreenObstacleMap,
     cfg: SilkscreenSolverConfig,
     fixed_boxes: list[BBox] | None = None,
+    *,
+    preferred_angle: float = 0.0,
 ) -> tuple[list[SilkCandidate], int, int]:
     """Solve one silkscreen layer via MRV greedy + SA + 1-opt/2-opt polish + live expansion."""
     m = len(entries)
@@ -314,11 +318,18 @@ def _solve_layer_group(
                 neighbors[i].append(j)
                 neighbors[j].append(i)
 
-    # Phase A: Prioritized greedy init (ultra-constrained first, then clean items, then MRV)
+    # Phase A: Prioritized greedy init (ultra-constrained first, then clean unified items, then MRV)
+    pref_int = int(preferred_angle)
     order = sorted(
         range(m),
         key=lambda i: (
-            0 if len(cands_list[i]) <= 3 else (1 if (orig_clean_list[i] and not cfg.repack_all) else 2),
+            0
+            if len(cands_list[i]) <= 3
+            else (
+                1
+                if (orig_clean_list[i] and not cfg.repack_all and (round(entries[i][0].angle) % 360) == pref_int)
+                else 2
+            ),
             len(cands_list[i]),
             entries[i][0].designator,
         ),
@@ -350,7 +361,9 @@ def _solve_layer_group(
             if not any(aabb_intersects_aabb(chosen[i].box, ob, margin) for ob in other_boxes):
                 continue
             item, comp, _, _ = entries[i]
-            extra = expand_conflict_free_candidate(item, comp, obs_map, cfg, other_boxes)
+            extra = expand_conflict_free_candidate(
+                item, comp, obs_map, cfg, other_boxes, preferred_angle=preferred_angle
+            )
             if extra is not None:
                 chosen[i] = extra
 
@@ -367,15 +380,18 @@ def solve_silkscreen_layout(
     movable_pairs: list[tuple[SilkscreenItem, ComponentItem]],
     obs_map: SilkscreenObstacleMap,
     config: SilkscreenSolverConfig | None = None,
+    *,
+    locked_items: list[SilkscreenItem] | None = None,
 ) -> SolverResult:
     """Solve global collision-free `(x, y, angle, font_size, stroke_width)` for all movable designators."""
     cfg = config or SilkscreenSolverConfig()
+    pref_angle = resolve_preferred_angle(movable_pairs, locked_items or [], cfg)
     outcomes_by_attr: dict[str, SolverItemOutcome] = {}
     layer_groups: dict[int, list[tuple[SilkscreenItem, ComponentItem, list[SilkCandidate], bool]]] = {}
     immovable_by_layer: dict[int, list[BBox]] = {}
 
     for item, comp in movable_pairs:
-        cands, orig_clean = generate_candidates(item, comp, obs_map, cfg)
+        cands, orig_clean = generate_candidates(item, comp, obs_map, cfg, preferred_angle=pref_angle)
         if not cands:
             reason = obs_map.static_conflict_reason(item.approx_bbox(), item.layer_id) or "周边无满足安全间距的空闲区域"
             outcomes_by_attr[item.attr_id] = SolverItemOutcome(
@@ -424,7 +440,9 @@ def solve_silkscreen_layout(
                 break
             fixed_boxes.extend(newly_fixed)
 
-        chosen_list, res_conf, sa_steps = _solve_layer_group(group, obs_map, cfg, fixed_boxes=fixed_boxes)
+        chosen_list, res_conf, sa_steps = _solve_layer_group(
+            group, obs_map, cfg, fixed_boxes=fixed_boxes, preferred_angle=pref_angle
+        )
         total_sa_steps += sa_steps
 
         still_conflicting: set[int] = set()
@@ -467,4 +485,9 @@ def solve_silkscreen_layout(
             )
 
     ordered = [outcomes_by_attr[item.attr_id] for item, _ in movable_pairs]
-    return SolverResult(outcomes=ordered, residual_silk_conflicts=total_residual, sa_steps_run=total_sa_steps)
+    return SolverResult(
+        outcomes=ordered,
+        residual_silk_conflicts=total_residual,
+        sa_steps_run=total_sa_steps,
+        preferred_angle_deg=pref_angle,
+    )

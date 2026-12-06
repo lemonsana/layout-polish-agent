@@ -36,7 +36,7 @@ class TestRealEprj3Boards(unittest.TestCase):
         self.assertGreaterEqual(len(pcb.tracks), 900)
 
         silk = audit_silkscreen(pcb)
-        self.assertGreater(len(silk.pad_overlaps) + len(silk.via_overlaps) + len(silk.silk_overlaps), 0)
+        self.assertGreater(len(silk.pad_overlaps) + len(silk.silk_overlaps), 0)
 
         angles = check_right_angles(pcb)
         self.assertGreater(len(angles), 0)

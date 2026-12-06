@@ -59,9 +59,16 @@ def _silk_summary(res: dict[str, Any]) -> str:
         bf_oob = int((b.get("before") or {}).get("out_of_board_count") or 0)
         af_oob = int((b.get("after") or {}).get("out_of_board_count") or 0)
         oob_txt = f"（含出板框 {bf_oob} → {af_oob}）" if (bf_oob > 0 or af_oob > 0) else ""
+        quality_txt = ""
+        if "after_unified_orientation_pct" in s and "after_avg_dist_to_comp_mil" in s:
+            pref_ang = int(round(float(s.get("preferred_angle_deg", 0.0))))
+            quality_txt = (
+                f"，朝向统一 {s['after_unified_orientation_pct']}%（{pref_ang}°），"
+                f"距器件均距 {s['after_avg_dist_to_comp_mil']} mil"
+            )
         parts.append(
             f"冲突 {s['before_conflicts']} → {s['after_conflicts']}{oob_txt}（下降 {s['conflict_reduction_pct']}%），"
-            f"挪动 {s['applied_count']} 个位号，跳过 {s['skipped_count']} 个"
+            f"挪动 {s['applied_count']} 个位号，跳过 {s['skipped_count']} 个{quality_txt}"
         )
     head = "丝印重排预览（未写盘）" if res.get("dry_run") else "丝印重排已写回"
     return f"{head}：" + "；".join(parts) + "。"
