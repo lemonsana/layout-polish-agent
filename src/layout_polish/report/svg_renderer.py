@@ -10,8 +10,13 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.checkers.copper_index import deduplicate_layer_regions
-from layout_polish.optimizers.geometry2d import _iter_pour_polygons, decode_outline_polygons, pad_world_aabb
-from layout_polish.parser.eprj3_loader import PcbModel
+from layout_polish.optimizers.geometry2d import (
+    _iter_pour_polygons,
+    arc_center_radius_two_point,
+    decode_outline_polygons,
+    pad_world_aabb,
+)
+from layout_polish.parser.eprj3_loader import PcbModel, TrackArc
 
 if TYPE_CHECKING:
     from layout_polish.checkers.decoupling import DecouplingAuditSummary
@@ -34,6 +39,29 @@ def _poly_to_d(pts: list[tuple[float, float]]) -> str:
     return " ".join(parts)
 
 
+def _arc_to_svg_d(arc: TrackArc) -> str:
+    """Build an SVG path `d` string for a PCB copper `TrackArc` in `(x, -y)` coordinates."""
+    geom = arc_center_radius_two_point(arc.start_x, arc.start_y, arc.end_x, arc.end_y, arc.angle)
+    if geom is not None:
+        _cx, _cy, radius = geom
+        large_arc = 1 if abs(arc.angle) > 180.0 else 0
+        # PCB Y-up CCW (angle > 0) stays visually CCW in SVG (x, -y) -> sweep-flag = 0; CW (angle < 0) -> 1
+        sweep = 1 if arc.angle < 0.0 else 0
+        return (
+            f"M{arc.start_x:.1f},{-arc.start_y:.1f} "
+            f"A{radius:.2f},{radius:.2f} 0 {large_arc},{sweep} {arc.end_x:.1f},{-arc.end_y:.1f}"
+        )
+    if len(arc.points) >= 2:
+        parts = [f"M{arc.points[0][0]:.1f},{-arc.points[0][1]:.1f}"]
+        parts.extend(f"L{x:.1f},{-y:.1f}" for x, y in arc.points[1:])
+        return " ".join(parts)
+    return ""
+
+
+def _points_to_svg_str(pts: list[tuple[float, float]]) -> str:
+    return " ".join(f"{x:.1f},{-y:.1f}" for x, y in pts)
+
+
 def _compute_view_box(pcb: PcbModel) -> tuple[float, float, float, float]:
     xs: list[float] = []
     ys: list[float] = []
@@ -54,6 +82,10 @@ def _compute_view_box(pcb: PcbModel) -> tuple[float, float, float, float]:
     for tr in pcb.tracks:
         xs.extend((tr.x1, tr.x2))
         ys.extend((tr.y1, tr.y2))
+    for arc in getattr(pcb, "arcs", ()):
+        for px, py in arc.points:
+            xs.append(px)
+            ys.append(py)
     for v in pcb.vias:
         xs.extend((v.x - v.diameter * 0.5, v.x + v.diameter * 0.5))
         ys.extend((v.y - v.diameter * 0.5, v.y + v.diameter * 0.5))
@@ -176,11 +208,22 @@ def render_board_svg(
                 )
         out.append("</g>")
 
-    # 3. Copper tracks grouped by L2 / inner / L1
-    tracks_l2 = [t for t in pcb.tracks if t.layer_id == 2]
-    tracks_in = [t for t in pcb.tracks if 15 <= t.layer_id <= 46]
-    tracks_l1 = [t for t in pcb.tracks if t.layer_id == 1]
-    for grp_name, tr_list in (("tracks-L2", tracks_l2), ("tracks-inner", tracks_in), ("tracks-L1", tracks_l1)):
+    # 3. Copper tracks & copper ARCs grouped by L2 / inner / L1
+    pcb_arcs = list(getattr(pcb, "arcs", ()))
+    rendered_arc_ids = {a.arc_id for a in pcb_arcs}
+    tracks_l2 = [t for t in pcb.tracks if t.layer_id == 2 and not (t.is_arc and t.source_arc_id in rendered_arc_ids)]
+    tracks_in = [
+        t for t in pcb.tracks if 15 <= t.layer_id <= 46 and not (t.is_arc and t.source_arc_id in rendered_arc_ids)
+    ]
+    tracks_l1 = [t for t in pcb.tracks if t.layer_id == 1 and not (t.is_arc and t.source_arc_id in rendered_arc_ids)]
+    arcs_l2 = [a for a in pcb_arcs if a.layer_id == 2]
+    arcs_in = [a for a in pcb_arcs if 15 <= a.layer_id <= 46]
+    arcs_l1 = [a for a in pcb_arcs if a.layer_id == 1]
+    for grp_name, tr_list, arc_list in (
+        ("tracks-L2", tracks_l2, arcs_l2),
+        ("tracks-inner", tracks_in, arcs_in),
+        ("tracks-L1", tracks_l1, arcs_l1),
+    ):
         out.append(f'<g data-layer="{grp_name}">')
         for t in tr_list:
             col = _track_color(t.layer_id)
@@ -189,6 +232,17 @@ def render_board_svg(
                 f'<line x1="{t.x1:.1f}" y1="{-t.y1:.1f}" x2="{t.x2:.1f}" y2="{-t.y2:.1f}" '
                 f'stroke="{col}" stroke-width="{w:.1f}" stroke-linecap="round" stroke-opacity="0.88">'
                 f'<title>{_esc(t.net_name)} (L{t.layer_id}, w={w:.1f}mil)</title></line>'
+            )
+        for arc in arc_list:
+            d = _arc_to_svg_d(arc)
+            if not d:
+                continue
+            col = _track_color(arc.layer_id)
+            w = max(2.5, arc.width or 6.0)
+            out.append(
+                f'<path d="{d}" fill="none" stroke="{col}" stroke-width="{w:.1f}" '
+                f'stroke-linecap="round" stroke-opacity="0.88" data-primitive="arc">'
+                f'<title>{_esc(arc.net_name)} ARC (L{arc.layer_id}, w={w:.1f}mil, len={arc.arc_length:.1f}mil)</title></path>'
             )
         out.append("</g>")
 
@@ -228,8 +282,26 @@ def render_board_svg(
         )
     out.append("</g>")
 
-    # 6. Silkscreen designators & standalone STRING labels
+    # 6. Silkscreen footprint outlines, designators & standalone STRING labels
     out.append('<g data-layer="silkscreen">')
+    for comp in pcb.components.values():
+        for gfx in getattr(comp, "outline_graphics", ()):
+            if gfx.layer_id not in (3, 4) or len(gfx.points) < 2:
+                continue
+            col = "#cbd5e1" if gfx.layer_id == 3 else "#38bdf8"
+            gw = max(1.5, min(8.0, gfx.width or 4.0))
+            if gfx.closed and len(gfx.points) >= 3:
+                d = _poly_to_d(gfx.points)
+                if d:
+                    out.append(
+                        f'<path d="{d}" fill="none" stroke="{col}" stroke-width="{gw:.1f}" '
+                        f'stroke-opacity="0.32" stroke-linejoin="round"/>'
+                    )
+            else:
+                out.append(
+                    f'<polyline points="{_points_to_svg_str(gfx.points)}" fill="none" stroke="{col}" '
+                    f'stroke-width="{gw:.1f}" stroke-opacity="0.32" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
     for comp in pcb.components.values():
         sk = comp.silkscreen
         if sk is None or not sk.visible or not sk.designator:
@@ -318,7 +390,7 @@ def render_board_svg(
             )
     out.append("</g>")
 
-    # 10. Overlay M4: Differential pairs
+    # 10. Overlay M4: Differential pairs & decoupled split risk segments
     out.append('<g data-layer="overlay-M4">')
     if diff_audit is not None:
         warn_nets: set[str] = set()
@@ -328,6 +400,8 @@ def render_board_svg(
             target.add(pair.pos_net)
             target.add(pair.neg_net)
         for tr in pcb.tracks:
+            if tr.is_arc and tr.source_arc_id in rendered_arc_ids:
+                continue
             if tr.net_name in warn_nets:
                 out.append(
                     f'<line x1="{tr.x1:.1f}" y1="{-tr.y1:.1f}" x2="{tr.x2:.1f}" y2="{-tr.y2:.1f}" '
@@ -338,6 +412,45 @@ def render_board_svg(
                 out.append(
                     f'<line x1="{tr.x1:.1f}" y1="{-tr.y1:.1f}" x2="{tr.x2:.1f}" y2="{-tr.y2:.1f}" '
                     f'stroke="#22d3ee" stroke-width="{max(6.0, (tr.width or 6.0) + 4.0):.1f}" stroke-opacity="0.35" stroke-linecap="round"/>'
+                )
+        for arc in pcb_arcs:
+            if arc.net_name not in warn_nets and arc.net_name not in ok_nets:
+                continue
+            d = _arc_to_svg_d(arc)
+            if not d:
+                continue
+            is_w = arc.net_name in warn_nets
+            col = "#fb923c" if is_w else "#22d3ee"
+            sw = max(8.0, (arc.width or 6.0) + 6.0) if is_w else max(6.0, (arc.width or 6.0) + 4.0)
+            op = "0.55" if is_w else "0.35"
+            out.append(
+                f'<path d="{d}" fill="none" stroke="{col}" stroke-width="{sw:.1f}" '
+                f'stroke-opacity="{op}" stroke-linecap="round">'
+                f'<title>M4 差分圆弧 {_esc(arc.net_name)}</title></path>'
+            )
+        # Highlight decoupled / split risk sections along differential pairs
+        for pair in diff_audit.pairs:
+            coupling = getattr(pair, "coupling", None)
+            if coupling is None or not coupling.decoupled_segments:
+                continue
+            for seg in coupling.decoupled_segments:
+                pts = seg.points_mil if len(seg.points_mil) >= 2 else [
+                    (seg.start_x_mil, seg.start_y_mil),
+                    (seg.end_x_mil, seg.end_y_mil),
+                ]
+                mid_pt = pts[len(pts) // 2]
+                title = (
+                    f"M4 解耦分叉风险 {pair.pos_net}/{pair.neg_net} ({pair.protocol}): "
+                    f"长度 {seg.length_mm:.2f}mm, 最大间距 {seg.max_spacing_mm:.2f}mm"
+                )
+                out.append(
+                    f'<polyline points="{_points_to_svg_str(pts)}" fill="none" stroke="#f43f5e" '
+                    f'stroke-width="{4.2 * stroke_scale:.1f}" stroke-dasharray="{8 * stroke_scale:.1f},{4 * stroke_scale:.1f}" '
+                    f'stroke-linecap="round" stroke-linejoin="round" data-m4-kind="decoupled">'
+                    f'<title>{_esc(title)}</title></polyline>'
+                    f'<circle cx="{mid_pt[0]:.1f}" cy="{-mid_pt[1]:.1f}" r="{6.5 * stroke_scale:.1f}" '
+                    f'fill="#f43f5e" fill-opacity="0.85" stroke="#fff" stroke-width="{1.2 * stroke_scale:.1f}">'
+                    f'<title>{_esc(title)}</title></circle>'
                 )
     out.append("</g>")
 

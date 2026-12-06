@@ -36,7 +36,15 @@ from layout_polish.parser.epcb2_writer import (
     Epcb2Writer,
     restore_snapshot,
 )
-from layout_polish.parser.eprj3_loader import PadWorld, load_pcb_file
+from layout_polish.parser.eprj3_loader import (
+    CopperKeepout,
+    CopperPour,
+    PadWorld,
+    PcbModel,
+    TrackArc,
+    TrackSegment,
+    load_pcb_file,
+)
 
 
 def _get_live_cli() -> LcedaCli | None:
@@ -289,6 +297,11 @@ class TestM2SafeChamfer(unittest.TestCase):
 
             # Inject synthetic test cases into clear open canvas region (3500..4500 mil)
             setup = Epcb2Writer(pcb_path)
+            # Expand temp-copy board outline so injected test area (3500..4500) lies inside the board
+            for _, pid, pdata in setup.list_records("POLY"):
+                if pdata.get("polyType") == "BOARD_OUTLINE" or pdata.get("layerId") == 11:
+                    setup.update_record("POLY", pid, {"path": ["R", 0, 4200, 4800, 4200, 0, 118.1102]})
+                    break
             for net in (
                 "NET_SAFE90",
                 "NET_UTURN",
@@ -480,6 +493,10 @@ class TestM2SafeChamfer(unittest.TestCase):
             self.assertEqual(board["summary"]["applied_count"], 1)
             self.assertEqual(board["applied"][0]["net"], "VIN")
             self.assertGreaterEqual(board["applied"][0]["min_clearance_mil"], 6.0)
+            self.assertTrue(board["rebuild_pour_required"])
+            self.assertGreaterEqual(len(board["affected_pours"]), 1)
+            self.assertTrue(any(p["net"] == "GND" and p["layerId"] == 2 for p in board["affected_pours"]))
+            self.assertTrue(any("重建铺铜" in n for n in board["notices"]))
             self.assertIsNotNone(board["writeback"]["snapshot_path"])
             self.assertTrue(Path(board["writeback"]["snapshot_path"]).is_file())
             if LIVE_CLI is not None:
@@ -492,6 +509,101 @@ class TestM2SafeChamfer(unittest.TestCase):
                 finally:
                     if session_id:
                         LIVE_CLI.close_session(session_id, destroy=True)
+
+    def test_poured_copper_board_edge_cutout_keepout_and_arc_avoidance(self) -> None:
+        """Verify M2 spatial-indexed POURED, board-edge/cutout, REGION keepout, copper ARC & affected pours."""
+        # Construct clean synthetic PCB with board [0..1600, 0..1000] and an internal cutout [650..760, 200..450]
+        pcb = PcbModel(
+            pcb_path=Path("m2_p1_matrix.epcb2"),
+            title="M2P1Matrix",
+            nets=["N_POUR_BLK", "N_POUR_OK", "N_EDGE", "N_CUT", "N_KEEPOUT", "N_ARC_BLK", "N_ARC_NET", "N_ARC_CORNER", "GND"],
+            board_outline=[["R", 0.0, 1000.0, 1600.0, 1000.0, 0.0, 0.0]],
+            board_cutouts=[["R", 650.0, 450.0, 110.0, 250.0, 0.0, 0.0]],
+            keepout_regions=[
+                CopperKeepout(
+                    region_id="kr_1",
+                    layer_id=12,
+                    prohibit_types=["COPPER"],
+                    path=[["R", 900.0, 400.0, 120.0, 120.0, 0.0, 0.0]],  # x in [900..1020], y in [280..400]
+                    name="KO_ANT",
+                )
+            ],
+            pours=[
+                # Layer 1 GND pour with real POURED solid copper:
+                # Region 1 tightly wraps N_POUR_BLK corner at (200, 200) -> hole leaves only ~2 mil clearance!
+                # Region 2 gives N_POUR_OK corner at (400, 200) room for a smaller adaptive chamfer (8 mil)!
+                CopperPour(
+                    pour_id="pour_gnd_l1",
+                    net_name="GND",
+                    layer_id=1,
+                    name="POUR_GND_TOP",
+                    path=[["R", 50.0, 500.0, 500.0, 450.0, 0.0, 0.0]],
+                    filled_regions=[
+                        # Solid copper block sitting directly inside corner (200, 200) at x in [120..192], y in [208..280]
+                        ([(120.0, 208.0), (192.0, 208.0), (192.0, 280.0), (120.0, 280.0)], []),
+                        # Solid copper island inside corner (400, 200) at x in [320..384], y in [216..280]
+                        # (20 mil chamfer gets ~3.5 mil < 6 mil, while shrinking to <=14 mil stays >= 6 mil away!)
+                        ([(320.0, 216.0), (384.0, 216.0), (384.0, 280.0), (320.0, 280.0)], []),
+                    ],
+                )
+            ],
+            tracks=[
+                # 1. Blocked by other-net POURED solid copper
+                TrackSegment("t_pb1", "N_POUR_BLK", 1, 140.0, 200.0, 200.0, 200.0, 10.0),
+                TrackSegment("t_pb2", "N_POUR_BLK", 1, 200.0, 200.0, 200.0, 260.0, 10.0),
+                # 2. Adaptive shrink around other-net POURED + triggers affected_pours notice
+                TrackSegment("t_po1", "N_POUR_OK", 1, 340.0, 200.0, 400.0, 200.0, 10.0),
+                TrackSegment("t_po2", "N_POUR_OK", 1, 400.0, 200.0, 400.0, 260.0, 10.0),
+                # 3. Board edge inset conflict (corner at x=12, y=800; edge x=0, half_w=5 + board_margin=10 = 15 > 12!)
+                TrackSegment("t_ed1", "N_EDGE", 1, 12.0, 740.0, 12.0, 800.0, 10.0),
+                TrackSegment("t_ed2", "N_EDGE", 1, 12.0, 800.0, 72.0, 800.0, 10.0),
+                # 4. Internal board cutout conflict: corner wraps around cutout [650..760, 200..450] at (642, 192)
+                #    so even 4 mil chamfer gets ~8.5 mil < 15 mil (half_w=5 + board_margin=10) from cutout corner!
+                TrackSegment("t_cu1", "N_CUT", 1, 642.0, 192.0, 710.0, 192.0, 10.0),
+                TrackSegment("t_cu2", "N_CUT", 1, 642.0, 192.0, 642.0, 260.0, 10.0),
+                # 5. REGION copper keepout conflict: keepout [900..1020, 280..400], corner at (896, 276)
+                TrackSegment("t_ko1", "N_KEEPOUT", 1, 896.0, 276.0, 960.0, 276.0, 10.0),
+                TrackSegment("t_ko2", "N_KEEPOUT", 1, 896.0, 276.0, 896.0, 340.0, 10.0),
+                # 6. Other-net copper ARC passing right through corner (1200, 200)
+                TrackSegment("t_ab1", "N_ARC_BLK", 1, 1140.0, 200.0, 1200.0, 200.0, 10.0),
+                TrackSegment("t_ab2", "N_ARC_BLK", 1, 1200.0, 200.0, 1200.0, 260.0, 10.0),
+                # 7. Straight LINE meeting a same-net copper ARC at sharp ~82.5° corner -> ARC_SEGMENT guard!
+                TrackSegment("t_ac1", "N_ARC_CORNER", 1, 1340.0, 500.0, 1400.0, 500.0, 10.0),
+            ],
+            arcs=[
+                # Other-net copper ARC passing right inside corner (1200, 200)
+                TrackArc("arc_blk_1", "N_ARC_NET", 1, 1185.0, 200.0, 1200.0, 215.0, -90.0, 10.0),
+                # Same-net copper ARC meeting t_ac1 at (1400, 500) curving upward-left (acute corner < 82°)
+                TrackArc("arc_corner_1", "N_ARC_CORNER", 1, 1400.0, 500.0, 1400.0, 620.0, -180.0, 10.0),
+            ],
+        )
+        # Discretize arcs into tracks too (matching load_pcb_file behavior)
+        for arc in pcb.arcs:
+            pcb.tracks.extend(arc.to_segments())
+
+        rep = chamfer_pcb(pcb, chamfer_mil=20.0, min_clearance_mil=6.0, board_margin_mil=10.0, dry_run=True)
+        applied_by_net = {a.net_name: a for a in rep.applied}
+        skipped_by_net = {s.net_name: s for s in rep.skipped}
+
+        # N_POUR_OK succeeded via adaptive shrink and recorded POUR_GND_TOP in affected_pours
+        self.assertIn("N_POUR_OK", applied_by_net)
+        self.assertLess(applied_by_net["N_POUR_OK"].chamfer_setback_mil, 20.0)
+        self.assertGreaterEqual(applied_by_net["N_POUR_OK"].min_clearance_mil or 0.0, 6.0)
+        self.assertTrue(rep.rebuild_pour_required)
+        self.assertEqual([p.pour_id for p in rep.affected_pours], ["pour_gnd_l1"])
+        self.assertTrue(any("重建铺铜" in n for n in rep.notices))
+
+        # All 5 unsafe obstacle categories rejected with exact structured reason codes
+        self.assertEqual(skipped_by_net["N_POUR_BLK"].reason_code, "POUR_CLEARANCE_CONFLICT")
+        self.assertIn("POURED(", skipped_by_net["N_POUR_BLK"].detail)
+        self.assertEqual(skipped_by_net["N_EDGE"].reason_code, "BOARD_EDGE_CONFLICT")
+        self.assertEqual(skipped_by_net["N_CUT"].reason_code, "BOARD_EDGE_CONFLICT")
+        self.assertIn("挖槽", skipped_by_net["N_CUT"].detail)
+        self.assertEqual(skipped_by_net["N_KEEPOUT"].reason_code, "KEEPOUT_CONFLICT")
+        self.assertIn("REGION(", skipped_by_net["N_KEEPOUT"].detail)
+        self.assertEqual(skipped_by_net["N_ARC_BLK"].reason_code, "CLEARANCE_CONFLICT")
+        self.assertIn("ARC(", skipped_by_net["N_ARC_BLK"].detail)
+        self.assertEqual(skipped_by_net["N_ARC_CORNER"].reason_code, "ARC_SEGMENT")
 
 
 if __name__ == "__main__":

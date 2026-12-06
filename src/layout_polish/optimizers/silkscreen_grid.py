@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from layout_polish.optimizers.geometry2d import (
+    SpatialHash2D,
     aabb_distance,
     aabb_intersects_aabb,
     aabb_intersects_circle,
@@ -28,6 +29,20 @@ from layout_polish.optimizers.geometry2d import (
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, SilkscreenItem, ViaItem
 
 BBox = tuple[float, float, float, float]
+_SpatialHash2D = SpatialHash2D  # Backwards-compatible alias
+
+_MOUNTING_HOLE_PREFIXES = ("SCREW", "MH", "HOLE", "MTG")
+
+
+def is_mounting_hole_pad(pad: PadWorld) -> bool:
+    """Return True if `pad` is a mechanical mounting / screw hole (NPTH or >=80 mil drill)."""
+    if pad.is_through_hole:
+        if max(pad.hole_width, pad.hole_height) >= 80.0 or not pad.plated:
+            return True
+    des_u = (pad.designator or "").strip().upper()
+    if des_u.startswith(_MOUNTING_HOLE_PREFIXES) and (pad.is_through_hole or max(pad.width, pad.height) >= 80.0):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -35,6 +50,8 @@ class PadObstacle:
     label: str
     pad: PadWorld
     aabb: BBox
+    extra_margin_mil: float = 0.0
+    is_mounting_hole: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,61 +69,29 @@ class StaticSilkObstacle:
     source_type: str  # "STRING" | "LOCKED_DESIGNATOR"
 
 
-class _SpatialHash2D:
-    """Lightweight uniform-grid 2D spatial index for fast AABB queries."""
-
-    def __init__(self, cell_size: float = 100.0) -> None:
-        self.cell_size = max(10.0, float(cell_size))
-        self._cells: dict[tuple[int, int], list[int]] = {}
-        self._items: list[tuple[BBox, Any]] = []
-
-    def _cell_range(self, box: BBox) -> tuple[int, int, int, int]:
-        inv = 1.0 / self.cell_size
-        return (
-            math.floor(box[0] * inv),
-            math.floor(box[1] * inv),
-            math.floor(box[2] * inv),
-            math.floor(box[3] * inv),
-        )
-
-    def insert(self, box: BBox, obj: Any) -> int:
-        idx = len(self._items)
-        self._items.append((box, obj))
-        cx1, cy1, cx2, cy2 = self._cell_range(box)
-        for gx in range(cx1, cx2 + 1):
-            for gy in range(cy1, cy2 + 1):
-                self._cells.setdefault((gx, gy), []).append(idx)
-        return idx
-
-    def query(self, box: BBox, margin: float = 0.0) -> list[Any]:
-        qbox = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
-        cx1, cy1, cx2, cy2 = self._cell_range(qbox)
-        seen: set[int] = set()
-        out: list[Any] = []
-        for gx in range(cx1, cx2 + 1):
-            for gy in range(cy1, cy2 + 1):
-                bucket = self._cells.get((gx, gy))
-                if not bucket:
-                    continue
-                for idx in bucket:
-                    if idx in seen:
-                        continue
-                    seen.add(idx)
-                    item_box, obj = self._items[idx]
-                    if aabb_intersects_aabb(item_box, qbox, margin=0.0):
-                        out.append(obj)
-        return out
-
-
 def copper_side_for_silk_layer(silk_layer_id: int) -> int:
     """Map silkscreen layer (`3`=TopSilk, `4`=BotSilk) to copper layer (`1`=Top, `2`=Bottom)."""
     return 2 if silk_layer_id == 4 else 1
 
 
 def component_body_bbox(comp: ComponentItem) -> BBox:
-    """Estimate component physical envelope in mil from its rotated pads (or component center)."""
-    if comp.pads:
-        boxes = [pad_world_aabb(p, 0.0) for p in comp.pads]
+    """Compute component physical envelope in mil using parsed footprint outline graphics + pads."""
+    boxes: list[BBox] = []
+    if comp.outline_bbox is not None:
+        boxes.append(comp.outline_bbox)
+    elif comp.outline_graphics:
+        xs: list[float] = []
+        ys: list[float] = []
+        for g in comp.outline_graphics:
+            hw = min(max(0.0, g.width) * 0.5, 10.0)
+            for px, py in g.points:
+                xs.extend((px - hw, px + hw))
+                ys.extend((py - hw, py + hw))
+        if xs and ys:
+            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    for p in comp.pads:
+        boxes.append(pad_world_aabb(p, 0.0))
+    if boxes:
         return (
             min(b[0] for b in boxes),
             min(b[1] for b in boxes),
@@ -127,6 +112,8 @@ class SilkscreenObstacleMap:
         via_margin_mil: float = 1.0,
         silk_margin_mil: float = 2.0,
         board_margin_mil: float = 8.0,
+        mounting_hole_margin_mil: float = 12.0,
+        use_solder_mask_expansion: bool = True,
         cell_size_mil: float = 100.0,
         locked_designators: list[SilkscreenItem] | None = None,
     ) -> None:
@@ -134,19 +121,22 @@ class SilkscreenObstacleMap:
         self.via_margin_mil = max(0.0, float(via_margin_mil))
         self.silk_margin_mil = max(0.0, float(silk_margin_mil))
         self.board_margin_mil = max(0.0, float(board_margin_mil))
+        self.mounting_hole_margin_mil = max(0.0, float(mounting_hole_margin_mil))
+        self.use_solder_mask_expansion = bool(use_solder_mask_expansion)
+        self._max_pad_extra_margin = 0.0
 
-        self._pad_grids: dict[int, _SpatialHash2D] = {
-            1: _SpatialHash2D(cell_size_mil),
-            2: _SpatialHash2D(cell_size_mil),
+        self._pad_grids: dict[int, SpatialHash2D] = {
+            1: SpatialHash2D(cell_size_mil),
+            2: SpatialHash2D(cell_size_mil),
         }
-        self._via_grid = _SpatialHash2D(cell_size_mil)
-        self._static_silk_grids: dict[int, _SpatialHash2D] = {
-            3: _SpatialHash2D(cell_size_mil),
-            4: _SpatialHash2D(cell_size_mil),
+        self._via_grid = SpatialHash2D(cell_size_mil)
+        self._static_silk_grids: dict[int, SpatialHash2D] = {
+            3: SpatialHash2D(cell_size_mil),
+            4: SpatialHash2D(cell_size_mil),
         }
-        self._body_grids: dict[int, _SpatialHash2D] = {
-            1: _SpatialHash2D(cell_size_mil),
-            2: _SpatialHash2D(cell_size_mil),
+        self._body_grids: dict[int, SpatialHash2D] = {
+            1: SpatialHash2D(cell_size_mil),
+            2: SpatialHash2D(cell_size_mil),
         }
         self.comp_bodies: dict[str, BBox] = {}
         self.comp_sides: dict[str, int] = {}
@@ -161,10 +151,18 @@ class SilkscreenObstacleMap:
 
             for pad in comp.pads:
                 pbox = pad_world_aabb(pad, 0.0)
+                is_mh = is_mounting_hole_pad(pad)
+                solder_extra = max(0.0, float(pad.solder_mask_expansion)) if self.use_solder_mask_expansion else 0.0
+                mh_extra = self.mounting_hole_margin_mil if is_mh else 0.0
+                extra = solder_extra + mh_extra
+                if extra > self._max_pad_extra_margin:
+                    self._max_pad_extra_margin = extra
                 obs = PadObstacle(
                     label=f"{comp.designator}.{pad.pad_num}" if comp.designator else pad.pad_id,
                     pad=pad,
                     aabb=pbox,
+                    extra_margin_mil=extra,
+                    is_mounting_hole=is_mh,
                 )
                 if pad.is_through_hole:
                     self._pad_grids[1].insert(pbox, obs)
@@ -237,8 +235,8 @@ class SilkscreenObstacleMap:
     ) -> PadObstacle | None:
         m = self.pad_margin_mil if margin is None else margin
         side = copper_side_for_silk_layer(silk_layer_id)
-        for obs in self._pad_grids[side].query(box, margin=m + 1.0):
-            if aabb_intersects_oriented_pad(box, obs.pad, margin=m):
+        for obs in self._pad_grids[side].query(box, margin=m + self._max_pad_extra_margin + 1.0):
+            if aabb_intersects_oriented_pad(box, obs.pad, margin=m + obs.extra_margin_mil):
                 return obs
         return None
 
@@ -356,8 +354,8 @@ class SilkscreenObstacleMap:
         best = cap_mil
         side = copper_side_for_silk_layer(silk_layer_id)
 
-        for obs in self._pad_grids[side].query(box, margin=cap_mil):
-            d = aabb_distance(box, obs.aabb)
+        for obs in self._pad_grids[side].query(box, margin=cap_mil + self._max_pad_extra_margin):
+            d = max(0.0, aabb_distance(box, obs.aabb) - obs.extra_margin_mil)
             if d < best:
                 best = d
                 if best <= 0.0:

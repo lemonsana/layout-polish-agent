@@ -156,6 +156,46 @@ def segment_intersection_point(
     return None
 
 
+def arc_center_radius_two_point(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    angle_deg: float,
+) -> tuple[float, float, float] | None:
+    """Return `(cx, cy, radius)` for a 2-point circular arc (CCW positive), or None if degenerate."""
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord <= 1e-9 or abs(angle_deg) <= 1e-6 or abs(angle_deg) >= 359.999:
+        return None
+    half_rad = math.radians(angle_deg) * 0.5
+    sin_half = math.sin(half_rad)
+    if abs(sin_half) <= 1e-9:
+        return None
+    # cos/sin avoids tan(±pi/2) overflow at ±180° semicircles while preserving exact sign for (-360, 360)
+    h = (chord * 0.5) * math.cos(half_rad) / sin_half
+    mx, my = (sx + ex) * 0.5, (sy + ey) * 0.5
+    cx = mx + (-dy / chord) * h
+    cy = my + (dx / chord) * h
+    radius = (chord * 0.5) / abs(sin_half)
+    return (cx, cy, radius)
+
+
+def arc_length_two_point(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    angle_deg: float,
+) -> float:
+    """Return exact mathematical arc length (in mil) of a 2-point circular arc."""
+    geom = arc_center_radius_two_point(sx, sy, ex, ey, angle_deg)
+    if geom is None:
+        return math.hypot(ex - sx, ey - sy)
+    _cx, _cy, radius = geom
+    return radius * abs(math.radians(angle_deg))
+
+
 def sample_two_point_arc(
     sx: float,
     sy: float,
@@ -165,20 +205,10 @@ def sample_two_point_arc(
     segments: int = 8,
 ) -> list[tuple[float, float]]:
     """Sample intermediate + endpoint vertices along a 2-point circular arc (CCW positive)."""
-    dx, dy = ex - sx, ey - sy
-    chord = math.hypot(dx, dy)
-    if chord <= 1e-9 or abs(angle_deg) <= 1e-6 or abs(angle_deg) >= 359.999:
+    geom = arc_center_radius_two_point(sx, sy, ex, ey, angle_deg)
+    if geom is None:
         return [(ex, ey)]
-    half_rad = math.radians(angle_deg) * 0.5
-    tan_half = math.tan(half_rad)
-    if abs(tan_half) <= 1e-9:
-        return [(ex, ey)]
-    # Left normal of chord (-dy/c, dx/c); signed height h locates circle center accurately for all (-360, 360)
-    h = (chord * 0.5) / tan_half
-    mx, my = (sx + ex) * 0.5, (sy + ey) * 0.5
-    cx = mx + (-dy / chord) * h
-    cy = my + (dx / chord) * h
-    radius = math.hypot(sx - cx, sy - cy)
+    cx, cy, radius = geom
     start_ang = math.atan2(sy - cy, sx - cx)
     sweep_rad = math.radians(angle_deg)
     steps = max(2, min(segments, max(2, int(math.ceil(abs(angle_deg) / 15.0)))))
@@ -309,6 +339,33 @@ def _circle_subpath_vertices(sub: list[Any], segments: int = 32) -> list[tuple[f
         (cx + r * math.cos(2.0 * math.pi * i / segments), cy + r * math.sin(2.0 * math.pi * i / segments))
         for i in range(segments)
     ]
+
+
+def extract_path_polylines(path: Any, circle_segments: int = 24) -> list[tuple[list[tuple[float, float]], bool]]:
+    """Decode an EasyEDA `POLY`/`POUR` path into `(points, closed)` polylines (keeps 2-point open lines)."""
+    if not isinstance(path, list) or not path:
+        return []
+    out: list[tuple[list[tuple[float, float]], bool]] = []
+    subpaths = path if isinstance(path[0], list) else [path]
+    for sub in subpaths:
+        if not isinstance(sub, list) or not sub:
+            continue
+        if sub[0] == "R":
+            corners = _rect_subpath_corners(sub)
+            if corners and len(corners) >= 3:
+                out.append((corners, True))
+        elif sub[0] == "CIRCLE":
+            verts = _circle_subpath_vertices(sub, segments=circle_segments)
+            if verts and len(verts) >= 3:
+                out.append((verts, True))
+        else:
+            pts = _extract_polygon_vertices(sub)
+            if len(pts) >= 2:
+                closed = len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1.0
+                if closed and len(pts) > 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-4:
+                    pts = pts[:-1]
+                out.append((pts, closed))
+    return out
 
 
 def _iter_pour_polygons(pour_path: Any) -> list[list[tuple[float, float]]]:
@@ -697,3 +754,194 @@ def decode_poured_fill_regions(
         if sub_polys:
             regions.append((sub_polys[0], sub_polys[1:]))
     return regions
+
+
+def segment_to_polygon_distance(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    polygon: list[tuple[float, float]],
+    *,
+    closed: bool = True,
+) -> float:
+    """Exact minimum Euclidean distance from 2D segment `(a1, a2)` to `polygon` (0.0 if overlapping)."""
+    n = len(polygon)
+    if n < 2:
+        return float("inf")
+    if closed and n >= 3:
+        if point_in_polygon(ax1, ay1, polygon, margin=0.0) or point_in_polygon(ax2, ay2, polygon, margin=0.0):
+            return 0.0
+    edge_count = n if (closed and n >= 3) else (n - 1)
+    best = float("inf")
+    for i in range(edge_count):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        d = segment_to_segment_distance(ax1, ay1, ax2, ay2, px1, py1, px2, py2)
+        if d < best:
+            best = d
+            if best <= 0.0:
+                return 0.0
+    return best
+
+
+def segment_inside_polygon(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    polygon: list[tuple[float, float]],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if segment `(a1, a2)` lies strictly inside `polygon` with >= `margin` edge clearance."""
+    n = len(polygon)
+    if n < 3:
+        return False
+    if not point_in_polygon(ax1, ay1, polygon, margin=0.0) or not point_in_polygon(ax2, ay2, polygon, margin=0.0):
+        return False
+    s_min_x = min(ax1, ax2) - margin
+    s_max_x = max(ax1, ax2) + margin
+    s_min_y = min(ay1, ay2) - margin
+    s_max_y = max(ay1, ay2) + margin
+    for i in range(n):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        if max(px1, px2) < s_min_x or min(px1, px2) > s_max_x or max(py1, py2) < s_min_y or min(py1, py2) > s_max_y:
+            continue
+        if margin > 0.0:
+            if segment_to_segment_distance(ax1, ay1, ax2, ay2, px1, py1, px2, py2) < margin - 1e-9:
+                return False
+        elif segments_intersect(ax1, ay1, ax2, ay2, px1, py1, px2, py2):
+            return False
+    return True
+
+
+def point_in_filled_region(
+    px: float,
+    py: float,
+    outer: list[tuple[float, float]],
+    holes: list[list[tuple[float, float]]],
+    margin: float = 0.0,
+) -> bool:
+    """Return True if `(px, py)` lies inside solid copper region `(outer, holes)`."""
+    if not point_in_polygon(px, py, outer, margin=margin):
+        return False
+    for hole in holes:
+        if len(hole) >= 3 and point_in_polygon(px, py, hole, margin=0.0):
+            return False
+    return True
+
+
+def segment_to_filled_region_distance(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    outer: list[tuple[float, float]],
+    holes: list[list[tuple[float, float]]],
+) -> float:
+    """Exact minimum Euclidean distance from segment `(a1, a2)` to solid copper region `(outer, holes)`."""
+    if len(outer) < 3:
+        return float("inf")
+    if point_in_filled_region(ax1, ay1, outer, holes) or point_in_filled_region(ax2, ay2, outer, holes):
+        return 0.0
+    best = segment_to_polygon_distance(ax1, ay1, ax2, ay2, outer, closed=False)
+    if len(outer) >= 3:
+        # Include closing edge (outer[-1] -> outer[0])
+        d_close = segment_to_segment_distance(ax1, ay1, ax2, ay2, outer[-1][0], outer[-1][1], outer[0][0], outer[0][1])
+        if d_close < best:
+            best = d_close
+    if best <= 0.0:
+        return 0.0
+    for hole in holes:
+        nh = len(hole)
+        if nh < 3:
+            continue
+        for i in range(nh):
+            hx1, hy1 = hole[i]
+            hx2, hy2 = hole[(i + 1) % nh]
+            d = segment_to_segment_distance(ax1, ay1, ax2, ay2, hx1, hy1, hx2, hy2)
+            if d < best:
+                best = d
+                if best <= 0.0:
+                    return 0.0
+    return best
+
+
+class SpatialHash2D:
+    """Lightweight uniform-grid 2D spatial index supporting fast AABB queries and keyed updates."""
+
+    def __init__(self, cell_size: float = 100.0) -> None:
+        self.cell_size = max(10.0, float(cell_size))
+        self._cells: dict[tuple[int, int], list[int]] = {}
+        self._items: list[tuple[tuple[float, float, float, float], Any] | None] = []
+        self._key_to_idx: dict[Any, int] = {}
+        self._idx_cells: dict[int, list[tuple[int, int]]] = {}
+
+    def _cell_range(self, box: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+        inv = 1.0 / self.cell_size
+        return (
+            math.floor(box[0] * inv),
+            math.floor(box[1] * inv),
+            math.floor(box[2] * inv),
+            math.floor(box[3] * inv),
+        )
+
+    def insert(self, box: tuple[float, float, float, float], obj: Any, *, key: Any = None) -> int:
+        if key is not None and key in self._key_to_idx:
+            return self.upsert(key, box, obj)
+        idx = len(self._items)
+        self._items.append((box, obj))
+        cx1, cy1, cx2, cy2 = self._cell_range(box)
+        coords: list[tuple[int, int]] = []
+        for gx in range(cx1, cx2 + 1):
+            for gy in range(cy1, cy2 + 1):
+                c = (gx, gy)
+                self._cells.setdefault(c, []).append(idx)
+                coords.append(c)
+        if key is not None:
+            self._key_to_idx[key] = idx
+            self._idx_cells[idx] = coords
+        return idx
+
+    def remove(self, key: Any) -> None:
+        idx = self._key_to_idx.pop(key, None)
+        if idx is None:
+            return
+        self._items[idx] = None
+        for c in self._idx_cells.pop(idx, ()):
+            bucket = self._cells.get(c)
+            if bucket is not None:
+                try:
+                    bucket.remove(idx)
+                except ValueError:
+                    pass
+                if not bucket:
+                    self._cells.pop(c, None)
+
+    def upsert(self, key: Any, box: tuple[float, float, float, float], obj: Any) -> int:
+        if key in self._key_to_idx:
+            self.remove(key)
+        return self.insert(box, obj, key=key)
+
+    def query(self, box: tuple[float, float, float, float], margin: float = 0.0) -> list[Any]:
+        qbox = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
+        cx1, cy1, cx2, cy2 = self._cell_range(qbox)
+        seen: set[int] = set()
+        out: list[Any] = []
+        for gx in range(cx1, cx2 + 1):
+            for gy in range(cy1, cy2 + 1):
+                bucket = self._cells.get((gx, gy))
+                if not bucket:
+                    continue
+                for idx in bucket:
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                    entry = self._items[idx]
+                    if entry is None:
+                        continue
+                    item_box, obj = entry
+                    if aabb_intersects_aabb(item_box, qbox, margin=0.0):
+                        out.append(obj)
+        return out

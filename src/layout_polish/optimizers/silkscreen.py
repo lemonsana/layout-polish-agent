@@ -80,6 +80,8 @@ def audit_silkscreen(
     via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
     board_margin_mil: float = 8.0,
+    mounting_hole_margin_mil: float = 12.0,
+    use_solder_mask_expansion: bool = True,
 ) -> SilkscreenAuditReport:
     """Audit visible PCB designators for pad/via/board/silk collisions and JLC DFM limits."""
     items: list[SilkscreenItem] = [
@@ -93,6 +95,8 @@ def audit_silkscreen(
         via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
+        mounting_hole_margin_mil=mounting_hole_margin_mil,
+        use_solder_mask_expansion=use_solder_mask_expansion,
     )
     item_boxes = [(it, it.approx_bbox()) for it in items]
 
@@ -293,6 +297,8 @@ def optimize_silkscreen(
     via_margin_mil: float = 1.0,
     silk_margin_mil: float = 2.0,
     board_margin_mil: float = 8.0,
+    mounting_hole_margin_mil: float = 12.0,
+    use_solder_mask_expansion: bool = True,
     min_font_size_mil: float = 31.5,
     min_stroke_mil: float = 5.5,
     target_font_size_mil: float | None = None,
@@ -318,6 +324,8 @@ def optimize_silkscreen(
         "via_margin_mil": via_margin_mil,
         "silk_margin_mil": silk_margin_mil,
         "board_margin_mil": board_margin_mil,
+        "mounting_hole_margin_mil": mounting_hole_margin_mil,
+        "use_solder_mask_expansion": use_solder_mask_expansion,
     }
     before_report = audit_silkscreen(model, **audit_kwargs)
     before_reasons = _collect_before_reasons(before_report)
@@ -350,6 +358,8 @@ def optimize_silkscreen(
         via_margin_mil=via_margin_mil,
         silk_margin_mil=silk_margin_mil,
         board_margin_mil=board_margin_mil,
+        mounting_hole_margin_mil=mounting_hole_margin_mil,
+        use_solder_mask_expansion=use_solder_mask_expansion,
         locked_designators=locked_items,
     )
     cfg = SilkscreenSolverConfig(

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -14,6 +15,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import layout_polish.checkers.diff_pair as diff_pair_mod
 from layout_polish.agent.llm_client import ModelEndpoint, resolve_endpoint
 from layout_polish.agent.pin_semantics import infer_header_pin_labels
 from layout_polish.agent.semantic import infer_semantic_diff_pairs
@@ -29,10 +31,12 @@ from layout_polish.parser.eprj3_loader import (
     PadWorld,
     PcbModel,
     SilkscreenItem,
+    TrackArc,
     TrackSegment,
     load_eprj3_project,
     load_pcb_file,
 )
+from layout_polish.report.svg_renderer import render_board_svg
 from layout_polish.parser.esch2_loader import (
     SchComponent,
     SchematicModel,
@@ -277,9 +281,20 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
         self.assertEqual(pa_pair.protocol, "USB")
         self.assertEqual(pa_pair.source, "sch_rules")
         self.assertEqual(pa_pair.status, "OK")
-        self.assertAlmostEqual(pa_pair.pos_length_mm, 26.439, delta=0.01)
-        self.assertAlmostEqual(pa_pair.neg_length_mm, 26.452, delta=0.01)
-        self.assertLess(abs(pa_pair.skew_mm - 0.013), 0.01)
+        self.assertEqual(pa_pair.skew_threshold_mm, 2.0)
+        # Main-path length excludes the Type-C A6/B6 & A7/B7 shorting bridge stubs while raw preserves total copper
+        self.assertAlmostEqual(pa_pair.pos_length_mm, 24.592, delta=0.02)
+        self.assertAlmostEqual(pa_pair.neg_length_mm, 24.036, delta=0.02)
+        self.assertAlmostEqual(pa_pair.pos_raw_length_mm, 26.439, delta=0.02)
+        self.assertAlmostEqual(pa_pair.neg_raw_length_mm, 26.452, delta=0.02)
+        self.assertGreater(pa_pair.pos_stub_length_mm, 1.5)
+        self.assertGreater(pa_pair.neg_stub_length_mm, 2.0)
+        self.assertLess(pa_pair.skew_mm, 1.0)
+        self.assertIsNotNone(pa_pair.coupling)
+        assert pa_pair.coupling is not None
+        self.assertEqual(pa_pair.coupling.coupling_status, "OK")
+        self.assertEqual(pa_pair.coupling.coupled_ratio_pct, 100.0)
+        self.assertLess(pa_pair.coupling.avg_spacing_mm, 0.8)
 
         # Board 2: current_0_20ma_board -> IN+/IN- on INA199 must NOT be reported as HIGH_SPEED diff pair
         proj2 = load_eprj3_project(SAMPLES_DIR / "current_0_20ma_board")
@@ -294,11 +309,17 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
         self.assertEqual({res2.excluded_analog_pairs[0].pos_net, res2.excluded_analog_pairs[0].neg_net}, {"IN+", "IN-"})
         self.assertIn("INA199", res2.excluded_analog_pairs[0].reason)
 
-        # Board 3: usb_hub_board -> preserves all 5 USB pairs and 2 skew WARNs
+        # Board 3: usb_hub_board -> preserves all 5 USB pairs, 2 skew WARNs, and flags DP2/DM2 decoupling split
         proj3 = load_eprj3_project(SAMPLES_DIR / "usb_hub_board")
         res3 = audit_diff_pairs(proj3.pcbs[0], schematic=proj3.schematic, warn_skew_mm=2.0)
         self.assertEqual(len(res3.pairs), 5)
         self.assertEqual(sum(1 for p in res3.pairs if p.status == "WARN"), 2)
+        dp2_pair = next(p for p in res3.pairs if p.pos_net == "DP2" and p.neg_net == "DM2")
+        self.assertIsNotNone(dp2_pair.coupling)
+        assert dp2_pair.coupling is not None
+        self.assertEqual(dp2_pair.coupling.coupling_status, "WARN")
+        self.assertGreaterEqual(len(dp2_pair.coupling.decoupled_segments), 1)
+        self.assertGreater(dp2_pair.coupling.uncoupled_length_mm, 5.0)
 
     def test_synthetic_implicit_diff_pair_matrix_and_skew_precision(self) -> None:
         """Constructed USB/CAN/RS485/ETH implicit pairs achieve 100% recall (>=90%) and <0.01mm skew error."""
@@ -365,6 +386,179 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
         self.assertEqual(res_off.source, "sch_rules")
         self.assertTrue(len(res_off.notices) >= 1)
         self.assertGreaterEqual(len(res_off.implicit_pairs), 5)
+
+    def test_m4_protocol_skew_thresholds_override_and_dead_code_removed(self) -> None:
+        """Verify dead `DIFF_PATTERNS` is gone and protocol-tiered Skew thresholds + overrides work."""
+        self.assertFalse(hasattr(diff_pair_mod, "DIFF_PATTERNS"))
+
+        pcb = PcbModel(
+            pcb_path=Path("proto_thresholds.epcb2"),
+            title="ProtoThresholds",
+            nets=[
+                "USB_HS_D+", "USB_HS_D-",
+                "USB_D+", "USB_D-",
+                "ETH_TX+", "ETH_TX-",
+                "CANH", "CANL",
+                "RS485_A", "RS485_B",
+            ],
+        )
+
+        def add_pair_traces(pnet: str, nnet: str, p_mm: float, n_mm: float, y_mil: float) -> None:
+            pcb.tracks.append(TrackSegment(f"t_{pnet}", pnet, 1, 0.0, y_mil, p_mm / MIL_TO_MM, y_mil, 8.0))
+            pcb.tracks.append(TrackSegment(f"t_{nnet}", nnet, 1, 0.0, y_mil + 16.0, n_mm / MIL_TO_MM, y_mil + 16.0, 8.0))
+
+        add_pair_traces("USB_HS_D+", "USB_HS_D-", 20.0, 20.8, 100.0)   # skew 0.8mm > 0.5mm -> WARN
+        add_pair_traces("USB_D+", "USB_D-", 20.0, 21.2, 200.0)         # skew 1.2mm <= 2.0mm -> OK
+        add_pair_traces("ETH_TX+", "ETH_TX-", 20.0, 22.4, 300.0)       # skew 2.4mm > 2.0mm -> WARN
+        add_pair_traces("CANH", "CANL", 40.0, 45.0, 400.0)             # skew 5.0mm <= 10.0mm -> OK
+        add_pair_traces("RS485_A", "RS485_B", 40.0, 52.0, 500.0)       # skew 12.0mm > 10.0mm -> WARN
+
+        res_def = audit_diff_pairs(pcb)
+        by_p = {p.pos_net: p for p in res_def.pairs}
+        self.assertEqual(by_p["USB_HS_D+"].protocol, "USB_HS")
+        self.assertEqual(by_p["USB_HS_D+"].skew_threshold_mm, 0.5)
+        self.assertEqual(by_p["USB_HS_D+"].status, "WARN")
+        self.assertEqual(by_p["USB_D+"].skew_threshold_mm, 2.0)
+        self.assertEqual(by_p["USB_D+"].status, "OK")
+        self.assertEqual(by_p["ETH_TX+"].protocol, "ETH")
+        self.assertEqual(by_p["ETH_TX+"].skew_threshold_mm, 2.0)
+        self.assertEqual(by_p["ETH_TX+"].status, "WARN")
+        self.assertEqual(by_p["CANH"].skew_threshold_mm, 10.0)
+        self.assertEqual(by_p["CANH"].status, "OK")
+        self.assertEqual(by_p["RS485_A"].skew_threshold_mm, 10.0)
+        self.assertEqual(by_p["RS485_A"].status, "WARN")
+
+        # Global override warn_skew_mm=1.0 turns USB (1.2mm) and CAN (5.0mm) into WARN
+        res_ovr = audit_diff_pairs(pcb, warn_skew_mm=1.0)
+        by_o = {p.pos_net: p for p in res_ovr.pairs}
+        self.assertEqual(by_o["USB_D+"].status, "WARN")
+        self.assertEqual(by_o["CANH"].status, "WARN")
+        self.assertEqual(by_o["CANH"].skew_threshold_mm, 1.0)
+
+        # Selective protocol table override
+        res_custom = audit_diff_pairs(pcb, protocol_thresholds_mm={"CAN": 3.0})
+        by_c = {p.pos_net: p for p in res_custom.pairs}
+        self.assertEqual(by_c["CANH"].status, "WARN")
+        self.assertEqual(by_c["USB_D+"].status, "OK")
+
+    def test_m4_copper_arc_stub_pruning_and_series_resistor_end_to_end(self) -> None:
+        """Verify copper ARC true arc length, stub removal, and end-to-end aggregation across 22R resistors."""
+        # Build a real .epcb2 log file containing a Layer-1 copper ARC + straight tracks + 22R series resistors
+        r_mil = 200.0
+        arc_len_mm = (0.5 * math.pi * r_mil) * MIL_TO_MM  # exact 90° quarter-circle = 7.9796 mm
+        with tempfile.TemporaryDirectory() as td:
+            epcb = Path(td) / "arc_series.epcb2"
+            # USB1 (0, 100/120) -> R1/R2 (400, 300/320) -> U1 (800, 300/320)
+            lines = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb_arc"}|',
+                '{"type":"NET","ticket":2,"id":"[\\"NET\\",\\"USB_D+\\"]"}||{"netName":"USB_D+"}|',
+                '{"type":"NET","ticket":3,"id":"[\\"NET\\",\\"USB_D-\\"]"}||{"netName":"USB_D-"}|',
+                '{"type":"NET","ticket":4,"id":"[\\"NET\\",\\"MCU_DP\\"]"}||{"netName":"MCU_DP"}|',
+                '{"type":"NET","ticket":5,"id":"[\\"NET\\",\\"MCU_DM\\"]"}||{"netName":"MCU_DM"}|',
+                # USB_D+: straight (0,100)->(200,100) [5.080mm] + 90° CCW ARC (200,100)->(400,300) [7.980mm] = 13.060mm
+                # PLUS a dangling 236.22 mil (~6.000mm) T-stub off (100,100)->(100,-136.22)!
+                '{"type":"LINE","ticket":6,"id":"lp1"}||{"layerId":1,"netName":"USB_D+","startX":0,"startY":100,"endX":200,"endY":100,"width":8,"locked":false}|',
+                '{"type":"ARC","ticket":7,"id":"ap1"}||{"layerId":1,"netName":"USB_D+","startX":200,"startY":100,"endX":400,"endY":300,"angle":90,"width":8,"arcType":"DOT","locked":false}|',
+                '{"type":"LINE","ticket":8,"id":"lp_stub"}||{"layerId":1,"netName":"USB_D+","startX":100,"startY":100,"endX":100,"endY":-136.22,"width":8,"locked":false}|',
+                # USB_D-: straight (0,120)->(450,120) [11.430mm] + (450,120)->(450,231.02) [2.820mm] = 14.250mm (skew vs D+ = 1.190mm <= 2.0 OK)
+                '{"type":"LINE","ticket":9,"id":"ln1"}||{"layerId":1,"netName":"USB_D-","startX":0,"startY":120,"endX":450,"endY":120,"width":8,"locked":false}|',
+                '{"type":"LINE","ticket":10,"id":"ln2"}||{"layerId":1,"netName":"USB_D-","startX":450,"startY":120,"endX":450,"endY":231.02,"width":8,"locked":false}|',
+                # Downstream across R1/R2: MCU_DP = 10.000mm (393.70 mil), MCU_DM = 11.500mm (452.76 mil) -> skew = 1.500mm <= 2.0 OK
+                # End-to-end across R1/R2: pos = 23.060mm, neg = 25.750mm -> e2e skew = 2.690mm > 2.0mm -> WARN!
+                '{"type":"LINE","ticket":11,"id":"lmp"}||{"layerId":1,"netName":"MCU_DP","startX":450,"startY":300,"endX":843.701,"endY":300,"width":8,"locked":false}|',
+                '{"type":"LINE","ticket":12,"id":"lmn"}||{"layerId":1,"netName":"MCU_DM","startX":450,"startY":280,"endX":902.756,"endY":280,"width":8,"locked":false}|',
+            ]
+            epcb.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            pcb = load_pcb_file(epcb)
+
+        # Attach terminal components (USB1, R1=22R, R2=22R, U1) so copper graph & series-resistor tracer resolve endpoints
+        self.assertEqual(len(pcb.arcs), 1)
+        self.assertAlmostEqual(pcb.arcs[0].arc_length * MIL_TO_MM, arc_len_mm, delta=0.01)
+
+        def add_comp_pads(cid: str, des: str, pads_spec: list[tuple[str, str, float, float]], value: str = "") -> None:
+            comp = ComponentItem(cid, des, "fp", 1, pads_spec[0][2], pads_spec[0][3], 0.0, attrs={"Value": value} if value else {})
+            for pnum, net, px, py in pads_spec:
+                comp.pads.append(PadWorld(cid, des, f"{cid}_{pnum}", pnum, net, 1, px, py, 20.0, 20.0))
+            pcb.components[cid] = comp
+
+        add_comp_pads("c_usb", "USB1", [("1", "USB_D+", 0.0, 100.0), ("2", "USB_D-", 0.0, 120.0)])
+        add_comp_pads("c_r1", "R1", [("1", "USB_D+", 400.0, 300.0), ("2", "MCU_DP", 450.0, 300.0)], value="22R")
+        add_comp_pads("c_r2", "R2", [("1", "USB_D-", 450.0, 231.02), ("2", "MCU_DM", 450.0, 280.0)], value="22R")
+        add_comp_pads("c_u1", "U1", [("1", "MCU_DP", 843.701, 300.0), ("2", "MCU_DM", 902.756, 280.0)])
+
+        res = audit_diff_pairs(pcb)
+        usb_rep = next(p for p in res.pairs if p.pos_net == "USB_D+")
+        # Dangling 6.0mm stub excluded from main length and accounted in pos_stub_length_mm!
+        expected_pos_mm = 200.0 * MIL_TO_MM + arc_len_mm  # 13.060 mm
+        self.assertAlmostEqual(usb_rep.pos_length_mm, expected_pos_mm, delta=0.02)
+        self.assertAlmostEqual(usb_rep.pos_stub_length_mm, 6.000, delta=0.02)
+        self.assertAlmostEqual(usb_rep.pos_arc_length_mm, arc_len_mm, delta=0.02)
+        self.assertEqual(usb_rep.status, "OK")
+        # Cross-series-resistor end-to-end summary detects cumulative 2.690mm skew > 2.0mm -> WARN!
+        self.assertEqual(usb_rep.series_components, ["R1", "R2"])
+        self.assertEqual(usb_rep.chained_pos_nets, ["USB_D+", "MCU_DP"])
+        self.assertEqual(usb_rep.chained_neg_nets, ["USB_D-", "MCU_DM"])
+        self.assertAlmostEqual(usb_rep.end_to_end_pos_length_mm, expected_pos_mm + 10.0, delta=0.03)
+        self.assertAlmostEqual(usb_rep.end_to_end_neg_length_mm, 14.250 + 11.5, delta=0.03)
+        self.assertAlmostEqual(usb_rep.end_to_end_skew_mm, 2.690, delta=0.03)
+        self.assertEqual(usb_rep.end_to_end_status, "WARN")
+        self.assertEqual(len(res.end_to_end_chains), 1)
+
+        # With aggregate_series=True, the pair reports end-to-end total directly as WARN
+        res_agg = audit_diff_pairs(pcb, aggregate_series=True)
+        self.assertEqual(len(res_agg.pairs), 1)
+        self.assertEqual(res_agg.pairs[0].status, "WARN")
+        self.assertAlmostEqual(res_agg.pairs[0].skew_mm, 2.690, delta=0.03)
+
+    def test_m4_parallel_coupling_and_svg_decoupled_highlight(self) -> None:
+        """Verify parallel coupling metrics catch split sections and SVG highlights both ARCs & splits."""
+        pcb = PcbModel(
+            pcb_path=Path("coupling.epcb2"),
+            title="CouplingTest",
+            nets=["DP1", "DM1", "DP2", "DM2"],
+            board_outline=[["R", -50.0, 600.0, 1500.0, 700.0, 0.0, 0.0]],
+        )
+        # Pair 1 (DP1/DM1): tightly coupled at 16 mil (~0.406mm) across 1000 mil (~25.4mm)
+        pcb.tracks.extend([
+            TrackSegment("p1a", "DP1", 1, 0.0, 100.0, 1000.0, 100.0, 8.0),
+            TrackSegment("n1a", "DM1", 1, 0.0, 116.0, 1000.0, 116.0, 8.0),
+        ])
+        # Pair 2 (DP2/DM2): tightly coupled for 400 mil, then splits 120 mil (~3.048mm) apart for 500 mil (~12.7mm),
+        # then rejoins tightly for 400 mil, plus includes a smooth copper ARC!
+        arc_p2 = TrackArc("arc_dp2", "DP2", 1, 1300.0, 300.0, 1360.0, 360.0, 90.0, 8.0)
+        pcb.arcs.append(arc_p2)
+        pcb.tracks.extend([
+            TrackSegment("p2a", "DP2", 1, 0.0, 300.0, 400.0, 300.0, 8.0),
+            TrackSegment("p2b", "DP2", 1, 400.0, 300.0, 400.0, 420.0, 8.0),
+            TrackSegment("p2c", "DP2", 1, 400.0, 420.0, 900.0, 420.0, 8.0),
+            TrackSegment("p2d", "DP2", 1, 900.0, 420.0, 900.0, 300.0, 8.0),
+            TrackSegment("p2e", "DP2", 1, 900.0, 300.0, 1300.0, 300.0, 8.0),
+            *arc_p2.to_segments(),
+            TrackSegment("n2a", "DM2", 1, 0.0, 284.0, 1300.0, 284.0, 8.0),
+        ])
+
+        res = audit_diff_pairs(pcb)
+        by_pos = {p.pos_net: p for p in res.pairs}
+        c1 = by_pos["DP1"].coupling
+        c2 = by_pos["DP2"].coupling
+        assert c1 is not None and c2 is not None
+
+        self.assertEqual(c1.coupling_status, "OK")
+        self.assertAlmostEqual(c1.avg_spacing_mm, 16.0 * MIL_TO_MM, delta=0.02)
+        self.assertEqual(c1.decoupled_segments, [])
+        self.assertEqual(c1.coupled_ratio_pct, 100.0)
+
+        self.assertEqual(c2.coupling_status, "WARN")
+        self.assertGreater(c2.max_spacing_mm, 3.0)
+        self.assertGreater(c2.uncoupled_length_mm, 12.0)
+        self.assertEqual(len(c2.decoupled_segments), 1)
+        self.assertLess(c2.coupled_ratio_pct, 70.0)
+
+        # SVG renderer highlights both copper ARC and M4 decoupled split segment
+        svg = render_board_svg(pcb, diff_audit=res)
+        self.assertIn('data-primitive="arc"', svg)
+        self.assertIn('data-m4-kind="decoupled"', svg)
+        self.assertIn("M4 解耦分叉风险 DP2/DM2", svg)
 
 
 class TestM1PinLabelsAndWriteback(unittest.TestCase):

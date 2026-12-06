@@ -41,14 +41,17 @@ from layout_polish.optimizers.geometry2d import (
     decode_outline_polygons,
 )
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.optimizers.silkscreen_grid import component_body_bbox
 from layout_polish.parser.eprj3_loader import (
     ComponentItem,
+    FootprintGraphic,
     PadWorld,
     PcbModel,
     SilkscreenItem,
     SilkscreenText,
     ViaItem,
     anchor_for_bbox_center,
+    estimate_text_size,
     load_eprj3_project,
     load_pcb_file,
     silkscreen_bbox_for_pose,
@@ -241,6 +244,124 @@ class TestSilkscreenGeometryAndGrid(unittest.TestCase):
             self.assertEqual(len(sc.pads), 1)
             self.assertTrue(sc.pads[0].is_through_hole)
             self.assertGreaterEqual(sc.pads[0].width, 120.0)
+            self.assertIsNotNone(sc.outline_bbox)
+            assert sc.outline_bbox is not None
+            # M3 screw silkscreen courtyard (Ø210 mil) is strictly larger than drill pad (Ø126 mil)
+            self.assertGreater(sc.outline_bbox[2] - sc.outline_bbox[0], 190.0)
+
+    def test_proportional_text_width_wide_narrow_and_cjk(self) -> None:
+        w_narrow, h_narrow = estimate_text_size("II1", 40.0)
+        w_std, h_std = estimate_text_size("R80", 40.0)
+        w_wide, h_wide = estimate_text_size("MW8", 40.0)
+        w_cjk, _ = estimate_text_size("测试A", 40.0)
+        self.assertLess(w_narrow, w_std)
+        self.assertLess(w_std, w_wide)
+        self.assertLess(w_wide, w_cjk)
+        self.assertAlmostEqual(h_narrow, h_std, places=5)
+        self.assertAlmostEqual(h_std, h_wide, places=5)
+        # Single-character ordering I < R < W
+        self.assertLess(estimate_text_size("I", 40.0)[0], estimate_text_size("R", 40.0)[0])
+        self.assertLess(estimate_text_size("R", 40.0)[0], estimate_text_size("W", 40.0)[0])
+        # Anchor roundtrip stays exact for proportional wide & narrow labels
+        for text in ("WM1", "I1l", "SWDIO"):
+            ax, ay = anchor_for_bbox_center(200.0, 300.0, text, 90.0, 40.0, origin="CENTER_MIDDLE", mirror=True)
+            bx1, by1, bx2, by2 = silkscreen_bbox_for_pose(
+                text, ax, ay, 90.0, 40.0, origin="CENTER_MIDDLE", mirror=True, stroke_width=6.0
+            )
+            self.assertAlmostEqual((bx1 + bx2) * 0.5, 200.0, places=5)
+            self.assertAlmostEqual((by1 + by2) * 0.5, 300.0, places=5)
+
+    def test_footprint_outline_world_transform_and_body_avoidance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            epcb = Path(td) / "fp_outline.epcb2"
+            lines = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"fp_ind"}|',
+                '{"type":"PAD","ticket":2,"id":"p1"}||{"layerId":1,"num":"1","centerX":-40,"centerY":0,"padAngle":0,"hole":null,"defaultPad":{"padType":"RECT","width":24,"height":24},"plated":true,"topSolderExpansion":2,"bottomSolderExpansion":2}|',
+                '{"type":"PAD","ticket":3,"id":"p2"}||{"layerId":1,"num":"2","centerX":40,"centerY":0,"padAngle":0,"hole":null,"defaultPad":{"padType":"RECT","width":24,"height":24},"plated":true,"topSolderExpansion":2,"bottomSolderExpansion":2}|',
+                # Tall body outline on Layer 3 via LINE + ARC + POLY (Y spans [-110, +110], far taller than 24 mil pads!)
+                '{"type":"LINE","ticket":4,"id":"g1"}||{"layerId":3,"startX":-90,"startY":-110,"endX":90,"endY":-110,"width":6}|',
+                '{"type":"ARC","ticket":5,"id":"g2"}||{"layerId":3,"startX":90,"startY":-110,"endX":90,"endY":110,"angle":180,"width":6,"arcType":"DOT"}|',
+                '{"type":"POLY","ticket":6,"id":"g3"}||{"layerId":5,"width":4,"path":[-90,110,"L",-90,-110]}|',
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb_fp"}|',
+                '{"type":"POLY","ticket":2,"id":"bo"}||{"layerId":11,"polyType":"BOARD_OUTLINE","path":["R",0,1200,1200,1200,0,0]}|',
+                # Top component rotated 90° at (400, 600)
+                '{"type":"COMPONENT","ticket":3,"id":"c_top"}||{"layerId":1,"x":400,"y":600,"angle":90,"attrs":{}}|',
+                '{"type":"ATTR","ticket":4,"id":"a_des1"}||{"parentId":"c_top","layerId":3,"x":390,"y":600,"key":"Designator","value":"L1","valueVisible":true,"fontSize":40,"strokeWidth":6,"origin":"LEFT_BOTTOM","angle":0,"mirror":false,"locked":false}|',
+                '{"type":"ATTR","ticket":5,"id":"a_fp1"}||{"parentId":"c_top","layerId":3,"key":"Footprint","value":"fp_ind","valueVisible":false}|',
+                # Bottom component at (800, 600) angle 0 -> local Layer 3 mirrors to Layer 4 and X flips!
+                '{"type":"COMPONENT","ticket":6,"id":"c_bot"}||{"layerId":2,"x":800,"y":600,"angle":0,"attrs":{}}|',
+                '{"type":"ATTR","ticket":7,"id":"a_des2"}||{"parentId":"c_bot","layerId":4,"x":790,"y":600,"key":"Designator","value":"L2","valueVisible":true,"fontSize":40,"strokeWidth":6,"origin":"LEFT_BOTTOM","angle":0,"mirror":true,"locked":false}|',
+                '{"type":"ATTR","ticket":8,"id":"a_fp2"}||{"parentId":"c_bot","layerId":4,"key":"Footprint","value":"fp_ind","valueVisible":false}|',
+            ]
+            epcb.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            pcb = load_pcb_file(epcb)
+            c_top = pcb.components["c_top"]
+            c_bot = pcb.components["c_bot"]
+            self.assertEqual(len(c_top.outline_graphics), 3)
+            self.assertEqual({g.kind for g in c_top.outline_graphics}, {"LINE", "ARC", "POLY"})
+            # Bottom component mirrors Layer 3 -> Layer 4 and Layer 5 -> Layer 6
+            self.assertEqual({g.layer_id for g in c_bot.outline_graphics}, {4, 6})
+            # Rotated 90° top component body must span much wider along X (~220+ mil) than its 24 mil pads
+            body_top = component_body_bbox(c_top)
+            self.assertGreater(body_top[2] - body_top[0], 200.0)
+            # Bottom component X-mirrored arc extends to -X side (x < 800 - 150 = 650)
+            body_bot = component_body_bbox(c_bot)
+            self.assertLess(body_bot[0], 660.0)
+
+            # Solver moves L1 & L2 completely outside their true physical body envelopes!
+            rep = optimize_silkscreen(pcb, dry_run=True, repack_all=True)
+            self.assertEqual(rep.after.total_conflicts, 0)
+            for act in rep.applied:
+                comp = c_top if act.designator == "L1" else c_bot
+                b = component_body_bbox(comp)
+                new_box = silkscreen_bbox_for_pose(
+                    act.designator, act.new_x, act.new_y, act.new_angle, act.new_font_size,
+                    origin="LEFT_BOTTOM", mirror=(comp.layer_id == 2), stroke_width=act.new_stroke_width,
+                )
+                # Must not sit inside the component body
+                self.assertGreaterEqual(act.dist_to_comp_mil, 0.0)
+                inside_x = new_box[0] >= b[0] and new_box[2] <= b[2]
+                inside_y = new_box[1] >= b[1] and new_box[3] <= b[3]
+                self.assertFalse(inside_x and inside_y)
+
+    def test_solder_mask_expansion_and_mounting_hole_safety_margins(self) -> None:
+        pcb = PcbModel(
+            pcb_path=Path("margins.epcb2"),
+            title="SolderMaskAndHoleMargins",
+            board_outline=[["R", 0.0, 1000.0, 1000.0, 1000.0, 0.0, 0.0]],
+        )
+        # 1. SMD pad with 4.0 mil solder mask expansion: copper top edge is at y = 500 + 20 = 520,
+        #    mask opening + 2.0 mil pad margin reaches y = 526.0. Place silkscreen ink bottom at y = 523.0!
+        smd_pad = PadWorld(
+            "c_sm", "R1", "p1", "1", "N1", 1, 300.0, 500.0, 40.0, 40.0,
+            is_through_hole=False, angle=0.0, solder_mask_expansion=4.0,
+        )
+        # With stroke_width=6.0 (half=3.0), silk_y=526.0 -> ink bottom = 523.0 (3 mil from copper, < 2+4=6 mil!)
+        c_sm = _make_comp("c_sm", "R1", 300.0, 500.0, silk_x=280.0, silk_y=526.0, pads=[smd_pad])
+        pcb.components[c_sm.comp_id] = c_sm
+
+        # 2. M3 mounting hole (Ø126 mil, hole=126, solder_mask_expansion=4.0): copper top edge at y=563,
+        #    with pad_margin(2) + solder(4) + mounting_hole_margin(12) = 18 mil -> protected up to y=581!
+        mh_pad = PadWorld(
+            "c_mh", "SCREW1", "p_mh", "1", "GND", 12, 700.0, 500.0, 126.0, 126.0,
+            is_through_hole=True, angle=0.0, hole_width=126.0, hole_height=126.0,
+            solder_mask_expansion=4.0, plated=False,
+        )
+        # silk_y=576.0 -> ink bottom = 573.0 (10 mil from copper, would pass naive 2 mil, caught by mounting hole margin!)
+        c_mh = _make_comp("c_mh", "SCREW1", 700.0, 500.0, silk_x=660.0, silk_y=576.0, pads=[mh_pad])
+        pcb.components[c_mh.comp_id] = c_mh
+
+        before = audit_silkscreen(pcb)
+        hit_des = {h["designator"] for h in before.pad_overlaps}
+        self.assertEqual(hit_des, {"R1", "SCREW1"})
+
+        # Disabling solder mask + mounting hole margins drops both overlaps (proving they caused the detections)
+        before_raw = audit_silkscreen(pcb, mounting_hole_margin_mil=0.0, use_solder_mask_expansion=False)
+        self.assertEqual(before_raw.pad_overlaps, [])
+
+        rep = optimize_silkscreen(pcb, dry_run=True)
+        self.assertEqual(rep.after.total_conflicts, 0)
+        self.assertEqual(rep.after.pad_overlaps, [])
 
 
 class TestSilkscreenSyntheticSolver(unittest.TestCase):

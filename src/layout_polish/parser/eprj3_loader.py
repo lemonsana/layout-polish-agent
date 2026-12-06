@@ -30,14 +30,47 @@ class PadWorld:
     height: float
     is_through_hole: bool = False
     angle: float = 0.0
+    hole_width: float = 0.0
+    hole_height: float = 0.0
+    solder_mask_expansion: float = 0.0
+    plated: bool = True
+
+
+_WIDE_UPPER_CHARS = frozenset("WM")
+_WIDE_OTHER_CHARS = frozenset("wm@%#")
+_NARROW_GLYPH_CHARS = frozenset("Iil1")
+_NARROW_PUNCT_CHARS = frozenset("!|.,:;'`")
+_MED_NARROW_CHARS = frozenset("Jfjrt()[]/\\-+ ")
+
+
+def _char_width_ratio(ch: str) -> float:
+    """Return proportional glyph advance ratio relative to `font_size` for silkscreen text."""
+    code = ord(ch)
+    if code > 127:
+        return 1.05
+    if ch in _WIDE_UPPER_CHARS:
+        return 0.85
+    if ch in _WIDE_OTHER_CHARS:
+        return 0.76
+    if ch in _NARROW_GLYPH_CHARS:
+        return 0.38
+    if ch in _NARROW_PUNCT_CHARS:
+        return 0.30
+    if ch in _MED_NARROW_CHARS:
+        return 0.48
+    if "A" <= ch <= "Z" or "0" <= ch <= "9":
+        return 0.61
+    if "a" <= ch <= "z":
+        return 0.55
+    return 0.60
 
 
 def estimate_text_size(text: str, font_size: float) -> tuple[float, float]:
-    """Estimate rendered `(width, height)` in mil for EasyEDA PCB silkscreen text."""
+    """Estimate rendered `(width, height)` in mil for EasyEDA PCB silkscreen text using proportional widths."""
     if not text:
         return (font_size * 0.7, font_size * 1.05)
-    width_units = sum(1.05 if ord(ch) > 127 else 0.62 for ch in text)
-    return (max(font_size * width_units, font_size * 0.7), font_size * 1.05)
+    width_units = sum(_char_width_ratio(ch) for ch in text)
+    return (max(font_size * width_units, font_size * 0.36), font_size * 1.05)
 
 
 def _local_text_extents(
@@ -196,10 +229,97 @@ class TrackSegment:
     y2: float
     width: float
     locked: bool = False
+    is_arc: bool = False
+    source_arc_id: str = ""
+    true_length: float | None = None
 
     @property
     def length(self) -> float:
+        if self.true_length is not None:
+            return self.true_length
         return math.hypot(self.x2 - self.x1, self.y2 - self.y1)
+
+
+@dataclass
+class TrackArc:
+    """Copper routing `ARC` primitive (Layer 1/2/15..46) with exact arc length & discretized polyline."""
+
+    arc_id: str
+    net_name: str
+    layer_id: int
+    start_x: float
+    start_y: float
+    end_x: float
+    end_y: float
+    angle: float
+    width: float
+    arc_type: str = "DOT"
+    locked: bool = False
+    arc_length: float = 0.0
+    points: list[tuple[float, float]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        from layout_polish.optimizers.geometry2d import arc_length_two_point, sample_two_point_arc
+
+        if self.arc_length <= 0.0:
+            self.arc_length = arc_length_two_point(
+                self.start_x, self.start_y, self.end_x, self.end_y, self.angle
+            )
+        if not self.points:
+            self.points = [(self.start_x, self.start_y)] + sample_two_point_arc(
+                self.start_x, self.start_y, self.end_x, self.end_y, self.angle, segments=24
+            )
+
+    @property
+    def length(self) -> float:
+        return self.arc_length
+
+    def to_segments(self) -> list[TrackSegment]:
+        """Discretize this circular arc into connected `TrackSegment` chords preserving exact total arc length."""
+        if len(self.points) < 2:
+            return []
+        chords = [
+            math.hypot(self.points[k + 1][0] - self.points[k][0], self.points[k + 1][1] - self.points[k][1])
+            for k in range(len(self.points) - 1)
+        ]
+        total_chord = sum(chords)
+        n_segs = len(chords)
+        out: list[TrackSegment] = []
+        for k, chord_len in enumerate(chords):
+            p1 = self.points[k]
+            p2 = self.points[k + 1]
+            if total_chord > 1e-9:
+                share = self.arc_length * (chord_len / total_chord)
+            else:
+                share = self.arc_length / max(1, n_segs)
+            out.append(
+                TrackSegment(
+                    line_id=f"{self.arc_id}#arc{k}",
+                    net_name=self.net_name,
+                    layer_id=self.layer_id,
+                    x1=p1[0],
+                    y1=p1[1],
+                    x2=p2[0],
+                    y2=p2[1],
+                    width=self.width,
+                    locked=self.locked,
+                    is_arc=True,
+                    source_arc_id=self.arc_id,
+                    true_length=share,
+                )
+            )
+        return out
+
+
+@dataclass
+class FootprintGraphic:
+    """World-space silkscreen/assembly/body outline primitive belonging to a placed component."""
+
+    kind: str  # "LINE" | "ARC" | "POLY"
+    layer_id: int
+    points: list[tuple[float, float]] = field(default_factory=list)
+    width: float = 0.0
+    closed: bool = False
 
 
 @dataclass
@@ -243,6 +363,8 @@ class ComponentItem:
     attrs: dict[str, Any] = field(default_factory=dict)
     pads: list[PadWorld] = field(default_factory=list)
     silkscreen: SilkscreenItem | None = None
+    outline_graphics: list[FootprintGraphic] = field(default_factory=list)
+    outline_bbox: tuple[float, float, float, float] | None = None
 
 
 @dataclass
@@ -251,6 +373,7 @@ class PcbModel:
     title: str
     components: dict[str, ComponentItem] = field(default_factory=dict)
     tracks: list[TrackSegment] = field(default_factory=list)
+    arcs: list[TrackArc] = field(default_factory=list)
     vias: list[ViaItem] = field(default_factory=list)
     pours: list[CopperPour] = field(default_factory=list)
     nets: list[str] = field(default_factory=list)
@@ -337,19 +460,43 @@ def _rotate_local_to_world(cx: float, cy: float, angle_deg: float, lx: float, ly
     return wx, wy
 
 
+_FOOTPRINT_OUTLINE_LAYERS = frozenset((3, 4, 5, 6, 9, 10, 48))
+_BOTTOM_LAYER_MIRROR_MAP = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5, 9: 10, 10: 9}
+
+
+def _safe_solder_expansion(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    # Negative values (e.g. -3937) mean tented/closed mask; cap huge malformed values defensively
+    if val <= 0.0:
+        return 0.0
+    return min(val, 20.0)
+
+
 def load_pcb_file(epcb2_path: Path) -> PcbModel:
     docs = parse_log_documents(epcb2_path)
     footprints: dict[str, dict[str, dict[str, Any]]] = {}
+    footprint_graphics: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     device_footprints: dict[str, str] = {}
     pcb_records: list[tuple[str, str, dict[str, Any]]] = []
 
     for dtype, duuid, records in docs:
         if dtype == "FOOTPRINT":
             fp_pads: dict[str, dict[str, Any]] = {}
+            fp_gfx: list[tuple[str, dict[str, Any]]] = []
             for rec_type, rec_id, data in records:
                 if rec_type == "PAD":
                     fp_pads[rec_id] = data
+                elif rec_type in ("LINE", "ARC", "POLY"):
+                    lid = int(data.get("layerId", 0) or 0)
+                    if lid in _FOOTPRINT_OUTLINE_LAYERS:
+                        fp_gfx.append((rec_type, data))
             footprints[duuid] = fp_pads
+            footprint_graphics[duuid] = fp_gfx
         elif dtype == "DEVICE":
             for rec_type, _rec_id, data in records:
                 if rec_type == "META":
@@ -434,16 +581,33 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 )
         elif rec_type == "ARC":
             layer_id = int(data.get("layerId", 0) or 0)
+            net_name = str(data.get("netName", "") or "")
+            sx = float(data.get("startX", 0.0) or 0.0)
+            sy = float(data.get("startY", 0.0) or 0.0)
+            ex = float(data.get("endX", 0.0) or 0.0)
+            ey = float(data.get("endY", 0.0) or 0.0)
+            ang = float(data.get("angle", 0.0) or 0.0)
             if layer_id == 11:
                 from layout_polish.optimizers.geometry2d import sample_two_point_arc
 
-                sx = float(data.get("startX", 0.0) or 0.0)
-                sy = float(data.get("startY", 0.0) or 0.0)
-                ex = float(data.get("endX", 0.0) or 0.0)
-                ey = float(data.get("endY", 0.0) or 0.0)
-                ang = float(data.get("angle", 0.0) or 0.0)
                 pts = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang)
                 layer11_segments.append(pts)
+            elif net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
+                arc = TrackArc(
+                    arc_id=rec_id,
+                    net_name=net_name,
+                    layer_id=layer_id,
+                    start_x=sx,
+                    start_y=sy,
+                    end_x=ex,
+                    end_y=ey,
+                    angle=ang,
+                    width=float(data.get("width", 0.0) or 0.0),
+                    arc_type=str(data.get("arcType", "DOT") or "DOT"),
+                    locked=bool(data.get("locked", False)),
+                )
+                model.arcs.append(arc)
+                model.tracks.extend(arc.to_segments())
         elif rec_type == "VIA":
             model.vias.append(
                 ViaItem(
@@ -580,13 +744,24 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
             dp = pdata.get("defaultPad") or {}
             pw = float(dp.get("width", 20.0) or 20.0)
             ph = float(dp.get("height", pw) or pw)
-            pad_layer = int(pdata.get("layerId", comp.layer_id) or comp.layer_id)
-            if is_bottom and pad_layer == 1:
-                pad_layer = 2
-            elif is_bottom and pad_layer == 2:
-                pad_layer = 1
+            local_pad_layer = int(pdata.get("layerId", comp.layer_id) or comp.layer_id)
+            pad_layer = _BOTTOM_LAYER_MIRROR_MAP.get(local_pad_layer, local_pad_layer) if is_bottom else local_pad_layer
             pad_local_angle = float(pdata.get("padAngle", 0.0) or 0.0)
             world_pad_angle = (comp.angle - pad_local_angle) % 360.0 if is_bottom else (comp.angle + pad_local_angle) % 360.0
+            hole_data = pdata.get("hole")
+            hole_w = float(hole_data.get("width", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
+            hole_h = float(hole_data.get("height", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
+            has_real_hole = hole_w > 1e-6 or hole_h > 1e-6
+            is_th = has_real_hole or pad_layer == 12
+            top_se = _safe_solder_expansion(pdata.get("topSolderExpansion"))
+            bot_se = _safe_solder_expansion(pdata.get("bottomSolderExpansion"))
+            if is_th:
+                solder_exp = max(top_se, bot_se)
+            elif local_pad_layer == 2:
+                solder_exp = bot_se
+            else:
+                solder_exp = top_se
+            plated = bool(pdata.get("plated", True))
             comp.pads.append(
                 PadWorld(
                     component_id=comp_id,
@@ -599,10 +774,65 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                     y=wy,
                     width=pw,
                     height=ph,
-                    is_through_hole=bool(pdata.get("hole") or pad_layer == 12),
+                    is_through_hole=is_th,
                     angle=world_pad_angle,
+                    hole_width=hole_w,
+                    hole_height=hole_h,
+                    solder_mask_expansion=solder_exp,
+                    plated=plated,
                 )
             )
+
+        fp_gfx = footprint_graphics.get(comp.footprint_uuid)
+        if fp_gfx:
+            from layout_polish.optimizers.geometry2d import extract_path_polylines, sample_two_point_arc
+
+            gfx_xs: list[float] = []
+            gfx_ys: list[float] = []
+            for gtype, gdata in fp_gfx:
+                local_lid = int(gdata.get("layerId", 0) or 0)
+                world_lid = _BOTTOM_LAYER_MIRROR_MAP.get(local_lid, local_lid) if is_bottom else local_lid
+                gwidth = float(gdata.get("width", 0.0) or 0.0)
+                half_gw = min(max(0.0, gwidth) * 0.5, 10.0)
+                local_polylines: list[tuple[list[tuple[float, float]], bool]] = []
+                if gtype == "LINE":
+                    sx = float(gdata.get("startX", 0.0) or 0.0)
+                    sy = float(gdata.get("startY", 0.0) or 0.0)
+                    ex = float(gdata.get("endX", 0.0) or 0.0)
+                    ey = float(gdata.get("endY", 0.0) or 0.0)
+                    local_polylines.append(([(sx, sy), (ex, ey)], False))
+                elif gtype == "ARC":
+                    sx = float(gdata.get("startX", 0.0) or 0.0)
+                    sy = float(gdata.get("startY", 0.0) or 0.0)
+                    ex = float(gdata.get("endX", 0.0) or 0.0)
+                    ey = float(gdata.get("endY", 0.0) or 0.0)
+                    ang = float(gdata.get("angle", 0.0) or 0.0)
+                    pts_l = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang, segments=16)
+                    local_polylines.append((pts_l, False))
+                elif gtype == "POLY":
+                    local_polylines.extend(extract_path_polylines(gdata.get("path"), circle_segments=24))
+
+                for lpts, is_closed in local_polylines:
+                    if len(lpts) < 2:
+                        continue
+                    wpts = [
+                        _rotate_local_to_world(comp.x, comp.y, comp.angle, px, py, is_bottom)
+                        for px, py in lpts
+                    ]
+                    comp.outline_graphics.append(
+                        FootprintGraphic(
+                            kind=gtype,
+                            layer_id=world_lid,
+                            points=wpts,
+                            width=gwidth,
+                            closed=is_closed,
+                        )
+                    )
+                    for wx, wy in wpts:
+                        gfx_xs.extend((wx - half_gw, wx + half_gw))
+                        gfx_ys.extend((wy - half_gw, wy + half_gw))
+            if gfx_xs and gfx_ys:
+                comp.outline_bbox = (min(gfx_xs), min(gfx_ys), max(gfx_xs), max(gfx_ys))
 
     if poured_by_id:
         from layout_polish.optimizers.geometry2d import decode_poured_fill_regions
@@ -619,6 +849,9 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
     for tr in model.tracks:
         if tr.layer_id in (1, 2) or 15 <= tr.layer_id <= 46:
             copper_set.add(tr.layer_id)
+    for arc in model.arcs:
+        if arc.layer_id in (1, 2) or 15 <= arc.layer_id <= 46:
+            copper_set.add(arc.layer_id)
     for pr in model.pours:
         if pr.layer_id in (1, 2) or 15 <= pr.layer_id <= 46:
             copper_set.add(pr.layer_id)
