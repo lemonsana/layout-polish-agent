@@ -28,6 +28,11 @@ flowchart TD
     C2 -->|"安全 45° 自动倒角写回"| WB
     WB --> CLI["bridge/lceda_cli.py (format validate + open)"]
     CLI --> RPT["report/ (独立 SVG/HTML 红线与前后对比报告)"]
+    SRV["server/app.py + lifecycle.py (按需轻量本地桥接)"] <-->|"JSON / HTTP (127.0.0.1:8765)"| EXT["extensions/layout-polish-eext/ (嘉立创内部居中浮动 Claudian 弹窗)"]
+    SRV --> AG
+    SRV --> O1
+    SRV --> C2
+    SRV --> RPT
 ```
 
 ---
@@ -59,9 +64,12 @@ flowchart TD
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
 
-### 2.5 `agent/`、`report/` & `services.py`（语义层、可视化报告与高层编排）
-- `services.py`：面向 CLI Agent 与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_report`、`run_silkscreen`、`run_pin_labels`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
-- `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、清晰 HTTP 错误解析与 `test_endpoint()` 连通性检测。
+### 2.5 `agent/`、`report/`、`server/` & `services.py`（语义层、可视化报告与按需弹窗桥接）
+- `services.py`：面向 CLI Agent、弹窗工作台与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_report`、`run_silkscreen`、`run_pin_labels`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
+- `server/app.py` & `server/lifecycle.py` & `server/static/`：按需轻量本地 HTTP 桥接与类 Claudian 对话式/卡片式交互前端（零开机自启后台、零桌面分栏接管）。支持自然语言/斜杠命令路由（`agent/intent.py`）与确定性摘要（`agent/summarize.py`），在本地回环地址严格校验 `Host` 头与 `Origin` 白名单（支持 JLCEDA `sys_ClientUrl` chunked POST），打通 `audit`、`silkscreen`、`pin-labels`、`chamfer`、`report`（含写回前 `.epcb2.bak` 快照前后对比与 `/reports/` 安全预览）、`advise`、12 家模型 `.env` 配置与连通测试（`/api/models/test`）及 `eval-models` 横评矩阵，并提供 `layout-polish bridge {start,stop,status}` 与 `layout-polish serve` 按需启停。
+- `eext_pack.py` & `extensions/layout-polish-eext/`：纯 Python 标准库 `.eext` 打包器与嘉立创 EDA 扩展入口（`v0.8.0`）。通过 `build_standalone_iframe_html()` 将 `server/static/` 内联进 `iframe/index.html` 兼容嘉立创 IndexedDB iframe 约束，采用 `eda.sys_IFrame.openIFrame(..., { maximizeButton: true, minimizeButton: true })` 打开居中可调大小的独立浮动弹窗，并集成基于嘉立创 EDA Pro 官方顶层丝印 `#FFCC00` 矢量笔画字体绘制的重叠 `R1`/`C1` 图标。
+- `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（支持 12 家预设，案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、厂商别名解析、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、本地服务探测 `probe_local_service()`、`redact_secrets()` 零密钥脱敏与 `test_endpoint()` 连通性检测。
+- `agent/eval_tasks.py` & `agent/eval_matrix.py`（入口 `scripts/eval_models.py` / `cli.py eval-models`）：在同一 Git Commit 与固定 3 套真实 `.eprj3` 工程上构建 8 项结构化 JSON 评测任务（M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要）及确定性校验器（Schema 合法性、关键字段命中率、防幻觉校验、耗时统计），自动生成零密钥脱敏 JSON 日志与 Markdown 横评对比表。
 - `agent/semantic.py`、`agent/pin_semantics.py` & `agent/domain_semantics.py`：AI 语义增强层（默认 `Google-Gemini` + 全量离线确定性原理图规则回退），分别负责 M4 隐式差分对发现/运放模拟对去误报、M1 排针/接口功能丝印提炼与 M5 `DCDC`/`LDO` 电源模块及模拟/功率功能域识别，所有 LLM 输出均经过严格真网表/真器件/ASCII 护栏校验。
 - `report/svg_renderer.py` & `report/html_report.py`：零第三方依赖与零外部 CDN 的独立 SVG/HTML 红线诊断与前后对比报告生成器，按 PCB `(x, -y)` 坐标准确渲染板框、多层实铺铜（`fill-rule="evenodd"` 挖空）、走线、焊盘、过孔、丝印与 M1–M5 红线高亮，支持图层开关、滚轮缩放拖拽、M1/M2 `--compare-after` 前后双栏对比与整改清单筛选。
 - `agent/recommender.py`：严格遵循 ADR-001 的确定性下一步动作推荐与零幻觉改板建议生成器（`layout-polish advise`），基于真实引擎数据可选调用 Gemini 或其他厂商输出逐脚中文整改步骤。
@@ -105,10 +113,14 @@ flowchart TD
 - **决策**：① 严格按官方 `lceda-pro doc format` 核实并修正 `'R'` 槽位（`sub[5]=rot`, `sub[6]=cornerRadius`）与 9 种 `EAlign` + `mirror` 锚点映射，在 `eprj3_loader.py` 补齐 `DEVICE → FOOTPRINT` 回退解析与 `STRING` 丝印加载；② `audit_silkscreen` 与 `optimize_silkscreen` 共享同一 `SilkscreenObstacleMap`（旋转焊盘 SAT + 圆形过孔 + 圆角/多边形板框内含 + 固定丝印），保证求解结果与落盘重载审计 100% 一致；③ 采用“静态硬可行过滤 + 多目标候选位评分（贴近所属器件、归属无歧义、避让本体、0°/90° 朝向与字高/线宽规范、已净位号最小扰动）→ MRV 贪心 + 确定性 SA（单项/双项交换）+ 1-opt/2-opt 局部修复 + 残余冲突活网扩展”的求解架构，且仅对完全无硬碰撞的解经 `Epcb2Writer` 原地更新 `ATTR`（保留 `groupID` 等原字段），不可解或锁定图元优雅跳过。
 - **收益**：在全部 3 套真实板卡上实现丝印冲突 100% 归零（零字号缩水、中位距器件 `5.0 mil`、求解耗时 ~1s），写回全部通过 `lceda-pro format validate` 零新增 ERROR 门禁与无头打开复验。
 
-### ADR-008（已回退 / 聚焦纯 CLI Agent + Skill 路线）
-- **背景**：曾尝试提供嘉立创内置 `.eext` 侧边栏与 Windows 桌面分栏本地 HTTP 服务，但受限于 EDA 扩展沙箱交互限制与额外常驻进程维护负担，实际体验不如纯 CLI Agent + 宿主 Skill 简洁可靠。
-- **决策**：移除 `server/`、`extensions/lceda-sidebar/` 与开机自启脚本，保留 `services.py`、`agent/llm_client.py`（案例默认模型 `Google-Gemini / gemini-3.5-flash-lite`）与 `agent/recommender.py`，通过纯 CLI（`audit`/`silkscreen`/`chamfer`/`advise`/`test-model`/`validate`）直接服务终端用户与各类 AI Agent 宿主。
-- **收益**：零后台常驻进程、零跨平台窗口兼容包袱，聚焦赛事核心的 `.eprj3` 工程深度接入、确定性算法与多厂商大模型横评。
+### ADR-008（已演进至 ADR-011）：从强停靠侧边栏+自启后台演进为「居中浮动工作台 + 按需轻量桥接」
+- **背景**：早期方案尝试将外置/内嵌面板强行停靠在右侧、自动关闭嘉立创原生面板并安装 Windows 登录开机自启脚本，带来了窗口遮挡与常驻后台负担。
+- **决策**：彻底放弃强停靠与 Windows 开机自启脚本（不恢复 `desktop_dock.py` 与 `autostart.py`），在保留纯 CLI Agent 全部能力的基础上，于 `ADR-011` 中收敛为「嘉立创内部居中可调浮动 iframe 弹窗 + 按需轻量本地 HTTP 桥接」。
+
+### ADR-011：类 Claudian 居中独立浮动弹窗 + 按需轻量本地桥接（v0.8.0）
+- **背景**：纯 CLI 命令虽适合自动化 Agent 调用，但用户在嘉立创 EDA 图形界面画板时频繁切回 PowerShell 敲命令仍有割裂感；而 `eda.sys_IFrame.openIFrame` 在居中弹窗模式下既不会挤压/关闭嘉立创原生右侧面板，又能在编辑器内部直接交互。
+- **决策**：① 在 `extensions/layout-polish-eext/` 中使用 `eda.sys_IFrame.openIFrame("/iframe/index.html", ..., { maximizeButton: true, minimizeButton: true })` 居中弹出类 Claudian 对话式/卡片式工作台（`name: "layout-polish-agent"`、`displayName: "LayoutPolish Agent"`、`version: "0.8.0"`），保留 `#FFCC00` 官方矢量笔画 `R1`/`C1` 图标；② 通过 `eext_pack.py` 将 `server/static/` 全部内联进 `iframe/index.html` 以满足嘉立创 IndexedDB 沙箱约束；③ 恢复并升级 `server/app.py`、`agent/intent.py`、`agent/summarize.py`，全量接入 M1–M5、排针标脚、SVG/HTML 对比报告、AI 改板建议、12 家模型设置与 T6 横评矩阵；④ 新增 `server/lifecycle.py` 与 `layout-polish bridge {start,stop,status}`，实现无自启脚本的按需轻量启停。
+- **收益**：用户在嘉立创 EDA 内零切屏一键完成体检、写回、对比与改板建议，同时保持零常驻流氓后台与完整纯 CLI 能力。
 
 ### ADR-009：`.esch2` 原理图网表解析与「离线规则 + LLM 语义增强」双层护栏设计
 - **背景**：仅依赖 PCB 网络名会面临两大结构性局限：① 隐式命名的高速差分对（如 `stm32f405_board` 上连至 Type-C `USB1` 的 `PA12`/`PA11`）无法靠命名后缀检出，而运放/电流检测模拟输入（如 `current_0_20ma_board` 上 `U5 INA199A1DCKR` 的 `IN+`/`IN-`）会被通用 `+`/`-` 规则误判为高速差分对；② 排针/接线端子常出现 `PA9`/`PA10`、`PA13`/`PA14` 或未命名网络 `$1N155`/`$1N130`，仅靠网络名无法直接标出 `SCL`/`SDA`/`SWDIO`/`SWCLK`/`IOUT`/`VIN` 等功能丝印。

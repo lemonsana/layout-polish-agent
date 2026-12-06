@@ -6,7 +6,7 @@
 
 ## 1. 当前总体状态
 
-- **当前版本**：`v0.7`（核心底座、`.esch2` 原理图网表解析、AI 语义增强层（默认 `Google-Gemini` + 离线确定性回退）、4+1 全量体检、`.epcb2` 安全写回快照器、M1 丝印全局无碰撞自动排版 + 排针/接口功能丝印写回、M2 安全 45° 自动倒角写回、M3 去耦电容 BFS 拓扑、M4 隐式差分对与运放去误报、M5 DCDC/LDO 电源回流平面与 2D 跨分割/模拟功率混排检测、及零依赖 SVG/HTML 红线与前后对比报告均已跑通并通过验证）
+- **当前版本**：`v0.8.0`（核心底座、`.esch2` 原理图网表解析、AI 语义增强层（支持 12 家 OpenAI 兼容厂商预设，默认 `Google-Gemini` + 离线确定性回退）、4+1 全量体检、`.epcb2` 安全写回快照器（含活跃 EDA 会话检测与重建铺铜告警）、M1 丝印全局无碰撞自动排版（含封装真实外框与比例字宽）+ 排针/接口功能丝印写回、M2 安全 45° 自动倒角写回（空间哈希 + 异网铺铜/板框/禁布区避让）、M3 去耦电容 BFS 拓扑、M4 隐式差分对/运放去误报/协议分级 Skew/主路径测长与并行耦合度体检、M5 DCDC/LDO 电源回流平面与 2D 跨分割/模拟功率混排检测、零依赖 SVG/HTML 红线与前后对比报告、T6 多厂商大模型横向兼容评测矩阵、**嘉立创内部类 Claudian 居中浮动弹窗工作台 + Token 鉴权按需轻量本地桥接**，以及 **零依赖 stdio MCP Server 与多步工作流编排** 均已跑通）
 - **实测环境**：`JLCEDA Pro 4.1.123.e61f456f`（Windows，Python `3.13.4`）
 - **仓库地址**：https://github.com/lemonsana/layout-polish-agent
 - **赛事立项状态**：已在立创开源平台提交立项申请（当前状态：**审核中**）
@@ -33,8 +33,14 @@
 - [x] **CLI Agent 编排与多厂商模型接入（`services.py`、`agent/llm_client.py`、`agent/recommender.py`、`cli.py`）**：
   - 保留 `services.py` 确定性高层编排与 `agent/recommender.py` 零幻觉整改建议生成器；
   - 将 `Google-Gemini`（默认 `gemini-3.5-flash-lite`，兼容 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 及可选 `GEMINI_MODEL` / `GEMINI_BASE_URL` 覆写）设为默认推荐案例模型，并在 CLI 提供 `layout-polish test-model` 与 `layout-polish advise` 命令；
-  - 已按 ADR-008 移除侧边栏本地 HTTP 服务（`server/`）、`.eext` 扩展（`extensions/`）及 Windows 开机自启脚本，回归零常驻进程的纯 CLI Agent + Skill 路线。
-- [x] **工程化基础设施**：`tests/test_real_boards.py` + `tests/test_writeback_and_chamfer.py` + `tests/test_decoupling_topology.py` + `tests/test_silkscreen_optimizer.py` + `tests/test_cli_agent_and_models.py` + `tests/test_esch2_and_semantics.py` + `tests/test_m5_ground_and_report.py`、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
+  - 升级 `agent/llm_client.py` 扩展至 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`），新增厂商别名、本地服务快探 `probe_local_service()` 与全链路 `redact_secrets()` 零密钥脱敏；
+  - 新增 `agent/eval_tasks.py`、`agent/eval_matrix.py`、`scripts/eval_models.py` 与 CLI `layout-polish eval-models` 子命令：在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上构建 8 项结构化 JSON 评测任务及确定性校验器，自动生成零密钥脱敏日志（`docs/benchmarks/multi_model_eval_log.json`）与 Markdown 对比表（`docs/benchmarks/multi_model_eval.md`）；
+  - 新增 `eext_pack.py`、`scripts/build_eext.py`、`cli.py build-eext`、`cli.py serve`、`cli.py bridge {start,stop,status}`、`server/app.py`、`server/lifecycle.py`、`server/static/`、`agent/intent.py`、`agent/summarize.py` 与 `extensions/layout-polish-eext/`（v0.8.0 居中独立浮动类 Claudian 弹窗工作台 + 按需轻量本地桥接，无开机自启后台、无桌面强分栏，集成官方顶层丝印 `#FFCC00` 矢量笔画字体绘制的重叠 `R1`/`C1` 图标，全量接入 M1–M5、标脚、SVG/HTML 对比报告、AI 改板建议、12 家模型配置与 T6 横评展示）。
+- [x] **代码审计与工程化改良（P0 / P1 / P2 全部落地，全量测试 96/96 通过）**：
+  - **P0 · 安全加固、写回防覆盖与工程卫生**：本地桥接随机 `session_token` 与 `X-LayoutPolish-Token` 恒定时间鉴权、移除 `Origin: null`/`file://` 无条件放行与受限状态文件；`Epcb2Writer` 新增活跃 EDA 会话检测与 M2 倒角重建铺铜提醒并联动前端醒目展示；移除 `lceda_cli.py` 硬编码本机路径改为环境变量 + 注册表 + 跨平台探测；清理 `samples/` 残留备份并还原测试脏文件。
+  - **P1 · PCB 物理建模补全与 M1/M2/M4 引擎深化**：`eprj3_loader.py` 补全铜层 `ARC` 弧线走线解析（弧长 + 折线离散）与 `FOOTPRINT` 封装丝印/装配外框解析；`silkscreen_grid.py` 改用真实封装外框包络、比例字符宽度估算与阻焊/安装孔余量；`diff_pair.py` 清理死代码 `DIFF_PATTERNS`，落地协议分级 Skew 阈值、源到终主路径/跨串联电阻测长与并行耦合度检测，并在 `svg_renderer.py` 高亮解耦分叉段与铜层圆弧；`chamfer.py` 引入 2D 空间哈希、异网 `POURED`/板框/禁布区预检并输出 `affected_pours`。
+  - **P2 · MCP Server 生态化、多步编排与模块化重构**：新增零依赖标准 stdio JSON-RPC 2.0 `mcp_server.py`（`layout-polish mcp` / `layout-polish-mcp`，暴露 9 项标准工具，写回默认 `dry_run=True`）；`intent.py` 与 `services.py` 新增多步工作流规划/流水线执行与多 PCB 工程分板/汇总报告支持；`checkers/power_plane.py`（934 行）按职责拆分为 `power_plane_models.py`、`power_module_audit.py`、`split_plane_audit.py`、`domain_mixing_audit.py` 并保持兼容聚合导出；新增 `tests/test_mcp_server.py` 与 4 层高密板基准测试 `tests/test_four_layer_benchmark.py`（全量 M1–M5 实测 96.5 ms）。
+- [x] **工程化基础设施**：`tests/` 共 12 个自动化测试套件（96/96 通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
 
 ---
 
@@ -42,8 +48,10 @@
 
 每次新开一个会话专注完成其中 **1 个独立任务** 并提交 Commit：
 
-1. **[P1 · T6 & T7] 多厂商大模型横评脚本（8–12 家）+ 演示案例打磨**：
-   - 编写 `eval_models.py` 在统一测试集上跑通 ≥8 家厂商模型并固化脱敏评测报告；按需补充装配位号图或基础库替换建议。
+1. **[P1 · T6 补全实测厂商]** 补齐其余厂商 API Key / 本地 Ollama 后复跑 `python scripts/eval_models.py`（当前已落地完整 12 家框架与 2 家本机实测，达 ≥8 家实测通过即可将 T6 置为 ✅ 已完成）。
+2. **[P1 · T7] 出板附加优化与演示案例打磨**：
+   - 导出高清焊接装配位号图（SVG/PDF）或立创 SMT 扩展库阻容基础库替换建议。
+3. **[P2 · 后续前端模块化]** 在 P0 稳定后，视需将 `server/static/app.js` 与 `style.css` 按功能模块拆分以进一步贴合单文件精简规范。
 
 ---
 
@@ -53,7 +61,54 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-05 · P0 T5 完成）
+## 5. 最新会话交接摘要（2026-12-06 · P0 安全加固 + P1 物理建模深化 + P2 MCP Server 与模块化重构）
+
+- **本次并行三路完成内容**：
+  - **P0（安全加固、写回防覆盖与工程卫生）**：为 `server/app.py`、`server/lifecycle.py`、前端 `server/static/` 与 `extensions/layout-polish-eext/` 落地 `X-LayoutPolish-Token` 鉴权与 `Origin` 收紧（阻断 `null`/`file://` 本地 CSRF）；为 `epcb2_writer.py` 与前端增加活跃 EDA 会话检测和 M2 重建铺铜告警；改造 `bridge/lceda_cli.py` 为环境变量 + 注册表 + 跨平台探测；清理 `samples/` 备份残留并还原脏文件；重打包 `.eext` 并补充安全与生命周期测试。
+  - **P1（PCB 物理建模补全与 M1/M2/M4 核心引擎深化）**：解析铜层 `ARC` 走线与 `FOOTPRINT` 真实外框并升级 `silkscreen_grid.py` 器件包络与比例字符宽估算；升级 `diff_pair.py` 实现协议分级 Skew、去抽头/跨串联电阻主路径测长与并行耦合度检测并在 `svg_renderer.py` 高亮分叉段与铜层弧线；升级 `chamfer.py` 引入 2D 空间哈希与异网 `POURED`/板框/禁布区预检并报告 `affected_pours`。
+  - **P2（MCP Server、多步编排与大文件重构）**：新增纯标准库 stdio `mcp_server.py`（注册 `layout-polish mcp` / `layout-polish-mcp`）；扩展 `intent.py` 与 `services.py` 支持多步工作流规划/执行与多 PCB 报告；将 `checkers/power_plane.py` 拆分为 4 个高内聚子模块并保持向后兼容；新增 `tests/test_mcp_server.py` 与 `tests/test_four_layer_benchmark.py`（4 层 85 器件高密板 M1–M5 合计 96.5 ms）。
+- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **96/96 全部通过（OK）**；P0 / P1 / P2 已按模块分批提交并推送。
+- **推荐下一会话开场**：
+  > 「先看 `docs/PROGRESS.md`、`docs/architecture.md` 和 `ACCEPTANCE.md`，如已补充更多厂商环境变量可运行 `python scripts/eval_models.py` 刷齐 T6 ≥8 家实测；随后推进 P1 · T7：导出高清焊接装配位号图（SVG/PDF）或立创 SMT 扩展库阻容基础库替换建议。」
+
+---
+
+### 上一次会话交接摘要（2026-12-05 · 类 Claudian 居中浮动工作台 + 按需轻量本地桥接 + v0.8.0 扩展打包）
+
+- **本次会话完成（升级类 Claudian 弹窗工作台 + 按需本地桥接 + 全量 v0.8.0 能力对齐）**：
+  - 恢复并升级 `src/layout_polish/server/app.py`、`src/layout_polish/server/lifecycle.py`、`src/layout_polish/agent/intent.py`、`src/layout_polish/agent/summarize.py` 与 `src/layout_polish/server/static/`（`index.html`、`style.css`、`renderers.js`、`app.js`）：
+    - 在 Claudian 对话/卡片式交互 UI 中全量接入 `audit`（含 `.esch2` 网表与 M1–M5）、`silkscreen`（M1 全局无碰撞重排）、`pin-labels`（M1 排针/接口功能丝印写回）、`chamfer`（M2 安全 45° 倒角）、`report`（M5 SVG/HTML 红线与写回快照 `.epcb2.bak` 前后对比报告生成及 `/reports/` 安全预览打开）、`advise`（M2–M5 逐脚 AI 改板方案）、12 家 OpenAI 兼容模型 `.env` 配置 + `/api/models/test`，以及 `eval-models` T6 12 家横评矩阵展示与一键复跑；
+    - 实现按需轻量启停（`layout-polish bridge start | status | stop` 与 `layout-polish serve [--background]`），不安装任何 Windows 开机自启后台或强行接管桌面分栏；断连时在弹窗内直接展示可复制拉起命令与「重新探测」引导；
+  - 升级 `extensions/layout-polish-eext/`（`extension.json`、`dist/index.js`、`iframe/index.html`）与 `src/layout_polish/eext_pack.py`、`scripts/build_eext.py`、`src/layout_polish/cli.py`：
+    - 保持 `name: "layout-polish-agent"`、`displayName: "LayoutPolish Agent"`、`uuid: "7c4e8a2f1d9b4e30a6f5c2d8b1e490a3"`、`version: "0.8.0"`，保留 `#FFCC00` 重叠 `R1`/`C1` 嘉立创官方矢量笔画丝印图标；
+    - 通过 `eda.sys_IFrame.openIFrame(..., { maximizeButton: true, minimizeButton: true })` 打开嘉立创内部居中独立可调浮动弹窗（Alt+Shift+L 呼出），绝不强行关闭原生右侧面板；通过 `eext_pack.py` 内联全部前端资源打进 `dist/layout-polish-agent_v0.8.0.eext`（兼容 IndexedDB iframe 沙箱）；
+  - 修复 `services.py` 与 `cli.py` 中的重复函数定义并扩展 `resolve_project_models` 兼容 `.epcb2.bak` 写回前快照以支持一键生成前后对比报告；
+  - 升级 `tests/test_eext_extension.py` 并新增 `tests/test_bridge_and_ui.py`（全量测试覆盖全部 11 条命令路由、CORS/Host 安全门禁、chunked POST、12 家模型、`.esch2` + M1–M5 端到端写回与 `.epcb2.bak` 对比报告服务、及 `bridge status`/`stop` 生命周期），同步更新 `README.md`、`docs/architecture.md`（新增 ADR-011）与 `docs/PROGRESS.md`。
+- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` 全量通过；`python scripts/build_eext.py` 打包生成 `dist/layout-polish-agent_v0.8.0.eext`；本地桥接启动实测 `/api/health` 返回 `ok: true, version: "0.8.0"`。
+- **推荐下一会话开场**：
+  > 「先看 `docs/PROGRESS.md`、`docs/architecture.md` 和 `ACCEPTANCE.md`，如已补充更多厂商环境变量可运行 `python scripts/eval_models.py` 刷齐 T6 ≥8 家实测；随后推进队列第 2 项（P1 · T7）：导出高清焊接装配位号图（SVG/PDF）或立创 SMT 扩展库阻容基础库替换建议。」
+
+---
+
+### 上一次会话交接摘要（2026-12-05 · P1 T6 多厂商大模型横向兼容评测矩阵落地）
+
+- **本次会话完成（12 家 OpenAI 兼容预设 + 8 项确定性 JSON 横评套件 + 脱敏日志/对比表 + 离线回归）**：
+  - 升级 `src/layout_polish/agent/llm_client.py` 与 `src/layout_polish/agent/semantic.py`：
+    - 将 `DEFAULT_VENDOR_PRESETS` 扩展至 **12 家**兼容 OpenAI 接口厂商（新增 `SiliconFlow`、`OpenRouter`、`Groq`，连同 `Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`OpenAI`、`Ollama-Local`），新增 `VENDOR_ALIASES` 别名解析、`probe_local_service()` 本地 Ollama 2 秒快探、`describe_endpoint_status()`、`redact_secrets()` 全链路零密钥脱敏，并在 `extract_json_object` 中支持剥离 `<think>...</think>` 推理块；
+  - 新增 `src/layout_polish/agent/eval_tasks.py`：基于固定 3 套真实 `.eprj3` 工程（`stm32f405_board`、`current_0_20ma_board`、`usb_hub_board`）动态构建 **8 项结构化 JSON 评测任务**（`m1_pin_labels_current`、`m1_pin_labels_usbhub`、`m4_implicit_diff_stm32`、`m4_analog_excl_current`、`m5_domains_current`、`m5_domains_usbhub`、`m3_remediation_stm32`、`m5_remediation_current`）及确定性校验器（Schema 合法性、关键字段命中率、真网表/真位号/电源防篡改/统一地防盲目割地防幻觉校验）；
+  - 新增 `src/layout_polish/agent/eval_matrix.py`、`scripts/eval_models.py` 并在 `src/layout_polish/cli.py` 接入 `layout-polish eval-models` 子命令：记录统一 Git Commit 与 3 套工程指纹，自动跳过未配 Key 或不可达本地服务并明确标出待配环境变量，生成零密钥脱敏 JSON 日志（`docs/benchmarks/multi_model_eval_log.json`）与 Markdown 对比表（`docs/benchmarks/multi_model_eval.md`）；
+  - 本机实测（基于 `.env` 已配置的 `GEMINI_API_KEY` 与 `DEEPSEEK_API_KEY`）：
+    - `Google-Gemini`（`gemini-3.5-flash-lite`）：**8/8 PASS**（Schema 100%、平均关键字段命中率 96.9%、防幻觉 100%、平均耗时 `5840 ms`）；
+    - `DeepSeek`（`deepseek-chat`）：**7/8 PARTIAL**（Schema 100%、平均关键字段命中率 98.2%、防幻觉 88%、平均耗时 `1369 ms`，其中 `m5_domains_usbhub` 因将电源轨 `VBUS1/VBUS2` 误标入 `analog_nets` 被防幻觉校验拦截）；
+    - 其余 10 家（`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）均精准标出待配环境变量 / 本地 Ollama 服务状态；
+  - 新增 `tests/test_multi_model_eval.py`（5 项离线回归测试覆盖 12 家预设与别名、密钥脱敏与 `<think>` 解析、8 项正反/幻觉边界校验、12 家全量 mock 矩阵端到端与 `scripts/eval_models.py`/`cli.py eval-models` 闭环），同步更新 `README.md`、`ACCEPTANCE.md`、`docs/architecture.md` 与 `docs/PROGRESS.md`。
+- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **58/58 全部通过**（`53` 项基线 + `5` 项 T6 离线测试），`python scripts/eval_models.py` 实测生成零密钥脱敏对比报告。
+- **推荐下一会话开场**：
+  > 「先看 `docs/PROGRESS.md`、`docs/architecture.md` 和 `ACCEPTANCE.md`，如已补充更多厂商环境变量可先运行 `python scripts/eval_models.py` 刷齐 T6 ≥8 家实测；随后推进队列第 2 项（P1 · T7）：导出高清焊接装配位号图（SVG/PDF）或立创 SMT 扩展库阻容基础库替换建议。」
+
+---
+
+### 上一次会话交接摘要（2026-12-05 · P0 T5 完成）
 
 - **本次会话完成（M5 电源模块地回流平面 2D 体检 + 跨分割/模拟功率混排 + 独立 SVG/HTML 红线对比报告）**：
   - 升级 `src/layout_polish/optimizers/geometry2d.py` 与 `src/layout_polish/parser/eprj3_loader.py`：新增 `decode_poured_fill_regions`（按 `.epcb2` 实测 `10 mil` 单位乘以 `10.0` 解码真实 `POURED.pourFill` 外环与内孔挖空）、`CopperKeepout`（解析 `REGION` `PROHIBIT`/`COPPER` 禁布区）及物理层栈 `active_copper_layers`；

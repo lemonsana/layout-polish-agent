@@ -55,8 +55,18 @@ GEMINI_API_KEY=your_gemini_api_key
 # GEMINI_MODEL=gemini-3.5-flash
 # GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
 
-# 同样支持 DeepSeek / 通义千问 / 智谱 / Kimi / 豆包 / MiniMax / OpenAI / 本地 Ollama
+# 同样支持 DeepSeek / 通义千问 / 智谱 / Kimi / 豆包 / MiniMax / SiliconFlow / OpenRouter / OpenAI / Groq / 本地 Ollama
 # DEEPSEEK_API_KEY=your_deepseek_key
+# DASHSCOPE_API_KEY=your_qwen_key
+# ZHIPU_API_KEY=your_zhipu_key
+# MOONSHOT_API_KEY=your_kimi_key
+# ARK_API_KEY=your_doubao_key
+# MINIMAX_API_KEY=your_minimax_key
+# SILICONFLOW_API_KEY=your_siliconflow_key
+# OPENROUTER_API_KEY=your_openrouter_key
+# OPENAI_API_KEY=your_openai_key
+# GROQ_API_KEY=your_groq_key
+# OLLAMA_MODEL=qwen2.5:14b
 ```
 
 ---
@@ -90,7 +100,36 @@ python -m layout_polish.cli test-model --vendor Google-Gemini
 
 # 8. 基于真实体检数据调用 Google-Gemini 生成逐脚中文改板方案（传 --vendor rules 走离线规则）
 python -m layout_polish.cli advise samples/stm32f405_board --focus M3 --vendor Google-Gemini
+
+# 9. 运行多厂商大模型横向兼容评测矩阵（固定 3 套真实 .eprj3 工程、自动零密钥脱敏日志与 Markdown 对比表）
+python scripts/eval_models.py
+# 或通过 CLI 子命令运行：
+python -m layout_polish.cli eval-models --vendors Google-Gemini,DeepSeek
+
+# 10. 打包 v0.8 嘉立创 EDA 居中浮动工作台扩展（.eext，内联 Claudian UI + 同款黄色 R1/C1 矢量丝印图标）
+python scripts/build_eext.py
+# 或：python -m layout_polish.cli build-eext --sync-iframe
+
+# 11. 按需启停轻量本地桥接（无开机自启后台；在嘉立创 EDA 弹窗工作台内一键点击全部功能）
+python -m layout_polish.cli bridge start
+python -m layout_polish.cli bridge status
+python -m layout_polish.cli bridge stop
+# 或在前台直接启动（按 Ctrl+C 停止，加 --open 可同步在浏览器打开）：
+python -m layout_polish.cli serve --open
 ```
+
+### 嘉立创 EDA 居中浮动工作台扩展（`.eext` v0.8.0）
+
+- 提供 **嘉立创内部居中独立浮动弹窗工作台**（`eda.sys_IFrame.openIFrame`，支持最大化/最小化与 `Alt+Shift+L` 呼出，不挤压或关闭嘉立创原生右侧面板）及 **按需轻量本地桥接**（无 Windows 开机自启后台）：源码位于 [extensions/layout-polish-eext/](./extensions/layout-polish-eext/) 与 `src/layout_polish/server/`，图标采用从本机嘉立创 EDA 提取的官方 PCB 顶层丝印 `#FFCC00` 矢量笔画字体绘制 `R1` 与 `C1` 重叠丝印；
+- 执行 `python scripts/build_eext.py` 后将前端 UI 完整内联并打包为 `dist/layout-polish-agent_v0.8.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」选择导入（并勾选「允许外部交互」与「显示在顶部菜单」），按需执行 `python -m layout_polish.cli bridge start` 后即可直接在 EDA 弹窗内一键完成 M1–M5 体检、丝印重排、排针标脚、45° 倒角、生成前后对比红线报告、AI 改板建议、12 家模型配置与 T6 横评查看。
+
+### 多厂商大模型横向兼容评测（T6）
+
+仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，支持 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）：
+
+- 最新实测对比表：[docs/benchmarks/multi_model_eval.md](./docs/benchmarks/multi_model_eval.md)
+- 零密钥脱敏原始日志：[docs/benchmarks/multi_model_eval_log.json](./docs/benchmarks/multi_model_eval_log.json)
+- 本机已配置 Key 实测：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 10 家预设均已在对比表中标明待配环境变量，离线全量 12 家 mock 回归已通过。
 
 ---
 

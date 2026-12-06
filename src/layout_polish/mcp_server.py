@@ -1,0 +1,470 @@
+"""Standard stdio JSON-RPC 2.0 MCP Server for LayoutPolish Agent (stdlib only).
+
+Supports both newline-delimited JSON (NDJSON) and LSP-style ``Content-Length``
+stdio framing, auto-mirroring the client's transport format. Exposes deterministic
+PCB audit, safe dry-run-by-default writeback optimizers, SVG/HTML reporting,
+remediation advice, validation, project discovery, and multi-step workflow execution.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from layout_polish import __version__, services
+from layout_polish.agent.llm_client import load_local_env, redact_secrets
+
+JSONRPC_VERSION = "2.0"
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+MAX_CONTENT_LENGTH = 32 * 1024 * 1024  # 32 MiB safety cap
+
+SERVER_INSTRUCTIONS = (
+    "LayoutPolish Agent MCP Server for JLCEDA Pro (.eprj3 / .epcb2). "
+    "Use audit_pcb for read-only M1-M5 checks; writeback tools "
+    "(optimize_silkscreen, generate_pin_labels, chamfer_tracks, run_workflow_pipeline) "
+    "default to dry_run=true for safety and only modify disk when dry_run=false is explicitly passed."
+)
+
+
+class FramingParseError(ValueError):
+    """Raised when an incoming stdio JSON-RPC frame cannot be parsed."""
+
+
+def read_stdio_message(stream: BinaryIO) -> tuple[Any, str] | None:
+    """Read one JSON-RPC message from ``stream`` (NDJSON or ``Content-Length`` framed)."""
+    while True:
+        first_line = stream.readline()
+        if not first_line:
+            return None
+        stripped = first_line.strip()
+        if not stripped:
+            continue
+
+        if stripped.startswith((b"{", b"[")):
+            try:
+                return json.loads(stripped.decode("utf-8")), "ndjson"
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FramingParseError(f"Invalid JSON line: {exc}") from exc
+
+        headers: dict[str, str] = {}
+        line = first_line
+        while line and line.strip():
+            try:
+                decoded = line.decode("ascii", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise FramingParseError(f"Non-ASCII header line: {exc}") from exc
+            if ":" not in decoded:
+                raise FramingParseError(f"Malformed frame header: {decoded.strip()!r}")
+            k, v = decoded.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+            line = stream.readline()
+
+        if "content-length" not in headers:
+            raise FramingParseError("Missing Content-Length header")
+        try:
+            length = int(headers["content-length"])
+        except ValueError as exc:
+            raise FramingParseError(f"Invalid Content-Length: {headers['content-length']!r}") from exc
+        if length < 0 or length > MAX_CONTENT_LENGTH:
+            raise FramingParseError(f"Content-Length out of range: {length}")
+
+        body = stream.read(length)
+        if len(body) < length:
+            raise FramingParseError(f"Unexpected EOF: expected {length} bytes, got {len(body)}")
+        try:
+            return json.loads(body.decode("utf-8")), "content-length"
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FramingParseError(f"Invalid JSON payload: {exc}") from exc
+
+
+def write_stdio_message(stream: BinaryIO, payload: dict[str, Any], framing: str = "ndjson") -> None:
+    """Serialize and flush one JSON-RPC message using either NDJSON or Content-Length framing."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "content-length":
+        stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def _schema(properties: dict[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
+    if required:
+        out["required"] = list(required)
+    return out
+
+
+def _tool(name: str, desc: str, props: dict[str, Any], *, required: tuple[str, ...] = (), read_only: bool = False) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": desc,
+        "annotations": {"readOnlyHint": read_only, "destructiveHint": False},
+        "inputSchema": _schema(props, required=required),
+    }
+
+
+def _build_tool_definitions() -> list[dict[str, Any]]:
+    p_proj = {"type": "string", "description": "Path to .eprj3 directory, .eprj3 manifest, or .epcb2 file."}
+    p_lceda = {"type": "string", "description": "Optional path to lceda-pro executable."}
+    p_vendor = {"type": "string", "default": "rules", "description": "Semantic backend: 'rules' (offline) or LLM vendor."}
+    p_timeout = {"type": "integer", "default": 35, "description": "Timeout in seconds for optional LLM calls."}
+    write_opts = {
+        "dry_run": {"type": "boolean", "default": True, "description": "Preview without modifying disk (default: true)."},
+        "validate": {"type": "boolean", "default": True, "description": "Run lceda-pro format validate gate after writeback."},
+        "backup_dir": {"type": "string", "description": "Optional custom backup snapshot directory."},
+        "lceda_bin": p_lceda,
+    }
+    audit_thresh = {
+        "max_decouple_mm": {"type": "number", "default": 5.0},
+        "max_gnd_via_mm": {"type": "number", "default": 3.0},
+        "max_skew_mm": {"type": "number", "default": 2.0},
+        "board_margin_mil": {"type": "number", "default": 8.0},
+        "vendor": p_vendor,
+        "timeout": p_timeout,
+    }
+    silk_margins = {
+        "pad_margin_mil": {"type": "number", "default": 2.0},
+        "via_margin_mil": {"type": "number", "default": 1.0},
+        "silk_margin_mil": {"type": "number", "default": 2.0},
+        "board_margin_mil": {"type": "number", "default": 8.0},
+    }
+    board_sel = {
+        "pcb_index": {"type": "integer", "description": "Optional 0-based PCB index in a multi-PCB project."},
+        "pcb_title": {"type": "string", "description": "Optional PCB title or stem to select."},
+    }
+    return [
+        _tool(
+            "audit_pcb",
+            "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane).",
+            {"project": p_proj, **audit_thresh},
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "optimize_silkscreen",
+            "M1 collision-free silkscreen auto-relayout with safe snapshot writeback (defaults to dry_run=true).",
+            {
+                "project": p_proj, **write_opts, **silk_margins,
+                "min_font_size_mil": {"type": "number", "default": 31.5},
+                "min_stroke_mil": {"type": "number", "default": 5.5},
+                "target_font_size_mil": {"type": "number"},
+                "target_stroke_mil": {"type": "number"},
+                "allow_adaptive_font_shrink": {"type": "boolean", "default": True},
+                "repack_all": {"type": "boolean", "default": False},
+                "seed": {"type": "integer", "default": 42},
+            },
+            required=("project",),
+        ),
+        _tool(
+            "generate_pin_labels",
+            "M1 schematic/AI semantic header & interface pin silkscreen generator (defaults to dry_run=true).",
+            {
+                "project": p_proj, **write_opts, **silk_margins,
+                "vendor": p_vendor, "timeout": p_timeout,
+                "designators": {"type": "array", "items": {"type": "string"}},
+                "font_size_mil": {"type": "number", "default": 35.0},
+                "min_font_size_mil": {"type": "number", "default": 31.5},
+                "stroke_width_mil": {"type": "number", "default": 6.0},
+                "skip_existing": {"type": "boolean", "default": True},
+            },
+            required=("project",),
+        ),
+        _tool(
+            "chamfer_tracks",
+            "M2 safe 45-degree chamfer optimizer for right/acute corners with clearance pre-check (defaults to dry_run=true).",
+            {
+                "project": p_proj, **write_opts,
+                "chamfer_mil": {"type": "number"},
+                "min_chamfer_mil": {"type": "number", "default": 4.0},
+                "min_clearance_mil": {"type": "number", "default": 6.0},
+                "include_acute": {"type": "boolean", "default": True},
+            },
+            required=("project",),
+        ),
+        _tool(
+            "generate_report",
+            "Generate standalone zero-CDN SVG/HTML redline diagnostic or before/after comparison report (supports multi-PCB projects).",
+            {
+                "project": p_proj,
+                "out": {"type": "string", "description": "Output HTML path (defaults to temp report directory)."},
+                "compare_after": {"type": "string", "description": "Optional post-optimization .eprj3/.epcb2 path."},
+                **board_sel,
+                "all_boards": {"type": "boolean", "description": "Generate reports for all boards in multi-PCB project."},
+                **audit_thresh,
+            },
+            required=("project",),
+        ),
+        _tool(
+            "advise_pcb",
+            "Generate zero-hallucination M2-M5 engineering remediation advice from real audit output.",
+            {
+                "project": p_proj,
+                "focus": {"type": "string", "enum": ["M2", "M3", "M4", "M5"], "default": "M3"},
+                **board_sel, **audit_thresh,
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "validate_project",
+            "Run official lceda-pro format validate on every .epcb2 board in the project.",
+            {"project": p_proj, "lceda_bin": p_lceda},
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "discover_projects",
+            "Discover candidate .eprj3 projects from open JLCEDA Pro sessions, extra paths, and samples.",
+            {
+                "include_sessions": {"type": "boolean", "default": True},
+                "extra_paths": {"type": "array", "items": {"type": "string"}},
+                "samples_dirs": {"type": "array", "items": {"type": "string"}},
+                "lceda_bin": p_lceda,
+            },
+            read_only=True,
+        ),
+        _tool(
+            "run_workflow_pipeline",
+            "Execute a multi-step LayoutPolish pipeline (e.g. audit -> silkscreen -> pin-labels -> chamfer -> report); defaults to dry_run=true.",
+            {
+                "project": p_proj,
+                "instruction": {"type": "string", "description": "Natural language or slash workflow plan."},
+                "steps": {"type": "array", "description": "Explicit ordered list of step names or step objects."},
+                **write_opts, **board_sel,
+                "all_boards": {"type": "boolean"},
+                "report_out": {"type": "string"},
+                "vendor": p_vendor,
+                "timeout": p_timeout,
+                "stop_on_error": {"type": "boolean", "default": True},
+            },
+            required=("project",),
+        ),
+    ]
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = _build_tool_definitions()
+TOOL_SCHEMA_MAP: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
+
+
+def _validate_args_against_schema(tool_name: str, args: dict[str, Any]) -> None:
+    schema = TOOL_SCHEMA_MAP[tool_name]
+    props: dict[str, Any] = schema.get("properties") or {}
+    unknown = sorted(k for k in args if k not in props)
+    if unknown:
+        raise ValueError(f"工具 {tool_name} 不支持的参数：{', '.join(unknown)}")
+    for req in schema.get("required") or ():
+        if req not in args or args[req] is None or (isinstance(args[req], str) and not args[req].strip()):
+            raise ValueError(f"工具 {tool_name} 缺少必填参数：{req}")
+    for key, val in args.items():
+        if val is None:
+            continue
+        spec = props[key]
+        ptype = spec.get("type")
+        if ptype == "string" and not isinstance(val, str):
+            raise ValueError(f"参数 {key} 需要 string，收到 {type(val).__name__}")
+        elif ptype == "boolean" and not isinstance(val, bool):
+            raise ValueError(f"参数 {key} 需要 boolean，收到 {type(val).__name__}")
+        elif ptype == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+            raise ValueError(f"参数 {key} 需要 integer，收到 {type(val).__name__}")
+        elif ptype == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            raise ValueError(f"参数 {key} 需要 number，收到 {type(val).__name__}")
+        elif ptype == "array":
+            if not isinstance(val, list):
+                raise ValueError(f"参数 {key} 需要 array，收到 {type(val).__name__}")
+            if (spec.get("items") or {}).get("type") == "string" and any(not isinstance(it, str) for it in val):
+                raise ValueError(f"参数 {key} 的所有元素必须为 string")
+        if "enum" in spec and val not in spec["enum"]:
+            raise ValueError(f"参数 {key} 取值无效：{val!r}（允许：{spec['enum']}）")
+
+
+def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "error": err}
+
+
+class McpServer:
+    """Transport-independent MCP JSON-RPC 2.0 server backed by ``layout_polish.services``."""
+
+    def __init__(self, *, lceda_bin: str | None = None, default_framing: str = "auto") -> None:
+        self.lceda_bin = lceda_bin
+        self.default_framing = default_framing
+        self.initialized = False
+        self.client_info: dict[str, Any] = {}
+
+    def _effective_lceda(self, args: dict[str, Any]) -> str | None:
+        raw = args.pop("lceda_bin", None)
+        return str(raw) if raw else self.lceda_bin
+
+    def dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Validate ``arguments`` and invoke the corresponding ``services`` function."""
+        _validate_args_against_schema(name, arguments)
+        args = {k: v for k, v in arguments.items() if v is not None}
+
+        if name == "audit_pcb":
+            return services.build_audit_report(args.pop("project"), **args)
+        if name == "optimize_silkscreen":
+            return services.run_silkscreen(
+                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+            )
+        if name == "generate_pin_labels":
+            return services.run_pin_labels(
+                args.pop("project"),
+                vendor=str(args.pop("vendor", "rules")),
+                dry_run=bool(args.pop("dry_run", True)),
+                lceda_bin=self._effective_lceda(args),
+                **args,
+            )
+        if name == "chamfer_tracks":
+            return services.run_chamfer(
+                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+            )
+        if name == "generate_report":
+            proj = args.pop("project")
+            out = args.pop("out", None) or str(
+                Path(tempfile.gettempdir()) / "layout_polish_reports" / f"{Path(str(proj)).stem or 'board'}_mcp_report.html"
+            )
+            return services.run_report(proj, out=out, **args)
+        if name == "advise_pcb":
+            return services.run_advise(args.pop("project"), **args)
+        if name == "validate_project":
+            return services.run_validate(args.pop("project"), lceda_bin=self._effective_lceda(args))
+        if name == "discover_projects":
+            sdirs = [Path(p) for p in args["samples_dirs"]] if "samples_dirs" in args else None
+            items = services.discover_projects(
+                samples_dirs=sdirs,
+                extra_paths=args.get("extra_paths"),
+                lceda_bin=self._effective_lceda(args),
+                include_sessions=bool(args.get("include_sessions", True)),
+            )
+            return {"count": len(items), "projects": items}
+        if name == "run_workflow_pipeline":
+            return services.run_workflow_pipeline(
+                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+            )
+        raise KeyError(f"Unknown tool: {name}")
+
+    def handle_message(self, message: Any) -> dict[str, Any] | None:
+        """Process a single parsed JSON-RPC 2.0 object; returns ``None`` for notifications."""
+        if not isinstance(message, dict):
+            return _jsonrpc_error(None, INVALID_REQUEST, "JSON-RPC message must be an object")
+
+        req_id = message.get("id")
+        is_notification = "id" not in message
+        method = message.get("method")
+        if message.get("jsonrpc") != JSONRPC_VERSION or not isinstance(method, str) or not method:
+            return None if is_notification else _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid JSON-RPC 2.0 request")
+
+        params = message.get("params") if message.get("params") is not None else {}
+        if method in ("notifications/initialized", "initialized", "notifications/cancelled"):
+            if method in ("notifications/initialized", "initialized"):
+                self.initialized = True
+            return None
+        if is_notification:
+            return None
+
+        if method == "initialize":
+            if not isinstance(params, dict):
+                return _jsonrpc_error(req_id, INVALID_PARAMS, "initialize params must be an object")
+            requested = str(params.get("protocolVersion") or "")
+            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+            if isinstance(params.get("clientInfo"), dict):
+                self.client_info = dict(params["clientInfo"])
+            return _jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "layout-polish-mcp", "version": __version__},
+                    "instructions": SERVER_INSTRUCTIONS,
+                },
+            )
+        if method == "ping":
+            return _jsonrpc_result(req_id, {})
+        if method == "tools/list":
+            return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS})
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                return _jsonrpc_error(req_id, INVALID_PARAMS, "tools/call params must be an object")
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                return _jsonrpc_error(req_id, INVALID_PARAMS, "tools/call requires a non-empty string 'name'")
+            if tool_name not in TOOL_SCHEMA_MAP:
+                return _jsonrpc_error(req_id, INVALID_PARAMS, f"Unknown tool: {tool_name}")
+            raw_args = params.get("arguments") if params.get("arguments") is not None else {}
+            if not isinstance(raw_args, dict):
+                return _jsonrpc_error(req_id, INVALID_PARAMS, "tools/call 'arguments' must be an object")
+
+            sink = io.StringIO()
+            try:
+                with redirect_stdout(sink):
+                    result_obj = self.dispatch_tool(tool_name, raw_args)
+                text = json.dumps(result_obj, ensure_ascii=False, indent=2)
+                return _jsonrpc_result(req_id, {"content": [{"type": "text", "text": text}], "isError": False})
+            except Exception as exc:
+                text = json.dumps({"ok": False, "tool": tool_name, "error": redact_secrets(str(exc))}, ensure_ascii=False, indent=2)
+                return _jsonrpc_result(req_id, {"content": [{"type": "text", "text": text}], "isError": True})
+
+        return _jsonrpc_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    def serve(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
+        """Run the blocking stdio request loop until EOF."""
+        while True:
+            try:
+                item = read_stdio_message(in_stream)
+            except FramingParseError as exc:
+                framing = "ndjson" if self.default_framing == "auto" else self.default_framing
+                write_stdio_message(out_stream, _jsonrpc_error(None, PARSE_ERROR, str(exc)), framing=framing)
+                continue
+            if item is None:
+                return 0
+            msg, detected = item
+            out_framing = detected if self.default_framing == "auto" else self.default_framing
+            response = self.handle_message(msg)
+            if response is not None:
+                write_stdio_message(out_stream, response, framing=out_framing)
+
+
+def serve_stdio(*, framing: str = "auto", lceda_bin: str | None = None) -> int:
+    """Start the MCP server over process stdin/stdout binary buffers."""
+    load_local_env()
+    return McpServer(lceda_bin=lceda_bin, default_framing=framing).serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone console script entry point (`layout-polish-mcp`)."""
+    parser = argparse.ArgumentParser(
+        prog="layout-polish-mcp",
+        description="LayoutPolish Agent — Stdio JSON-RPC 2.0 MCP Server (zero third-party dependencies)",
+    )
+    parser.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
+    parser.add_argument(
+        "--framing",
+        choices=["auto", "ndjson", "content-length"],
+        default="auto",
+        help="stdio 传输帧格式（默认 auto：自动镜像客户端 Content-Length 或 NDJSON）",
+    )
+    args = parser.parse_args(argv)
+    return serve_stdio(framing=args.framing, lceda_bin=args.lceda_bin)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
