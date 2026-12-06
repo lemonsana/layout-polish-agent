@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>LayoutPolish Agent v0.8</title>
+    <title>LayoutPolish Agent v0.9</title>
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
@@ -19,7 +19,7 @@
               </g>
             </svg>
             <span class="brand-name">LayoutPolish</span>
-            <span class="brand-version">v0.8</span>
+            <span class="brand-version">v0.9</span>
           </div>
           <button id="btn-status" class="status-pill" type="button" title="本地桥接服务状态（未连接时点击一键启动，已连接时点击重新探测）">
             <span class="status-dot" id="status-dot"></span>
@@ -94,9 +94,9 @@
               </g>
             </svg>
             <h1 class="welcome-brand">LayoutPolish</h1>
-            <span class="silk-badge">v0.8</span>
+            <span class="silk-badge">v0.9</span>
           </div>
-          <p class="welcome-sub">M1–M5 PCB 智能体检、丝印美化与红线报告工作台</p>
+          <p class="welcome-sub">画布直连实时修改 · M1–M5 PCB 智能体检与丝印美化工作台</p>
 
           <!-- Offline on-demand bridge guide (shown automatically when disconnected) -->
           <div id="offline-guide" class="offline-guide hidden" role="status">
@@ -241,8 +241,8 @@
               </button>
             </div>
             <div class="composer-right">
-              <label class="yolo-wrap" title="关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）">
-                <span class="yolo-text">直接写回</span>
+              <label id="yolo-wrap" class="yolo-wrap" title="关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）">
+                <span id="yolo-label" class="yolo-text">直接写回</span>
                 <input id="toggle-yolo" type="checkbox" />
                 <span class="yolo-track"><span class="yolo-thumb"></span></span>
               </label>

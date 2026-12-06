@@ -64,12 +64,19 @@ def build_audit_report(
     board_margin_mil: float = 8.0,
     vendor: str = "rules",
     timeout: int = 35,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
 ) -> dict[str, Any]:
-    """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on every PCB."""
+    """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
+    target_pcbs = (
+        [p for _idx, p in _select_pcbs_for_report(proj.pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+        if proj.pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip()))
+        else list(proj.pcbs)
+    )
     report: dict[str, Any] = {
         "project": proj.name,
         "manifest": str(proj.manifest_path),
@@ -78,7 +85,7 @@ def build_audit_report(
         "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
         "boards": [],
     }
-    for pcb in proj.pcbs:
+    for pcb in target_pcbs:
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
         decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
@@ -131,10 +138,14 @@ def run_pin_labels(
     vendor: str = RECOMMENDED_VENDOR,
     designators: list[str] | None = None,
     lceda_bin: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """M1 `.esch2` + AI semantic header/interface pin silkscreen labeling & safe writeback."""
     name, pcbs, schematic = resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
@@ -161,17 +172,35 @@ def run_pin_labels(
     }
 
 
-def run_silkscreen(target: str | Path, *, lceda_bin: str | None = None, **opts: Any) -> dict[str, Any]:
+def run_silkscreen(
+    target: str | Path,
+    *,
+    lceda_bin: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    **opts: Any,
+) -> dict[str, Any]:
     """M1 collision-free silkscreen re-layout (`dry_run=True` previews without touching disk)."""
     name, pcbs = resolve_pcbs(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
 
 
-def run_chamfer(target: str | Path, *, lceda_bin: str | None = None, **opts: Any) -> dict[str, Any]:
+def run_chamfer(
+    target: str | Path,
+    *,
+    lceda_bin: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    **opts: Any,
+) -> dict[str, Any]:
     """M2 safe 45° chamfer repair (`dry_run=True` previews without touching disk)."""
     name, pcbs = resolve_pcbs(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}

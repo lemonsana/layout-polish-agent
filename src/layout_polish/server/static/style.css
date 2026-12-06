@@ -397,6 +397,16 @@ code {
   border-color: var(--accent-line);
   background: var(--accent-soft);
 }
+.project-pill.is-live {
+  border-style: solid;
+  color: var(--ok);
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
+.project-pill.is-live:hover {
+  border-color: var(--ok);
+  color: var(--text);
+}
 .project-pill svg {
   width: 13px;
   height: 13px;
@@ -2142,6 +2152,93 @@ pre.raw-json {
 
 body.win-gesture {
   user-select: none;
+}
+
+/* ---- Live Canvas Mode & Click-to-Jump ---- */
+.detail-item.is-jumpable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  border-radius: var(--r-1);
+  padding: 3px 6px;
+  margin-inline: -6px;
+  transition: background var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
+}
+.detail-item.is-jumpable:hover {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.detail-item-text {
+  min-width: 0;
+  flex: 1;
+}
+.jump-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-std), transform var(--dur-1) var(--ease-out);
+}
+.jump-btn:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+  transform: translateY(-1px);
+}
+.confirm-bar.is-live {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
+.live-pour-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--fs-11);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.live-pour-opt input[type="checkbox"] {
+  accent-color: var(--ok);
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
+.live-applied-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--r-2);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+  font-size: var(--fs-12);
+}
+.live-applied-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--ok);
+}
+.live-applied-sub {
+  font-size: var(--fs-11);
+  color: var(--text-2);
+}
+.pop-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
 }
 
 /* ================= 6 · responsive & fallbacks ================= */

@@ -18,6 +18,7 @@ from typing import Any
 
 from layout_polish.bridge.lceda_cli import LcedaCli
 from layout_polish.checkers.right_angle import CornerIssue, check_right_angles
+from layout_polish.optimizers.canvas_ops import build_chamfer_canvas_ops
 from layout_polish.optimizers.geometry2d import (
     SpatialHash2D,
     _iter_pour_polygons,
@@ -135,6 +136,7 @@ class ChamferReport:
     skipped: list[ChamferSkipped] = field(default_factory=list)
     affected_pours: list[AffectedPour] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
+    canvas_ops: dict[str, Any] = field(default_factory=dict)
     writeback: WriteBackResult | None = None
 
     @property
@@ -167,6 +169,7 @@ class ChamferReport:
             "affected_pours": [p.to_dict() for p in self.affected_pours],
             "rebuild_pour_required": self.rebuild_pour_required,
             "notices": list(self.notices),
+            "canvas_ops": self.canvas_ops or build_chamfer_canvas_ops([], [], self.affected_pours),
             "writeback": self.writeback.to_dict() if self.writeback is not None else None,
         }
 
@@ -655,6 +658,9 @@ def chamfer_pcb(
     before_total, before_right, before_acute = _count_corners(before_issues)
 
     live_tracks: dict[str, TrackSegment] = {t.line_id: copy.copy(t) for t in model.tracks}
+    orig_tracks: dict[str, tuple[float, float, float, float]] = {
+        t.line_id: (t.x1, t.y1, t.x2, t.y2) for t in model.tracks
+    }
     obs_index = _ChamferObstacleIndex(model, live_tracks)
     new_chamfers: list[TrackSegment] = []
     modified_ids: set[str] = set()
@@ -854,6 +860,41 @@ def chamfer_pcb(
         after_issues = check_right_angles(sim_pcb, min_seg_mil=min_seg_mil)
 
     after_total, after_right, after_acute = _count_corners(after_issues)
+    modify_line_ops: list[dict[str, Any]] = []
+    for lid in sorted(modified_ids):
+        seg = live_tracks[lid]
+        ox1, oy1, ox2, oy2 = orig_tracks.get(lid, (seg.x1, seg.y1, seg.x2, seg.y2))
+        modify_line_ops.append(
+            {
+                "primitiveId": lid,
+                "net": seg.net_name,
+                "layer": int(seg.layer_id),
+                "lineWidth": round(float(seg.width), 4),
+                "oldStartX": round(float(ox1), 4),
+                "oldStartY": round(float(oy1), 4),
+                "oldEndX": round(float(ox2), 4),
+                "oldEndY": round(float(oy2), 4),
+                "startX": round(float(seg.x1), 4),
+                "startY": round(float(seg.y1), 4),
+                "endX": round(float(seg.x2), 4),
+                "endY": round(float(seg.y2), 4),
+            }
+        )
+    create_line_ops: list[dict[str, Any]] = [
+        {
+            "net": act.net_name,
+            "layer": int(act.layer_id),
+            "startX": round(float(act.p1[0]), 4),
+            "startY": round(float(act.p1[1]), 4),
+            "endX": round(float(act.p2[0]), 4),
+            "endY": round(float(act.p2[1]), 4),
+            "lineWidth": round(float(act.width_mil), 4),
+            "primitiveLock": False,
+        }
+        for act in applied
+    ]
+    chamfer_canvas_ops = build_chamfer_canvas_ops(modify_line_ops, create_line_ops, affected_pours)
+
     return ChamferReport(
         pcb_path=str(model.pcb_path),
         dry_run=dry_run,
@@ -867,5 +908,6 @@ def chamfer_pcb(
         skipped=skipped,
         affected_pours=affected_pours,
         notices=notices,
+        canvas_ops=chamfer_canvas_ops,
         writeback=writeback_res,
     )

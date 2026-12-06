@@ -313,7 +313,7 @@ def build_eext(
     sync_iframe: bool = False,
     icon_size: int = 256,
 ) -> Path:
-    """Validate and package the v0.8 `.eext` extension archive with inlined Claudian UI."""
+    """Validate and package the v0.9 `.eext` extension archive with inlined Claudian UI."""
     src_dir = Path(extension_src or DEFAULT_EXTENSION_SRC).resolve()
     manifest_path = src_dir / "extension.json"
     entry_js_path = src_dir / "dist" / "index.js"
@@ -352,7 +352,7 @@ def build_eext(
     entry_js = entry_js.replace("var DEFAULT_PORT = 8765;", f"var DEFAULT_PORT = {int(default_port)};")
 
     name = str(manifest.get("name") or "layout-polish-agent")
-    version = str(manifest.get("version") or "0.8.0")
+    version = str(manifest.get("version") or "0.9.0")
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = (out_dir / f"{name}_v{version}.eext").resolve()

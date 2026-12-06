@@ -1,4 +1,4 @@
-"""Tests for authentic JLCEDA Pro silkscreen icon rendering and v0.8 `.eext` packaging."""
+"""Tests for authentic JLCEDA Pro silkscreen icon rendering and v0.9 `.eext` packaging."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ class TestEextExtensionAndIcon(unittest.TestCase):
                 sync_iframe=False,
             )
             self.assertTrue(out_path.is_file())
-            self.assertEqual(out_path.name, "layout-polish-agent_v0.8.0.eext")
+            self.assertEqual(out_path.name, "layout-polish-agent_v0.9.0.eext")
 
             with zipfile.ZipFile(out_path, "r") as zf:
                 names = set(zf.namelist())
@@ -97,7 +97,7 @@ class TestEextExtensionAndIcon(unittest.TestCase):
                 self.assertEqual(manifest["name"], "layout-polish-agent")
                 self.assertEqual(manifest["displayName"], "LayoutPolish Agent")
                 self.assertEqual(manifest["uuid"], "7c4e8a2f1d9b4e30a6f5c2d8b1e490a3")
-                self.assertEqual(manifest["version"], "0.8.0")
+                self.assertEqual(manifest["version"], "0.9.0")
                 self.assertTrue({"home", "sch", "pcb"}.issubset(manifest["headerMenus"].keys()))
                 self.assertNotIn("侧边栏", manifest_raw)
                 self.assertNotIn("toggleSidebar", manifest_raw)
@@ -126,6 +126,12 @@ class TestEextExtensionAndIcon(unittest.TestCase):
                 self.assertIn("/api/auth/handshake", index_js)
                 self.assertIn("X-LayoutPolish-Client", index_js)
                 self.assertIn("lp_v08_session_token", index_js)
+                self.assertIn("beginCommandGroup", index_js)
+                self.assertIn("commitCommandGroup", index_js)
+                self.assertIn("rollbackCommandGroup", index_js)
+                self.assertIn("rebuildAllCopperRegions", index_js)
+                self.assertIn("navigateToCoordinates", index_js)
+                self.assertIn("sys_MessageBus.rpcService", index_js)
 
                 # Every registered menu function must be exported by dist/index.js
                 for env_menus in manifest["headerMenus"].values():
@@ -149,6 +155,10 @@ class TestEextExtensionAndIcon(unittest.TestCase):
                 self.assertIn("renderWriteBackAlerts", iframe_html)
                 self.assertIn("Ctrl+S", iframe_html)
                 self.assertIn("重建铺铜", iframe_html)
+                self.assertIn("当前画布（实时直连）", iframe_html)
+                self.assertIn("应用到当前画布（支持 Ctrl+Z 撤销）", iframe_html)
+                self.assertIn("/api/live/snapshot", iframe_html)
+                self.assertIn("navigateToCoordinates", iframe_html)
 
             # Verify CLI `build-eext` end-to-end
             cli_out_dir = Path(td) / "cli_dist"

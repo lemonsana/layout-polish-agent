@@ -1,4 +1,4 @@
-"""End-to-end tests for on-demand local HTTP bridge, Claudian UI assets, intent routing, and v0.8 capabilities."""
+"""End-to-end tests for on-demand local HTTP bridge, Claudian UI assets, intent routing, and v0.9 capabilities."""
 
 from __future__ import annotations
 
@@ -241,6 +241,7 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         hdata = json.loads(raw_h)
         self.assertTrue(hdata["ok"])
         self.assertTrue(hdata["auth_required"])
+        self.assertTrue(hdata["live_canvas_supported"])
         self.assertEqual(hdata["version"], __version__)
         self.assertNotIn(self.token, raw_h.decode("utf-8"))
         lower_hdrs = {k.lower(): v for k, v in hdrs.items()}
@@ -378,7 +379,14 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         self.assertEqual(json.loads(raw_hs)["token"], self.token)
 
         # All protected GET/POST endpoints reject missing or wrong X-LayoutPolish-Token with 401
-        for path in ("/api/commands", "/api/models", "/api/projects", "/api/eval-models", "/reports/nonexistent.html"):
+        for path in (
+            "/api/commands",
+            "/api/models",
+            "/api/projects",
+            "/api/eval-models",
+            "/api/live/snapshots",
+            "/reports/nonexistent.html",
+        ):
             c_miss, _, _ = _http_request(self.base_url, path)
             self.assertEqual(c_miss, 401, f"GET {path} must reject missing token")
             c_bad, _, _ = _http_request(self.base_url, path, headers={TOKEN_HEADER: "wrong-token"})
@@ -392,6 +400,8 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             ("/api/models/key", {"vendor": "Google-Gemini", "api_key": ""}),
             ("/api/models/test", {"vendor": "Google-Gemini"}),
             ("/api/projects/add", {"path": str(SAMPLES_DIR / "usb_hub_board")}),
+            ("/api/live/snapshot", {"mode": "epro2", "epro2_base64": ""}),
+            ("/api/live/cleanup", {}),
             ("/api/reports/open", {"report_id": "missing.html"}),
             ("/api/shutdown", {}),
         ):

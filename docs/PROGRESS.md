@@ -6,7 +6,7 @@
 
 ## 1. 当前总体状态
 
-- **当前版本**：`v0.8.0`（核心底座、`.esch2` 原理图网表解析、AI 语义增强层（支持 12 家 OpenAI 兼容厂商预设，默认 `Google-Gemini` + 离线确定性回退）、4+1 全量体检、`.epcb2` 安全写回快照器（含活跃 EDA 会话检测与重建铺铜告警）、M1 丝印全局无碰撞自动排版（含封装真实外框与比例字宽）+ 排针/接口功能丝印写回、M2 安全 45° 自动倒角写回（空间哈希 + 异网铺铜/板框/禁布区避让）、M3 去耦电容 BFS 拓扑、M4 隐式差分对/运放去误报/协议分级 Skew/主路径测长与并行耦合度体检、M5 DCDC/LDO 电源回流平面与 2D 跨分割/模拟功率混排检测、零依赖 SVG/HTML 红线与前后对比报告、T6 多厂商大模型横向兼容评测矩阵、**嘉立创内部类 Claudian 居中浮动弹窗工作台 + Token 鉴权按需轻量本地桥接**，以及 **零依赖 stdio MCP Server 与多步工作流编排** 均已跑通）
+- **当前版本**：`v0.9.0`（在 v0.8.0 完整底座基础上新增 **「画布直连实时修改模式（Live Canvas Mode）」**：支持嘉立创「全在线」云端工程与本地工程免关重开直接读取与实时修改当前 PCB 画布、单原子命令组 `Ctrl+Z` 一键撤销、M2 倒角自动重建铺铜、应用后自动复抓生成前后红线对比报告，以及 M1–M5 告警坐标一键画布定位；连同 `.esch2` 网表解析、12 家 OpenAI 兼容模型与 T6 横评、4+1 全量体检、`.epcb2` 安全写回快照器、零依赖 SVG/HTML 红线对比报告、居中浮动弹窗工作台与按需 Token 鉴权本地桥接、零依赖 stdio MCP Server 与多步工作流编排均已跑通）
 - **实测环境**：`JLCEDA Pro 4.1.123.e61f456f`（Windows，Python `3.13.4`）
 - **仓库地址**：https://github.com/lemonsana/layout-polish-agent
 - **赛事立项状态**：已在立创开源平台提交立项申请（当前状态：**审核中**）
@@ -40,7 +40,13 @@
   - **P0 · 安全加固、写回防覆盖与工程卫生**：本地桥接随机 `session_token` 与 `X-LayoutPolish-Token` 恒定时间鉴权、移除 `Origin: null`/`file://` 无条件放行与受限状态文件；`Epcb2Writer` 新增活跃 EDA 会话检测与 M2 倒角重建铺铜提醒并联动前端醒目展示；移除 `lceda_cli.py` 硬编码本机路径改为环境变量 + 注册表 + 跨平台探测；清理 `samples/` 残留备份并还原测试脏文件。
   - **P1 · PCB 物理建模补全与 M1/M2/M4 引擎深化**：`eprj3_loader.py` 补全铜层 `ARC` 弧线走线解析（弧长 + 折线离散）与 `FOOTPRINT` 封装丝印/装配外框解析；`silkscreen_grid.py` 改用真实封装外框包络、比例字符宽度估算与阻焊/安装孔余量；`diff_pair.py` 清理死代码 `DIFF_PATTERNS`，落地协议分级 Skew 阈值、源到终主路径/跨串联电阻测长与并行耦合度检测，并在 `svg_renderer.py` 高亮解耦分叉段与铜层圆弧；`chamfer.py` 引入 2D 空间哈希、异网 `POURED`/板框/禁布区预检并输出 `affected_pours`。
   - **P2 · MCP Server 生态化、多步编排与模块化重构**：新增零依赖标准 stdio JSON-RPC 2.0 `mcp_server.py`（`layout-polish mcp` / `layout-polish-mcp`，暴露 9 项标准工具，写回默认 `dry_run=True`）；`intent.py` 与 `services.py` 新增多步工作流规划/流水线执行与多 PCB 工程分板/汇总报告支持；`checkers/power_plane.py`（934 行）按职责拆分为 `power_plane_models.py`、`power_module_audit.py`、`split_plane_audit.py`、`domain_mixing_audit.py` 并保持兼容聚合导出；新增 `tests/test_mcp_server.py` 与 4 层高密板基准测试 `tests/test_four_layer_benchmark.py`（全量 M1–M5 实测 96.5 ms）。
-- [x] **工程化基础设施**：`tests/` 共 12 个自动化测试套件（96/96 通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
+- [x] **v0.9.0 画布直连实时修改模式（Live Canvas Mode）**：
+  - 经 `lceda-pro doc api` / `doc format` 与 JLCEDA Pro V4.1.123 无头实机逐项核实全部 `eda.*` 接口签名、数据原点坐标系、`EAlign ↔ EPCB_PrimitiveStringAlignMode`（`1..9`）映射与 `beginCommandGroup(name) → { groupId }` / `commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` 契约；
+  - 新增 `src/layout_polish/optimizers/canvas_ops.py` 并在 M1 `silkscreen`、M1 `pin-labels`、M2 `chamfer` 中输出确定性 `live-canvas-ops-v1` 结构化 `canvas_ops` 清单（含 ID + 位号/原端点几何兜底标识与 `rebuild_pours` 标志），同时为 M1 碰撞明细补充精确 `(x_mil, y_mil)` 坐标；
+  - 新增 `src/layout_polish/server/live_snapshot.py`（`LiveSnapshotManager`）与受 `X-LayoutPolish-Token` / Origin 白名单 / 体积上限（`413`）/ `.epru` 解压炸弹门禁保护的 `/api/live/snapshot`、`/api/live/snapshots`、`/api/live/cleanup` 接口：支持 `.epro2` base64 受控临时目录解包 + 活跃 PCB UUID/名称精确匹配、`getDocumentSource` + `getDocumentFootprintSources`（及空封装时组件焊盘回退合成）降级组装，并在桥接停机与 LRU 淘汰时自动清理临时目录；
+  - 升级 `extensions/layout-polish-eext/dist/index.js` 与 `src/layout_polish/server/static/`（`index.html`、`style.css`、`renderers.js`、`app.js`）：提供置顶选项「当前画布（实时直连）」（完整保留本地 `.eprj3` 磁盘模式）、iframe 直调 + `sys_MessageBus.rpcService` 双通道容错、单命令组原子应用（支持 `Ctrl+Z` 撤销、异常自动回滚、M2 可选自动 `rebuildAllCopperRegions()`）、应用后自动复抓支持一键生成前后红线对比报告，以及 M1–M5 告警明细点击即调用 `navigateToCoordinates(x, y)` 居中跳转画布；
+  - 升级版本至 `v0.9.0` 并打包生成 `dist/layout-polish-agent_v0.9.0.eext`（同步 `extensions/layout-polish-eext/iframe/index.html`），新增 `tests/test_live_canvas.py` 并补充 `tests/test_bridge_and_ui.py` / `tests/test_eext_extension.py`，全量测试全部通过且经 JLCEDA Pro V4.1.123 实机闭环验证单命令组 M1+M2+铺铜重建与单步 `Ctrl+Z` 完整撤销。
+- [x] **工程化基础设施**：`tests/` 共 13 个自动化测试套件（全量通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
 
 ---
 
@@ -61,7 +67,18 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-06 · P0 安全加固 + P1 物理建模深化 + P2 MCP Server 与模块化重构）
+## 5. 最新会话交接摘要（2026-12-06 · v0.9.0 画布直连实时修改模式 Live Canvas Mode）
+
+- **本次会话完成**：
+  - **前置 API 核实（遵循红线 #5）**：通过本机 `lceda-pro doc api`、`doc format` 及 JLCEDA Pro V4.1.123 临时无头探针实测核实 `SYS_FileManager`、`DMT_Pcb`、`DMT_SelectControl`、`DMT_Project`、`PCB_Document`、`PCB_PrimitiveAttribute`、`PCB_PrimitiveString`、`PCB_PrimitiveLine`、`PCB_PrimitivePour`、`SYS_MessageBus` 全部签名与数据原点坐标约定；
+  - **确定性 `canvas_ops` 与直连快照底座**：新增 `optimizers/canvas_ops.py` 与 `server/live_snapshot.py`，升级 `silkscreen.py`、`pin_labels.py`、`chamfer.py`、`services.py` 与 `server/app.py`，落地 `/api/live/snapshot`（`.epro2` base64 解包与活跃 PCB 匹配 + `getDocumentSource`/`getDocumentFootprintSources`/焊盘回退合成）、`/api/live/snapshots`、`/api/live/cleanup` 与 P0 鉴权/Origin/413 体积上限/zip-bomb/停机自动清理防线；
+  - **扩展与前端工作台升级（v0.9.0）**：在 `extensions/layout-polish-eext/dist/index.js` 注册 `sys_MessageBus.rpcService` 实时服务，在 `server/static/` 实现置顶「当前画布（实时直连）」模式、原子命令组实时应用（`Ctrl+Z` 一键撤销 + 异常回滚 + 可选自动重建铺铜）、应用后自动抓取支持前后对比红线报告，以及 M1–M5 告警明细 Click-to-Jump 坐标居中定位；
+  - **打包与测试**：同步升级版本至 `v0.9.0`，重新生成 `dist/layout-polish-agent_v0.9.0.eext` 并同步 `extensions/layout-polish-eext/iframe/index.html`；新增 `tests/test_live_canvas.py` 并扩展 `tests/test_bridge_and_ui.py`、`tests/test_eext_extension.py`，同时在 JLCEDA Pro V4.1.123 实机完成 M1+M2+铺铜重建与单步 `Ctrl+Z` 回退闭环验证。
+- **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **102/102 全部通过（OK）**，`samples/` 干净无残留。
+
+---
+
+### 上一次会话交接摘要（2026-12-06 · P0 安全加固 + P1 物理建模深化 + P2 MCP Server 与模块化重构）
 
 - **本次并行三路完成内容**：
   - **P0（安全加固、写回防覆盖与工程卫生）**：为 `server/app.py`、`server/lifecycle.py`、前端 `server/static/` 与 `extensions/layout-polish-eext/` 落地 `X-LayoutPolish-Token` 鉴权与 `Origin` 收紧（阻断 `null`/`file://` 本地 CSRF）；为 `epcb2_writer.py` 与前端增加活跃 EDA 会话检测和 M2 重建铺铜告警；改造 `bridge/lceda_cli.py` 为环境变量 + 注册表 + 跨平台探测；清理 `samples/` 备份残留并还原脏文件；重打包 `.eext` 并补充安全与生命周期测试。

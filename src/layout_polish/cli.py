@@ -437,7 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_eval_arguments(p_ev)
     p_ev.set_defaults(func=cmd_eval_models)
 
-    p_be = sub.add_parser("build-eext", help="打包 v0.8 嘉立创 EDA 扩展（.eext，内联工作台 + 同款矢量丝印图标）")
+    p_be = sub.add_parser("build-eext", help="打包 v0.9 嘉立创 EDA 扩展（.eext，内联工作台 + 画布直连 + 同款矢量丝印图标）")
     p_be.add_argument("--out-dir", default="dist", help="输出 .eext 目录（默认 dist/）")
     p_be.add_argument("--port", type=int, default=8765, help="扩展工作台默认连接的本地桥接端口（默认 8765）")
     p_be.add_argument("--no-refresh-logo", action="store_true", help="保留现有 images/logo.png 不重新渲染")

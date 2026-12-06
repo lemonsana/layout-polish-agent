@@ -28,7 +28,8 @@ flowchart TD
     C2 -->|"安全 45° 自动倒角写回"| WB
     WB --> CLI["bridge/lceda_cli.py (format validate + open)"]
     CLI --> RPT["report/ (独立 SVG/HTML 红线与前后对比报告)"]
-    SRV["server/app.py + lifecycle.py (按需轻量本地桥接)"] <-->|"JSON / HTTP (127.0.0.1:8765)"| EXT["extensions/layout-polish-eext/ (嘉立创内部居中浮动 Claudian 弹窗)"]
+    SRV["server/app.py + live_snapshot.py + lifecycle.py (按需轻量本地桥接)"] <-->|"JSON / HTTP + Token (127.0.0.1:8765)"| EXT["extensions/layout-polish-eext/ (画布直连 Live Canvas + 浮动 Claudian 弹窗)"]
+    EXT <-->|"eda.sys_FileManager / pcb_Document / pcb_Primitive*"| CANVAS["嘉立创 EDA 实时 PCB 画布 (云端/本地通用 · Ctrl+Z 撤销)"]
     SRV --> AG
     SRV --> O1
     SRV --> C2
@@ -60,14 +61,15 @@ flowchart TD
 - `chamfer.py`（M2）：安全 45° 自动倒角写回引擎（`chamfer_pcb`），内置拓扑安全守卫（跳过焊盘/过孔锚点、多分支 T 节点、非分割 T 节点、锁定走线、短线段）、精确 2D 异网铜皮（走线/焊盘/过孔）间距预检与自适应切边尺寸回退，经 `Epcb2Writer` 安全写回并输出真实落盘前后对比。
 - `silkscreen_grid.py` / `silkscreen_candidates.py` / `silkscreen_solver.py` / `silkscreen.py`（M1）：共享单真相源 2D 空间哈希障碍物网格（旋转焊盘、圆形过孔、带圆角/多边形板框、独立 `STRING` 与锁定丝印、器件本体包络）+ 四层候选位多目标评分 + MRV 贪心/模拟退火（SA）/1-opt & 2-opt 局部搜索求解器，统一 0°/90° 朝向与嘉立创可读字高线宽规范，经 `Epcb2Writer` 安全写回并输出落盘前后量化对比。
 - `pin_labels.py`（M1 排针/接口语义标脚）：结合 `.esch2` 与 `agent/pin_semantics.py` 语义标签，复用 `SilkscreenObstacleMap`（将全部已有可见位号与独立 `STRING` 纳入固定障碍物），针对单排/双排排针与接线端子自动择优对齐方向与 0°/90° 无碰撞空位（含幂等去重与无位优雅跳过），按官方 `TPcbString` 规范经 `Epcb2Writer` 写入 `STRING` 丝印并过快照 + `format validate` 门禁。
+- `optimizers/canvas_ops.py`：确定性 Live Canvas 变更指令集（`live-canvas-ops-v1`）构造器与官方 `EAlign ↔ EPCB_PrimitiveStringAlignMode`（`1..9`）映射，为 M1 丝印重排（`modify_attributes`）、M1 排针标脚（`create_strings`）、M2 倒角（`modify_lines` + `create_lines` + `rebuild_pours`）统一输出数据原点（mil）实时操作清单。
 
 ### 2.4 `bridge/`（嘉立创 CLI 桥接层）
 - `lceda_cli.py`：封装 `lceda-pro`（自动发现 PATH 与常见安装路径），统一通过 Python `subprocess.run` 规避 PowerShell 5.1 对 GUI 子系统 stdout 丢弃及 JSON 引号剥离问题。
 
 ### 2.5 `agent/`、`report/`、`server/` & `services.py`（语义层、可视化报告与按需弹窗桥接）
 - `services.py`：面向 CLI Agent、弹窗工作台与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_report`、`run_silkscreen`、`run_pin_labels`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
-- `server/app.py` & `server/lifecycle.py` & `server/static/`：按需轻量本地 HTTP 桥接与类 Claudian 对话式/卡片式交互前端（零开机自启后台、零桌面分栏接管）。支持自然语言/斜杠命令路由（`agent/intent.py`）与确定性摘要（`agent/summarize.py`），在本地回环地址严格校验 `Host` 头与 `Origin` 白名单（支持 JLCEDA `sys_ClientUrl` chunked POST），打通 `audit`、`silkscreen`、`pin-labels`、`chamfer`、`report`（含写回前 `.epcb2.bak` 快照前后对比与 `/reports/` 安全预览）、`advise`、12 家模型 `.env` 配置与连通测试（`/api/models/test`）及 `eval-models` 横评矩阵，并提供 `layout-polish bridge {start,stop,status}` 与 `layout-polish serve` 按需启停。
-- `eext_pack.py` & `extensions/layout-polish-eext/`：纯 Python 标准库 `.eext` 打包器与嘉立创 EDA 扩展入口（`v0.8.0`）。通过 `build_standalone_iframe_html()` 将 `server/static/` 内联进 `iframe/index.html` 兼容嘉立创 IndexedDB iframe 约束，采用 `eda.sys_IFrame.openIFrame(..., { maximizeButton: true, minimizeButton: true })` 打开居中可调大小的独立浮动弹窗，并集成基于嘉立创 EDA Pro 官方顶层丝印 `#FFCC00` 矢量笔画字体绘制的重叠 `R1`/`C1` 图标。
+- `server/app.py` & `server/live_snapshot.py` & `server/lifecycle.py` & `server/static/`：按需轻量本地 HTTP 桥接、受控临时画布快照管理器（`LiveSnapshotManager`，支持 `.epro2` base64 解包与活跃 PCB 自动匹配、`getDocumentSource` + `getDocumentFootprintSources` + 器件焊盘回退组装、体积上限与 ZIP 炸弹拦截、停机自动清理）与类 Claudian 对话式/卡片式交互前端（零开机自启后台、零桌面分栏接管）。支持自然语言/斜杠命令路由（`agent/intent.py`）与确定性摘要（`agent/summarize.py`），全量端点强制 `Host` / `Origin` 白名单与 `X-LayoutPolish-Token` 恒定时间鉴权，打通 **Live Canvas 画布直连模式** 与本地 `.eprj3` 磁盘双模式下的 `audit`（含告警坐标点击画布定位）、`silkscreen`、`pin-labels`、`chamfer`、`report`（含直连前后快照对比与磁盘 `.epcb2.bak` 对比）、`advise`、12 家模型配置与 `eval-models` 横评矩阵。
+- `eext_pack.py` & `extensions/layout-polish-eext/`：纯 Python 标准库 `.eext` 打包器与嘉立创 EDA 扩展入口（`v0.9.0`）。通过 `build_standalone_iframe_html()` 将 `server/static/` 内联进 `iframe/index.html` 兼容嘉立创 IndexedDB iframe 约束，并在 `dist/index.js` 注册 `eda.sys_MessageBus.rpcService` 私有 RPC 服务与 iframe 直调双通道，采用 `eda.sys_IFrame.openIFrame(..., { maximizeButton: true, minimizeButton: true })` 打开居中可调大小的独立浮动弹窗，集成基于嘉立创 EDA Pro 官方顶层丝印 `#FFCC00` 矢量笔画字体绘制的重叠 `R1`/`C1` 图标。
 - `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（支持 12 家预设，案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、厂商别名解析、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、本地服务探测 `probe_local_service()`、`redact_secrets()` 零密钥脱敏与 `test_endpoint()` 连通性检测。
 - `agent/eval_tasks.py` & `agent/eval_matrix.py`（入口 `scripts/eval_models.py` / `cli.py eval-models`）：在同一 Git Commit 与固定 3 套真实 `.eprj3` 工程上构建 8 项结构化 JSON 评测任务（M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要）及确定性校验器（Schema 合法性、关键字段命中率、防幻觉校验、耗时统计），自动生成零密钥脱敏 JSON 日志与 Markdown 横评对比表。
 - `agent/semantic.py`、`agent/pin_semantics.py` & `agent/domain_semantics.py`：AI 语义增强层（默认 `Google-Gemini` + 全量离线确定性原理图规则回退），分别负责 M4 隐式差分对发现/运放模拟对去误报、M1 排针/接口功能丝印提炼与 M5 `DCDC`/`LDO` 电源模块及模拟/功率功能域识别，所有 LLM 输出均经过严格真网表/真器件/ASCII 护栏校验。
@@ -131,3 +133,12 @@ flowchart TD
 - **背景**：仅靠 `POUR.path` 只能看到铺铜外框矩形（几乎覆盖整板），无法反映焊盘/过孔/非地走线/禁布区挖空后的实际铜皮沟槽与割裂；此外，在混合信号板（如 `current_0_20ma_board`）中若不加区分地建议“所有板子都割地”，反而会引入新的跨缝回流问题。
 - **决策**：① 在 `eprj3_loader.py` 中解析 `.epcb2` 的真实 `POURED.pourFill`（实测存储单位为 `10 mil`，需在圆弧采样后乘以 `10.0` 还原为 `mil`，首环为外框、后续环为真实挖空洞）与 `REGION` 铜禁区，并在 `copper_index.py` 中构建 2D 空间哈希边索引，对拼接后的同网走线做精确线段-多边形交点检测；② 结合 `domain_semantics.py` 识别 DCDC/LDO 电源模块与模拟/功率域，在 `MULTI_GND` 下检出漏单点汇接与跨沟槽走线，在 `UNIFIED_GND` 下检出模拟链路与开关电源核心节点的近距混排风险并明确建议“保持统一地平面 + 物理分区拉距”，不盲目推荐割地；③ 在 `report/` 中纯标准库生成独立单文件 HTML5+SVG 报告（`layout-polish report`），支持单板红线排查与 `--compare-after` 前后可视化对比。
 - **收益**：M5 在 3 套真实板上 0.5–1.2s 内精准还原电源参考层覆盖率与跨缝/混排坐标（全量测试 53/53 通过），报告零外部依赖离线双击即可交互查看。
+
+### ADR-012：画布直连实时修改模式（Live Canvas Mode，v0.9.0）
+- **背景**：在仅支持本地 `.eprj3` 磁盘写回的模式下，存在两类核心体验摩擦：① 大多数嘉立创 EDA 用户处于「全在线」云端模式，没有本地 `.eprj3` 目录，必须手工导出、解包、改盘再重新导入；② 即便在本地 `.eprj3` 模式下，直接写盘修改打开中的工程存在与编辑器内存状态冲突（`Ctrl+S` 覆盖写回结果）且需要关闭重开工程、无法用 `Ctrl+Z` 撤销的问题。
+- **决策**：
+  1. **API 实测核实与坐标基线**：经 `lceda-pro doc api` / `doc format` 与 JLCEDA Pro V4.1.123 真实无头实测确认：`.epcb2` 与 `eda.pcb_Primitive*` / `eda.pcb_Document.navigateToCoordinates` 均采用**数据原点（mil，无 Y 翻转）**，且 `.epcb2` 中的 `ATTR`/`LINE` `id` 与画布 `getState_PrimitiveId()` 完全一致；`beginCommandGroup(name)` 返回 `{ groupId }`，`commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` 需传入 `groupId`；前端展示坐标可通过 `convertDataOriginToCanvasOrigin` 换算为画布原点坐标。
+  2. **双通道实时抓取与降级容错**：扩展端在嘉立创内部提供置顶工程选项「当前画布（实时直连）」，优先调用 `eda.sys_FileManager.getProjectFile("", undefined, "epro2")` 抓取完整工程（含 `.esch2` + `.epcb2`）经 `X-LayoutPolish-Token` 鉴权的 `POST /api/live/snapshot` 上传至 `LiveSnapshotManager` 受控临时目录解包并按激活 PCB UUID/名称精确匹配目标板；当无下载权限导致 `getProjectFile` 抛错时自动降级为 `getDocumentSource()` + `getDocumentFootprintSources()`（封装源为空时再由 `pcb_PrimitiveComponent.getAllPinsByPrimitiveId()` 回退合成焊盘），确保 M1 丝印重排、M2 倒角、M3/M5 体检零门槛可用；iframe 通过直调 `window.eda` + `dist/index.js` 私有 `sys_MessageBus.rpcService` 双路径确保在 IndexedDB 沙箱中稳定运行。
+  3. **确定性 `canvas_ops` 与原子命令组应用**：保持 ADR-001 确定性原则与零第三方依赖，M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角均在预览结果中输出 `live-canvas-ops-v1` 结构化 `canvas_ops`（直连模式下 Python 端永不改盘）。应用到画布前先执行“ID 优先 + 确定性位号/端点几何容差兜底”全量预匹配（拒绝模糊误改与锁定图元），随后在单次 `beginCommandGroup` 内按序执行（M2 倒角严格先缩短原走线 `modify` 再创建 45° 斜边 `create` 以避免原生分割，并可选调用 `rebuildAllCopperRegions()` 自动重建铺铜），全部成功 `commitCommandGroup`，任一步异常立即 `rollbackCommandGroup`。
+  4. **应用后自动复抓对比与 Click-to-Jump**：应用成功后自动抓取应用后快照，直接复用 `services.run_report(..., compare_after=...)` 生成直连前后红线对比报告；为 M1–M5 带坐标的明细项提供点击即调用 `eda.pcb_Document.navigateToCoordinates(x, y)` 居中定位能力；安全上对 `/api/live/*` 强制 `X-LayoutPolish-Token`、Origin 白名单、请求体体积上限（`413`）、`.epru` 解压炸弹拦截以及停机/LRU 自动清理。
+- **收益**：同时打通嘉立创「全在线」云端工程与本地工程的免关重开实时体验，实机 JLCEDA Pro V4.1.123 验证单命令组 M1+M2+铺铜重建应用与单步 `Ctrl+Z` 完全回退通过，零第三方依赖且完整保留原有磁盘 `.eprj3` 写回工作流。

@@ -106,8 +106,8 @@ python scripts/eval_models.py
 # 或通过 CLI 子命令运行：
 python -m layout_polish.cli eval-models --vendors Google-Gemini,DeepSeek
 
-# 10. 打包 v0.8 嘉立创 EDA 居中浮动工作台扩展（.eext，内联 Claudian UI + 同款黄色 R1/C1 矢量丝印图标）
-python scripts/build_eext.py
+# 10. 打包 v0.9 嘉立创 EDA 扩展（.eext，画布直连 Live Canvas + 内联工作台 + 同款黄色 R1/C1 矢量丝印图标）
+python scripts/build_eext.py --no-refresh-logo
 # 或：python -m layout_polish.cli build-eext --sync-iframe
 
 # 11. 按需启停轻量本地桥接（无开机自启后台；在嘉立创 EDA 弹窗工作台内一键点击全部功能）
@@ -118,10 +118,13 @@ python -m layout_polish.cli bridge stop
 python -m layout_polish.cli serve --open
 ```
 
-### 嘉立创 EDA 居中浮动工作台扩展（`.eext` v0.8.0）
+### 嘉立创 EDA 画布直连实时修改模式 & 居中浮动工作台（`.eext` v0.9.0）
 
-- 提供 **嘉立创内部居中独立浮动弹窗工作台**（`eda.sys_IFrame.openIFrame`，支持最大化/最小化与 `Alt+Shift+L` 呼出，不挤压或关闭嘉立创原生右侧面板）及 **按需轻量本地桥接**（无 Windows 开机自启后台）：源码位于 [extensions/layout-polish-eext/](./extensions/layout-polish-eext/) 与 `src/layout_polish/server/`，图标采用从本机嘉立创 EDA 提取的官方 PCB 顶层丝印 `#FFCC00` 矢量笔画字体绘制 `R1` 与 `C1` 重叠丝印；
-- 执行 `python scripts/build_eext.py` 后将前端 UI 完整内联并打包为 `dist/layout-polish-agent_v0.8.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」选择导入（并勾选「允许外部交互」与「显示在顶部菜单」），按需执行 `python -m layout_polish.cli bridge start` 后即可直接在 EDA 弹窗内一键完成 M1–M5 体检、丝印重排、排针标脚、45° 倒角、生成前后对比红线报告、AI 改板建议、12 家模型配置与 T6 横评查看。
+- **画布直连实时修改模式（Live Canvas Mode，v0.9.0 新增）**：在嘉立创 EDA 弹窗工程选择器置顶提供 **`当前画布（实时直连）`**（同时完整保留本地 `.eprj3` 磁盘写回模式），支持**「全在线」云端工程与本地工程通用、无需关闭重开工程**：
+  - 优先经 `eda.sys_FileManager.getProjectFile` 抓取当前工程（含 `.esch2` 原理图 + `.epcb2` PCB），无下载权限时自动降级为 `getDocumentSource` + `getDocumentFootprintSources`（及组件焊盘回退）保障 M1/M2/M3/M5 零门槛直连；
+  - M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角在单次原子命令组（`beginCommandGroup` / `commitCommandGroup` / `rollbackCommandGroup`）中实时修改当前画布，支持 **`Ctrl+Z` 一键撤销** 与异常自动回滚，M2 倒角影响铺铜时支持自动调用 `rebuildAllCopperRegions()` 重建铺铜；
+  - 应用成功后自动重新抓取画布快照，支持一键生成 **前后对比红线报告**；M1–M5 体检卡片与明细列表中的带坐标条目支持点击 **「⌖ 定位」** 调用 `navigateToCoordinates` 直接将画布视图居中跳转到问题点。
+- **居中浮动工作台与按需轻量桥接**：采用 `eda.sys_IFrame.openIFrame` 打开可调大小独立浮动弹窗（`Alt+Shift+L` 呼出，绝不关闭原生右侧面板），本地桥接采用按需轻量启停（无开机自启后台）并强制 `X-LayoutPolish-Token` 鉴权与 `Origin` 白名单；执行 `python scripts/build_eext.py --no-refresh-logo` 打包为 `dist/layout-polish-agent_v0.9.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」导入（勾选「允许外部交互」与「显示在顶部菜单」）即可使用。
 
 ### 多厂商大模型横向兼容评测（T6）
 

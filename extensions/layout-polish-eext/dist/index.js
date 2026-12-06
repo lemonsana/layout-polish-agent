@@ -1,7 +1,8 @@
-/* JLCEDA Pro Extension Entry (v0.8.0 — centered floating Claudian popup + on-demand bridge). */
+/* JLCEDA Pro Extension Entry (v0.9.0 — Live Canvas Mode + centered floating Claudian popup + on-demand bridge). */
 var edaEsbuildExportName = (function () {
 	"use strict";
 
+	var VERSION = "0.9.0";
 	var WORKBENCH_ID = "lp_v08_workbench";
 	var WINDOW_GEOMETRY_KEY = "lp_v08_window_geometry";
 	var TOKEN_STORAGE_KEY = "lp_v08_session_token";
@@ -12,7 +13,13 @@ var edaEsbuildExportName = (function () {
 	var DEFAULT_PORT = 8765;
 	var TAB_LISTENER_ID = "lp_v08_tab_open";
 
+	var RPC_LIVE_CONTEXT = "lp_live_context";
+	var RPC_LIVE_CAPTURE = "lp_live_capture";
+	var RPC_LIVE_APPLY = "lp_live_apply";
+	var RPC_LIVE_NAVIGATE = "lp_live_navigate";
+
 	var initialized = false;
+	var rpcRegistered = false;
 	var isOpen = false;
 	var isVisible = false;
 	var warnedOffline = false;
@@ -25,6 +32,12 @@ var edaEsbuildExportName = (function () {
 			}
 		} catch (_) {}
 		return obj[propKey];
+	}
+
+	function errMsg(err) {
+		if (!err) return "未知错误";
+		if (typeof err === "string") return err;
+		return err.message || String(err);
 	}
 
 	async function getActiveProjectName() {
@@ -105,6 +118,559 @@ var edaEsbuildExportName = (function () {
 		return base;
 	}
 
+	// ---- Live Canvas Mode helpers (verified against JLCEDA Pro V4.1.123 API) ----
+	function uint8ToBase64(bytes) {
+		var chunkSize = 0x8000;
+		var parts = [];
+		for (var i = 0; i < bytes.length; i += chunkSize) {
+			var sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+			parts.push(String.fromCharCode.apply(null, sub));
+		}
+		return btoa(parts.join(""));
+	}
+
+	async function fileToBase64(fileObj) {
+		if (!fileObj) return "";
+		if (typeof fileObj.arrayBuffer === "function") {
+			var ab = await fileObj.arrayBuffer();
+			return uint8ToBase64(new Uint8Array(ab));
+		}
+		if (typeof FileReader !== "undefined") {
+			return await new Promise(function (resolve, reject) {
+				var reader = new FileReader();
+				reader.onload = function () {
+					var res = String(reader.result || "");
+					var comma = res.indexOf(",");
+					resolve(comma >= 0 ? res.slice(comma + 1) : res);
+				};
+				reader.onerror = function () {
+					reject(new Error("读取工程二进制数据失败"));
+				};
+				reader.readAsDataURL(fileObj);
+			});
+		}
+		throw new Error("当前运行环境不支持读取 File 二进制内容");
+	}
+
+	async function liveGetContext() {
+		var projInfo = null;
+		var pcbInfo = null;
+		var docInfo = null;
+		var canvasOrigin = { offsetX: 0, offsetY: 0 };
+		try {
+			if (eda.dmt_Project && typeof eda.dmt_Project.getCurrentProjectInfo === "function") {
+				projInfo = await eda.dmt_Project.getCurrentProjectInfo();
+			}
+		} catch (_) {}
+		try {
+			if (eda.dmt_Pcb && typeof eda.dmt_Pcb.getCurrentPcbInfo === "function") {
+				pcbInfo = await eda.dmt_Pcb.getCurrentPcbInfo();
+			}
+		} catch (_) {}
+		try {
+			if (eda.dmt_SelectControl && typeof eda.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+				docInfo = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+			}
+		} catch (_) {}
+		try {
+			if (eda.pcb_Document && typeof eda.pcb_Document.getCanvasOrigin === "function") {
+				var orig = await eda.pcb_Document.getCanvasOrigin();
+				if (orig && typeof orig.offsetX === "number" && typeof orig.offsetY === "number") {
+					canvasOrigin = { offsetX: orig.offsetX, offsetY: orig.offsetY };
+				}
+			}
+		} catch (_) {}
+
+		var projectName = projInfo ? (projInfo.friendlyName || String(projInfo.name || "").replace(/^\/+/, "") || "LiveProject") : "LiveProject";
+		var pcbName = pcbInfo && pcbInfo.name ? pcbInfo.name : "PCB1";
+		var pcbUuid = (pcbInfo && pcbInfo.uuid) || (docInfo && docInfo.documentType === 3 ? docInfo.uuid : "") || "";
+		var isPcbActive = Boolean(pcbInfo && pcbInfo.uuid) || Boolean(docInfo && docInfo.documentType === 3);
+		return {
+			ok: true,
+			inEda: true,
+			projectName: projectName,
+			projectUuid: projInfo && projInfo.uuid ? projInfo.uuid : "",
+			pcbName: pcbName,
+			pcbUuid: pcbUuid,
+			documentType: docInfo ? docInfo.documentType : null,
+			isPcbActive: isPcbActive,
+			canvasOrigin: canvasOrigin
+		};
+	}
+
+	function parsePadShapeDims(rawPad) {
+		if (Array.isArray(rawPad)) {
+			var w = Number(rawPad[1] || 20);
+			var h = Number(rawPad[2] !== undefined ? rawPad[2] : w);
+			return { width: isFinite(w) && w > 0 ? w : 20, height: isFinite(h) && h > 0 ? h : 20 };
+		}
+		if (rawPad && typeof rawPad === "object") {
+			var ow = Number(rawPad.width || 20);
+			var oh = Number(rawPad.height || ow);
+			return { width: isFinite(ow) && ow > 0 ? ow : 20, height: isFinite(oh) && oh > 0 ? oh : 20 };
+		}
+		return { width: 20, height: 20 };
+	}
+
+	function parseHoleDims(rawHole) {
+		if (Array.isArray(rawHole)) {
+			var w = Number(rawHole[1] || 0);
+			var h = Number(rawHole[2] !== undefined ? rawHole[2] : w);
+			return { width: isFinite(w) && w > 0 ? w : 0, height: isFinite(h) && h > 0 ? h : 0 };
+		}
+		if (rawHole && typeof rawHole === "object") {
+			var ow = Number(rawHole.width || 0);
+			var oh = Number(rawHole.height || ow);
+			return { width: isFinite(ow) && ow > 0 ? ow : 0, height: isFinite(oh) && oh > 0 ? oh : 0 };
+		}
+		return { width: 0, height: 0 };
+	}
+
+	async function collectComponentPadsFallback() {
+		var result = [];
+		try {
+			if (
+				!eda.pcb_PrimitiveComponent ||
+				typeof eda.pcb_PrimitiveComponent.getAll !== "function" ||
+				typeof eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId !== "function"
+			) {
+				return result;
+			}
+			var comps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+			for (var i = 0; i < comps.length; i++) {
+				var c = comps[i];
+				var cid = readState(c, "getState_PrimitiveId", "primitiveId");
+				if (!cid) continue;
+				var des = readState(c, "getState_Designator", "designator") || "";
+				var pins = [];
+				try {
+					pins = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid)) || [];
+				} catch (_) {
+					pins = [];
+				}
+				if (!pins.length) continue;
+				var padList = [];
+				for (var j = 0; j < pins.length; j++) {
+					var p = pins[j];
+					var dims = parsePadShapeDims(readState(p, "getState_Pad", "pad"));
+					var hole = parseHoleDims(readState(p, "getState_Hole", "hole"));
+					padList.push({
+						padId: String(readState(p, "getState_PrimitiveId", "primitiveId") || ("lp" + (j + 1))),
+						padNum: String(readState(p, "getState_PadNumber", "padNumber") || (j + 1)),
+						net: String(readState(p, "getState_Net", "net") || ""),
+						layer: Number(readState(p, "getState_Layer", "layer") || 1),
+						x: Number(readState(p, "getState_X", "x") || 0),
+						y: Number(readState(p, "getState_Y", "y") || 0),
+						rotation: Number(readState(p, "getState_Rotation", "rotation") || 0),
+						width: dims.width,
+						height: dims.height,
+						holeWidth: hole.width,
+						holeHeight: hole.height,
+						plated: readState(p, "getState_Metallization", "metallization") !== false
+					});
+				}
+				result.push({ compId: String(cid), designator: String(des), pads: padList });
+			}
+		} catch (_) {}
+		return result;
+	}
+
+	async function liveCaptureSnapshot() {
+		var ctx = await liveGetContext();
+		if (!ctx.isPcbActive) {
+			throw new Error("当前激活标签页不是 PCB 画布，请先在嘉立创 EDA 中打开并切换到目标 PCB 文档。");
+		}
+		var fallbackReason = "";
+		if (eda.sys_FileManager && typeof eda.sys_FileManager.getProjectFile === "function") {
+			try {
+				var projFile = await eda.sys_FileManager.getProjectFile("", undefined, "epro2");
+				if (projFile && projFile.size > 0) {
+					var b64 = await fileToBase64(projFile);
+					if (b64) {
+						return {
+							ok: true,
+							mode: "epro2",
+							project_name: ctx.projectName,
+							project_uuid: ctx.projectUuid,
+							pcb_name: ctx.pcbName,
+							pcb_uuid: ctx.pcbUuid,
+							canvas_origin: ctx.canvasOrigin,
+							epro2_base64: b64
+						};
+					}
+				}
+				fallbackReason = "getProjectFile 返回空数据";
+			} catch (err) {
+				fallbackReason = errMsg(err);
+			}
+		} else {
+			fallbackReason = "当前 EDA 版本不支持 getProjectFile";
+		}
+
+		// Graceful fallback: getDocumentSource + getDocumentFootprintSources (+ component pads if footprints empty)
+		if (!eda.sys_FileManager || typeof eda.sys_FileManager.getDocumentSource !== "function") {
+			throw new Error("无法抓取当前画布：getProjectFile 失败（" + fallbackReason + "），且当前环境不支持 getDocumentSource。");
+		}
+		var docSource = await eda.sys_FileManager.getDocumentSource();
+		if (!docSource || typeof docSource !== "string") {
+			throw new Error("getDocumentSource 返回空内容，请确认当前已激活一个 PCB 文档。");
+		}
+		var fpSources = [];
+		try {
+			if (typeof eda.sys_FileManager.getDocumentFootprintSources === "function") {
+				var rawFps = await eda.sys_FileManager.getDocumentFootprintSources();
+				if (Array.isArray(rawFps)) {
+					for (var i = 0; i < rawFps.length; i++) {
+						var it = rawFps[i];
+						if (it && it.documentSource) {
+							fpSources.push({
+								footprintUuid: String(it.footprintUuid || ""),
+								documentSource: String(it.documentSource)
+							});
+						}
+					}
+				}
+			}
+		} catch (_) {}
+
+		var compPads = fpSources.length === 0 ? await collectComponentPadsFallback() : [];
+		return {
+			ok: true,
+			mode: "document_source",
+			project_name: ctx.projectName,
+			project_uuid: ctx.projectUuid,
+			pcb_name: ctx.pcbName,
+			pcb_uuid: ctx.pcbUuid,
+			canvas_origin: ctx.canvasOrigin,
+			document_source: docSource,
+			footprint_sources: fpSources,
+			component_pads: compPads,
+			fallback_reason: fallbackReason
+		};
+	}
+
+	function ptDist(x1, y1, x2, y2) {
+		var dx = Number(x1) - Number(x2);
+		var dy = Number(y1) - Number(y2);
+		return Math.sqrt(dx * dx + dy * dy);
+	}
+
+	function resolveAttributeTarget(op, attrsById, allAttrs) {
+		var direct = op.primitiveId ? attrsById[String(op.primitiveId)] : null;
+		if (direct) {
+			var dVal = String(readState(direct, "getState_Value", "value") || "");
+			if (!op.designator || dVal === String(op.designator)) {
+				return { target: direct, matchedBy: "id" };
+			}
+		}
+		if (!op.designator) {
+			return { target: null, reason: "缺少位号兜底标识且 ID 未命中：" + op.primitiveId };
+		}
+		var wantDes = String(op.designator);
+		var candidates = [];
+		for (var i = 0; i < allAttrs.length; i++) {
+			var a = allAttrs[i];
+			var key = String(readState(a, "getState_Key", "key") || "");
+			var val = String(readState(a, "getState_Value", "value") || "");
+			if (key !== "Designator" || val !== wantDes) continue;
+			if (op.layer !== undefined && Number(readState(a, "getState_Layer", "layer")) !== Number(op.layer)) continue;
+			candidates.push(a);
+		}
+		if (candidates.length === 1) {
+			return { target: candidates[0], matchedBy: "designator" };
+		}
+		if (candidates.length > 1) {
+			if (op.parentPrimitiveId) {
+				var byParent = candidates.filter(function (c) {
+					return String(readState(c, "getState_ParentPrimitiveId", "parentPrimitiveId") || "") === String(op.parentPrimitiveId);
+				});
+				if (byParent.length === 1) return { target: byParent[0], matchedBy: "parent" };
+			}
+			if (op.oldX !== undefined && op.oldY !== undefined) {
+				var near = candidates.filter(function (c) {
+					return ptDist(readState(c, "getState_X", "x"), readState(c, "getState_Y", "y"), op.oldX, op.oldY) <= 5.0;
+				});
+				if (near.length === 1) return { target: near[0], matchedBy: "designator_coord" };
+			}
+			return { target: null, reason: "位号 " + wantDes + " 存在多个候选且无法唯一确定，已拒绝误改" };
+		}
+		return { target: null, reason: "画布上未找到位号属性 " + wantDes + " (id=" + op.primitiveId + ")" };
+	}
+
+	function resolveLineTarget(op, linesById, allLines) {
+		var tol = 1.5;
+		var direct = op.primitiveId ? linesById[String(op.primitiveId)] : null;
+		if (direct) {
+			var dLayer = Number(readState(direct, "getState_Layer", "layer"));
+			if (op.layer === undefined || dLayer === Number(op.layer)) {
+				var dsx = Number(readState(direct, "getState_StartX", "startX"));
+				var dsy = Number(readState(direct, "getState_StartY", "startY"));
+				var dex = Number(readState(direct, "getState_EndX", "endX"));
+				var dey = Number(readState(direct, "getState_EndY", "endY"));
+				if (op.oldStartX !== undefined && op.oldEndX !== undefined) {
+					var fwd = ptDist(dsx, dsy, op.oldStartX, op.oldStartY) <= 2.5 && ptDist(dex, dey, op.oldEndX, op.oldEndY) <= 2.5;
+					var rev = ptDist(dsx, dsy, op.oldEndX, op.oldEndY) <= 2.5 && ptDist(dex, dey, op.oldStartX, op.oldStartY) <= 2.5;
+					if (fwd) return { target: direct, reversed: false, matchedBy: "id" };
+					if (rev) return { target: direct, reversed: true, matchedBy: "id_rev" };
+				} else {
+					return { target: direct, reversed: false, matchedBy: "id" };
+				}
+			}
+		}
+		if (op.oldStartX === undefined || op.oldEndX === undefined) {
+			return { target: null, reason: "走线 ID 未命中且缺少原端点几何兜底坐标：" + op.primitiveId };
+		}
+		var matches = [];
+		for (var i = 0; i < allLines.length; i++) {
+			var l = allLines[i];
+			if (op.layer !== undefined && Number(readState(l, "getState_Layer", "layer")) !== Number(op.layer)) continue;
+			if (op.net && String(readState(l, "getState_Net", "net") || "") !== String(op.net)) continue;
+			var sx = Number(readState(l, "getState_StartX", "startX"));
+			var sy = Number(readState(l, "getState_StartY", "startY"));
+			var ex = Number(readState(l, "getState_EndX", "endX"));
+			var ey = Number(readState(l, "getState_EndY", "endY"));
+			if (ptDist(sx, sy, op.oldStartX, op.oldStartY) <= tol && ptDist(ex, ey, op.oldEndX, op.oldEndY) <= tol) {
+				matches.push({ target: l, reversed: false, matchedBy: "geom" });
+			} else if (ptDist(sx, sy, op.oldEndX, op.oldEndY) <= tol && ptDist(ex, ey, op.oldStartX, op.oldStartY) <= tol) {
+				matches.push({ target: l, reversed: true, matchedBy: "geom_rev" });
+			}
+		}
+		if (matches.length === 1) return matches[0];
+		return {
+			target: null,
+			reason: "走线 " + (op.primitiveId || "") + "（net=" + (op.net || "") + "）几何匹配数=" + matches.length + "，画布可能已变更，已拒绝误改"
+		};
+	}
+
+	async function liveApplyCanvasOps(req) {
+		var ops = req && req.canvas_ops ? req.canvas_ops : req;
+		var autoRebuildPours = req && req.rebuild_pours !== undefined ? Boolean(req.rebuild_pours) : Boolean(ops && ops.rebuild_pours);
+		if (!ops || typeof ops !== "object") {
+			throw new Error("缺少有效的 canvas_ops 变更指令集");
+		}
+		var ctx = await liveGetContext();
+		if (!ctx.isPcbActive) {
+			throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
+		}
+		if (!eda.pcb_Document || typeof eda.pcb_Document.beginCommandGroup !== "function") {
+			throw new Error("当前嘉立创 EDA 版本不支持 beginCommandGroup（需 V4.1.93+）");
+		}
+
+		var modAttrs = Array.isArray(ops.modify_attributes) ? ops.modify_attributes : [];
+		var createStrs = Array.isArray(ops.create_strings) ? ops.create_strings : [];
+		var modLines = Array.isArray(ops.modify_lines) ? ops.modify_lines : [];
+		var createLines = Array.isArray(ops.create_lines) ? ops.create_lines : [];
+
+		// Pre-resolve every attribute & line target BEFORE mutating canvas
+		var resolvedAttrs = [];
+		var skippedOps = [];
+		if (modAttrs.length) {
+			var allAttrs = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
+			var attrsById = {};
+			for (var i = 0; i < allAttrs.length; i++) {
+				var aid = String(readState(allAttrs[i], "getState_PrimitiveId", "primitiveId") || "");
+				if (aid) attrsById[aid] = allAttrs[i];
+			}
+			for (var aIdx = 0; aIdx < modAttrs.length; aIdx++) {
+				var aOp = modAttrs[aIdx];
+				var aRes = resolveAttributeTarget(aOp, attrsById, allAttrs);
+				if (!aRes.target) {
+					throw new Error("丝印属性匹配失败：" + aRes.reason);
+				}
+				if (readState(aRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
+					skippedOps.push("已跳过画布锁定丝印：" + (aOp.designator || aOp.primitiveId));
+					continue;
+				}
+				resolvedAttrs.push({
+					id: String(readState(aRes.target, "getState_PrimitiveId", "primitiveId")),
+					op: aOp,
+					matchedBy: aRes.matchedBy
+				});
+			}
+		}
+
+		var resolvedLines = [];
+		if (modLines.length) {
+			var allLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+			var linesById = {};
+			for (var j = 0; j < allLines.length; j++) {
+				var lid = String(readState(allLines[j], "getState_PrimitiveId", "primitiveId") || "");
+				if (lid) linesById[lid] = allLines[j];
+			}
+			for (var lIdx = 0; lIdx < modLines.length; lIdx++) {
+				var lOp = modLines[lIdx];
+				var lRes = resolveLineTarget(lOp, linesById, allLines);
+				if (!lRes.target) {
+					throw new Error("走线匹配失败：" + lRes.reason);
+				}
+				if (readState(lRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
+					throw new Error("目标走线在画布上已锁定，无法安全倒角：" + (lOp.primitiveId || lOp.net));
+				}
+				resolvedLines.push({
+					id: String(readState(lRes.target, "getState_PrimitiveId", "primitiveId")),
+					op: lOp,
+					reversed: lRes.reversed,
+					matchedBy: lRes.matchedBy
+				});
+			}
+		}
+
+		var groupName = String(ops.command_group_name || "LayoutPolish 实时画布修改");
+		var grpRes = await eda.pcb_Document.beginCommandGroup(groupName);
+		var groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
+		if (!groupId) {
+			throw new Error("开启画布命令组失败，已中止修改。");
+		}
+
+		var counts = {
+			modified_attributes: 0,
+			created_strings: 0,
+			modified_lines: 0,
+			created_lines: 0,
+			rebuilt_pours: 0,
+			fallback_matched: 0
+		};
+
+		try {
+			for (var ma = 0; ma < resolvedAttrs.length; ma++) {
+				var item = resolvedAttrs[ma];
+				var ao = item.op;
+				var prop = {
+					x: Number(ao.x),
+					y: Number(ao.y),
+					rotation: Number(ao.rotation)
+				};
+				if (ao.fontSize !== undefined) prop.fontSize = Number(ao.fontSize);
+				if (ao.lineWidth !== undefined) prop.lineWidth = Number(ao.lineWidth);
+				if (ao.alignMode !== undefined) prop.alignMode = Number(ao.alignMode);
+				if (ao.layer !== undefined) prop.layer = Number(ao.layer);
+				if (ao.mirror !== undefined) prop.mirror = Boolean(ao.mirror);
+				await eda.pcb_PrimitiveAttribute.modify(item.id, prop);
+				counts.modified_attributes += 1;
+				if (item.matchedBy !== "id") counts.fallback_matched += 1;
+			}
+
+			for (var cs = 0; cs < createStrs.length; cs++) {
+				var so = createStrs[cs];
+				await eda.pcb_PrimitiveString.create(
+					Number(so.layer !== undefined ? so.layer : 3),
+					Number(so.x),
+					Number(so.y),
+					String(so.text || ""),
+					String(so.fontFamily || "default"),
+					Number(so.fontSize !== undefined ? so.fontSize : 35),
+					Number(so.lineWidth !== undefined ? so.lineWidth : 6),
+					Number(so.alignMode !== undefined ? so.alignMode : 3),
+					Number(so.rotation !== undefined ? so.rotation : 0),
+					Boolean(so.reverse),
+					Number(so.expansion || 0),
+					Boolean(so.mirror),
+					Boolean(so.primitiveLock)
+				);
+				counts.created_strings += 1;
+			}
+
+			// Shorten existing corner segments BEFORE creating 45-degree bridges to avoid unwanted line splits
+			for (var ml = 0; ml < resolvedLines.length; ml++) {
+				var lItem = resolvedLines[ml];
+				var lo = lItem.op;
+				var lProp = lItem.reversed
+					? {
+						startX: Number(lo.endX),
+						startY: Number(lo.endY),
+						endX: Number(lo.startX),
+						endY: Number(lo.startY)
+					}
+					: {
+						startX: Number(lo.startX),
+						startY: Number(lo.startY),
+						endX: Number(lo.endX),
+						endY: Number(lo.endY)
+					};
+				if (lo.lineWidth !== undefined) lProp.lineWidth = Number(lo.lineWidth);
+				await eda.pcb_PrimitiveLine.modify(lItem.id, lProp);
+				counts.modified_lines += 1;
+				if (lItem.matchedBy !== "id") counts.fallback_matched += 1;
+			}
+
+			for (var cl = 0; cl < createLines.length; cl++) {
+				var co = createLines[cl];
+				await eda.pcb_PrimitiveLine.create(
+					String(co.net || ""),
+					Number(co.layer),
+					Number(co.startX),
+					Number(co.startY),
+					Number(co.endX),
+					Number(co.endY),
+					co.lineWidth !== undefined ? Number(co.lineWidth) : undefined,
+					Boolean(co.primitiveLock)
+				);
+				counts.created_lines += 1;
+			}
+
+			if (autoRebuildPours && eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
+				var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+				counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+			}
+
+			await eda.pcb_Document.commitCommandGroup(groupId);
+			return {
+				ok: true,
+				groupId: groupId,
+				groupName: groupName,
+				counts: counts,
+				poursRebuilt: Boolean(autoRebuildPours),
+				skipped: skippedOps
+			};
+		} catch (applyErr) {
+			try {
+				await eda.pcb_Document.rollbackCommandGroup(groupId);
+			} catch (_) {}
+			throw new Error("画布应用失败，已自动回滚全部修改（" + errMsg(applyErr) + "）");
+		}
+	}
+
+	async function liveNavigate(req) {
+		var x = Number(req && req.x);
+		var y = Number(req && req.y);
+		if (!isFinite(x) || !isFinite(y)) {
+			throw new Error("无效的跳转坐标");
+		}
+		if (!eda.pcb_Document || typeof eda.pcb_Document.navigateToCoordinates !== "function") {
+			throw new Error("当前环境不支持画布坐标跳转");
+		}
+		var ok = await eda.pcb_Document.navigateToCoordinates(x, y);
+		var canvasPt = { x: x, y: y };
+		try {
+			if (typeof eda.pcb_Document.convertDataOriginToCanvasOrigin === "function") {
+				var c = await eda.pcb_Document.convertDataOriginToCanvasOrigin(x, y);
+				if (c && isFinite(c.x) && isFinite(c.y)) canvasPt = { x: c.x, y: c.y };
+			}
+		} catch (_) {}
+		return { ok: Boolean(ok), dataX: x, dataY: y, canvasX: canvasPt.x, canvasY: canvasPt.y };
+	}
+
+	function registerLiveRpcServices() {
+		if (rpcRegistered) return;
+		try {
+			if (eda.sys_MessageBus && typeof eda.sys_MessageBus.rpcService === "function") {
+				eda.sys_MessageBus.rpcService(RPC_LIVE_CONTEXT, function () {
+					return liveGetContext();
+				});
+				eda.sys_MessageBus.rpcService(RPC_LIVE_CAPTURE, function () {
+					return liveCaptureSnapshot();
+				});
+				eda.sys_MessageBus.rpcService(RPC_LIVE_APPLY, function (payload) {
+					return liveApplyCanvasOps(payload);
+				});
+				eda.sys_MessageBus.rpcService(RPC_LIVE_NAVIGATE, function (payload) {
+					return liveNavigate(payload);
+				});
+				rpcRegistered = true;
+			}
+		} catch (_) {}
+	}
+
 	async function handshakeBridgeToken() {
 		var url = "http://127.0.0.1:" + DEFAULT_PORT + "/api/auth/handshake";
 		try {
@@ -148,7 +714,7 @@ var edaEsbuildExportName = (function () {
 					var text = await resp.text();
 					var data = JSON.parse(text || "{}");
 					if (data && data.ok) {
-						return { ok: true, url: url, version: data.version || "0.8.0" };
+						return { ok: true, url: url, version: data.version || VERSION };
 					}
 				}
 			}
@@ -157,6 +723,7 @@ var edaEsbuildExportName = (function () {
 	}
 
 	async function openOrShowPopup() {
+		registerLiveRpcServices();
 		handshakeBridgeToken();
 		var vp = readViewportSize();
 		var geom = readWindowGeometry(vp.width, vp.height);
@@ -184,7 +751,7 @@ var edaEsbuildExportName = (function () {
 					geom.height,
 					WORKBENCH_ID,
 					{
-						title: "LayoutPolish Agent v0.8",
+						title: "LayoutPolish Agent v0.9",
 						maximizeButton: true,
 						minimizeButton: true,
 						minimizeStyle: "constricted",
@@ -196,7 +763,7 @@ var edaEsbuildExportName = (function () {
 								isOpen = false;
 								isVisible = false;
 							}
-						},
+						}
 					}
 				);
 				if (opened) {
@@ -206,7 +773,7 @@ var edaEsbuildExportName = (function () {
 				return Boolean(opened);
 			}
 		} catch (err) {
-			toast("打开工作台失败: " + (err && err.message ? err.message : String(err)), "error", 5);
+			toast("打开工作台失败: " + errMsg(err), "error", 5);
 		}
 		return false;
 	}
@@ -274,7 +841,7 @@ var edaEsbuildExportName = (function () {
 			toast("LayoutPolish 本地桥接已就绪 (v" + st.version + " · " + st.url + ")", "success", 4);
 			showDialog(
 				"LayoutPolish 本地桥接已连接",
-				"服务状态：运行中\n版本：v" + st.version + "\n地址：" + st.url + "\n\n可随时点击菜单「打开 LayoutPolish 工作台」或按 Alt+Shift+L 使用完整 M1-M5 引擎与 12 家模型。"
+				"服务状态：运行中\n版本：v" + st.version + "\n地址：" + st.url + "\n\n支持「当前画布（实时直连）」模式（云端/离线工程免关重开 + Ctrl+Z 撤销），按 Alt+Shift+L 打开工作台。"
 			);
 			return true;
 		}
@@ -293,12 +860,12 @@ var edaEsbuildExportName = (function () {
 	async function handleTabOpened(eventType, props) {
 		if (eventType !== "open" || warnedOffline) return;
 		var docType = props && props.documentType;
-		if (docType !== 4 && docType !== 2 && docType !== "pcb" && docType !== "schematicPage") return;
+		if (docType !== 4 && docType !== 2 && docType !== 3 && docType !== "pcb" && docType !== "schematicPage") return;
 		var st = await probeBridgeHealth();
 		if (!st.ok) {
 			warnedOffline = true;
 			toast(
-				"LayoutPolish 提示：如需一键体检/重排写回，请按需运行 `python -m layout_polish.cli bridge start`（Alt+Shift+L 打开工作台）",
+				"LayoutPolish 提示：如需实时直连画布体检/重排，请按需运行 `python -m layout_polish.cli bridge start`（Alt+Shift+L 打开工作台）",
 				"info",
 				5
 			);
@@ -306,8 +873,12 @@ var edaEsbuildExportName = (function () {
 	}
 
 	function activate() {
-		if (initialized) return;
+		if (initialized) {
+			registerLiveRpcServices();
+			return;
+		}
 		initialized = true;
+		registerLiveRpcServices();
 
 		try {
 			if (eda.sys_ShortcutKey && typeof eda.sys_ShortcutKey.registerShortcutKey === "function") {
@@ -353,7 +924,7 @@ var edaEsbuildExportName = (function () {
 		} catch (err) {
 			showDialog(
 				"LayoutPolish PCB 快检",
-				"请先打开一个 PCB 文档后再执行快检。\n当前报错：" + (err && err.message ? err.message : String(err))
+				"请先打开一个 PCB 文档后再执行快检。\n当前报错：" + errMsg(err)
 			);
 			return false;
 		}
@@ -380,9 +951,9 @@ var edaEsbuildExportName = (function () {
 			" | 过孔：" + vias.length +
 			" | 独立丝印：" + strs.length +
 			"\n独立丝印异常：非 0°/90° 朝向 " + nonStdRot + " 处，小于 31.5 mil 字高 " + undersized + " 处" +
-			"\n\n完整 M1-M5 全量体检、丝印重排、排针标脚、45° 倒角与红线报告：\n" +
+			"\n\n完整 M1-M5 全量体检、画布直连实时丝印重排、排针标脚、45° 倒角与红线报告：\n" +
 			"点击菜单「打开 LayoutPolish 工作台」或按 Alt+Shift+L 直接操作。";
-		showDialog("LayoutPolish v0.8 PCB 快检结果", summary);
+		showDialog("LayoutPolish v0.9 PCB 快检结果", summary);
 		toast("PCB 图元快检完成：器件 " + comps.length + "，走线 " + lines.length, "success", 4);
 		return true;
 	}
@@ -390,13 +961,14 @@ var edaEsbuildExportName = (function () {
 	function about() {
 		activate();
 		showDialog(
-			"关于 LayoutPolish Agent v0.8.0",
-			"LayoutPolish Agent v0.8.0（居中浮动工作台 + 按需轻量本地桥接）\n\n" +
-				"• M1：丝印全局无碰撞自动排版 + .esch2/AI 排针功能标脚写回\n" +
-				"• M2：直角/锐角检测 + 安全 45° 自动倒角写回\n" +
+			"关于 LayoutPolish Agent v0.9.0",
+			"LayoutPolish Agent v0.9.0（画布直连实时修改模式 + 居中浮动工作台 + 按需轻量本地桥接）\n\n" +
+				"• Live Canvas：直接读取并实时修改当前打开的云端/本地 PCB 画布，原子命令组支持 Ctrl+Z 一键撤销与告警坐标点击跳转\n" +
+				"• M1：丝印全局无碰撞自动排版 + .esch2/AI 排针功能标脚\n" +
+				"• M2：直角/锐角检测 + 安全 45° 自动倒角 + 自动重建铺铜\n" +
 				"• M3：IC 去耦电容 BFS 防串接拓扑与 GND 过孔距离检测\n" +
-				"• M4：隐式差分对识别（含运放去误报）与 Skew 精确核算\n" +
-				"• M5：DCDC/LDO 电源回流平面、2D 跨分割与模拟/功率混排检测 + SVG/HTML 红线报告\n" +
+				"• M4：隐式差分对识别（含运放去误报）与 Skew/耦合度精确核算\n" +
+				"• M5：DCDC/LDO 电源回流平面、2D 跨分割与模拟/功率混排检测 + SVG/HTML 红线前后对比报告\n" +
 				"• T6：支持 12 家 OpenAI 兼容大模型配置与横向兼容评测\n\n" +
 				"快捷键：Alt + Shift + L 打开/收起工作台\n" +
 				"按需桥接命令：python -m layout_polish.cli bridge start / bridge stop\n" +

@@ -64,6 +64,7 @@
   };
 
   const PROJECT_SOURCE_LABELS = {
+    "live-canvas": "实时直连",
     "eda-session": "当前打开",
     recent: "最近添加",
     samples: "内置示例",
@@ -98,12 +99,51 @@
     return row;
   }
 
-  function detailsList(summaryText, items) {
+  function finiteCoord(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function bboxCenter(bbox) {
+    if (!Array.isArray(bbox) || bbox.length < 4) return null;
+    const x1 = finiteCoord(bbox[0]);
+    const y1 = finiteCoord(bbox[1]);
+    const x2 = finiteCoord(bbox[2]);
+    const y2 = finiteCoord(bbox[3]);
+    if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
+    return [Number(((x1 + x2) * 0.5).toFixed(2)), Number(((y1 + y2) * 0.5).toFixed(2))];
+  }
+
+  function detailsList(summaryText, items, actions) {
     if (!items || !items.length) return null;
     const det = el("details", "card-details");
     det.appendChild(el("summary", "", summaryText));
     const list = el("div", "detail-list");
-    items.forEach((line) => list.appendChild(el("div", "detail-item", line)));
+    const canJump = Boolean(actions && typeof actions.jumpToCoords === "function");
+    items.forEach((entry) => {
+      if (entry && typeof entry === "object") {
+        const x = finiteCoord(entry.x_mil);
+        const y = finiteCoord(entry.y_mil);
+        const row = el("div", "detail-item" + (canJump && x !== null && y !== null ? " is-jumpable" : ""));
+        row.appendChild(el("span", "detail-item-text", entry.text || ""));
+        if (canJump && x !== null && y !== null) {
+          const jumpLabel = entry.label || entry.text || "问题点";
+          const btn = el("button", "jump-btn", "⌖ 定位");
+          btn.type = "button";
+          btn.title = "点击在嘉立创画布跳转到 (" + x + ", " + y + " mil)";
+          const doJump = (e) => {
+            if (e) e.stopPropagation();
+            actions.jumpToCoords(x, y, jumpLabel);
+          };
+          btn.addEventListener("click", doJump);
+          row.addEventListener("click", doJump);
+          row.appendChild(btn);
+        }
+        list.appendChild(row);
+      } else {
+        list.appendChild(el("div", "detail-item", entry));
+      }
+    });
     det.appendChild(list);
     return det;
   }
@@ -215,7 +255,7 @@
     return recs;
   }
 
-  function renderAudit(res, actions) {
+  function renderAudit(res, meta, actions) {
     const wrap = el("div", "");
     wrap.style.display = "flex";
     wrap.style.flexDirection = "column";
@@ -226,6 +266,9 @@
       const head = el("div", "card-head");
       head.appendChild(el("span", "", (b.pcb_title || res.project || "PCB") + " · 全面体检"));
       const headRight = el("div", "card-head-right");
+      if (meta && meta.live_mode) {
+        headRight.appendChild(badge("实时画布", "ok"));
+      }
       if (schStats) {
         headRight.appendChild(badge(".esch2 网表", "accent"));
       }
@@ -335,48 +378,121 @@
 
       const detailLines = [];
       ((silk.samples || {}).out_of_board || []).slice(0, 4).forEach((s) => {
-        detailLines.push("[丝印出板框] " + s.designator + "：" + (s.detail || "超出板框安全边界"));
+        const ctr = s.x_mil !== undefined ? [s.x_mil, s.y_mil] : bboxCenter(s.bbox_mil);
+        detailLines.push({
+          text: "[丝印出板框] " + s.designator + "：" + (s.detail || "超出板框安全边界"),
+          x_mil: ctr ? ctr[0] : null,
+          y_mil: ctr ? ctr[1] : null,
+          label: "M1 出板框 " + s.designator,
+        });
       });
       ((silk.samples || {}).pad_overlaps || []).slice(0, 4).forEach((s) => {
-        detailLines.push("[丝印压焊盘] " + s.designator + " 压住 " + (s.pad || "焊盘"));
+        detailLines.push({
+          text: "[丝印压焊盘] " + s.designator + " 压住 " + (s.pad || "焊盘"),
+          x_mil: s.x_mil,
+          y_mil: s.y_mil,
+          label: "M1 压焊盘 " + s.designator,
+        });
       });
       ((silk.samples || {}).via_overlaps || []).slice(0, 3).forEach((s) => {
-        detailLines.push("[丝印压过孔] " + s.designator);
+        detailLines.push({
+          text: "[丝印压过孔] " + s.designator,
+          x_mil: s.x_mil,
+          y_mil: s.y_mil,
+          label: "M1 压过孔 " + s.designator,
+        });
       });
       ((silk.samples || {}).silk_overlaps || []).slice(0, 3).forEach((s) => {
-        detailLines.push("[丝印互叠] " + s.a + " 与 " + s.b + " 重叠");
+        detailLines.push({
+          text: "[丝印互叠] " + s.a + " 与 " + s.b + " 重叠",
+          x_mil: s.x_mil,
+          y_mil: s.y_mil,
+          label: "M1 互叠 " + s.a + "/" + s.b,
+        });
+      });
+      (ang.samples || []).slice(0, 5).forEach((a) => {
+        const kind = a.severity === "ACUTE" ? "锐角" : "直角";
+        const tag = a.is_branch ? "·分叉" : "";
+        detailLines.push({
+          text: "[M2 " + kind + tag + "] " + (a.net || "走线") + " L" + a.layerId + " " + a.angle_deg + "° (" + a.x_mil + ", " + a.y_mil + " mil)",
+          x_mil: a.x_mil,
+          y_mil: a.y_mil,
+          label: "M2 " + kind + " " + (a.net || ""),
+        });
       });
       (dec.samples || []).slice(0, 5).forEach((d) => {
         const kind = DECOUPLE_LABELS[d.issue] || d.issue || "去耦告警";
         const loc = d.ic + (d.pin ? "." + d.pin : "");
-        detailLines.push("[去耦·" + kind + "] " + loc + " (" + d.net + ")" + (d.detail ? " " + d.detail : ""));
+        detailLines.push({
+          text: "[去耦·" + kind + "] " + loc + " (" + d.net + ")" + (d.detail ? " " + d.detail : ""),
+          x_mil: d.x_mil,
+          y_mil: d.y_mil,
+          label: "M3 " + loc,
+        });
       });
       diffs.forEach((d) => {
         const stLabel = DIFF_STATUS_LABELS[d.status] || d.status;
         const srcTag = d.source && d.source !== "rules" ? "[" + d.source + "] " : "";
-        detailLines.push("[差分对·" + stLabel + "] " + srcTag + d.pos_net + " / " + d.neg_net + " 线长差 " + d.skew_mm + "mm（" + d.pos_length_mm + " / " + d.neg_length_mm + "mm）");
+        const segs = (d.coupling && Array.isArray(d.coupling.decoupled_segments)) ? d.coupling.decoupled_segments : [];
+        let firstPt = null;
+        if (segs.length && Array.isArray(segs[0].start_mil) && Array.isArray(segs[0].end_mil)) {
+          firstPt = [
+            Number(((segs[0].start_mil[0] + segs[0].end_mil[0]) * 0.5).toFixed(2)),
+            Number(((segs[0].start_mil[1] + segs[0].end_mil[1]) * 0.5).toFixed(2)),
+          ];
+        }
+        detailLines.push({
+          text: "[差分对·" + stLabel + "] " + srcTag + d.pos_net + " / " + d.neg_net + " 线长差 " + d.skew_mm + "mm（" + d.pos_length_mm + " / " + d.neg_length_mm + "mm）",
+          x_mil: firstPt ? firstPt[0] : null,
+          y_mil: firstPt ? firstPt[1] : null,
+          label: "M4 " + d.pos_net + "/" + d.neg_net,
+        });
+        segs.slice(0, 3).forEach((sg) => {
+          if (Array.isArray(sg.start_mil) && Array.isArray(sg.end_mil)) {
+            const mx = Number(((sg.start_mil[0] + sg.end_mil[0]) * 0.5).toFixed(2));
+            const my = Number(((sg.start_mil[1] + sg.end_mil[1]) * 0.5).toFixed(2));
+            detailLines.push({
+              text: "[M4 差分分叉] " + d.pos_net + "/" + d.neg_net + " L" + sg.layerId + " 解耦段 " + sg.length_mm + "mm（最大间距 " + sg.max_spacing_mm + "mm）",
+              x_mil: mx,
+              y_mil: my,
+              label: "M4 差分分叉 " + d.pos_net,
+            });
+          }
+        });
       });
       (diffAudit.excluded_analog_pairs || []).forEach((ex) => {
         detailLines.push("[M4 去误报] 排除 " + ex.pos_net + " / " + ex.neg_net + "：" + (ex.reason || "模拟运放输入"));
       });
       (gnd.power_modules || []).forEach((pm) => {
-        detailLines.push(
-          "[M5 电源·" + pm.status + "] " + pm.designator + "(" + (pm.model || pm.topology) + ") 参考 GND 覆盖率 " + pm.ref_gnd_coverage_pct + "%"
-        );
+        const ctr = bboxCenter(pm.bbox_mil);
+        detailLines.push({
+          text: "[M5 电源·" + pm.status + "] " + pm.designator + "(" + (pm.model || pm.topology) + ") 参考 GND 覆盖率 " + (pm.ic_gnd_coverage_pct ?? pm.ref_gnd_coverage_pct ?? 0) + "%",
+          x_mil: ctr ? ctr[0] : null,
+          y_mil: ctr ? ctr[1] : null,
+          label: "M5 电源模块 " + pm.designator,
+        });
       });
       (gnd.split_crossings || []).slice(0, 5).forEach((sc) => {
-        detailLines.push(
-          "[M5 跨缝] " + sc.net + " L" + sc.layerId + " 跨越 L" + sc.ref_layerId + " " + sc.gap_mm + "mm 缝隙 (" + sc.x_mil + ", " + sc.y_mil + " mil)"
-        );
+        detailLines.push({
+          text: "[M5 跨缝] " + sc.net + " L" + sc.layerId + " 跨越 L" + sc.ref_layerId + " " + sc.gap_mm + "mm 缝隙 (" + sc.x_mil + ", " + sc.y_mil + " mil)",
+          x_mil: sc.x_mil,
+          y_mil: sc.y_mil,
+          label: "M5 跨缝 " + sc.net,
+        });
       });
       (gnd.domain_mixing || []).slice(0, 4).forEach((dm) => {
-        detailLines.push("[M5 混排] " + (dm.detail || (dm.analog_item + " 距 " + dm.power_item + " " + dm.distance_mm + "mm")));
+        detailLines.push({
+          text: "[M5 混排] " + (dm.detail || (dm.analog_item + " 距 " + dm.power_item + " " + dm.distance_mm + "mm")),
+          x_mil: dm.x_mil,
+          y_mil: dm.y_mil,
+          label: "M5 混排 " + (dm.analog_item || ""),
+        });
       });
       (gnd.warnings || []).forEach((w) => detailLines.push("[M5 提示] " + w));
-      const det = detailsList("展开问题明细（" + detailLines.length + " 条）", detailLines);
+      const det = detailsList("展开问题明细（" + detailLines.length + " 条 · 带坐标项可点击定位画布）", detailLines, actions);
       if (det) card.appendChild(det);
 
-      // Extra v0.8 utility actions directly from audit card
+      // Extra v0.9 utility actions directly from audit card
       const utilBar = el("div", "card-actions");
       const rptBtn = el("button", "btn-secondary-sm", "生成 SVG/HTML 红线报告");
       rptBtn.type = "button";
@@ -551,6 +667,96 @@
     return bar;
   }
 
+  function renderLiveApplyBar(meta, board, actions) {
+    const ops = (board && board.canvas_ops) || {};
+    const bar = el("div", "confirm-bar is-live");
+    const info = el("div", "confirm-info", "画布直连预览 · 尚未修改当前画布");
+    info.appendChild(
+      el("small", "", "点击后将通过原子命令组实时修改当前打开的 PCB 画布（支持 Ctrl+Z 一键撤销，异常自动回滚）")
+    );
+    let rebuildCb = null;
+    if (ops.rebuild_pours) {
+      const optRow = el("label", "live-pour-opt");
+      rebuildCb = document.createElement("input");
+      rebuildCb.type = "checkbox";
+      rebuildCb.checked = true;
+      optRow.appendChild(rebuildCb);
+      optRow.appendChild(
+        document.createTextNode("应用后自动重建铺铜（rebuildAllCopperRegions，含在本次 Ctrl+Z 撤销组内）")
+      );
+      info.appendChild(optRow);
+    }
+
+    const btns = el("div", "confirm-btns");
+    const okBtn = el("button", "btn-primary-sm", "应用到当前画布（支持 Ctrl+Z 撤销）");
+    okBtn.type = "button";
+    const cancelBtn = el("button", "btn-secondary-sm", "取消");
+    cancelBtn.type = "button";
+
+    okBtn.addEventListener("click", async () => {
+      okBtn.disabled = true;
+      cancelBtn.disabled = true;
+      okBtn.textContent = "正在实时应用到画布...";
+      const rebuildPours = rebuildCb ? Boolean(rebuildCb.checked) : Boolean(ops.rebuild_pours);
+      const done = actions.applyLiveCanvas
+        ? await actions.applyLiveCanvas(meta, board, { rebuildPours })
+        : false;
+      if (done) {
+        bar.replaceWith(badge("已实时应用到当前画布（支持 Ctrl+Z 一键撤销）", "ok"));
+      } else {
+        okBtn.disabled = false;
+        cancelBtn.disabled = false;
+        okBtn.textContent = "重试应用到当前画布";
+      }
+    });
+    cancelBtn.addEventListener("click", () => {
+      meta.pending_live_apply = false;
+      bar.replaceWith(badge("已取消应用到画布", ""));
+    });
+
+    btns.appendChild(okBtn);
+    btns.appendChild(cancelBtn);
+    bar.appendChild(info);
+    bar.appendChild(btns);
+    return bar;
+  }
+
+  function renderLiveAppliedBanner(liveRes, meta, actions) {
+    const wrap = el("div", "live-applied-banner");
+    const head = el("div", "live-applied-head");
+    head.appendChild(el("span", "", "✓ 已实时应用到当前画布"));
+    head.appendChild(badge("支持 Ctrl+Z 撤销", "ok"));
+    wrap.appendChild(head);
+
+    const c = (liveRes && liveRes.counts) || {};
+    const parts = [];
+    if (c.modified_attributes) parts.push("挪动位号 " + c.modified_attributes);
+    if (c.created_strings) parts.push("创建丝印 " + c.created_strings);
+    if (c.modified_lines) parts.push("更新走线 " + c.modified_lines);
+    if (c.created_lines) parts.push("新增倒角段 " + c.created_lines);
+    if (liveRes && liveRes.poursRebuilt) parts.push("已自动重建铺铜");
+    if (c.fallback_matched) parts.push("兜底匹配 " + c.fallback_matched);
+    wrap.appendChild(
+      el("div", "live-applied-sub", (parts.join(" · ") || "画布已更新") + " · 无需关闭重开工程")
+    );
+
+    const nextBar = el("div", "card-actions");
+    if (meta && meta.live_before_snapshot_id && meta.live_after_snapshot_id && actions.compareLiveReport) {
+      const cmpBtn = el("button", "btn-primary-sm", "生成前后对比红线报告");
+      cmpBtn.type = "button";
+      cmpBtn.addEventListener("click", () =>
+        actions.compareLiveReport(meta.live_before_snapshot_id, meta.live_after_snapshot_id)
+      );
+      nextBar.appendChild(cmpBtn);
+    }
+    const reAudit = el("button", "btn-secondary-sm", "重新体检复验当前画布");
+    reAudit.type = "button";
+    reAudit.addEventListener("click", () => actions.quickRun("audit"));
+    nextBar.appendChild(reAudit);
+    wrap.appendChild(nextBar);
+    return wrap;
+  }
+
   function appendPostWriteActions(card, writeback, actions) {
     const nextBar = el("div", "card-actions");
     const reAudit = el("button", "btn-secondary-sm", "重新一键体检复验");
@@ -582,7 +788,13 @@
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "丝印全局自动排版 (M1)"));
-      head.appendChild(badge(res.dry_run ? "预览" : "已写回", res.dry_run ? "warn" : "ok"));
+      const stateBadgeText = meta.live_mode
+        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
+        : (res.dry_run ? "预览" : "已写回");
+      const stateBadgeTone = meta.live_mode
+        ? (meta.live_applied ? "ok" : "warn")
+        : (res.dry_run ? "warn" : "ok");
+      head.appendChild(badge(stateBadgeText, stateBadgeTone));
       card.appendChild(head);
 
       const list = el("div", "metric-list");
@@ -625,21 +837,30 @@
       if (b.writeback && b.writeback.snapshot_path) {
         card.appendChild(el("div", "metric-sub", "备份文件：" + b.writeback.snapshot_path));
       }
-      const silkAlert = renderWriteBackAlerts(b.writeback, "silkscreen", res);
+      const silkAlert = !meta.live_mode ? renderWriteBackAlerts(b.writeback, "silkscreen", res) : null;
       if (silkAlert && !res.dry_run) card.appendChild(silkAlert);
       const lines = (b.applied || []).slice(0, 14).map((a) => {
         const bf = a.from || {};
         const af = a.to || {};
         const rs = (a.reasons || []).map((r) => SILK_REASON_LABELS[r] || r).join("/");
-        return (
-          a.designator + (rs ? " [" + rs + "]" : "")
-          + "：挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°"
-        );
+        return {
+          text: a.designator + (rs ? " [" + rs + "]" : "")
+            + "：挪动 " + (a.displacement_mil ?? 0) + " mil，角度 " + (bf.angle_deg ?? 0) + "° → " + (af.angle_deg ?? 0) + "°",
+          x_mil: af.x_mil ?? bf.x_mil,
+          y_mil: af.y_mil ?? bf.y_mil,
+          label: "M1 丝印 " + a.designator,
+        };
       });
-      const det = detailsList("挪动明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 项）", lines);
+      const det = detailsList("挪动明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 项）", lines, actions);
       if (det) card.appendChild(det);
 
-      if (meta.pending_write && (s.applied_count || 0) > 0) {
+      if (meta.live_mode) {
+        if (meta.live_applied) {
+          card.appendChild(renderLiveAppliedBanner(meta.live_apply_result, meta, actions));
+        } else if (meta.pending_live_apply && (s.applied_count || 0) > 0) {
+          card.appendChild(renderLiveApplyBar(meta, b, actions));
+        }
+      } else if (meta.pending_write && (s.applied_count || 0) > 0) {
         card.appendChild(renderConfirmBar(meta, actions, res));
       } else if (!res.dry_run) {
         appendPostWriteActions(card, b.writeback, actions);
@@ -662,7 +883,13 @@
       head.appendChild(el("span", "", "排针/接口功能丝印标脚 (M1)"));
       const hr = el("div", "card-head-right");
       hr.appendChild(badge("语义: " + (b.semantic_source || res.vendor || "rules"), "accent"));
-      hr.appendChild(badge(res.dry_run ? "预览" : "已写回", res.dry_run ? "warn" : "ok"));
+      const pinStateText = meta.live_mode
+        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
+        : (res.dry_run ? "预览" : "已写回");
+      const pinStateTone = meta.live_mode
+        ? (meta.live_applied ? "ok" : "warn")
+        : (res.dry_run ? "warn" : "ok");
+      hr.appendChild(badge(pinStateText, pinStateTone));
       head.appendChild(hr);
       card.appendChild(head);
 
@@ -693,12 +920,15 @@
       if (b.writeback && b.writeback.snapshot_path) {
         card.appendChild(el("div", "metric-sub", "备份文件：" + b.writeback.snapshot_path));
       }
-      const pinAlert = renderWriteBackAlerts(b.writeback, "pin-labels", res);
+      const pinAlert = !meta.live_mode ? renderWriteBackAlerts(b.writeback, "pin-labels", res) : null;
       if (pinAlert && !res.dry_run) card.appendChild(pinAlert);
-      const placedLines = (b.placed || []).slice(0, 20).map((p) => {
-        return p.designator + "." + p.pin_number + " (" + (p.net_name || "?") + ") → " + p.label + "  [" + p.x_mil + ", " + p.y_mil + " mil · " + p.angle_deg + "°]";
-      });
-      const det = detailsList("标脚清单（展示 " + placedLines.length + " / 共 " + (b.placed || []).length + " 脚）", placedLines);
+      const placedLines = (b.placed || []).slice(0, 20).map((p) => ({
+        text: p.designator + "." + p.pin_number + " (" + (p.net_name || "?") + ") → " + p.label + "  [" + p.x_mil + ", " + p.y_mil + " mil · " + p.angle_deg + "°]",
+        x_mil: p.x_mil,
+        y_mil: p.y_mil,
+        label: "M1 标脚 " + p.designator + "." + p.pin_number,
+      }));
+      const det = detailsList("标脚清单（展示 " + placedLines.length + " / 共 " + (b.placed || []).length + " 脚）", placedLines, actions);
       if (det) card.appendChild(det);
 
       const skipLines = (b.skipped || []).slice(0, 12).map((sk) => {
@@ -707,7 +937,13 @@
       const skipDet = detailsList("跳过明细（" + (b.skipped || []).length + " 脚）", skipLines);
       if (skipDet) card.appendChild(skipDet);
 
-      if (meta.pending_write && placedCnt > 0) {
+      if (meta.live_mode) {
+        if (meta.live_applied) {
+          card.appendChild(renderLiveAppliedBanner(meta.live_apply_result, meta, actions));
+        } else if (meta.pending_live_apply && placedCnt > 0) {
+          card.appendChild(renderLiveApplyBar(meta, b, actions));
+        }
+      } else if (meta.pending_write && placedCnt > 0) {
         card.appendChild(renderConfirmBar(meta, actions, res));
       } else if (!res.dry_run) {
         appendPostWriteActions(card, b.writeback, actions);
@@ -730,7 +966,13 @@
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "安全 45° 自动倒角 (M2)"));
-      head.appendChild(badge(res.dry_run ? "预览" : "已写回", res.dry_run ? "warn" : "ok"));
+      const chStateText = meta.live_mode
+        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
+        : (res.dry_run ? "预览" : "已写回");
+      const chStateTone = meta.live_mode
+        ? (meta.live_applied ? "ok" : "warn")
+        : (res.dry_run ? "warn" : "ok");
+      head.appendChild(badge(chStateText, chStateTone));
       card.appendChild(head);
 
       const list = el("div", "metric-list");
@@ -749,24 +991,40 @@
       if (b.writeback && b.writeback.snapshot_path) {
         card.appendChild(el("div", "metric-sub", "备份文件：" + b.writeback.snapshot_path));
       }
-      const chamferAlert = renderWriteBackAlerts(b.writeback, "chamfer", res);
+      const chamferAlert = !meta.live_mode ? renderWriteBackAlerts(b.writeback, "chamfer", res) : null;
       if (chamferAlert && !res.dry_run) card.appendChild(chamferAlert);
       const lines = (b.applied || []).slice(0, 12).map((a) => {
         const pt = Array.isArray(a.corner_mil) ? a.corner_mil[0] + ", " + a.corner_mil[1] : "";
-        return (a.net || "走线") + "（层 " + a.layerId + "）坐标 (" + pt + ") 切边 " + (a.chamfer_setback_mil ?? 0) + " mil";
+        return {
+          text: (a.net || "走线") + "（层 " + a.layerId + "）坐标 (" + pt + ") 切边 " + (a.chamfer_setback_mil ?? 0) + " mil",
+          x_mil: Array.isArray(a.corner_mil) ? a.corner_mil[0] : null,
+          y_mil: Array.isArray(a.corner_mil) ? a.corner_mil[1] : null,
+          label: "M2 倒角 " + (a.net || ""),
+        };
       });
-      const det = detailsList("倒角明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 处）", lines);
+      const det = detailsList("倒角明细（展示前 " + lines.length + " / 共 " + (b.applied || []).length + " 处）", lines, actions);
       if (det) card.appendChild(det);
 
       const skipLines = (b.skipped || []).slice(0, 12).map((sk) => {
         const pt = Array.isArray(sk.corner_mil) ? sk.corner_mil[0] + ", " + sk.corner_mil[1] : "";
         const label = CHAMFER_SKIP_LABELS[sk.reason_code] || sk.reason_code;
-        return "[" + label + "] " + (sk.net || "走线") + "（层 " + sk.layerId + "，" + pt + "）：" + (sk.detail || "");
+        return {
+          text: "[" + label + "] " + (sk.net || "走线") + "（层 " + sk.layerId + "，" + pt + "）：" + (sk.detail || ""),
+          x_mil: Array.isArray(sk.corner_mil) ? sk.corner_mil[0] : null,
+          y_mil: Array.isArray(sk.corner_mil) ? sk.corner_mil[1] : null,
+          label: "M2 跳过 " + (sk.net || ""),
+        };
       });
-      const skipDet = detailsList("跳过原因明细（展示前 " + skipLines.length + " / 共 " + (b.skipped || []).length + " 处）", skipLines);
+      const skipDet = detailsList("跳过原因明细（展示前 " + skipLines.length + " / 共 " + (b.skipped || []).length + " 处）", skipLines, actions);
       if (skipDet) card.appendChild(skipDet);
 
-      if (meta.pending_write && (s.applied_count || 0) > 0) {
+      if (meta.live_mode) {
+        if (meta.live_applied) {
+          card.appendChild(renderLiveAppliedBanner(meta.live_apply_result, meta, actions));
+        } else if (meta.pending_live_apply && (s.applied_count || 0) > 0) {
+          card.appendChild(renderLiveApplyBar(meta, b, actions));
+        }
+      } else if (meta.pending_write && (s.applied_count || 0) > 0) {
         card.appendChild(renderConfirmBar(meta, actions, res));
       } else if (!res.dry_run) {
         appendPostWriteActions(card, b.writeback, actions);
@@ -989,7 +1247,7 @@
     PROJECT_SOURCE_LABELS,
     renderResult(command, result, meta, actions) {
       if (!result) return null;
-      if (command === "audit") return renderAudit(result, actions);
+      if (command === "audit") return renderAudit(result, meta, actions);
       if (command === "silkscreen") return renderSilkscreen(result, meta, actions);
       if (command === "pin-labels") return renderPinLabels(result, meta, actions);
       if (command === "chamfer") return renderChamfer(result, meta, actions);

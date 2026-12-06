@@ -22,6 +22,7 @@ from layout_polish.agent.pin_semantics import (
     infer_header_pin_labels,
 )
 from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.optimizers.canvas_ops import build_pin_labels_canvas_ops
 from layout_polish.optimizers.geometry2d import aabb_intersects_aabb, pad_world_aabb
 from layout_polish.optimizers.silkscreen_grid import BBox, SilkscreenObstacleMap
 from layout_polish.parser.epcb2_writer import Epcb2Writer, WriteBackResult
@@ -127,6 +128,7 @@ class PinLabelReport:
             "placed": [p.to_dict() for p in self.placed],
             "skipped": [s.to_dict() for s in self.skipped],
             "notices": self.notices,
+            "canvas_ops": build_pin_labels_canvas_ops(self.placed),
             "writeback": self.writeback.to_dict() if self.writeback is not None else None,
         }
 

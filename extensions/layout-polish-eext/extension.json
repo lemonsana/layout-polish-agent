@@ -2,8 +2,8 @@
 	"name": "layout-polish-agent",
 	"uuid": "7c4e8a2f1d9b4e30a6f5c2d8b1e490a3",
 	"displayName": "LayoutPolish Agent",
-	"description": "嘉立创 EDA 专业版 v0.8 PCB 中后期智能体检与丝印无碰撞美化助手（M1-M5 + T6 多模型横评）",
-	"version": "0.8.0",
+	"description": "嘉立创 EDA 专业版 v0.9 PCB 智能体检与画布直连实时美化助手（Live Canvas + M1-M5 + T6 多模型横评）",
+	"version": "0.9.0",
 	"publisher": "lemonsana",
 	"engines": {
 		"eda": "^3.2.0"
@@ -54,7 +54,7 @@
 					},
 					{
 						"id": "lp_home_about",
-						"title": "关于 LayoutPolish v0.8",
+						"title": "关于 LayoutPolish v0.9",
 						"registerFn": "about"
 					}
 				]
@@ -82,7 +82,7 @@
 					},
 					{
 						"id": "lp_sch_about",
-						"title": "关于 LayoutPolish v0.8",
+						"title": "关于 LayoutPolish v0.9",
 						"registerFn": "about"
 					}
 				]
@@ -115,7 +115,7 @@
 					},
 					{
 						"id": "lp_pcb_about",
-						"title": "关于 LayoutPolish v0.8",
+						"title": "关于 LayoutPolish v0.9",
 						"registerFn": "about"
 					}
 				]

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.optimizers.canvas_ops import build_silkscreen_canvas_ops
 from layout_polish.optimizers.geometry2d import aabb_intersects_aabb
 from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
 from layout_polish.optimizers.silkscreen_solver import (
@@ -108,13 +109,19 @@ def audit_silkscreen(
     undersized_text: list[dict[str, Any]] = []
 
     for it, box in item_boxes:
+        cx = round((box[0] + box[2]) * 0.5, 2)
+        cy = round((box[1] + box[3]) * 0.5, 2)
         pad_hit = obs_map.find_pad_overlap(box, it.layer_id)
         if pad_hit is not None:
-            pad_overlaps.append({"designator": it.designator, "pad": pad_hit.label, "layerId": it.layer_id})
+            pad_overlaps.append(
+                {"designator": it.designator, "pad": pad_hit.label, "layerId": it.layer_id, "x_mil": cx, "y_mil": cy}
+            )
 
         via_hit = obs_map.find_via_overlap(box)
         if via_hit is not None:
-            via_overlaps.append({"designator": it.designator, "via": via_hit.via_id, "layerId": it.layer_id})
+            via_overlaps.append(
+                {"designator": it.designator, "via": via_hit.via_id, "layerId": it.layer_id, "x_mil": cx, "y_mil": cy}
+            )
 
         if not obs_map.is_inside_board(box):
             edge_clr, detail = obs_map.describe_board_violation(box)
@@ -122,6 +129,8 @@ def audit_silkscreen(
                 {
                     "designator": it.designator,
                     "layerId": it.layer_id,
+                    "x_mil": cx,
+                    "y_mil": cy,
                     "bbox_mil": [round(v, 2) for v in box],
                     "edge_clearance_mil": edge_clr,
                     "detail": detail,
@@ -130,15 +139,23 @@ def audit_silkscreen(
 
         static_silk_hit = obs_map.find_static_silk_overlap(box, it.layer_id)
         if static_silk_hit is not None:
-            silk_overlaps.append({"a": it.designator, "b": static_silk_hit.label, "layerId": it.layer_id})
+            silk_overlaps.append(
+                {"a": it.designator, "b": static_silk_hit.label, "layerId": it.layer_id, "x_mil": cx, "y_mil": cy}
+            )
 
         norm_ang = round(it.angle) % 360
         if norm_ang not in (0, 90):
-            non_standard_angles.append({"designator": it.designator, "angle": norm_ang})
+            non_standard_angles.append({"designator": it.designator, "angle": norm_ang, "x_mil": cx, "y_mil": cy})
 
         if it.font_size < min_font_size_mil or it.stroke_width < min_stroke_mil:
             undersized_text.append(
-                {"designator": it.designator, "fontSize_mil": it.font_size, "strokeWidth_mil": it.stroke_width}
+                {
+                    "designator": it.designator,
+                    "fontSize_mil": it.font_size,
+                    "strokeWidth_mil": it.stroke_width,
+                    "x_mil": cx,
+                    "y_mil": cy,
+                }
             )
 
     for i in range(len(item_boxes)):
@@ -148,7 +165,11 @@ def audit_silkscreen(
             if it_a.layer_id != it_b.layer_id:
                 continue
             if aabb_intersects_aabb(box_a, box_b, margin=silk_margin_mil):
-                silk_overlaps.append({"a": it_a.designator, "b": it_b.designator, "layerId": it_a.layer_id})
+                mx = round(((box_a[0] + box_a[2]) + (box_b[0] + box_b[2])) * 0.25, 2)
+                my = round(((box_a[1] + box_a[3]) + (box_b[1] + box_b[3])) * 0.25, 2)
+                silk_overlaps.append(
+                    {"a": it_a.designator, "b": it_b.designator, "layerId": it_a.layer_id, "x_mil": mx, "y_mil": my}
+                )
 
     return SilkscreenAuditReport(
         total_visible=len(items),
@@ -180,6 +201,9 @@ class SilkscreenAction:
     dist_to_comp_mil: float
     clearance_mil: float
     reasons: list[str] = field(default_factory=list)
+    origin: str = "LEFT_BOTTOM"
+    mirror: bool = False
+    component_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,6 +284,7 @@ class SilkscreenOptimizeReport:
             },
             "applied": [a.to_dict() for a in self.applied],
             "skipped": [s.to_dict() for s in self.skipped],
+            "canvas_ops": build_silkscreen_canvas_ops(self.applied),
             "writeback": self.writeback.to_dict() if self.writeback is not None else None,
         }
 
@@ -427,6 +452,9 @@ def optimize_silkscreen(
             dist_to_comp_mil=cand.dist_to_comp,
             clearance_mil=cand.clearance_mil,
             reasons=sorted(set(reasons)),
+            origin=out.item.origin,
+            mirror=bool(out.item.mirror),
+            component_id=out.item.component_id,
         )
         applied.append(action)
         action_by_attr[action.attr_id] = action

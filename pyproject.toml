@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "layout-polish-agent"
-version = "0.8.0"
+version = "0.9.0"
 description = "AI-driven mid-to-late-stage PCB layout audit and collision-free silkscreen optimizer for JLCEDA Pro (.eprj3 & CLI)"
 readme = "README.md"
 license = { text = "MIT" }

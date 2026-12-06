@@ -1,4 +1,4 @@
-"""Build the v0.8 `.eext` extension package with inlined Claudian UI and authentic JLCEDA Pro silkscreen icon.
+"""Build the v0.9 `.eext` extension package with Live Canvas Mode, inlined Claudian UI and authentic JLCEDA Pro silkscreen icon.
 
 Usage:
     python scripts/build_eext.py
@@ -23,7 +23,7 @@ from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext  # noqa: E
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="build_eext.py",
-        description="打包 LayoutPolish Agent v0.8 嘉立创 EDA 扩展（.eext）并内联交互工作台与同款丝印图标",
+        description="打包 LayoutPolish Agent v0.9 嘉立创 EDA 扩展（.eext）并内联交互工作台与同款丝印图标",
     )
     parser.add_argument("--out-dir", default="dist", help="输出 .eext 目录（默认 dist/）")
     parser.add_argument("--port", type=int, default=8765, help="默认连接的本地桥接端口（默认 8765）")

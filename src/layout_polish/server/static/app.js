@@ -1,4 +1,4 @@
-/* LayoutPolish Agent v0.8 — Claudian Interactive Bridge Controller */
+/* LayoutPolish Agent v0.9 — Live Canvas + Claudian Interactive Bridge Controller */
 (function () {
   "use strict";
 
@@ -7,6 +7,12 @@
   const TOKEN_HEADER = "X-LayoutPolish-Token";
   const CLIENT_HEADER = "X-LayoutPolish-Client";
   const TOKEN_STORAGE_KEY = "lp_v08_session_token";
+  const LIVE_CANVAS_SENTINEL = "__LIVE_CANVAS__";
+  const LIVE_PROJECT_PREFIX = "live:";
+  const RPC_LIVE_CONTEXT = "lp_live_context";
+  const RPC_LIVE_CAPTURE = "lp_live_capture";
+  const RPC_LIVE_APPLY = "lp_live_apply";
+  const RPC_LIVE_NAVIGATE = "lp_live_navigate";
   const PUBLIC_API_PATHS = new Set(["/api/health", "/api/auth/handshake"]);
   const DEFAULT_PARAMS = {
     max_decouple_mm: 5.0,
@@ -41,10 +47,29 @@
     confirm: "确认写回",
   };
   const PROJECT_SOURCE_LABELS = {
+    "live-canvas": "实时直连",
     "eda-session": "当前打开",
     recent: "最近添加",
     samples: "内置示例",
   };
+
+  function isLiveProject(proj) {
+    return Boolean(
+      proj &&
+        (proj.isLive || proj.source === "live-canvas" || proj.path === LIVE_CANVAS_SENTINEL)
+    );
+  }
+
+  function makeLiveCanvasProject(ctx) {
+    return {
+      name: "当前画布（实时直连）",
+      path: LIVE_CANVAS_SENTINEL,
+      source: "live-canvas",
+      isLive: true,
+      activeProjectName: (ctx && ctx.projectName) || "",
+      activePcbName: (ctx && ctx.pcbName) || "",
+    };
+  }
 
   function commandTitle(cmd) {
     const found = commandsCache.find((c) => c.name === cmd);
@@ -137,9 +162,546 @@
     paramsLabel: $("params-label"),
     btnFolder: $("btn-folder"),
     toggleYolo: $("toggle-yolo"),
+    yoloWrap: $("yolo-wrap"),
+    yoloLabel: $("yolo-label"),
     btnSend: $("btn-send"),
     toasts: $("toasts"),
   };
+
+  // ---- Live Canvas Bridge (direct window/parent `eda.*` + `sys_MessageBus.rpcCall` fallback) ----
+  function readEdaState(obj, getterName, propKey) {
+    if (!obj) return undefined;
+    try {
+      if (typeof obj[getterName] === "function") return obj[getterName]();
+    } catch (_) {}
+    return obj[propKey];
+  }
+
+  function uint8ToBase64(bytes) {
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+      parts.push(String.fromCharCode.apply(null, sub));
+    }
+    return btoa(parts.join(""));
+  }
+
+  async function fileToBase64(fileObj) {
+    if (!fileObj) return "";
+    if (typeof fileObj.arrayBuffer === "function") {
+      const ab = await fileObj.arrayBuffer();
+      return uint8ToBase64(new Uint8Array(ab));
+    }
+    if (typeof FileReader !== "undefined") {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const res = String(reader.result || "");
+          const comma = res.indexOf(",");
+          resolve(comma >= 0 ? res.slice(comma + 1) : res);
+        };
+        reader.onerror = () => reject(new Error("读取工程二进制数据失败"));
+        reader.readAsDataURL(fileObj);
+      });
+    }
+    throw new Error("当前环境不支持读取 File 二进制数据");
+  }
+
+  function ptDist2d(x1, y1, x2, y2) {
+    return Math.hypot(Number(x1) - Number(x2), Number(y1) - Number(y2));
+  }
+
+  function parsePadDims(rawPad) {
+    if (Array.isArray(rawPad)) {
+      const w = Number(rawPad[1] || 20);
+      const h = Number(rawPad[2] !== undefined ? rawPad[2] : w);
+      return { width: Number.isFinite(w) && w > 0 ? w : 20, height: Number.isFinite(h) && h > 0 ? h : 20 };
+    }
+    if (rawPad && typeof rawPad === "object") {
+      const w = Number(rawPad.width || 20);
+      const h = Number(rawPad.height || w);
+      return { width: Number.isFinite(w) && w > 0 ? w : 20, height: Number.isFinite(h) && h > 0 ? h : 20 };
+    }
+    return { width: 20, height: 20 };
+  }
+
+  function parseHoleDims(rawHole) {
+    if (Array.isArray(rawHole)) {
+      const w = Number(rawHole[1] || 0);
+      const h = Number(rawHole[2] !== undefined ? rawHole[2] : w);
+      return { width: Number.isFinite(w) && w > 0 ? w : 0, height: Number.isFinite(h) && h > 0 ? h : 0 };
+    }
+    if (rawHole && typeof rawHole === "object") {
+      const w = Number(rawHole.width || 0);
+      const h = Number(rawHole.height || w);
+      return { width: Number.isFinite(w) && w > 0 ? w : 0, height: Number.isFinite(h) && h > 0 ? h : 0 };
+    }
+    return { width: 0, height: 0 };
+  }
+
+  async function tryRpcCall(edaApi, topic, payload, timeoutMs) {
+    if (!edaApi || !edaApi.sys_MessageBus || typeof edaApi.sys_MessageBus.rpcCall !== "function") {
+      return { used: false, result: null };
+    }
+    const res = await edaApi.sys_MessageBus.rpcCall(topic, payload, timeoutMs || 35000);
+    return { used: true, result: res };
+  }
+
+  async function directGetLiveContext(edaApi) {
+    let projInfo = null;
+    let pcbInfo = null;
+    let docInfo = null;
+    let canvasOrigin = { offsetX: 0, offsetY: 0 };
+    try {
+      if (edaApi.dmt_Project && typeof edaApi.dmt_Project.getCurrentProjectInfo === "function") {
+        projInfo = await edaApi.dmt_Project.getCurrentProjectInfo();
+      }
+    } catch (_) {}
+    try {
+      if (edaApi.dmt_Pcb && typeof edaApi.dmt_Pcb.getCurrentPcbInfo === "function") {
+        pcbInfo = await edaApi.dmt_Pcb.getCurrentPcbInfo();
+      }
+    } catch (_) {}
+    try {
+      if (edaApi.dmt_SelectControl && typeof edaApi.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+        docInfo = await edaApi.dmt_SelectControl.getCurrentDocumentInfo();
+      }
+    } catch (_) {}
+    try {
+      if (edaApi.pcb_Document && typeof edaApi.pcb_Document.getCanvasOrigin === "function") {
+        const orig = await edaApi.pcb_Document.getCanvasOrigin();
+        if (orig && typeof orig.offsetX === "number" && typeof orig.offsetY === "number") {
+          canvasOrigin = { offsetX: orig.offsetX, offsetY: orig.offsetY };
+        }
+      }
+    } catch (_) {}
+    const projectName = projInfo
+      ? (projInfo.friendlyName || String(projInfo.name || "").replace(/^\/+/, "") || "LiveProject")
+      : "LiveProject";
+    const pcbName = pcbInfo && pcbInfo.name ? pcbInfo.name : "PCB1";
+    const pcbUuid = (pcbInfo && pcbInfo.uuid) || (docInfo && docInfo.documentType === 3 ? docInfo.uuid : "") || "";
+    const isPcbActive = Boolean(pcbInfo && pcbInfo.uuid) || Boolean(docInfo && docInfo.documentType === 3);
+    return {
+      ok: true,
+      inEda: true,
+      projectName,
+      projectUuid: projInfo && projInfo.uuid ? projInfo.uuid : "",
+      pcbName,
+      pcbUuid,
+      documentType: docInfo ? docInfo.documentType : null,
+      isPcbActive,
+      canvasOrigin,
+    };
+  }
+
+  async function directCollectComponentPads(edaApi) {
+    const out = [];
+    try {
+      if (
+        !edaApi.pcb_PrimitiveComponent ||
+        typeof edaApi.pcb_PrimitiveComponent.getAll !== "function" ||
+        typeof edaApi.pcb_PrimitiveComponent.getAllPinsByPrimitiveId !== "function"
+      ) {
+        return out;
+      }
+      const comps = (await edaApi.pcb_PrimitiveComponent.getAll()) || [];
+      for (const c of comps) {
+        const cid = readEdaState(c, "getState_PrimitiveId", "primitiveId");
+        if (!cid) continue;
+        const des = readEdaState(c, "getState_Designator", "designator") || "";
+        let pins = [];
+        try {
+          pins = (await edaApi.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid)) || [];
+        } catch (_) {
+          pins = [];
+        }
+        if (!pins.length) continue;
+        const padList = pins.map((p, idx) => {
+          const dims = parsePadDims(readEdaState(p, "getState_Pad", "pad"));
+          const hole = parseHoleDims(readEdaState(p, "getState_Hole", "hole"));
+          return {
+            padId: String(readEdaState(p, "getState_PrimitiveId", "primitiveId") || ("lp" + (idx + 1))),
+            padNum: String(readEdaState(p, "getState_PadNumber", "padNumber") || (idx + 1)),
+            net: String(readEdaState(p, "getState_Net", "net") || ""),
+            layer: Number(readEdaState(p, "getState_Layer", "layer") || 1),
+            x: Number(readEdaState(p, "getState_X", "x") || 0),
+            y: Number(readEdaState(p, "getState_Y", "y") || 0),
+            rotation: Number(readEdaState(p, "getState_Rotation", "rotation") || 0),
+            width: dims.width,
+            height: dims.height,
+            holeWidth: hole.width,
+            holeHeight: hole.height,
+            plated: readEdaState(p, "getState_Metallization", "metallization") !== false,
+          };
+        });
+        out.push({ compId: String(cid), designator: String(des), pads: padList });
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function resolveLiveAttrTarget(op, attrsById, allAttrs) {
+    const direct = op.primitiveId ? attrsById[String(op.primitiveId)] : null;
+    if (direct) {
+      const dVal = String(readEdaState(direct, "getState_Value", "value") || "");
+      if (!op.designator || dVal === String(op.designator)) {
+        return { target: direct, matchedBy: "id" };
+      }
+    }
+    if (!op.designator) {
+      return { target: null, reason: "缺少位号兜底且 ID 未命中：" + op.primitiveId };
+    }
+    const wantDes = String(op.designator);
+    const cands = allAttrs.filter((a) => {
+      const k = String(readEdaState(a, "getState_Key", "key") || "");
+      const v = String(readEdaState(a, "getState_Value", "value") || "");
+      if (k !== "Designator" || v !== wantDes) return false;
+      if (op.layer !== undefined && Number(readEdaState(a, "getState_Layer", "layer")) !== Number(op.layer)) return false;
+      return true;
+    });
+    if (cands.length === 1) return { target: cands[0], matchedBy: "designator" };
+    if (cands.length > 1) {
+      if (op.parentPrimitiveId) {
+        const byParent = cands.filter(
+          (c) => String(readEdaState(c, "getState_ParentPrimitiveId", "parentPrimitiveId") || "") === String(op.parentPrimitiveId)
+        );
+        if (byParent.length === 1) return { target: byParent[0], matchedBy: "parent" };
+      }
+      if (op.oldX !== undefined && op.oldY !== undefined) {
+        const near = cands.filter(
+          (c) => ptDist2d(readEdaState(c, "getState_X", "x"), readEdaState(c, "getState_Y", "y"), op.oldX, op.oldY) <= 5.0
+        );
+        if (near.length === 1) return { target: near[0], matchedBy: "designator_coord" };
+      }
+      return { target: null, reason: "位号 " + wantDes + " 存在多个候选且无法唯一确定，已拒绝误改" };
+    }
+    return { target: null, reason: "画布上未找到位号属性 " + wantDes + " (id=" + op.primitiveId + ")" };
+  }
+
+  function resolveLiveLineTarget(op, linesById, allLines) {
+    const tol = 1.5;
+    const direct = op.primitiveId ? linesById[String(op.primitiveId)] : null;
+    if (direct) {
+      const dLayer = Number(readEdaState(direct, "getState_Layer", "layer"));
+      if (op.layer === undefined || dLayer === Number(op.layer)) {
+        const dsx = Number(readEdaState(direct, "getState_StartX", "startX"));
+        const dsy = Number(readEdaState(direct, "getState_StartY", "startY"));
+        const dex = Number(readEdaState(direct, "getState_EndX", "endX"));
+        const dey = Number(readEdaState(direct, "getState_EndY", "endY"));
+        if (op.oldStartX !== undefined && op.oldEndX !== undefined) {
+          if (ptDist2d(dsx, dsy, op.oldStartX, op.oldStartY) <= 2.5 && ptDist2d(dex, dey, op.oldEndX, op.oldEndY) <= 2.5) {
+            return { target: direct, reversed: false, matchedBy: "id" };
+          }
+          if (ptDist2d(dsx, dsy, op.oldEndX, op.oldEndY) <= 2.5 && ptDist2d(dex, dey, op.oldStartX, op.oldStartY) <= 2.5) {
+            return { target: direct, reversed: true, matchedBy: "id_rev" };
+          }
+        } else {
+          return { target: direct, reversed: false, matchedBy: "id" };
+        }
+      }
+    }
+    if (op.oldStartX === undefined || op.oldEndX === undefined) {
+      return { target: null, reason: "走线 ID 未命中且缺少原端点坐标：" + op.primitiveId };
+    }
+    const matches = [];
+    for (const l of allLines) {
+      if (op.layer !== undefined && Number(readEdaState(l, "getState_Layer", "layer")) !== Number(op.layer)) continue;
+      if (op.net && String(readEdaState(l, "getState_Net", "net") || "") !== String(op.net)) continue;
+      const sx = Number(readEdaState(l, "getState_StartX", "startX"));
+      const sy = Number(readEdaState(l, "getState_StartY", "startY"));
+      const ex = Number(readEdaState(l, "getState_EndX", "endX"));
+      const ey = Number(readEdaState(l, "getState_EndY", "endY"));
+      if (ptDist2d(sx, sy, op.oldStartX, op.oldStartY) <= tol && ptDist2d(ex, ey, op.oldEndX, op.oldEndY) <= tol) {
+        matches.push({ target: l, reversed: false, matchedBy: "geom" });
+      } else if (ptDist2d(sx, sy, op.oldEndX, op.oldEndY) <= tol && ptDist2d(ex, ey, op.oldStartX, op.oldStartY) <= tol) {
+        matches.push({ target: l, reversed: true, matchedBy: "geom_rev" });
+      }
+    }
+    if (matches.length === 1) return matches[0];
+    return {
+      target: null,
+      reason: "走线 " + (op.primitiveId || "") + " 几何匹配数=" + matches.length + "，画布可能已变更，已拒绝误改",
+    };
+  }
+
+  const LiveCanvasBridge = {
+    isAvailable() {
+      return Boolean(getEda());
+    },
+
+    async getContext() {
+      const edaApi = getEda();
+      if (!edaApi) return { ok: false, inEda: false };
+      if (edaApi.dmt_Pcb || edaApi.dmt_Project || edaApi.pcb_Document) {
+        try {
+          return await directGetLiveContext(edaApi);
+        } catch (_) {}
+      }
+      try {
+        const rpc = await tryRpcCall(edaApi, RPC_LIVE_CONTEXT, {}, 10000);
+        if (rpc.used && rpc.result) return rpc.result;
+      } catch (_) {}
+      return { ok: true, inEda: true, projectName: "LiveProject", pcbName: "PCB1", isPcbActive: false };
+    },
+
+    async captureSnapshotPayload() {
+      const edaApi = getEda();
+      if (!edaApi) {
+        throw new Error("当前不在嘉立创 EDA 扩展环境中，无法使用实时画布直连。请切换为本地 .eprj3 工程。");
+      }
+      if (edaApi.sys_FileManager && (edaApi.dmt_Pcb || edaApi.dmt_SelectControl)) {
+        const ctx = await directGetLiveContext(edaApi);
+        if (!ctx.isPcbActive) {
+          throw new Error("当前激活窗口不是 PCB 画布，请先在嘉立创 EDA 中打开并切换到目标 PCB 文档。");
+        }
+        let fallbackReason = "";
+        if (typeof edaApi.sys_FileManager.getProjectFile === "function") {
+          try {
+            const pf = await edaApi.sys_FileManager.getProjectFile("", undefined, "epro2");
+            if (pf && pf.size > 0) {
+              const b64 = await fileToBase64(pf);
+              if (b64) {
+                return {
+                  mode: "epro2",
+                  project_name: ctx.projectName,
+                  project_uuid: ctx.projectUuid,
+                  pcb_name: ctx.pcbName,
+                  pcb_uuid: ctx.pcbUuid,
+                  canvas_origin: ctx.canvasOrigin,
+                  epro2_base64: b64,
+                };
+              }
+            }
+            fallbackReason = "getProjectFile 返回空数据";
+          } catch (err) {
+            fallbackReason = (err && err.message) ? err.message : String(err);
+          }
+        } else {
+          fallbackReason = "当前 EDA 版本不支持 getProjectFile";
+        }
+
+        if (typeof edaApi.sys_FileManager.getDocumentSource === "function") {
+          const docSource = await edaApi.sys_FileManager.getDocumentSource();
+          if (!docSource || typeof docSource !== "string") {
+            throw new Error("getDocumentSource 返回空内容，请确认当前已激活目标 PCB 文档。");
+          }
+          const fpSources = [];
+          try {
+            if (typeof edaApi.sys_FileManager.getDocumentFootprintSources === "function") {
+              const rawFps = await edaApi.sys_FileManager.getDocumentFootprintSources();
+              if (Array.isArray(rawFps)) {
+                rawFps.forEach((it) => {
+                  if (it && it.documentSource) {
+                    fpSources.push({
+                      footprintUuid: String(it.footprintUuid || ""),
+                      documentSource: String(it.documentSource),
+                    });
+                  }
+                });
+              }
+            }
+          } catch (_) {}
+          const compPads = fpSources.length === 0 ? await directCollectComponentPads(edaApi) : [];
+          return {
+            mode: "document_source",
+            project_name: ctx.projectName,
+            project_uuid: ctx.projectUuid,
+            pcb_name: ctx.pcbName,
+            pcb_uuid: ctx.pcbUuid,
+            canvas_origin: ctx.canvasOrigin,
+            document_source: docSource,
+            footprint_sources: fpSources,
+            component_pads: compPads,
+            fallback_reason: fallbackReason,
+          };
+        }
+      }
+
+      const rpc = await tryRpcCall(edaApi, RPC_LIVE_CAPTURE, {}, 45000);
+      if (rpc.used && rpc.result) return rpc.result;
+      throw new Error("当前嘉立创 EDA 沙箱未暴露 sys_FileManager 接口，请更新插件或检查扩展权限。");
+    },
+
+    async applyCanvasOps(canvasOps, opts) {
+      const edaApi = getEda();
+      if (!edaApi) {
+        throw new Error("当前不在嘉立创 EDA 扩展环境中，无法直接修改画布。");
+      }
+      const rebuildPours = opts && opts.rebuildPours !== undefined
+        ? Boolean(opts.rebuildPours)
+        : Boolean(canvasOps && canvasOps.rebuild_pours);
+
+      if (edaApi.pcb_Document && typeof edaApi.pcb_Document.beginCommandGroup === "function") {
+        const ctx = await directGetLiveContext(edaApi);
+        if (!ctx.isPcbActive) {
+          throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
+        }
+        const modAttrs = Array.isArray(canvasOps.modify_attributes) ? canvasOps.modify_attributes : [];
+        const createStrs = Array.isArray(canvasOps.create_strings) ? canvasOps.create_strings : [];
+        const modLines = Array.isArray(canvasOps.modify_lines) ? canvasOps.modify_lines : [];
+        const createLines = Array.isArray(canvasOps.create_lines) ? canvasOps.create_lines : [];
+
+        const resolvedAttrs = [];
+        const skippedOps = [];
+        if (modAttrs.length) {
+          const allAttrs = (await edaApi.pcb_PrimitiveAttribute.getAll()) || [];
+          const attrsById = {};
+          allAttrs.forEach((a) => {
+            const aid = String(readEdaState(a, "getState_PrimitiveId", "primitiveId") || "");
+            if (aid) attrsById[aid] = a;
+          });
+          for (const aOp of modAttrs) {
+            const aRes = resolveLiveAttrTarget(aOp, attrsById, allAttrs);
+            if (!aRes.target) throw new Error("丝印属性匹配失败：" + aRes.reason);
+            if (readEdaState(aRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
+              skippedOps.push("已跳过画布锁定丝印：" + (aOp.designator || aOp.primitiveId));
+              continue;
+            }
+            resolvedAttrs.push({
+              id: String(readEdaState(aRes.target, "getState_PrimitiveId", "primitiveId")),
+              op: aOp,
+              matchedBy: aRes.matchedBy,
+            });
+          }
+        }
+
+        const resolvedLines = [];
+        if (modLines.length) {
+          const allLines = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+          const linesById = {};
+          allLines.forEach((l) => {
+            const lid = String(readEdaState(l, "getState_PrimitiveId", "primitiveId") || "");
+            if (lid) linesById[lid] = l;
+          });
+          for (const lOp of modLines) {
+            const lRes = resolveLiveLineTarget(lOp, linesById, allLines);
+            if (!lRes.target) throw new Error("走线匹配失败：" + lRes.reason);
+            if (readEdaState(lRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
+              throw new Error("目标走线在画布上已锁定，无法安全倒角：" + (lOp.primitiveId || lOp.net));
+            }
+            resolvedLines.push({
+              id: String(readEdaState(lRes.target, "getState_PrimitiveId", "primitiveId")),
+              op: lOp,
+              reversed: lRes.reversed,
+              matchedBy: lRes.matchedBy,
+            });
+          }
+        }
+
+        const groupName = String(canvasOps.command_group_name || "LayoutPolish 实时画布修改");
+        const grpRes = await edaApi.pcb_Document.beginCommandGroup(groupName);
+        const groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
+        if (!groupId) throw new Error("开启画布命令组失败，已中止修改。");
+
+        const counts = {
+          modified_attributes: 0,
+          created_strings: 0,
+          modified_lines: 0,
+          created_lines: 0,
+          rebuilt_pours: 0,
+          fallback_matched: 0,
+        };
+        try {
+          for (const item of resolvedAttrs) {
+            const ao = item.op;
+            const prop = { x: Number(ao.x), y: Number(ao.y), rotation: Number(ao.rotation) };
+            if (ao.fontSize !== undefined) prop.fontSize = Number(ao.fontSize);
+            if (ao.lineWidth !== undefined) prop.lineWidth = Number(ao.lineWidth);
+            if (ao.alignMode !== undefined) prop.alignMode = Number(ao.alignMode);
+            if (ao.layer !== undefined) prop.layer = Number(ao.layer);
+            if (ao.mirror !== undefined) prop.mirror = Boolean(ao.mirror);
+            await edaApi.pcb_PrimitiveAttribute.modify(item.id, prop);
+            counts.modified_attributes += 1;
+            if (item.matchedBy !== "id") counts.fallback_matched += 1;
+          }
+          for (const so of createStrs) {
+            await edaApi.pcb_PrimitiveString.create(
+              Number(so.layer !== undefined ? so.layer : 3),
+              Number(so.x),
+              Number(so.y),
+              String(so.text || ""),
+              String(so.fontFamily || "default"),
+              Number(so.fontSize !== undefined ? so.fontSize : 35),
+              Number(so.lineWidth !== undefined ? so.lineWidth : 6),
+              Number(so.alignMode !== undefined ? so.alignMode : 3),
+              Number(so.rotation !== undefined ? so.rotation : 0),
+              Boolean(so.reverse),
+              Number(so.expansion || 0),
+              Boolean(so.mirror),
+              Boolean(so.primitiveLock)
+            );
+            counts.created_strings += 1;
+          }
+          for (const lItem of resolvedLines) {
+            const lo = lItem.op;
+            const lProp = lItem.reversed
+              ? { startX: Number(lo.endX), startY: Number(lo.endY), endX: Number(lo.startX), endY: Number(lo.startY) }
+              : { startX: Number(lo.startX), startY: Number(lo.startY), endX: Number(lo.endX), endY: Number(lo.endY) };
+            if (lo.lineWidth !== undefined) lProp.lineWidth = Number(lo.lineWidth);
+            await edaApi.pcb_PrimitiveLine.modify(lItem.id, lProp);
+            counts.modified_lines += 1;
+            if (lItem.matchedBy !== "id") counts.fallback_matched += 1;
+          }
+          for (const co of createLines) {
+            await edaApi.pcb_PrimitiveLine.create(
+              String(co.net || ""),
+              Number(co.layer),
+              Number(co.startX),
+              Number(co.startY),
+              Number(co.endX),
+              Number(co.endY),
+              co.lineWidth !== undefined ? Number(co.lineWidth) : undefined,
+              Boolean(co.primitiveLock)
+            );
+            counts.created_lines += 1;
+          }
+          if (rebuildPours && edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
+            const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
+            counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+          }
+          await edaApi.pcb_Document.commitCommandGroup(groupId);
+          return { ok: true, groupId, groupName, counts, poursRebuilt: Boolean(rebuildPours), skipped: skippedOps };
+        } catch (err) {
+          try { await edaApi.pcb_Document.rollbackCommandGroup(groupId); } catch (_) {}
+          throw new Error("画布应用失败，已自动回滚全部修改（" + (err && err.message ? err.message : String(err)) + "）");
+        }
+      }
+
+      const rpc = await tryRpcCall(edaApi, RPC_LIVE_APPLY, { canvas_ops: canvasOps, rebuild_pours: rebuildPours }, 45000);
+      if (rpc.used && rpc.result) return rpc.result;
+      throw new Error("当前嘉立创 EDA 环境不支持 beginCommandGroup 或实时修改接口（需 V4.1.93+）");
+    },
+
+    async navigate(x, y) {
+      const edaApi = getEda();
+      if (!edaApi) return { ok: false, inEda: false };
+      if (edaApi.pcb_Document && typeof edaApi.pcb_Document.navigateToCoordinates === "function") {
+        const ok = await edaApi.pcb_Document.navigateToCoordinates(Number(x), Number(y));
+        let canvasPt = { x: Number(x), y: Number(y) };
+        try {
+          if (typeof edaApi.pcb_Document.convertDataOriginToCanvasOrigin === "function") {
+            const c = await edaApi.pcb_Document.convertDataOriginToCanvasOrigin(Number(x), Number(y));
+            if (c && Number.isFinite(c.x) && Number.isFinite(c.y)) canvasPt = { x: c.x, y: c.y };
+          }
+        } catch (_) {}
+        return { ok: Boolean(ok), inEda: true, dataX: Number(x), dataY: Number(y), canvasX: canvasPt.x, canvasY: canvasPt.y };
+      }
+      const rpc = await tryRpcCall(edaApi, RPC_LIVE_NAVIGATE, { x: Number(x), y: Number(y) }, 10000);
+      if (rpc.used && rpc.result) return Object.assign({ inEda: true }, rpc.result);
+      return { ok: false, inEda: true };
+    },
+  };
+
+  async function captureAndUploadLiveSnapshot() {
+    const rawPayload = await LiveCanvasBridge.captureSnapshotPayload();
+    const res = await apiRequest("/api/live/snapshot", "POST", rawPayload);
+    if (isLiveProject(state.project)) {
+      state.project.activeProjectName = res.project_name || state.project.activeProjectName || "";
+      state.project.activePcbName = res.active_pcb_title || state.project.activePcbName || "";
+    }
+    return res;
+  }
 
   function saveState() {
     try {
@@ -417,19 +979,6 @@
     toast("本地桥接已停止");
   }
 
-  async function detectActiveEdaProjectName() {
-    const edaApi = getEda();
-    if (!edaApi || !edaApi.dmt_Project || typeof edaApi.dmt_Project.getCurrentProjectInfo !== "function") {
-      return null;
-    }
-    try {
-      const info = await edaApi.dmt_Project.getCurrentProjectInfo();
-      return info ? (info.friendlyName || info.name || null) : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
   // ---- Connection & metadata bootstrap ----
   async function refreshMetadata() {
     dom.statusDot.className = "status-dot";
@@ -438,15 +987,18 @@
       const health = await apiRequest("/api/health", "GET");
       setConnectionState(Boolean(health.ok), health.version || "");
       await ensureSessionToken(false);
-      const [cmdRes, modRes, projRes, activeEdaName] = await Promise.all([
+      const [cmdRes, modRes, projRes, liveCtx] = await Promise.all([
         apiRequest("/api/commands", "GET"),
         apiRequest("/api/models", "GET"),
         apiRequest("/api/projects", "GET"),
-        detectActiveEdaProjectName(),
+        LiveCanvasBridge.getContext(),
       ]);
+      const activeEdaName = liveCtx && liveCtx.inEda ? (liveCtx.projectName || null) : null;
       commandsCache = cmdRes.commands || [];
       modelsCache = modRes.models || modelsCache;
-      projectsCache = projRes.projects || [];
+      const diskProjects = projRes.projects || [];
+      const liveEntry = LiveCanvasBridge.isAvailable() ? makeLiveCanvasProject(liveCtx) : null;
+      projectsCache = liveEntry ? [liveEntry, ...diskProjects] : diskProjects;
       const recVendor = modRes.recommended_vendor || "Google-Gemini";
       const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
       if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
@@ -456,18 +1008,23 @@
       populateVendorSelect();
       if (projectsCache.length) {
         const cur = state.project;
-        const exact = cur && projectsCache.find((p) => p.path === cur.path);
-        const byName = !exact && cur && projectsCache.find((p) => p.name.toLowerCase() === String(cur.name || "").toLowerCase());
-        const byLiveSession = projectsCache.find((p) => p.source === "eda-session");
-        const byEdaName = activeEdaName && projectsCache.find((p) => p.name.toLowerCase() === activeEdaName.toLowerCase());
-        if (exact) {
-          state.project = exact;
-        } else if (byName) {
-          state.project = byName;
+        if (liveEntry && (!cur || isLiveProject(cur) || /[\\/]temp[\\/]/i.test(String(cur.path || "")))) {
+          state.project = liveEntry;
           saveState();
-        } else if (!cur || /[\\/]temp[\\/]/i.test(String(cur.path || ""))) {
-          state.project = byLiveSession || byEdaName || projectsCache[0];
-          saveState();
+        } else {
+          const exact = cur && projectsCache.find((p) => p.path === cur.path);
+          const byName = !exact && cur && projectsCache.find((p) => p.name.toLowerCase() === String(cur.name || "").toLowerCase());
+          const byLiveSession = projectsCache.find((p) => p.source === "eda-session");
+          const byEdaName = activeEdaName && projectsCache.find((p) => p.name.toLowerCase() === activeEdaName.toLowerCase());
+          if (exact) {
+            state.project = exact;
+          } else if (byName) {
+            state.project = byName;
+            saveState();
+          } else if (!cur || /[\\/]temp[\\/]/i.test(String(cur.path || ""))) {
+            state.project = liveEntry || byLiveSession || byEdaName || projectsCache[0];
+            saveState();
+          }
         }
       }
       renderTopbar();
@@ -585,22 +1142,40 @@
   // ---- Rendering ----
   function renderTopbar() {
     const p = state.project;
-    dom.projectPillName.textContent = p ? p.name : "未选工程";
-    dom.projectPill.classList.toggle("active", Boolean(p));
-    dom.projectPill.title = p ? p.path : "点击选择当前 .eprj3 工程";
+    const live = isLiveProject(p);
+    dom.projectPillName.textContent = !p
+      ? "未选工程"
+      : live
+        ? (p.activePcbName ? "⚡ 当前画布 · " + p.activePcbName : "⚡ 当前画布（实时直连）")
+        : p.name;
+    dom.projectPill.classList.toggle("active", Boolean(p) && !live);
+    dom.projectPill.classList.toggle("is-live", live);
+    dom.projectPill.title = !p
+      ? "点击选择当前画布或本地 .eprj3 工程"
+      : live
+        ? "画布直连实时修改模式（云端/本地通用，应用支持 Ctrl+Z 一键撤销）"
+        : p.path;
     dom.btnFolder.classList.toggle("has-project", Boolean(p));
 
     const m = modelsCache.find((x) => x.id === state.model);
     dom.modelLabel.textContent = m ? m.label : state.model;
     dom.toggleYolo.checked = Boolean(state.yolo);
+    if (dom.yoloLabel) dom.yoloLabel.textContent = live ? "直接应用画布" : "直接写回";
+    if (dom.yoloWrap) {
+      dom.yoloWrap.title = live
+        ? "关闭：先预览再确认应用到当前画布；开启：直接实时应用到画布（支持 Ctrl+Z 一键撤销）"
+        : "关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）";
+    }
 
     const isCustom = Object.keys(DEFAULT_PARAMS).some((k) => state.params[k] !== DEFAULT_PARAMS[k]);
     dom.paramsLabel.textContent = isCustom ? "自定义" : "标准";
     document.documentElement.setAttribute("data-theme", state.theme || "dark");
     dom.serverInput.value = state.serverUrl;
-    dom.welcomeTip.textContent = p
-      ? "当前工程：" + p.name + " · 点击上方快捷功能或输入 / 选择"
-      : "点击下方文件夹选择工程，或输入 / 选择功能";
+    dom.welcomeTip.textContent = !p
+      ? "点击下方文件夹选择工程，或输入 / 选择功能"
+      : live
+        ? "当前模式：画布直连实时修改（免关重开 · 支持 Ctrl+Z 撤销）· 点击上方快捷功能开始"
+        : "当前工程：" + p.name + " · 点击上方快捷功能或输入 / 选择";
   }
 
   function renderTabs() {
@@ -644,6 +1219,9 @@
       runRecommendation: (act) => executeRecommendation(act),
       runSequence: (acts) => executeSequence(acts),
       confirmWrite: (meta) => executeConfirmWrite(meta),
+      applyLiveCanvas: (meta, board, opts) => executeLiveApply(meta, board, opts),
+      compareLiveReport: (beforeSnapId, afterSnapId) => executeCompareLiveReport(beforeSnapId, afterSnapId),
+      jumpToCoords: (x, y, label) => executeJumpToCoords(x, y, label),
       adviseFocus: (focus) => executeAdvise(focus, "生成 " + focus + " 整改方案"),
       compareReport: (snapshotPath) => executeCompareReport(snapshotPath),
       openReport: (rptRes) => openReportViewer(rptRes),
@@ -788,6 +1366,116 @@
     document.documentElement.setAttribute("data-busy", v ? "1" : "0");
   }
 
+  function firstBoardWithCanvasOps(result) {
+    if (!result || !Array.isArray(result.boards)) return null;
+    return result.boards.find((b) => b && b.canvas_ops && Number(b.canvas_ops.total_ops || 0) > 0) || null;
+  }
+
+  async function executeJumpToCoords(xMil, yMil, label) {
+    if (!LiveCanvasBridge.isAvailable()) {
+      toast("坐标 (" + xMil + ", " + yMil + " mil) 仅在嘉立创 EDA 内部支持画布跳转", "warn");
+      return;
+    }
+    try {
+      const res = await LiveCanvasBridge.navigate(xMil, yMil);
+      if (res && res.ok) {
+        const cx = Number.isFinite(res.canvasX) ? res.canvasX.toFixed(1) : xMil;
+        const cy = Number.isFinite(res.canvasY) ? res.canvasY.toFixed(1) : yMil;
+        toast("已定位至 " + (label || "目标点") + " (" + cx + ", " + cy + " mil)", "ok");
+      } else {
+        toast("画布跳转未生效，请确认已激活目标 PCB 画布", "warn");
+      }
+    } catch (err) {
+      toast("定位失败：" + (err.message || String(err)), "err");
+    }
+  }
+
+  async function applyLiveOpsToMessage(meta, board, opts) {
+    const targetBoard = board || firstBoardWithCanvasOps(meta && meta.result);
+    if (!targetBoard || !targetBoard.canvas_ops || !targetBoard.canvas_ops.total_ops) {
+      throw new Error("当前结果中没有可应用到画布的变更指令");
+    }
+    const applyRes = await LiveCanvasBridge.applyCanvasOps(targetBoard.canvas_ops, opts || {});
+    let afterSnap = null;
+    try {
+      afterSnap = await captureAndUploadLiveSnapshot();
+    } catch (_) {}
+    meta.pending_live_apply = false;
+    meta.live_applied = true;
+    meta.live_apply_result = applyRes;
+    meta.live_before_snapshot_id = meta.live_snapshot_id || null;
+    meta.live_after_snapshot_id = afterSnap ? afterSnap.snapshot_id : null;
+    return applyRes;
+  }
+
+  async function executeLiveApply(meta, board, opts) {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await applyLiveOpsToMessage(meta, board, opts);
+      toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
+      return true;
+    } catch (err) {
+      const tab = activeTab();
+      tab.messages.push({ role: "assistant", error: err.message || String(err) });
+      toast("应用到画布失败，已自动回滚", "err");
+      return false;
+    } finally {
+      setBusy(false);
+      saveState();
+      renderTopbar();
+      renderMessages();
+    }
+  }
+
+  async function executeCompareLiveReport(beforeSnapId, afterSnapId) {
+    if (busy || !beforeSnapId || !afterSnapId) return;
+    const tab = activeTab();
+    tab.messages.push({ role: "user", text: "生成当前画布修改前后对比红线报告" });
+    const placeholder = { role: "assistant", pending: true, text: "正在对比修改前后画布快照生成双栏红线报告..." };
+    tab.messages.push(placeholder);
+    renderMessages();
+    setBusy(true);
+    try {
+      const mergedOpts = Object.assign({}, paramsForCommand("report"), {
+        compare_after: LIVE_PROJECT_PREFIX + afterSnapId,
+      });
+      const res = await apiRequest("/api/run", "POST", {
+        command: "report",
+        project: LIVE_PROJECT_PREFIX + beforeSnapId,
+        model: state.model,
+        options: mergedOpts,
+        dry_run: true,
+      });
+      Object.assign(placeholder, {
+        pending: false,
+        text: res.reply,
+        command: "report",
+        intent: res.intent,
+        project: res.project,
+        options: res.options,
+        result: res.result,
+        live_mode: true,
+        elapsed_ms: res.elapsed_ms,
+        notices: res.notices || [],
+      });
+    } catch (err) {
+      Object.assign(placeholder, { pending: false, error: err.message || String(err) });
+    } finally {
+      setBusy(false);
+      saveState();
+      renderMessages();
+    }
+  }
+
+  function needsLiveSnapshotForMessage(trimmed) {
+    if (!isLiveProject(state.project) || /@\S+/.test(trimmed)) return false;
+    if (/^\/(?:doctor|连接诊断|help|帮助|eval-models|模型横评|projects|工程列表)(?:\s|$)/i.test(trimmed)) {
+      return false;
+    }
+    return true;
+  }
+
   async function sendChat(text) {
     const trimmed = text.trim();
     if (!trimmed || busy) return;
@@ -795,7 +1483,12 @@
     const tab = activeTab();
     if (!tab.messages.length) tab.title = trimmed.slice(0, 18);
     tab.messages.push({ role: "user", text: trimmed });
-    const placeholder = { role: "assistant", pending: true, text: "正在分析并执行..." };
+    const usingLive = needsLiveSnapshotForMessage(trimmed);
+    const placeholder = {
+      role: "assistant",
+      pending: true,
+      text: usingLive ? "正在抓取当前画布实时快照并分析..." : "正在分析并执行...",
+    };
     tab.messages.push(placeholder);
     dom.input.value = "";
     autoResizeInput();
@@ -804,9 +1497,16 @@
     setBusy(true);
 
     try {
+      let projectArg = state.project ? state.project.path : null;
+      if (usingLive) {
+        const snap = await captureAndUploadLiveSnapshot();
+        projectArg = snap.project_ref;
+        placeholder.text = "正在分析当前画布（" + (snap.active_pcb_title || "PCB") + "）...";
+        renderMessages();
+      }
       const res = await apiRequest("/api/chat", "POST", {
         message: trimmed,
-        project: state.project ? state.project.path : null,
+        project: projectArg,
         model: state.model,
         yolo: Boolean(state.yolo),
       });
@@ -821,9 +1521,16 @@
         result: res.result,
         dry_run: res.dry_run,
         pending_write: res.pending_write,
+        live_mode: Boolean(res.live_mode),
+        pending_live_apply: Boolean(res.pending_live_apply),
+        live_snapshot_id: res.live_snapshot_id || null,
         elapsed_ms: res.elapsed_ms,
         notices: res.notices || [],
       });
+      if (res.live_mode && res.pending_live_apply && state.yolo) {
+        await applyLiveOpsToMessage(placeholder, firstBoardWithCanvasOps(res.result), {});
+        toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
+      }
     } catch (err) {
       Object.assign(placeholder, { pending: false, error: err.message || String(err) });
     } finally {
@@ -842,23 +1549,38 @@
     const title = commandTitle(cmd);
     const needsProj = !["doctor", "projects", "help", "eval-models"].includes(cmd);
     const writes = ["silkscreen", "pin-labels", "chamfer"].includes(cmd);
+    const usingLive = needsProj && isLiveProject(state.project);
     const actionPrefix = forceDryRun === true && writes ? "预览" : "执行";
+    const projDisplay = usingLive
+      ? ("当前画布" + (state.project.activePcbName ? " · " + state.project.activePcbName : ""))
+      : (state.project ? state.project.name : "");
     const label = needsProj && state.project
-      ? actionPrefix + "「" + state.project.name + "」的" + title
+      ? actionPrefix + "「" + projDisplay + "」的" + title
       : actionPrefix + "：" + title;
     if (!tab.messages.length) tab.title = title;
     tab.messages.push({ role: "user", text: label });
-    const placeholder = { role: "assistant", pending: true, text: "正在" + actionPrefix + "「" + title + "」..." };
+    const placeholder = {
+      role: "assistant",
+      pending: true,
+      text: usingLive ? "正在抓取当前画布实时快照..." : ("正在" + actionPrefix + "「" + title + "」..."),
+    };
     tab.messages.push(placeholder);
     renderTabs();
     renderMessages();
     setBusy(true);
 
     try {
+      let projectArg = state.project ? state.project.path : null;
+      if (usingLive) {
+        const snap = await captureAndUploadLiveSnapshot();
+        projectArg = snap.project_ref;
+        placeholder.text = "正在对当前画布（" + (snap.active_pcb_title || "PCB") + "）" + actionPrefix + "「" + title + "」...";
+        renderMessages();
+      }
       const mergedOpts = Object.assign({}, paramsForCommand(cmd), customOptions || {});
       const res = await apiRequest("/api/run", "POST", {
         command: cmd,
-        project: state.project ? state.project.path : null,
+        project: projectArg,
         model: state.model,
         options: mergedOpts,
         dry_run: dryRun,
@@ -874,9 +1596,16 @@
         result: res.result,
         dry_run: res.dry_run,
         pending_write: res.pending_write,
+        live_mode: Boolean(res.live_mode),
+        pending_live_apply: Boolean(res.pending_live_apply),
+        live_snapshot_id: res.live_snapshot_id || null,
         elapsed_ms: res.elapsed_ms,
         notices: res.notices || [],
       });
+      if (res.live_mode && res.pending_live_apply && forceDryRun !== true && state.yolo) {
+        await applyLiveOpsToMessage(placeholder, firstBoardWithCanvasOps(res.result), {});
+        toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
+      }
     } catch (err) {
       Object.assign(placeholder, { pending: false, error: err.message || String(err) });
     } finally {
@@ -982,15 +1711,25 @@
     if (busy) return;
     closePopover();
     const tab = activeTab();
+    const usingLive = isLiveProject(state.project);
     const label = (state.project ? "为「" + state.project.name + "」" : "") + (buttonLabel || "生成整改方案");
     tab.messages.push({ role: "user", text: label });
-    const placeholder = { role: "assistant", pending: true, text: "正在结合真实体检数据生成整改方案..." };
+    const placeholder = {
+      role: "assistant",
+      pending: true,
+      text: usingLive ? "正在抓取当前画布实时快照并生成整改方案..." : "正在结合真实体检数据生成整改方案...",
+    };
     tab.messages.push(placeholder);
     renderMessages();
     setBusy(true);
     try {
+      let projectArg = state.project ? state.project.path : null;
+      if (usingLive) {
+        const snap = await captureAndUploadLiveSnapshot();
+        projectArg = snap.project_ref;
+      }
       const res = await apiRequest("/api/advise", "POST", {
-        project: state.project ? state.project.path : null,
+        project: projectArg,
         focus: focus || state.params.advise_focus || "M3",
         model: state.model,
       });
@@ -1001,6 +1740,7 @@
         intent: res.intent,
         project: res.project,
         result: res.result,
+        live_mode: Boolean(res.live_mode),
         elapsed_ms: res.elapsed_ms,
         notices: res.notices || [],
       });
@@ -1072,7 +1812,7 @@
   }
 
   function syncResolvedProject(resolvedPath) {
-    if (!resolvedPath) return;
+    if (!resolvedPath || String(resolvedPath).startsWith(LIVE_PROJECT_PREFIX)) return;
     const found = projectsCache.find((p) => p.path === resolvedPath);
     if (found) state.project = found;
   }
@@ -1336,7 +2076,13 @@
       hd.appendChild(ref);
       box.appendChild(hd);
 
-      projectsCache.forEach((p) => {
+      projectsCache.forEach((p, idx) => {
+        if (idx > 0 && isLiveProject(projectsCache[idx - 1]) && !isLiveProject(p)) {
+          const div = document.createElement("div");
+          div.className = "pop-divider";
+          box.appendChild(div);
+        }
+        const live = isLiveProject(p);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "pop-item" + (state.project && state.project.path === p.path ? " selected" : "");
@@ -1344,15 +2090,17 @@
         main.className = "pop-item-main";
         const nm = document.createElement("span");
         nm.className = "pop-item-name";
-        nm.textContent = p.name;
+        nm.textContent = live ? "⚡ " + p.name : p.name;
         const ds = document.createElement("span");
         ds.className = "pop-item-desc";
-        ds.textContent = p.path;
+        ds.textContent = live
+          ? ((p.activeProjectName ? p.activeProjectName + " · " + (p.activePcbName || "PCB") + " · " : "") + "全在线/本地通用，实时应用支持 Ctrl+Z 撤销")
+          : p.path;
         main.appendChild(nm);
         main.appendChild(ds);
         btn.appendChild(main);
         const tg = document.createElement("span");
-        tg.className = "badge";
+        tg.className = "badge" + (live ? " ok" : "");
         tg.textContent = PROJECT_SOURCE_LABELS[p.source] || p.source;
         btn.appendChild(tg);
         btn.addEventListener("click", () => selectProject(p));
@@ -1614,8 +2362,11 @@
   dom.toggleYolo.addEventListener("change", () => {
     state.yolo = dom.toggleYolo.checked;
     saveState();
+    const live = isLiveProject(state.project);
     toast(
-      state.yolo ? "已开启直接写回（仍自动备份 + 格式校验）" : "已关闭直接写回，写回前先预览确认",
+      live
+        ? (state.yolo ? "已开启直接应用画布（支持 Ctrl+Z 撤销）" : "已关闭直接应用，修改画布前先预览确认")
+        : (state.yolo ? "已开启直接写回（仍自动备份 + 格式校验）" : "已关闭直接写回，写回前先预览确认"),
       state.yolo ? "warn" : ""
     );
   });

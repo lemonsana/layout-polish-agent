@@ -64,6 +64,12 @@ from layout_polish.server.lifecycle import (
     remove_bridge_state,
     write_bridge_state,
 )
+from layout_polish.server.live_snapshot import (
+    DEFAULT_MAX_UPLOAD_BYTES,
+    LIVE_PROJECT_PREFIX,
+    LiveSnapshot,
+    LiveSnapshotManager,
+)
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -74,6 +80,11 @@ ALLOWED_HANDSHAKE_CLIENTS = frozenset({"jlceda-eext", "layout-polish-ui", "layou
 RULES_MODEL_ID = "rules"
 _LOG_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
 _MAX_DRAIN_BYTES = 65536
+DEFAULT_MAX_POST_BYTES = 10 * 1024 * 1024  # 10 MiB for normal JSON commands
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP POST body exceeds the configured byte limit."""
 
 
 class BridgeBackend:
@@ -87,6 +98,8 @@ class BridgeBackend:
         report_dir: Path | None = None,
         eval_log_path: Path | None = None,
         eval_md_path: Path | None = None,
+        live_snapshot_dir: Path | None = None,
+        max_live_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
@@ -101,7 +114,15 @@ class BridgeBackend:
         self.recent_paths: list[str] = []
         self._write_lock = threading.Lock()
         self._report_registry: dict[str, Path] = {}
+        self.live_snapshots = LiveSnapshotManager(
+            base_dir=live_snapshot_dir,
+            max_upload_bytes=max_live_upload_bytes,
+        )
         load_local_env(self.env_path)
+
+    def cleanup(self) -> None:
+        """Release temporary live-canvas snapshot directories on shutdown."""
+        self.live_snapshots.cleanup_all()
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -112,7 +133,33 @@ class BridgeBackend:
             "pid": os.getpid(),
             "auth_required": True,
             "token_header": TOKEN_HEADER,
+            "live_canvas_supported": True,
         }
+
+    # ---- live canvas snapshots -----------------------------------------
+    def upload_live_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        snap = self.live_snapshots.ingest_payload(payload)
+        return {"ok": True, **snap.to_public_dict()}
+
+    def list_live_snapshots(self) -> dict[str, Any]:
+        return {"ok": True, "snapshots": self.live_snapshots.list_snapshots()}
+
+    def cleanup_live_snapshots(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = payload or {}
+        sid = str(opts.get("snapshot_id") or "").strip()
+        if sid:
+            removed = self.live_snapshots.delete_snapshot(sid)
+            return {"ok": True, "removed": 1 if removed else 0, "snapshot_id": sid}
+        count = self.live_snapshots.cleanup_all()
+        return {"ok": True, "removed": count}
+
+    def _resolve_live_snapshot(self, ref: str | None) -> LiveSnapshot | None:
+        if not ref or not isinstance(ref, str) or not ref.startswith(LIVE_PROJECT_PREFIX):
+            return None
+        snap = self.live_snapshots.get(ref)
+        if snap is None:
+            raise ValueError(f"当前画布快照已过期或不存在（{ref}），请重新触发以刷新实时画布快照")
+        return snap
 
     def commands(self) -> dict[str, Any]:
         return {"ok": True, "commands": public_command_specs()}
@@ -371,6 +418,8 @@ class BridgeBackend:
         for candidate in (hint, project):
             if not candidate:
                 continue
+            if isinstance(candidate, str) and candidate.startswith(LIVE_PROJECT_PREFIX):
+                return candidate
             p = Path(candidate)
             if p.exists():
                 return candidate
@@ -422,15 +471,23 @@ class BridgeBackend:
         bin_ = self.lceda_bin
         opts = dict(kwargs)
         extra_notices = notices if notices is not None else []
+        live_snap = self._resolve_live_snapshot(project)
+        target_project: str | Path | None = live_snap.manifest_path if live_snap is not None else project
+        if live_snap is not None:
+            opts.setdefault("pcb_index", live_snap.active_pcb_index)
+            opts.setdefault("pcb_title", live_snap.active_pcb_title)
+            for w in live_snap.warnings:
+                if w and w not in extra_notices:
+                    extra_notices.append(w)
 
         if command == "audit":
             explicit_v = opts.pop("vendor", None)
             vendor, v_notes = self._effective_vendor(model_id, explicit_v)
             extra_notices.extend(v_notes)
-            return services.build_audit_report(project, vendor=vendor, **opts)  # type: ignore[arg-type]
+            return services.build_audit_report(target_project, vendor=vendor, **opts)  # type: ignore[arg-type]
 
         if command == "validate":
-            return services.run_validate(project, lceda_bin=bin_)  # type: ignore[arg-type]
+            return services.run_validate(target_project, lceda_bin=bin_)  # type: ignore[arg-type]
 
         if command == "doctor":
             return services.run_doctor(lceda_bin=bin_)
@@ -452,7 +509,7 @@ class BridgeBackend:
             vendor, v_notes = self._effective_vendor(model_id, explicit_v)
             extra_notices.extend(v_notes)
             focus = str(opts.pop("focus", None) or "M3").upper()
-            audit_report = services.build_audit_report(project, **opts)  # type: ignore[arg-type]
+            audit_report = services.build_audit_report(target_project, **opts)  # type: ignore[arg-type]
             boards = audit_report.get("boards") or []
             if not boards:
                 raise ValueError("工程中未找到 PCB 文件")
@@ -472,14 +529,20 @@ class BridgeBackend:
                 out_path = Path(str(out_opt))
             else:
                 self.report_dir.mkdir(parents=True, exist_ok=True)
-                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(str(project)).stem or "board").strip("_") or "board"
+                raw_stem = live_snap.project_name if live_snap is not None else (Path(str(project)).stem or "board")
+                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_stem).strip("_") or "board"
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 out_path = self.report_dir / f"{stem}_{stamp}.html"
-            compare_resolved: str | None = None
+            compare_resolved: str | Path | None = None
             if compare_opt:
-                compare_resolved = self.resolve_project(None, str(compare_opt)) or str(compare_opt)
+                cmp_str = str(compare_opt)
+                after_live = self._resolve_live_snapshot(cmp_str)
+                if after_live is not None:
+                    compare_resolved = after_live.manifest_path
+                else:
+                    compare_resolved = self.resolve_project(None, cmp_str) or cmp_str
             res = services.run_report(
-                project,  # type: ignore[arg-type]
+                target_project,  # type: ignore[arg-type]
                 out=out_path,
                 compare_after=compare_resolved,
                 vendor=vendor,
@@ -492,20 +555,23 @@ class BridgeBackend:
                 res["browser_opened"] = bool(webbrowser.open(out_path.resolve().as_uri()))
             return res
 
+        # Live Canvas mode NEVER mutates temporary snapshot files on disk; edits apply in JLCEDA Pro via `canvas_ops`.
+        effective_disk_dry = True if live_snap is not None else dry_run
+
         if command == "pin-labels":
             explicit_v = opts.pop("vendor", None)
             vendor, v_notes = self._effective_vendor(model_id, explicit_v)
             extra_notices.extend(v_notes)
-            if dry_run:
-                return services.run_pin_labels(project, vendor=vendor, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
+            if effective_disk_dry:
+                return services.run_pin_labels(target_project, vendor=vendor, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
             with self._write_lock:
-                return services.run_pin_labels(project, vendor=vendor, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
+                return services.run_pin_labels(target_project, vendor=vendor, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
 
         runner = services.run_silkscreen if command == "silkscreen" else services.run_chamfer
-        if dry_run:
-            return runner(project, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
+        if effective_disk_dry:
+            return runner(target_project, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
         with self._write_lock:
-            return runner(project, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
+            return runner(target_project, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
 
     def _annotate_writeback_warnings(
         self,
@@ -569,8 +635,10 @@ class BridgeBackend:
         command = intent.command
         assert command is not None
         resolved = self.resolve_project(project, intent.project_hint)
+        live_snap = self._resolve_live_snapshot(resolved) if isinstance(resolved, str) and resolved.startswith(LIVE_PROJECT_PREFIX) else None
+        is_live = live_snap is not None
         writes = bool(COMMAND_SPECS[command]["writes"])
-        effective_dry_run = bool(dry_run and writes)
+        effective_dry_run = bool((dry_run or is_live) and writes)
         exec_notices = list(notices)
         t0 = time.perf_counter()
         result = self.execute(
@@ -581,7 +649,7 @@ class BridgeBackend:
             model_id=model_id,
             notices=exec_notices,
         )
-        if writes:
+        if writes and not is_live:
             self._annotate_writeback_warnings(
                 command,
                 resolved,
@@ -589,8 +657,15 @@ class BridgeBackend:
                 is_dry_run=effective_dry_run,
                 exec_notices=exec_notices,
             )
+        has_canvas_ops = False
+        if is_live and writes and isinstance(result, dict):
+            for b in result.get("boards") or []:
+                ops = b.get("canvas_ops") if isinstance(b, dict) else None
+                if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
+                    has_canvas_ops = True
+                    break
         reply = help_text() if command == "help" else summarize(command, result)
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "reply": reply,
             "command": command,
@@ -599,10 +674,16 @@ class BridgeBackend:
             "options": intent.options,
             "result": result,
             "dry_run": effective_dry_run,
-            "pending_write": effective_dry_run,
+            "pending_write": bool(effective_dry_run and not is_live),
+            "live_mode": is_live,
+            "pending_live_apply": bool(is_live and has_canvas_ops),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": exec_notices + intent.errors,
         }
+        if live_snap is not None:
+            resp["live_snapshot_id"] = live_snap.snapshot_id
+            resp["live_snapshot"] = live_snap.to_public_dict()
+        return resp
 
     def run(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Direct command execution (quick-action buttons and "confirm write-back")."""
@@ -627,20 +708,31 @@ class BridgeBackend:
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择工程后再生成整改方案")
+        live_snap = self._resolve_live_snapshot(resolved)
         focus = str(payload.get("focus") or "M3").upper()
         model_id = str(payload.get("model") or RULES_MODEL_ID)
         vendor, notices = self._effective_vendor(model_id)
         endpoint = _find_endpoint(vendor) if vendor != RULES_MODEL_ID else None
 
         t0 = time.perf_counter()
-        audit_report = services.build_audit_report(resolved)
+        if live_snap is not None:
+            for w in live_snap.warnings:
+                if w and w not in notices:
+                    notices.append(w)
+            audit_report = services.build_audit_report(
+                live_snap.manifest_path,
+                pcb_index=live_snap.active_pcb_index,
+                pcb_title=live_snap.active_pcb_title,
+            )
+        else:
+            audit_report = services.build_audit_report(resolved)
         boards = audit_report.get("boards") or []
         if not boards:
             raise ValueError("工程中未找到 PCB 文件")
         advice = generate_focused_advice(boards[0], focus, endpoint=endpoint)
         notices.extend(advice.get("notices") or [])
         reply = advice.get("llm_advice") or f"已基于真实体检数据生成「{advice['title']}」（共 {len(advice['steps'])} 条操作建议）。"
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "reply": reply,
             "command": "advise",
@@ -649,9 +741,13 @@ class BridgeBackend:
             "result": advice,
             "dry_run": True,
             "pending_write": False,
+            "live_mode": live_snap is not None,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
+        if live_snap is not None:
+            resp["live_snapshot_id"] = live_snap.snapshot_id
+        return resp
 
     def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         message = str(payload.get("message", "")).strip()
@@ -904,6 +1000,7 @@ def make_handler(
                 "/api/models": backend.models,
                 "/api/projects": backend.projects,
                 "/api/eval-models": backend.get_eval_models,
+                "/api/live/snapshots": backend.list_live_snapshots,
             }
             if path in auth_routes:
                 if not self._token_ok():
@@ -916,10 +1013,11 @@ def make_handler(
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
-        def _read_body(self) -> bytes:
+        def _read_body(self, max_bytes: int = DEFAULT_MAX_POST_BYTES) -> bytes:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 chunks: list[bytes] = []
+                total = 0
                 while True:
                     size_line = self.rfile.readline().strip()
                     if not size_line:
@@ -931,10 +1029,19 @@ def make_handler(
                             if trailer in (b"\r\n", b"\n", b""):
                                 break
                         break
+                    total += size
+                    if total > max_bytes:
+                        raise PayloadTooLargeError(
+                            f"上传请求体体积超出安全上限（>{max_bytes} 字节）"
+                        )
                     chunks.append(self.rfile.read(size))
                     self.rfile.readline()
                 return b"".join(chunks)
             length = int(self.headers.get("Content-Length") or 0)
+            if length > max_bytes:
+                raise PayloadTooLargeError(
+                    f"上传请求体体积超出安全上限（{length} > {max_bytes} 字节）"
+                )
             return self.rfile.read(length) if length > 0 else b""
 
         def _drain_small_body(self, max_bytes: int = _MAX_DRAIN_BYTES) -> None:
@@ -978,9 +1085,17 @@ def make_handler(
             if not self._token_ok():
                 return
 
+            max_body_bytes = (
+                backend.live_snapshots.max_upload_bytes
+                if path == "/api/live/snapshot"
+                else DEFAULT_MAX_POST_BYTES
+            )
             try:
-                raw = self._read_body()
+                raw = self._read_body(max_bytes=max_body_bytes)
                 payload = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            except PayloadTooLargeError as exc:
+                self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
+                return
             except (ValueError, UnicodeDecodeError):
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体不是合法 JSON"})
                 return
@@ -997,6 +1112,8 @@ def make_handler(
                 "/api/eval-models": lambda: backend.run_eval_models(payload),
                 "/api/reports/open": lambda: backend.open_report_in_browser(payload),
                 "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
+                "/api/live/snapshot": lambda: backend.upload_live_snapshot(payload),
+                "/api/live/cleanup": lambda: backend.cleanup_live_snapshots(payload),
                 "/api/models/key": lambda: backend.set_model_key(
                     str(payload.get("vendor", "")),
                     None
@@ -1038,8 +1155,14 @@ class BridgeHTTPServer(ThreadingHTTPServer):
     session_token: str = ""
     state_file: Path | None = None
     _state_dir: Path | None = None
+    _backend: BridgeBackend | None = None
 
     def server_close(self) -> None:
+        try:
+            if self._backend is not None:
+                self._backend.cleanup()
+        except Exception:
+            pass
         try:
             if self.state_file is not None:
                 remove_bridge_state(
@@ -1083,6 +1206,7 @@ def create_server(
     httpd.daemon_threads = True
     httpd.session_token = token
     httpd._state_dir = state_dir
+    httpd._backend = backend
     if write_state:
         actual_port = int(httpd.server_address[1])
         httpd.state_file = write_bridge_state(host, actual_port, token, state_dir=state_dir)
