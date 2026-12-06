@@ -29,6 +29,30 @@ class StudioJsApi:
     def bind_window(self, window: Any) -> None:
         self._window = window
 
+    def window_minimize(self) -> dict[str, Any]:
+        """Minimize the frameless desktop window."""
+        if self._window is None:
+            return {"ok": False}
+        self._window.minimize()
+        return {"ok": True}
+
+    def window_toggle_maximize(self) -> dict[str, Any]:
+        """Toggle the frameless desktop window between maximized and restored."""
+        if self._window is None:
+            return {"ok": False}
+        if str(self._window.state) == "maximized":
+            self._window.restore()
+        else:
+            self._window.maximize()
+        return {"ok": True, "state": str(self._window.state)}
+
+    def window_close(self) -> dict[str, Any]:
+        """Close the frameless desktop window."""
+        if self._window is None:
+            return {"ok": False}
+        self._window.destroy()
+        return {"ok": True}
+
     def _folder_dialog_type(self) -> Any:
         if self._webview is not None:
             fd = getattr(self._webview, "FileDialog", None)
@@ -279,6 +303,8 @@ def launch_studio(
                     min_size=(1060, 680),
                     background_color="#0C1017",
                     js_api=js_api,
+                    frameless=True,
+                    easy_drag=True,
                 )
                 js_api.bind_window(window)
                 start_kw: dict[str, Any] = {}

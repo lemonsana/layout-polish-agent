@@ -185,8 +185,6 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     });
   }, [overlays, activeModule, severityFilter]);
 
-  if (!open) return null;
-
   const handleAddPath = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pathInput.trim()) return;
@@ -257,7 +255,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const recommendations = Array.isArray(audit?.recommendations) ? audit.recommendations : [];
 
   return (
-    <div className="flex h-full w-[308px] flex-col overflow-hidden rounded-r-2xl border-l border-black/[0.07] dark:border-white/[0.08]">
+    <div
+      aria-hidden={!open}
+      className={`flex h-full w-[308px] flex-col overflow-hidden rounded-r-2xl border-l border-black/[0.07] dark:border-white/[0.08] ${
+        open ? "" : "pointer-events-none"
+      }`}
+    >
       {/* Compact drawer context strip (replaces removed TopBar breadcrumb) */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-black/[0.06] px-3.5 dark:border-white/[0.07]">
         <div className="flex min-w-0 items-center gap-1.5 text-xs">
