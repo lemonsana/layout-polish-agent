@@ -232,12 +232,15 @@ code {
 .shell {
   position: relative;
   z-index: 1;
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   height: 100dvh;
   max-width: var(--shell-max);
   margin-inline: auto;
+}
+.shell > .canvas {
+  flex: 1 1 auto;
 }
 
 /* ---- topbar ---- */
@@ -2239,6 +2242,37 @@ body.win-gesture {
   height: 1px;
   margin: 4px 6px;
   background: var(--line);
+}
+.stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px var(--pad-x);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-line);
+  font-size: var(--fs-12);
+  color: var(--warn);
+}
+.live-switch-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--fs-11);
+  color: var(--ok);
+}
+.live-switch-btn {
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-11);
+  color: var(--ok);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+}
+.live-switch-btn:hover {
+  background: var(--ok);
+  color: var(--accent-ink);
 }
 
 /* ================= 6 · responsive & fallbacks ================= */

@@ -714,12 +714,17 @@ var edaEsbuildExportName = (function () {
 					var text = await resp.text();
 					var data = JSON.parse(text || "{}");
 					if (data && data.ok) {
-						return { ok: true, url: url, version: data.version || VERSION };
+						return {
+							ok: true,
+							url: url,
+							version: data.version || VERSION,
+							liveCanvas: Boolean(data.live_canvas_supported)
+						};
 					}
 				}
 			}
 		} catch (_) {}
-		return { ok: false, url: url, version: null };
+		return { ok: false, url: url, version: null, liveCanvas: false };
 	}
 
 	async function openOrShowPopup() {
@@ -802,25 +807,26 @@ var edaEsbuildExportName = (function () {
 	async function startBridge() {
 		activate();
 		var cur = await probeBridgeHealth();
-		if (cur.ok) {
+		if (cur.ok && cur.liveCanvas) {
 			await handshakeBridgeToken();
-			toast("LayoutPolish 本地桥接已在运行 (v" + cur.version + ")", "success", 3);
+			toast("LayoutPolish 本地桥接已在运行 (v" + cur.version + " · 支持实时直连)", "success", 3);
 			return true;
 		}
+		var uri = (cur.ok ? "layoutpolish://restart?port=" : "layoutpolish://start?port=") + DEFAULT_PORT;
 		try {
 			if (eda.sys_Window && typeof eda.sys_Window.open === "function") {
-				eda.sys_Window.open("layoutpolish://start?port=" + DEFAULT_PORT, "_self");
+				eda.sys_Window.open(uri, "_self");
 			}
 		} catch (_) {}
-		toast("正在唤醒 LayoutPolish 本地桥接...", "info", 3);
+		toast(cur.ok ? "检测到旧版桥接，正在升级重启至 v" + VERSION + "..." : "正在唤醒 LayoutPolish 本地桥接...", "info", 3);
 		for (var i = 0; i < 25; i++) {
 			await new Promise(function (resolve) {
 				setTimeout(resolve, 350);
 			});
 			var st = await probeBridgeHealth();
-			if (st.ok) {
+			if (st.ok && (!cur.ok || st.liveCanvas)) {
 				await handshakeBridgeToken();
-				toast("LayoutPolish 本地桥接已启动 (v" + st.version + ")", "success", 4);
+				toast("LayoutPolish 本地桥接已就绪 (v" + st.version + ")", "success", 4);
 				return true;
 			}
 		}

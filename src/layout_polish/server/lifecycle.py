@@ -22,12 +22,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from layout_polish import __version__
+
 PROTOCOL_SCHEME = "layoutpolish"
 TOKEN_HEADER = "X-LayoutPolish-Token"
 TOKEN_ENV_VAR = "LAYOUT_POLISH_TOKEN"
 STATE_DIR_ENV_VAR = "LAYOUT_POLISH_STATE_DIR"
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
-_ALLOWED_URI_ACTIONS = frozenset({"start", "stop", "status", "open"})
+_ALLOWED_URI_ACTIONS = frozenset({"start", "stop", "restart", "status", "open"})
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -169,6 +171,7 @@ def bridge_status(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.
                     "url": url,
                     "version": data.get("version"),
                     "pid": data.get("pid"),
+                    "live_canvas_supported": bool(data.get("live_canvas_supported", False)),
                 }
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         pass
@@ -194,14 +197,29 @@ def start_bridge_background(
     session_token: str | None = None,
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Start the local bridge in a detached process on demand (idempotent)."""
+    """Start the local bridge in a detached process on demand (auto-upgrades stale versions)."""
     current = bridge_status(host, port, timeout=1.0)
+    restarted_from: str | None = None
     if current["running"]:
-        if open_browser:
-            import webbrowser
+        cur_ver = str(current.get("version") or "")
+        if cur_ver == __version__ and current.get("live_canvas_supported", False):
+            if open_browser:
+                import webbrowser
 
-            webbrowser.open(current["url"] + "/")
-        return {**current, "already_running": True}
+                webbrowser.open(current["url"] + "/")
+            return {**current, "already_running": True}
+        # Running bridge is an older version (e.g. v0.8.0 before Live Canvas) -> gracefully restart
+        restarted_from = cur_ver or "unknown"
+        stop_res = stop_bridge(host, port, timeout=4.0, state_dir=state_dir)
+        if not stop_res.get("ok") or stop_res.get("running"):
+            return {
+                "ok": False,
+                "running": True,
+                "already_running": True,
+                "url": current["url"],
+                "version": cur_ver,
+                "error": f"检测到旧版桥接 (v{restarted_from}) 正在占用端口 {port} 且无法自动停止：{stop_res.get('error', '')}",
+            }
 
     exe = _resolve_python_executable()
     cmd = [str(exe), "-m", "layout_polish.cli"]
@@ -248,12 +266,15 @@ def start_bridge_background(
             }
         st = bridge_status(host, port, timeout=0.6)
         if st["running"]:
-            return {
+            out = {
                 **st,
                 "already_running": False,
                 "spawned_pid": proc.pid,
                 "state_file": str(bridge_state_file(port, state_dir=state_dir)),
             }
+            if restarted_from is not None:
+                out["restarted_from_version"] = restarted_from
+            return out
         time.sleep(0.2)
 
     return {
@@ -359,6 +380,17 @@ def handle_bridge_uri(
         return {"action": action, **bridge_status("127.0.0.1", port)}
     if action == "stop":
         return {"action": action, **stop_bridge("127.0.0.1", port)}
+    if action == "restart":
+        stop_bridge("127.0.0.1", port)
+        return {
+            "action": action,
+            **start_bridge_background(
+                host="127.0.0.1",
+                port=port,
+                lceda_bin=lceda_bin,
+                open_browser=False,
+            ),
+        }
     return {
         "action": action,
         **start_bridge_background(

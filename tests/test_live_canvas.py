@@ -639,12 +639,61 @@ class TestLiveSnapshotAndHttpApi(unittest.TestCase):
         self.assertIn("/api/live/snapshot", app_js)
         self.assertIn("当前画布（实时直连）", app_js)
 
-        # Distinct UI copy for Live Canvas Mode vs Disk Mode + Click-to-Jump
+        # Distinct UI copy for Live Canvas Mode vs Disk Mode + Click-to-Jump + stale bridge upgrade guard
         self.assertIn("应用到当前画布（支持 Ctrl+Z 撤销）", renderers_js)
         self.assertIn("确认写回", renderers_js)
         self.assertIn("⌖ 定位", renderers_js)
         self.assertIn("compareLiveReport", renderers_js)
         self.assertIn("jumpToCoords", renderers_js)
+        self.assertIn("switchToLiveCanvas", renderers_js)
+        self.assertIn("liveDefaultApplied", app_js)
+        self.assertIn("stale-bridge-banner", (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("restartBridgeToLatest", app_js)
+        self.assertIn("layoutpolish://restart?port=", index_js)
+
+    def test_bridge_start_auto_restarts_stale_version_and_supports_restart_uri(self) -> None:
+        from unittest import mock
+
+        from layout_polish.server.lifecycle import parse_bridge_uri, start_bridge_background
+
+        self.assertEqual(parse_bridge_uri("layoutpolish://restart?port=8765"), ("restart", 8765))
+        stale_status = {
+            "ok": True,
+            "running": True,
+            "url": "http://127.0.0.1:8765",
+            "version": "0.8.0",
+            "pid": 99999,
+            "live_canvas_supported": False,
+        }
+        fresh_status = {
+            "ok": True,
+            "running": True,
+            "url": "http://127.0.0.1:8765",
+            "version": "0.9.0",
+            "pid": 12345,
+            "live_canvas_supported": True,
+        }
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.pid = 12345
+        with (
+            mock.patch(
+                "layout_polish.server.lifecycle.bridge_status",
+                side_effect=[stale_status, fresh_status],
+            ),
+            mock.patch(
+                "layout_polish.server.lifecycle.stop_bridge",
+                return_value={"ok": True, "stopped": True, "running": False},
+            ) as mock_stop,
+            mock.patch("layout_polish.server.lifecycle.subprocess.Popen", return_value=fake_proc),
+        ):
+            res = start_bridge_background("127.0.0.1", 8765, timeout=2.0)
+        mock_stop.assert_called_once()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["running"])
+        self.assertFalse(res["already_running"])
+        self.assertEqual(res["restarted_from_version"], "0.8.0")
+        self.assertEqual(res["version"], "0.9.0")
 
 
 if __name__ == "__main__":

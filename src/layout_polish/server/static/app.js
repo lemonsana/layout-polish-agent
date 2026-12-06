@@ -122,6 +122,8 @@
 
   const state = loadState();
   let connected = false;
+  let bridgeVersion = "";
+  let bridgeLiveSupported = true;
   let startingBridge = false;
   let busy = false;
   let sessionToken = typeof window.__LP_SESSION_TOKEN__ === "string" ? window.__LP_SESSION_TOKEN__.trim() : "";
@@ -149,6 +151,8 @@
     modelNameInput: $("input-model-name"),
     baseUrlInput: $("input-base-url"),
     keyStatusMsg: $("key-status-msg"),
+    staleBridgeBanner: $("stale-bridge-banner"),
+    staleBridgeText: $("stale-bridge-text"),
     offlineGuide: $("offline-guide"),
     canvas: $("canvas"),
     welcome: $("welcome"),
@@ -694,6 +698,12 @@
   };
 
   async function captureAndUploadLiveSnapshot() {
+    if (connected && !bridgeLiveSupported) {
+      throw new Error(
+        "当前本地桥接仍为旧版本 (v" + (bridgeVersion || "0.8.0") + ")，暂不支持画布直连。\n" +
+        "请点击顶部「重启升级至 v0.9」，或在终端运行：python -m layout_polish.cli bridge start（会自动替换旧桥接）。"
+      );
+    }
     const rawPayload = await LiveCanvasBridge.captureSnapshotPayload();
     const res = await apiRequest("/api/live/snapshot", "POST", rawPayload);
     if (isLiveProject(state.project)) {
@@ -874,18 +884,29 @@
     return data;
   }
 
-  function setConnectionState(isConn, versionText) {
+  function setConnectionState(isConn, versionText, liveSupported) {
     connected = isConn;
+    if (versionText !== undefined) bridgeVersion = versionText || "";
+    if (liveSupported !== undefined) bridgeLiveSupported = Boolean(liveSupported);
     if (isConn) {
       dom.statusDot.className = "status-dot ok";
-      dom.statusLabel.textContent = versionText ? "已连接 v" + versionText : "已连接";
+      dom.statusLabel.textContent = bridgeVersion ? "已连接 v" + bridgeVersion : "已连接";
       if (dom.statusPill) dom.statusPill.title = "本地桥接运行中（点击刷新状态）";
       if (dom.offlineGuide) dom.offlineGuide.classList.add("hidden");
+      if (dom.staleBridgeBanner) {
+        const isStale = !bridgeLiveSupported;
+        dom.staleBridgeBanner.classList.toggle("hidden", !isStale);
+        if (isStale && dom.staleBridgeText) {
+          dom.staleBridgeText.textContent =
+            "检测到本地桥接为旧版 (v" + (bridgeVersion || "0.8.0") + ")，暂不支持画布直连实时修改";
+        }
+      }
     } else {
       dom.statusDot.className = "status-dot err";
       dom.statusLabel.textContent = "未连接 · 点击启动";
       if (dom.statusPill) dom.statusPill.title = "本地桥接未启动，点击一键启动";
       if (dom.offlineGuide) dom.offlineGuide.classList.remove("hidden");
+      if (dom.staleBridgeBanner) dom.staleBridgeBanner.classList.add("hidden");
     }
   }
 
@@ -979,13 +1000,48 @@
     toast("本地桥接已停止");
   }
 
+  async function restartBridgeToLatest() {
+    if (startingBridge) {
+      toast("正在重启本地桥接，请稍候...");
+      return false;
+    }
+    startingBridge = true;
+    dom.statusDot.className = "status-dot";
+    dom.statusLabel.textContent = "正在升级桥接...";
+    toast("正在停止旧版桥接并启动 v0.9 实时画布桥接...");
+    try {
+      try {
+        await apiRequest("/api/shutdown", "POST", {});
+      } catch (_) {}
+      sessionToken = "";
+      await new Promise((r) => setTimeout(r, 450));
+      triggerBridgeProtocol("restart");
+      for (let i = 0; i < 28; i++) {
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          const h = await apiRequest("/api/health", "GET");
+          if (h && h.ok && h.live_canvas_supported) {
+            await refreshMetadata();
+            toast("本地桥接已升级至 v" + (h.version || "0.9.0"), "ok");
+            return true;
+          }
+        } catch (_) {}
+      }
+      await refreshMetadata();
+      toast("未能自动重启，请在终端执行 python -m layout_polish.cli bridge start", "warn");
+      return false;
+    } finally {
+      startingBridge = false;
+    }
+  }
+
   // ---- Connection & metadata bootstrap ----
   async function refreshMetadata() {
     dom.statusDot.className = "status-dot";
     dom.statusLabel.textContent = "探测桥接...";
     try {
       const health = await apiRequest("/api/health", "GET");
-      setConnectionState(Boolean(health.ok), health.version || "");
+      setConnectionState(Boolean(health.ok), health.version || "", Boolean(health.live_canvas_supported));
       await ensureSessionToken(false);
       const [cmdRes, modRes, projRes, liveCtx] = await Promise.all([
         apiRequest("/api/commands", "GET"),
@@ -1008,8 +1064,18 @@
       populateVendorSelect();
       if (projectsCache.length) {
         const cur = state.project;
-        if (liveEntry && (!cur || isLiveProject(cur) || /[\\/]temp[\\/]/i.test(String(cur.path || "")))) {
+        const shouldAutoSelectLive = Boolean(
+          liveEntry &&
+            (!state.liveDefaultApplied ||
+              !cur ||
+              isLiveProject(cur) ||
+              !state.projectManuallyChosen ||
+              /[\\/]temp[\\/]/i.test(String(cur.path || "")))
+        );
+        if (shouldAutoSelectLive) {
           state.project = liveEntry;
+          state.liveDefaultApplied = true;
+          state.projectManuallyChosen = false;
           saveState();
         } else {
           const exact = cur && projectsCache.find((p) => p.path === cur.path);
@@ -1029,7 +1095,7 @@
       }
       renderTopbar();
     } catch (_) {
-      setConnectionState(false, "");
+      setConnectionState(false, "", false);
     }
   }
 
@@ -1215,6 +1281,7 @@
     if (!hasMsgs) return;
 
     const actions = {
+      inEda: LiveCanvasBridge.isAvailable(),
       quickRun: (cmd, forceDry) => executeDirect(cmd, forceDry !== undefined ? forceDry : true),
       runRecommendation: (act) => executeRecommendation(act),
       runSequence: (acts) => executeSequence(acts),
@@ -1222,6 +1289,10 @@
       applyLiveCanvas: (meta, board, opts) => executeLiveApply(meta, board, opts),
       compareLiveReport: (beforeSnapId, afterSnapId) => executeCompareLiveReport(beforeSnapId, afterSnapId),
       jumpToCoords: (x, y, label) => executeJumpToCoords(x, y, label),
+      switchToLiveCanvas: () => {
+        const liveOpt = projectsCache.find((p) => isLiveProject(p)) || makeLiveCanvasProject(null);
+        selectProject(liveOpt);
+      },
       adviseFocus: (focus) => executeAdvise(focus, "生成 " + focus + " 整改方案"),
       compareReport: (snapshotPath) => executeCompareReport(snapshotPath),
       openReport: (rptRes) => openReportViewer(rptRes),
@@ -1819,6 +1890,8 @@
 
   function selectProject(p) {
     state.project = p;
+    state.liveDefaultApplied = true;
+    state.projectManuallyChosen = Boolean(p && !isLiveProject(p));
     saveState();
     renderTopbar();
     closePopover();
@@ -2232,6 +2305,8 @@
   });
   const startBridgeBtn = $("btn-start-bridge");
   if (startBridgeBtn) startBridgeBtn.addEventListener("click", () => startBridgeAndWait());
+  const restartBridgeBtn = $("btn-restart-bridge");
+  if (restartBridgeBtn) restartBridgeBtn.addEventListener("click", () => restartBridgeToLatest());
   const startBridgeDrawerBtn = $("btn-start-bridge-drawer");
   if (startBridgeDrawerBtn) startBridgeDrawerBtn.addEventListener("click", () => startBridgeAndWait());
   const stopBridgeDrawerBtn = $("btn-stop-bridge-drawer");

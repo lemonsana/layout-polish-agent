@@ -83,6 +83,12 @@
         </div>
       </section>
 
+      <!-- Stale bridge version banner (shown if local bridge is older than v0.9 Live Canvas) -->
+      <div id="stale-bridge-banner" class="stale-banner hidden" role="alert">
+        <span id="stale-bridge-text">检测到本地桥接为旧版，暂不支持画布直连实时修改</span>
+        <button id="btn-restart-bridge" class="btn-primary-sm" type="button">重启升级至 v0.9</button>
+      </div>
+
       <!-- Main conversation / welcome canvas -->
       <main id="canvas" class="canvas">
         <div id="welcome" class="welcome">

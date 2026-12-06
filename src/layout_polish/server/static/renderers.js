@@ -637,6 +637,15 @@
     if (meta && meta.command === "chamfer") {
       info.appendChild(el("small", "", "提示：M2 45° 倒角写回后，请在 EDA 中执行「重建铺铜」（Shift+B）。"));
     }
+    if (actions && typeof actions.switchToLiveCanvas === "function" && actions.inEda) {
+      const hintRow = el("div", "live-switch-hint");
+      hintRow.appendChild(el("span", "", "当前为本地磁盘文件模式（不会直接修改右侧画布）。"));
+      const swBtn = el("button", "live-switch-btn", "⚡ 切回「当前画布（实时直连）」");
+      swBtn.type = "button";
+      swBtn.addEventListener("click", () => actions.switchToLiveCanvas());
+      hintRow.appendChild(swBtn);
+      info.appendChild(hintRow);
+    }
     const btns = el("div", "confirm-btns");
     const okBtn = el("button", "btn-primary-sm", "确认写回");
     okBtn.type = "button";

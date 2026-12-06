@@ -239,12 +239,15 @@ code {
 .shell {
   position: relative;
   z-index: 1;
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   height: 100dvh;
   max-width: var(--shell-max);
   margin-inline: auto;
+}
+.shell > .canvas {
+  flex: 1 1 auto;
 }
 
 /* ---- topbar ---- */
@@ -2247,6 +2250,37 @@ body.win-gesture {
   margin: 4px 6px;
   background: var(--line);
 }
+.stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px var(--pad-x);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-line);
+  font-size: var(--fs-12);
+  color: var(--warn);
+}
+.live-switch-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--fs-11);
+  color: var(--ok);
+}
+.live-switch-btn {
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-11);
+  color: var(--ok);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+}
+.live-switch-btn:hover {
+  background: var(--ok);
+  color: var(--accent-ink);
+}
 
 /* ================= 6 · responsive & fallbacks ================= */
 
@@ -2375,6 +2409,12 @@ body.win-gesture {
           </p>
         </div>
       </section>
+
+      <!-- Stale bridge version banner (shown if local bridge is older than v0.9 Live Canvas) -->
+      <div id="stale-bridge-banner" class="stale-banner hidden" role="alert">
+        <span id="stale-bridge-text">检测到本地桥接为旧版，暂不支持画布直连实时修改</span>
+        <button id="btn-restart-bridge" class="btn-primary-sm" type="button">重启升级至 v0.9</button>
+      </div>
 
       <!-- Main conversation / welcome canvas -->
       <main id="canvas" class="canvas">
@@ -3191,6 +3231,15 @@ body.win-gesture {
     if (meta && meta.command === "chamfer") {
       info.appendChild(el("small", "", "提示：M2 45° 倒角写回后，请在 EDA 中执行「重建铺铜」（Shift+B）。"));
     }
+    if (actions && typeof actions.switchToLiveCanvas === "function" && actions.inEda) {
+      const hintRow = el("div", "live-switch-hint");
+      hintRow.appendChild(el("span", "", "当前为本地磁盘文件模式（不会直接修改右侧画布）。"));
+      const swBtn = el("button", "live-switch-btn", "⚡ 切回「当前画布（实时直连）」");
+      swBtn.type = "button";
+      swBtn.addEventListener("click", () => actions.switchToLiveCanvas());
+      hintRow.appendChild(swBtn);
+      info.appendChild(hintRow);
+    }
     const btns = el("div", "confirm-btns");
     const okBtn = el("button", "btn-primary-sm", "确认写回");
     okBtn.type = "button";
@@ -3942,6 +3991,8 @@ body.win-gesture {
 
   const state = loadState();
   let connected = false;
+  let bridgeVersion = "";
+  let bridgeLiveSupported = true;
   let startingBridge = false;
   let busy = false;
   let sessionToken = typeof window.__LP_SESSION_TOKEN__ === "string" ? window.__LP_SESSION_TOKEN__.trim() : "";
@@ -3969,6 +4020,8 @@ body.win-gesture {
     modelNameInput: $("input-model-name"),
     baseUrlInput: $("input-base-url"),
     keyStatusMsg: $("key-status-msg"),
+    staleBridgeBanner: $("stale-bridge-banner"),
+    staleBridgeText: $("stale-bridge-text"),
     offlineGuide: $("offline-guide"),
     canvas: $("canvas"),
     welcome: $("welcome"),
@@ -4514,6 +4567,12 @@ body.win-gesture {
   };
 
   async function captureAndUploadLiveSnapshot() {
+    if (connected && !bridgeLiveSupported) {
+      throw new Error(
+        "当前本地桥接仍为旧版本 (v" + (bridgeVersion || "0.8.0") + ")，暂不支持画布直连。\n" +
+        "请点击顶部「重启升级至 v0.9」，或在终端运行：python -m layout_polish.cli bridge start（会自动替换旧桥接）。"
+      );
+    }
     const rawPayload = await LiveCanvasBridge.captureSnapshotPayload();
     const res = await apiRequest("/api/live/snapshot", "POST", rawPayload);
     if (isLiveProject(state.project)) {
@@ -4694,18 +4753,29 @@ body.win-gesture {
     return data;
   }
 
-  function setConnectionState(isConn, versionText) {
+  function setConnectionState(isConn, versionText, liveSupported) {
     connected = isConn;
+    if (versionText !== undefined) bridgeVersion = versionText || "";
+    if (liveSupported !== undefined) bridgeLiveSupported = Boolean(liveSupported);
     if (isConn) {
       dom.statusDot.className = "status-dot ok";
-      dom.statusLabel.textContent = versionText ? "已连接 v" + versionText : "已连接";
+      dom.statusLabel.textContent = bridgeVersion ? "已连接 v" + bridgeVersion : "已连接";
       if (dom.statusPill) dom.statusPill.title = "本地桥接运行中（点击刷新状态）";
       if (dom.offlineGuide) dom.offlineGuide.classList.add("hidden");
+      if (dom.staleBridgeBanner) {
+        const isStale = !bridgeLiveSupported;
+        dom.staleBridgeBanner.classList.toggle("hidden", !isStale);
+        if (isStale && dom.staleBridgeText) {
+          dom.staleBridgeText.textContent =
+            "检测到本地桥接为旧版 (v" + (bridgeVersion || "0.8.0") + ")，暂不支持画布直连实时修改";
+        }
+      }
     } else {
       dom.statusDot.className = "status-dot err";
       dom.statusLabel.textContent = "未连接 · 点击启动";
       if (dom.statusPill) dom.statusPill.title = "本地桥接未启动，点击一键启动";
       if (dom.offlineGuide) dom.offlineGuide.classList.remove("hidden");
+      if (dom.staleBridgeBanner) dom.staleBridgeBanner.classList.add("hidden");
     }
   }
 
@@ -4799,13 +4869,48 @@ body.win-gesture {
     toast("本地桥接已停止");
   }
 
+  async function restartBridgeToLatest() {
+    if (startingBridge) {
+      toast("正在重启本地桥接，请稍候...");
+      return false;
+    }
+    startingBridge = true;
+    dom.statusDot.className = "status-dot";
+    dom.statusLabel.textContent = "正在升级桥接...";
+    toast("正在停止旧版桥接并启动 v0.9 实时画布桥接...");
+    try {
+      try {
+        await apiRequest("/api/shutdown", "POST", {});
+      } catch (_) {}
+      sessionToken = "";
+      await new Promise((r) => setTimeout(r, 450));
+      triggerBridgeProtocol("restart");
+      for (let i = 0; i < 28; i++) {
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          const h = await apiRequest("/api/health", "GET");
+          if (h && h.ok && h.live_canvas_supported) {
+            await refreshMetadata();
+            toast("本地桥接已升级至 v" + (h.version || "0.9.0"), "ok");
+            return true;
+          }
+        } catch (_) {}
+      }
+      await refreshMetadata();
+      toast("未能自动重启，请在终端执行 python -m layout_polish.cli bridge start", "warn");
+      return false;
+    } finally {
+      startingBridge = false;
+    }
+  }
+
   // ---- Connection & metadata bootstrap ----
   async function refreshMetadata() {
     dom.statusDot.className = "status-dot";
     dom.statusLabel.textContent = "探测桥接...";
     try {
       const health = await apiRequest("/api/health", "GET");
-      setConnectionState(Boolean(health.ok), health.version || "");
+      setConnectionState(Boolean(health.ok), health.version || "", Boolean(health.live_canvas_supported));
       await ensureSessionToken(false);
       const [cmdRes, modRes, projRes, liveCtx] = await Promise.all([
         apiRequest("/api/commands", "GET"),
@@ -4828,8 +4933,18 @@ body.win-gesture {
       populateVendorSelect();
       if (projectsCache.length) {
         const cur = state.project;
-        if (liveEntry && (!cur || isLiveProject(cur) || /[\\/]temp[\\/]/i.test(String(cur.path || "")))) {
+        const shouldAutoSelectLive = Boolean(
+          liveEntry &&
+            (!state.liveDefaultApplied ||
+              !cur ||
+              isLiveProject(cur) ||
+              !state.projectManuallyChosen ||
+              /[\\/]temp[\\/]/i.test(String(cur.path || "")))
+        );
+        if (shouldAutoSelectLive) {
           state.project = liveEntry;
+          state.liveDefaultApplied = true;
+          state.projectManuallyChosen = false;
           saveState();
         } else {
           const exact = cur && projectsCache.find((p) => p.path === cur.path);
@@ -4849,7 +4964,7 @@ body.win-gesture {
       }
       renderTopbar();
     } catch (_) {
-      setConnectionState(false, "");
+      setConnectionState(false, "", false);
     }
   }
 
@@ -5035,6 +5150,7 @@ body.win-gesture {
     if (!hasMsgs) return;
 
     const actions = {
+      inEda: LiveCanvasBridge.isAvailable(),
       quickRun: (cmd, forceDry) => executeDirect(cmd, forceDry !== undefined ? forceDry : true),
       runRecommendation: (act) => executeRecommendation(act),
       runSequence: (acts) => executeSequence(acts),
@@ -5042,6 +5158,10 @@ body.win-gesture {
       applyLiveCanvas: (meta, board, opts) => executeLiveApply(meta, board, opts),
       compareLiveReport: (beforeSnapId, afterSnapId) => executeCompareLiveReport(beforeSnapId, afterSnapId),
       jumpToCoords: (x, y, label) => executeJumpToCoords(x, y, label),
+      switchToLiveCanvas: () => {
+        const liveOpt = projectsCache.find((p) => isLiveProject(p)) || makeLiveCanvasProject(null);
+        selectProject(liveOpt);
+      },
       adviseFocus: (focus) => executeAdvise(focus, "生成 " + focus + " 整改方案"),
       compareReport: (snapshotPath) => executeCompareReport(snapshotPath),
       openReport: (rptRes) => openReportViewer(rptRes),
@@ -5639,6 +5759,8 @@ body.win-gesture {
 
   function selectProject(p) {
     state.project = p;
+    state.liveDefaultApplied = true;
+    state.projectManuallyChosen = Boolean(p && !isLiveProject(p));
     saveState();
     renderTopbar();
     closePopover();
@@ -6052,6 +6174,8 @@ body.win-gesture {
   });
   const startBridgeBtn = $("btn-start-bridge");
   if (startBridgeBtn) startBridgeBtn.addEventListener("click", () => startBridgeAndWait());
+  const restartBridgeBtn = $("btn-restart-bridge");
+  if (restartBridgeBtn) restartBridgeBtn.addEventListener("click", () => restartBridgeToLatest());
   const startBridgeDrawerBtn = $("btn-start-bridge-drawer");
   if (startBridgeDrawerBtn) startBridgeDrawerBtn.addEventListener("click", () => startBridgeAndWait());
   const stopBridgeDrawerBtn = $("btn-stop-bridge-drawer");
