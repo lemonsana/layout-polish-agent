@@ -405,14 +405,45 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
             finally:
                 sock.close()
 
+    def test_pywebview_runtime_error_falls_back_to_browser_app_mode(self) -> None:
+        failing_webview = mock.MagicMock()
+        failing_webview.start.side_effect = RuntimeError(
+            "Failed to resolve Python.Runtime.Loader.Initialize"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dist = Path(tmp)
+            (fake_dist / "index.html").write_text("<html><head></head><body>ok</body></html>", encoding="utf-8")
+            with (
+                mock.patch("layout_polish.studio.launcher.find_studio_dist_dir", return_value=fake_dist),
+                mock.patch.dict(sys.modules, {"webview": failing_webview}),
+                mock.patch(
+                    "layout_polish.studio.launcher._open_standalone_browser_window",
+                    return_value=None,
+                ) as mock_open_win,
+                mock.patch("layout_polish.studio.launcher._wait_for_browser_session") as mock_wait,
+            ):
+                res = launch_studio(host="127.0.0.1", port=0, use_browser=False)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["mode"], "browser")
+                mock_open_win.assert_called_once()
+                self.assertIn("/studio", mock_open_win.call_args.args[0])
+                mock_wait.assert_called_once()
+
     def test_bundle_root_and_png_to_ico_builder(self) -> None:
         import inspect
 
         sys.path.insert(0, str(ROOT / "scripts"))
         try:
-            from build_studio_exe import _build_arg_parser, build_studio_exe, png_to_ico  # type: ignore[import-not-found]
+            from build_studio_exe import (  # type: ignore[import-not-found]
+                DOTNET_APP_CONFIG_XML,
+                _build_arg_parser,
+                build_studio_exe,
+                png_to_ico,
+            )
         finally:
             sys.path.pop(0)
+
+        self.assertIn('<loadFromRemoteSources enabled="true"/>', DOTNET_APP_CONFIG_XML)
 
         sig = inspect.signature(build_studio_exe)
         self.assertTrue(sig.parameters["onedir"].default)

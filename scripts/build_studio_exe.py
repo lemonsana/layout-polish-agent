@@ -17,6 +17,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOGO_PNG = REPO_ROOT / "extensions" / "layout-polish-eext" / "images" / "logo.png"
 PUBLIC_SAMPLE_BOARDS = ("stm32f405_board", "current_0_20ma_board", "usb_hub_board")
+DOTNET_APP_CONFIG_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<configuration>\n"
+    "  <runtime>\n"
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    "  </runtime>\n"
+    "</configuration>\n"
+)
 
 
 def png_to_ico(png_path: Path, ico_path: Path) -> Path:
@@ -173,6 +181,10 @@ def build_studio_exe(
             )
         if not (internal_dir / "samples").is_dir():
             raise FileNotFoundError(f"绿色目录版缺少示例板卡目录：{internal_dir / 'samples'}")
+        exe_config = bundle_dir / f"{name}.exe.config"
+        exe_config.write_text(DOTNET_APP_CONFIG_XML, encoding="utf-8", newline="\n")
+        if not exe_config.is_file():
+            raise FileNotFoundError(f"未能写入 .NET 远程源配置：{exe_config}")
     subsystem = check_pe_gui_subsystem(out_exe)
     if subsystem != 2:
         raise RuntimeError(f"可执行文件非 Windows GUI 子系统（期望 2，实际 {subsystem}）")

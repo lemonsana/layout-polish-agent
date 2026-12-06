@@ -114,15 +114,69 @@ def _find_edge_or_chrome() -> str | None:
     return None
 
 
-def _open_standalone_browser_window(url: str) -> bool:
+def _browser_app_profile_dir() -> Path | None:
+    """Return a dedicated Edge/Chrome app profile dir so closing the app window stops the server."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        profile = base / "LayoutPolish" / "studio_app_profile"
+    else:
+        profile = Path.home() / ".layout_polish" / "studio_app_profile"
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+        return profile
+    except OSError:
+        return None
+
+
+def _open_standalone_browser_window(
+    url: str,
+    *,
+    width: int = 1440,
+    height: int = 900,
+) -> subprocess.Popen[Any] | None:
     exe = _find_edge_or_chrome()
     if exe:
+        cmd = [
+            exe,
+            f"--app={url}",
+            f"--window-size={width},{height}",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        profile = _browser_app_profile_dir()
+        if profile is not None:
+            cmd.append(f"--user-data-dir={profile}")
         try:
-            subprocess.Popen([exe, f"--app={url}"])
-            return True
+            return subprocess.Popen(cmd)
         except OSError:
             pass
-    return bool(webbrowser.open(url))
+    webbrowser.open(url)
+    return None
+
+
+def _wait_for_browser_session(
+    proc: subprocess.Popen[Any] | None,
+    server_thread: threading.Thread,
+) -> None:
+    """Keep local bridge alive while Edge/Chrome --app window or server thread is active."""
+    try:
+        if proc is not None:
+            started_at = time.monotonic()
+            adopted_by_existing_browser = False
+            while server_thread.is_alive():
+                if not adopted_by_existing_browser:
+                    rc = proc.poll()
+                    if rc is not None:
+                        if (time.monotonic() - started_at) < 2.0:
+                            adopted_by_existing_browser = True
+                        else:
+                            break
+                time.sleep(0.5)
+            return
+        while server_thread.is_alive():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
 
 
 def _build_studio_url(
@@ -202,47 +256,51 @@ def launch_studio(
     server_thread.start()
 
     mode = "browser"
-    try:
-        webview_mod = None
-        if not use_browser:
-            try:
-                import webview as webview_mod  # type: ignore[import-not-found]
-            except ImportError:
-                webview_mod = None
-
-        if webview_mod is not None:
-            mode = "pywebview"
-            js_api = StudioJsApi(webview_mod)
-            window = webview_mod.create_window(
-                "LayoutPolish Studio",
-                url,
-                width=width,
-                height=height,
-                min_size=(1060, 680),
-                background_color="#F5F5F7",
-                js_api=js_api,
-            )
-            js_api.bind_window(window)
-            start_kw: dict[str, Any] = {}
-            if os.name == "nt":
-                start_kw["gui"] = "edgechromium"
-            webview_mod.start(**start_kw)
-        else:
-            if not use_browser and sys.stderr is not None:
+    launched_pywebview = False
+    if not use_browser:
+        try:
+            import webview as webview_mod  # type: ignore[import-not-found]
+        except Exception as exc:
+            webview_mod = None
+            if sys.stderr is not None:
                 print(
-                    "[LayoutPolish Studio] 未检测到可选依赖 pywebview，已切换为独立浏览器窗口模式。\n"
-                    '如需原生桌面窗口，可执行：pip install -e ".[studio]"',
+                    f"[LayoutPolish Studio] pywebview 加载失败（{exc}），自动切换独立无框桌面浏览器窗口。",
                     file=sys.stderr,
                 )
-            if sys.stderr is not None:
-                print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
-            if auto_open:
-                _open_standalone_browser_window(url)
+
+        if webview_mod is not None:
             try:
-                while server_thread.is_alive():
-                    time.sleep(0.5)
-            except KeyboardInterrupt:
-                pass
+                js_api = StudioJsApi(webview_mod)
+                window = webview_mod.create_window(
+                    "LayoutPolish Studio",
+                    url,
+                    width=width,
+                    height=height,
+                    min_size=(1060, 680),
+                    background_color="#0C1017",
+                    js_api=js_api,
+                )
+                js_api.bind_window(window)
+                start_kw: dict[str, Any] = {}
+                if os.name == "nt":
+                    start_kw["gui"] = "edgechromium"
+                webview_mod.start(**start_kw)
+                mode = "pywebview"
+                launched_pywebview = True
+            except Exception as exc:
+                if sys.stderr is not None:
+                    print(
+                        f"[LayoutPolish Studio] 原生 WebView2 初始化受限（{exc}），自动降级到独立无框 Edge/Chrome 窗口。",
+                        file=sys.stderr,
+                    )
+
+    try:
+        if not launched_pywebview:
+            mode = "browser"
+            if use_browser and sys.stderr is not None:
+                print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
+            proc = _open_standalone_browser_window(url, width=width, height=height) if auto_open else None
+            _wait_for_browser_session(proc, server_thread)
     finally:
         try:
             httpd.shutdown()
