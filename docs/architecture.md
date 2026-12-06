@@ -29,6 +29,7 @@ flowchart TD
     WB --> CLI["bridge/lceda_cli.py (format validate + open)"]
     CLI --> RPT["report/ (独立 SVG/HTML 红线与前后对比报告)"]
     SRV["server/app.py + live_snapshot.py + lifecycle.py (按需轻量本地桥接)"] <-->|"JSON / HTTP + Token (127.0.0.1:8765)"| EXT["extensions/layout-polish-eext/ (画布直连 Live Canvas + 浮动 Claudian 弹窗)"]
+    SRV <-->|"HTTP /studio + /api/studio/* + pywebview"| STU["studio/ & studio/launcher.py (独立桌面工作台 Studio MVP)"]
     EXT <-->|"eda.sys_FileManager / pcb_Document / pcb_Primitive*"| CANVAS["嘉立创 EDA 实时 PCB 画布 (云端/本地通用 · Ctrl+Z 撤销)"]
     SRV --> AG
     SRV --> O1
@@ -75,6 +76,12 @@ flowchart TD
 - `agent/semantic.py`、`agent/pin_semantics.py` & `agent/domain_semantics.py`：AI 语义增强层（默认 `Google-Gemini` + 全量离线确定性原理图规则回退），分别负责 M4 隐式差分对发现/运放模拟对去误报、M1 排针/接口功能丝印提炼与 M5 `DCDC`/`LDO` 电源模块及模拟/功率功能域识别，所有 LLM 输出均经过严格真网表/真器件/ASCII 护栏校验。
 - `report/svg_renderer.py` & `report/html_report.py`：零第三方依赖与零外部 CDN 的独立 SVG/HTML 红线诊断与前后对比报告生成器，按 PCB `(x, -y)` 坐标准确渲染板框、多层实铺铜（`fill-rule="evenodd"` 挖空）、走线、焊盘、过孔、丝印与 M1–M5 红线高亮，支持图层开关、滚轮缩放拖拽、M1/M2 `--compare-after` 前后双栏对比与整改清单筛选。
 - `agent/recommender.py`：严格遵循 ADR-001 的确定性下一步动作推荐与零幻觉改板建议生成器（`layout-polish advise`），基于真实引擎数据可选调用 Gemini 或其他厂商输出逐脚中文整改步骤。
+
+### 2.6 `studio/` & `src/layout_polish/studio/`（独立桌面工作台 Studio MVP，Phase 1）
+- `studio/`：基于 Vite + React 18 + TypeScript + Tailwind CSS 构建的三栏专业 EDA 桌面端 SPA，构建产物输出至 `src/layout_polish/studio/web_dist/` 随包分发（零 Node 运行时依赖）。支持全屏交互式 PCB 画布缩放拖拽、M1–M5 红线高亮与平滑居中聚焦、**拉杆对比（Split Curtain）** / **同步双栏对比**、参数实时预演（Dry-Run 0.1s 出对比）、安全写回磁盘与 `.epcb2.bak` 快照时间线回溯、全窗 `.epro2` 拖放解包导入及 12 家模型配置弹窗。
+- `src/layout_polish/studio/geometry.py`：`serialize_pcb_geometry`（严格遵守 PCB 数据原点 mil Y-up 与前端 `(x, -y)` 渲染约定）与 `apply_canvas_ops_to_geometry`（基于 `live-canvas-ops-v1` 在内存中即时构造预演后几何与位移矢量/增改差分清单）。
+- `src/layout_polish/studio/workspace.py`：`StudioWorkspaceManager` 负责 `.epro2` base64 拖放安全解包（ZIP 炸弹/路径遍历/体积门禁）与工程级 `.epcb2.bak` 快照时间线列举及防越权解析。
+- `src/layout_polish/studio/launcher.py`：`launch_studio`（`layout-polish studio` / `layout-polish-studio`）统一托管 `127.0.0.1:8765` 本地桥接并优先通过可选依赖 `pywebview`（Windows Edge WebView2）弹出原生桌面窗口，未安装时自动优雅降级为 Edge/Chrome `--app` 独立窗口。
 
 ---
 
@@ -142,3 +149,12 @@ flowchart TD
   3. **确定性 `canvas_ops` 与原子命令组应用**：保持 ADR-001 确定性原则与零第三方依赖，M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角均在预览结果中输出 `live-canvas-ops-v1` 结构化 `canvas_ops`（直连模式下 Python 端永不改盘）。应用到画布前先执行“ID 优先 + 确定性位号/端点几何容差兜底”全量预匹配（拒绝模糊误改与锁定图元），随后在单次 `beginCommandGroup` 内按序执行（M2 倒角严格先缩短原走线 `modify` 再创建 45° 斜边 `create` 以避免原生分割，并可选调用 `rebuildAllCopperRegions()` 自动重建铺铜），全部成功 `commitCommandGroup`，任一步异常立即 `rollbackCommandGroup`。
   4. **应用后自动复抓对比与 Click-to-Jump**：应用成功后自动抓取应用后快照，直接复用 `services.run_report(..., compare_after=...)` 生成直连前后红线对比报告；为 M1–M5 带坐标的明细项提供点击即调用 `eda.pcb_Document.navigateToCoordinates(x, y)` 居中定位能力；安全上对 `/api/live/*` 强制 `X-LayoutPolish-Token`、Origin 白名单、请求体体积上限（`413`）、`.epru` 解压炸弹拦截以及停机/LRU 自动清理。
 - **收益**：同时打通嘉立创「全在线」云端工程与本地工程的免关重开实时体验，实机 JLCEDA Pro V4.1.123 验证单命令组 M1+M2+铺铜重建应用与单步 `Ctrl+Z` 完全回退通过，零第三方依赖且完整保留原有磁盘 `.eprj3` 写回工作流。
+
+
+### ADR-013：双轨协同独立桌面工作台 LayoutPolish Studio MVP（Phase 1）
+- **背景**：嘉立创 `.eext` 内部弹窗受限于 IndexedDB 沙箱与有限视口面积，难以承载全屏多栏 CAD 图层控制、丝印/倒角参数实时调参、拉杆前后对比、快照时间线与长列表体检视图；而在同一参赛项目中以「独立桌面工作台为主端 + 保留 `.eext` Live Canvas 扩展」推进双轨协同，既符合「嘉立创EDA AI驱动硬件开发工具生态热身赛」规则，又能同时兼顾云端画布直连与桌面级工程体验。
+- **决策**：
+  1. **严守 ADR-002 零强制依赖边界**：`pyproject.toml` 核心 `dependencies = []` 保持不变；将 `pywebview>=5.0` 列为可选依赖 `[project.optional-dependencies] studio`，并在 `launcher.py` 惰性导入（未安装时自动降级为独立浏览器 `--app` 窗口）。
+  2. **构建期静态嵌入 + 单进程托管**：`studio/`（React + TypeScript + Tailwind）构建产物直接输出到 `src/layout_polish/studio/web_dist/`，由 `server/app.py` 的 `/studio` 路由直接注入会话 `X-LayoutPolish-Token` 并零配置托管，终端用户运行 `python -m layout_polish.cli studio` 即可启动，无需 Node.js 环境。
+  3. **结构化 `studio-geometry-v1` 与内存预演差分**：新增 `/api/studio/geometry`、`/api/studio/snapshots`、`/api/studio/import-epro2`、`/api/studio/preview`、`/api/studio/apply` 接口；所有 PCB 坐标在 Python 端保持数据原点 `mil`（Y 向上），仅在前端 SVG 视口映射 `(x, -y)`；`preview` 通过 `apply_canvas_ops_to_geometry` 复用确定性 `canvas_ops` 秒级生成拉杆前后对比而绝不改盘。
+- **收益**：Phase 1 交付开箱即用的高颜值三栏独立工作台 MVP，后续 Phase 2（Desktop Studio ↔ `.eext` Live Canvas 双向联动）与 Phase 3（T7 焊接装配图 / 立创 SMT 基础库建议 / Windows 一键安装包）可平滑演进而不破坏现有架构与测试。

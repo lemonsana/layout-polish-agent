@@ -6,7 +6,7 @@
 
 ## 1. 当前总体状态
 
-- **当前版本**：`v0.9.0`（在 v0.8.0 完整底座基础上新增 **「画布直连实时修改模式（Live Canvas Mode）」**：支持嘉立创「全在线」云端工程与本地工程免关重开直接读取与实时修改当前 PCB 画布、单原子命令组 `Ctrl+Z` 一键撤销、M2 倒角自动重建铺铜、应用后自动复抓生成前后红线对比报告，以及 M1–M5 告警坐标一键画布定位；连同 `.esch2` 网表解析、12 家 OpenAI 兼容模型与 T6 横评、4+1 全量体检、`.epcb2` 安全写回快照器、零依赖 SVG/HTML 红线对比报告、居中浮动弹窗工作台与按需 Token 鉴权本地桥接、零依赖 stdio MCP Server 与多步工作流编排均已跑通）
+- **当前版本**：`v0.9.0`（在 v0.8.0 完整底座与 v0.9.0 Live Canvas 画布直连模式基础上，已完成 **Phase 1 · 双轨协同独立桌面工作台 `LayoutPolish Studio` MVP**：Vite + React + TypeScript + Tailwind 三栏专业 EDA 工作台 + 全屏交互式 SVG CAD 画布 + 拉杆/双栏前后对比 + 参数实时预演 + 安全写回与 `.epcb2.bak` 快照时间线 + `.epro2` 全窗拖放解包导入 + `pywebview` Edge WebView2 桌面壳，并完整保留 `.eext` 实时直连与 CLI/MCP 能力）
 - **实测环境**：`JLCEDA Pro 4.1.123.e61f456f`（Windows，Python `3.13.4`）
 - **仓库地址**：https://github.com/lemonsana/layout-polish-agent
 - **赛事立项状态**：已在立创开源平台提交立项申请（当前状态：**审核中**）
@@ -46,7 +46,12 @@
   - 新增 `src/layout_polish/server/live_snapshot.py`（`LiveSnapshotManager`）与受 `X-LayoutPolish-Token` / Origin 白名单 / 体积上限（`413`）/ `.epru` 解压炸弹门禁保护的 `/api/live/snapshot`、`/api/live/snapshots`、`/api/live/cleanup` 接口：支持 `.epro2` base64 受控临时目录解包 + 活跃 PCB UUID/名称精确匹配、`getDocumentSource` + `getDocumentFootprintSources`（及空封装时组件焊盘回退合成）降级组装，并在桥接停机与 LRU 淘汰时自动清理临时目录；
   - 升级 `extensions/layout-polish-eext/dist/index.js` 与 `src/layout_polish/server/static/`（`index.html`、`style.css`、`renderers.js`、`app.js`）：提供置顶选项「当前画布（实时直连）」（完整保留本地 `.eprj3` 磁盘模式）、iframe 直调 + `sys_MessageBus.rpcService` 双通道容错、单命令组原子应用（支持 `Ctrl+Z` 撤销、异常自动回滚、M2 可选自动 `rebuildAllCopperRegions()`）、应用后自动复抓支持一键生成前后红线对比报告，以及 M1–M5 告警明细点击即调用 `navigateToCoordinates(x, y)` 居中跳转画布；
   - 升级版本至 `v0.9.0` 并打包生成 `dist/layout-polish-agent_v0.9.0.eext`（同步 `extensions/layout-polish-eext/iframe/index.html`），新增 `tests/test_live_canvas.py` 并补充 `tests/test_bridge_and_ui.py` / `tests/test_eext_extension.py`，全量测试全部通过且经 JLCEDA Pro V4.1.123 实机闭环验证单命令组 M1+M2+铺铜重建与单步 `Ctrl+Z` 完整撤销。
-- [x] **工程化基础设施**：`tests/` 共 13 个自动化测试套件（全量通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
+- [x] **双轨协同独立桌面工作台 Phase 1（`studio/` & `src/layout_polish/studio/`）**：
+  - 完成 `studio/`（Vite + React 18 + TypeScript + Tailwind CSS）三栏专业工作台构建并随包输出至 `src/layout_polish/studio/web_dist/`；
+  - 新增 `src/layout_polish/studio/`（`geometry.py`、`workspace.py`、`launcher.py`、`__main__.py`）与 `server/app.py` 路由 `/studio`、`/api/studio/{geometry,snapshots,import-epro2,preview,apply}` 及 CLI 子命令 `layout-polish studio` / `layout-polish-studio`；
+  - 支持全屏缩放拖拽画布、M1–M5 告警列表点击居中脉冲聚焦、Dry-Run 0.1s 参数实时调参 + 拉杆对比（Split Curtain）/ 同步双栏对比、安全写回与 `.epcb2.bak` 快照时间线对比、全窗拖放 `.epro2` 解包导入、12 家模型配置弹窗与可选 `pywebview` 原生窗口启动；
+  - 新增 `tests/test_studio_phase1.py`，全量测试 **110/110** 通过。
+- [x] **工程化基础设施**：`tests/` 共 14 个自动化测试套件（全量通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
 
 ---
 
@@ -54,10 +59,10 @@
 
 每次新开一个会话专注完成其中 **1 个独立任务** 并提交 Commit：
 
-1. **[P1 · T6 补全实测厂商]** 补齐其余厂商 API Key / 本地 Ollama 后复跑 `python scripts/eval_models.py`（当前已落地完整 12 家框架与 2 家本机实测，达 ≥8 家实测通过即可将 T6 置为 ✅ 已完成）。
-2. **[P1 · T7] 出板附加优化与演示案例打磨**：
-   - 导出高清焊接装配位号图（SVG/PDF）或立创 SMT 扩展库阻容基础库替换建议。
-3. **[P2 · 后续前端模块化]** 在 P0 稳定后，视需将 `server/static/app.js` 与 `style.css` 按功能模块拆分以进一步贴合单文件精简规范。
+1. **[Studio Phase 2 · 插件双向联动（独立会话 2）]** 桌面端自动接管/协同 `127.0.0.1:8765` 桥接宿主，打通 `.eext` 插件将当前嘉立创在线画布实时推送到 LayoutPolish Studio，以及在 Studio 内点击「应用到嘉立创画布 / 在嘉立创中定位」远程触发 `canvas_ops`（含 `Ctrl+Z` 撤销）与坐标居中跳转，并单独提交 Commit。
+2. **[Studio Phase 3 · 独有高阶功能 & 一键安装包（独立会话 3）]** 落地 T7（交互式焊接装配位号图 SVG/PDF + 立创 SMT 扩展库阻容基础库替换建议）、可视化 T6 12 家模型横评看板、丝印人工锁定与微调闭环，并配置 Windows 单文件/安装包打包（`PyInstaller + pywebview` 或 `Tauri`），单独提交 Commit。
+3. **[P1 · T6 补全实测厂商]** 补齐其余厂商 API Key / 本地 Ollama 后复跑 `python scripts/eval_models.py`（当前已落地完整 12 家框架与 2 家本机实测，达 ≥8 家实测通过即可将 T6 置为 ✅ 已完成）。
+4. **[P2 · 后续前端模块化]** 在 P0 稳定后，视需将 `server/static/app.js` 与 `style.css` 按功能模块拆分以进一步贴合单文件精简规范。
 
 ---
 
@@ -67,7 +72,25 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-06 · v0.9.0 画布直连实时修改模式 Live Canvas Mode）
+## 5. 最新会话交接摘要（2026-12-06 · Studio Phase 1 独立桌面工作台 MVP）
+
+- **本次会话完成**：
+  - **规则核查与双轨协同确立**：核实嘉立创 EDA「AI驱动硬件开发工具生态热身赛」官方规则，确认在单一参赛项目内采用「独立桌面工作台为主端 + 保留 `.eext` Live Canvas 扩展」的双轨协同方案完全合规。
+  - **后端 Studio 包与 HTTP/CLI 集成**：新增 `src/layout_polish/studio/`（`__init__.py`、`geometry.py`、`workspace.py`、`launcher.py`、`__main__.py`），扩展 `src/layout_polish/server/app.py` 提供 `/studio` SPA 托管与 `/api/studio/{geometry,snapshots,import-epro2,preview,apply}` 接口，新增 `layout-polish studio` / `layout-polish-studio` 启动命令及可选依赖 `pywebview>=5.0`（核心 `dependencies = []` 保持零强制依赖）。
+  - **现代三栏前端工作台**：新建 `studio/`（Vite + React 18 + TypeScript + Tailwind CSS），实现全屏交互式 PCB 画布、M1–M5 红线居中脉冲聚焦、Dry-Run 参数调参 + 拉杆对比（Split Curtain）与同步双栏对比、安全写回磁盘与 `.epcb2.bak` 快照时间线对比、`.epro2` 拖放解包导入与 12 家模型配置弹窗，并将构建产物内置到 `src/layout_polish/studio/web_dist/`。
+  - **新增测试与文档**：新增 `tests/test_studio_phase1.py`，同步更新 `docs/architecture.md`（追加 ADR-013）、`docs/PROGRESS.md`、`pyproject.toml` 与 `.gitignore`。
+- **验证状态**：
+  - `studio/` 前端构建 `tsc --noEmit && vite build` 通过；
+  - `PYTHONPATH=src python -m unittest discover -s tests -v` **110/110 全部通过（OK）**；
+  - 实测 `/studio` 与 `/api/studio/geometry`（`stm32f405_board`）冒烟通过。
+- **下一会话（Session 2 · Studio Phase 2）推荐开场指令**：
+  > 「先阅读 `docs/PROGRESS.md` 和 `docs/architecture.md`，开始推进 **Studio Phase 2（插件双向联动：Desktop Studio ↔ `.eext` Live Canvas）**：让桌面端自动接管本地桥接，实现 `.eext` 一键推送当前在线画布到 Studio，并在 Studio 内触发远程 `canvas_ops` 应用（含 `Ctrl+Z` 撤销）与坐标居中跳转，完成后单独提交 Phase 2 Commit。」
+- **后续会话（Session 3 · Studio Phase 3）推荐开场指令**：
+  > 「先阅读 `docs/PROGRESS.md` 和 `docs/architecture.md`，开始推进 **Studio Phase 3（独有高阶功能 & 一键安装包）**：在 Studio 中落地 T7（交互式焊接装配位号图 SVG/PDF + 立创 SMT 扩展库阻容基础库替换建议）、可视化 T6 横评看板、丝印人工锁定微调与 Windows 安装包打包（`PyInstaller + pywebview`），完成后单独提交 Phase 3 Commit。」
+
+---
+
+### 上一次会话交接摘要（2026-12-06 · v0.9.0 画布直连实时修改模式 Live Canvas Mode）
 
 - **本次会话完成**：
   - **前置 API 核实（遵循红线 #5）**：通过本机 `lceda-pro doc api`、`doc format` 及 JLCEDA Pro V4.1.123 临时无头探针实测核实 `SYS_FileManager`、`DMT_Pcb`、`DMT_SelectControl`、`DMT_Project`、`PCB_Document`、`PCB_PrimitiveAttribute`、`PCB_PrimitiveString`、`PCB_PrimitiveLine`、`PCB_PrimitivePour`、`SYS_MessageBus` 全部签名与数据原点坐标约定；

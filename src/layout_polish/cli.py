@@ -273,6 +273,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_studio(args: argparse.Namespace) -> int:
+    from layout_polish.studio.launcher import launch_studio
+
+    launch_studio(
+        host=args.host,
+        port=args.port,
+        project=args.project,
+        lceda_bin=args.lceda_bin,
+        use_browser=args.browser,
+        dev_url=args.dev_url,
+        width=args.width,
+        height=args.height,
+    )
+    return 0
+
+
 def cmd_bridge(args: argparse.Namespace) -> int:
     from layout_polish.server.lifecycle import (
         bridge_status,
@@ -479,6 +495,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--port", type=int, default=8765, help="桥接监听端口（默认 8765）")
     p_br.add_argument("--open", action="store_true", help="start 时顺带在浏览器打开工作台预览")
     p_br.set_defaults(func=cmd_bridge)
+
+    p_st = sub.add_parser("studio", help="启动 LayoutPolish Studio 独立桌面工作台（pywebview / 独立浏览器窗口）")
+    p_st.add_argument("--host", default="127.0.0.1", help="本地服务监听地址（默认 127.0.0.1）")
+    p_st.add_argument("--port", type=int, default=8765, help="本地服务监听端口（默认 8765）")
+    p_st.add_argument("--project", default=None, help="可选：启动时自动加载的 .eprj3 工程路径")
+    p_st.add_argument("--browser", action="store_true", help="强制使用独立浏览器窗口模式而非 pywebview")
+    p_st.add_argument("--dev-url", default=None, help="可选：Vite 前端开发服务器地址（如 http://127.0.0.1:5173）")
+    p_st.add_argument("--width", type=int, default=1440, help="窗口默认宽度（默认 1440）")
+    p_st.add_argument("--height", type=int, default=900, help="窗口默认高度（默认 900）")
+    p_st.set_defaults(func=cmd_studio)
 
     p_mcp = sub.add_parser("mcp", help="启动零第三方依赖的标准 stdio JSON-RPC 2.0 MCP Server")
     p_mcp.add_argument(

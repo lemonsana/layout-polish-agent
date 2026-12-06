@@ -1,0 +1,353 @@
+"""Tests for LayoutPolish Studio Phase 1 MVP (geometry, workspace, launcher, and HTTP API)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from layout_polish import services  # noqa: E402
+from layout_polish.optimizers.chamfer import chamfer_pcb  # noqa: E402
+from layout_polish.optimizers.pin_labels import generate_pin_labels  # noqa: E402
+from layout_polish.optimizers.silkscreen import optimize_silkscreen  # noqa: E402
+from layout_polish.parser.eprj3_loader import load_eprj3_project  # noqa: E402
+from layout_polish.server.app import BridgeBackend, create_server  # noqa: E402
+from layout_polish.server.lifecycle import TOKEN_HEADER  # noqa: E402
+from layout_polish.studio.geometry import (  # noqa: E402
+    STUDIO_GEOMETRY_SCHEMA,
+    apply_canvas_ops_to_geometry,
+    serialize_pcb_geometry,
+)
+from layout_polish.studio.launcher import find_studio_dist_dir, launch_studio  # noqa: E402
+from layout_polish.studio.workspace import StudioWorkspaceManager  # noqa: E402
+
+SAMPLES_DIR = ROOT / "samples"
+
+
+def _http_request(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(base_url + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read()
+
+
+def _pack_sample_epro2_b64(project_dir: Path) -> str:
+    epru_lines: list[str] = []
+    seen_libs: set[tuple[str, str]] = set()
+    for epcb2 in sorted((project_dir / "pcb").glob("*.epcb2")):
+        cur_type = ""
+        cur_uuid = ""
+        cur_lines: list[str] = []
+
+        def _flush() -> None:
+            if not cur_lines:
+                return
+            if cur_type in ("BLOB", "FONT", "SYMBOL", "FOOTPRINT", "DEVICE"):
+                if (cur_type, cur_uuid) in seen_libs:
+                    return
+                seen_libs.add((cur_type, cur_uuid))
+            epru_lines.extend(cur_lines)
+
+        for raw in epcb2.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw.strip() or "||" not in raw:
+                continue
+            outer_s, inner_s = raw.split("||", 1)
+            outer = json.loads(outer_s)
+            if outer.get("type") == "DOCHEAD":
+                _flush()
+                inner = json.loads(inner_s.rstrip("|") or "{}")
+                cur_type = str(inner.get("docType", ""))
+                cur_uuid = str(inner.get("uuid", ""))
+                cur_lines = [raw]
+            else:
+                cur_lines.append(raw)
+        _flush()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("project.epru", "\n".join(epru_lines) + "\n")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class TestStudioGeometrySerialization(unittest.TestCase):
+    def test_serialize_three_real_boards_and_apply_canvas_ops(self) -> None:
+        for board_name in ("stm32f405_board", "current_0_20ma_board", "usb_hub_board"):
+            proj = load_eprj3_project(SAMPLES_DIR / board_name)
+            pcb = proj.pcbs[0]
+            snap = services._audit_single_snapshot(pcb, proj.schematic)
+            geom = serialize_pcb_geometry(
+                pcb,
+                silk_audit=snap.silk,
+                angles=snap.angles,
+                decouple_audit=snap.decouple,
+                diff_audit=snap.diff_audit,
+                ground_audit=snap.ground,
+            )
+            self.assertEqual(geom["schema_version"], STUDIO_GEOMETRY_SCHEMA)
+            self.assertGreater(len(geom["outlines"]), 0)
+            self.assertGreater(len(geom["tracks"]), 50)
+            self.assertGreater(len(geom["pads"]), 20)
+            self.assertGreater(len(geom["silkscreen"]["designators"]), 10)
+            self.assertEqual(len(geom["bounds"]["svg_viewbox"]), 4)
+            self.assertGreater(len(geom["overlays"]), 0)
+
+        # Verify apply_canvas_ops_to_geometry for M1 silkscreen, M1 pin-labels, and M2 chamfer
+        stm_proj = load_eprj3_project(SAMPLES_DIR / "stm32f405_board")
+        stm_pcb = stm_proj.pcbs[0]
+        stm_snap = services._audit_single_snapshot(stm_pcb, stm_proj.schematic)
+        stm_geom = serialize_pcb_geometry(
+            stm_pcb,
+            silk_audit=stm_snap.silk,
+            angles=stm_snap.angles,
+            decouple_audit=stm_snap.decouple,
+            diff_audit=stm_snap.diff_audit,
+            ground_audit=stm_snap.ground,
+        )
+
+        silk_res = optimize_silkscreen(stm_pcb, dry_run=True).to_dict()
+        after_silk, diff_silk = apply_canvas_ops_to_geometry(stm_geom, silk_res["canvas_ops"])
+        self.assertEqual(
+            diff_silk["summary"]["moved_count"],
+            len(silk_res["canvas_ops"]["modify_attributes"]),
+        )
+        self.assertGreater(diff_silk["summary"]["moved_count"], 0)
+        self.assertEqual(len(after_silk["pads"]), len(stm_geom["pads"]))
+
+        pin_res = generate_pin_labels(stm_pcb, stm_proj.schematic, dry_run=True).to_dict()
+        after_pin, diff_pin = apply_canvas_ops_to_geometry(stm_geom, pin_res["canvas_ops"])
+        self.assertGreater(diff_pin["summary"]["added_strings_count"], 0)
+        self.assertGreater(
+            len(after_pin["silkscreen"]["strings"]),
+            len(stm_geom["silkscreen"]["strings"]),
+        )
+
+        usb_proj = load_eprj3_project(SAMPLES_DIR / "usb_hub_board")
+        usb_pcb = usb_proj.pcbs[0]
+        usb_geom = serialize_pcb_geometry(usb_pcb)
+        chamfer_res = chamfer_pcb(usb_pcb, dry_run=True).to_dict()
+        after_ch, diff_ch = apply_canvas_ops_to_geometry(usb_geom, chamfer_res["canvas_ops"])
+        self.assertEqual(
+            diff_ch["summary"]["added_tracks_count"],
+            len(chamfer_res["canvas_ops"]["create_lines"]),
+        )
+        self.assertGreater(diff_ch["summary"]["added_tracks_count"], 0)
+        self.assertGreater(len(after_ch["tracks"]), len(usb_geom["tracks"]))
+
+
+class TestStudioWorkspaceManager(unittest.TestCase):
+    def test_import_epro2_security_and_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = StudioWorkspaceManager(workspace_dir=tmp_path / "studio_ws")
+
+            # 1. Invalid base64 / non-zip / zip-bomb / size limit
+            with self.assertRaises(ValueError):
+                ws.import_epro2_base64("bad.epro2", "not-valid-base64!!!")
+
+            raw_text_b64 = base64.b64encode(b"plain text not zip").decode("ascii")
+            with self.assertRaises(ValueError):
+                ws.import_epro2_base64("bad.epro2", raw_text_b64)
+
+            # Zip without .epru
+            no_epru_buf = io.BytesIO()
+            with zipfile.ZipFile(no_epru_buf, "w") as zf:
+                zf.writestr("readme.txt", "hello")
+            with self.assertRaises(ValueError):
+                ws.import_epro2_base64(
+                    "no_epru.epro2",
+                    base64.b64encode(no_epru_buf.getvalue()).decode("ascii"),
+                )
+
+            # Zip-bomb size guard
+            bomb_buf = io.BytesIO()
+            with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("huge.epru", "A" * 20000)
+            with self.assertRaises(ValueError):
+                ws.import_epro2_base64(
+                    "bomb.epro2",
+                    base64.b64encode(bomb_buf.getvalue()).decode("ascii"),
+                    max_uncompressed_bytes=4096,
+                )
+
+            # 2. Valid .epro2 import
+            b64 = _pack_sample_epro2_b64(SAMPLES_DIR / "usb_hub_board")
+            imported = ws.import_epro2_base64("usb_demo.epro2", b64, sanitize=True)
+            manifest_path = Path(imported["project"]["manifest"])
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(Path(imported["project"]["path"]).is_dir())
+            self.assertEqual(imported["unpack"]["pcb_count"], 1)
+
+            # 3. Snapshot listing and path traversal rejection
+            backup_dir = manifest_path.parent / ".layout_polish_backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            orig_epcb2 = next((manifest_path.parent / "pcb").glob("*.epcb2"))
+            bak_path = backup_dir / f"{orig_epcb2.stem}_20261206_210000_000001.epcb2.bak"
+            shutil.copy2(orig_epcb2, bak_path)
+
+            snaps = ws.list_snapshots(manifest_path)
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(snaps[0]["id"], bak_path.name)
+            resolved_snap = ws.resolve_snapshot(manifest_path, bak_path.name)
+            self.assertEqual(resolved_snap, bak_path.resolve())
+
+            with self.assertRaises(FileNotFoundError):
+                ws.resolve_snapshot(manifest_path, "../../etc/passwd")
+
+
+class TestStudioHttpAndLauncher(unittest.TestCase):
+    def test_studio_http_endpoints_auth_preview_and_spa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws_dir = tmp_path / "studio_ws"
+            board_copy = tmp_path / "stm32_copy"
+            shutil.copytree(SAMPLES_DIR / "stm32f405_board", board_copy)
+
+            backend = BridgeBackend(
+                samples_dirs=[tmp_path],
+                report_dir=tmp_path / "reports",
+                studio_workspace_dir=ws_dir,
+            )
+            httpd = create_server(
+                "127.0.0.1",
+                0,
+                backend=backend,
+                session_token="studio-test-token",
+                state_dir=tmp_path / "state",
+            )
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1. Health includes studio_supported
+                st, _h, body = _http_request(base, "/api/health")
+                self.assertEqual(st, 200)
+                health = json.loads(body.decode("utf-8"))
+                self.assertTrue(health["studio_supported"])
+
+                # 2. If built dist exists, /studio injects session token
+                if find_studio_dist_dir() is not None:
+                    st, _h, html_bytes = _http_request(base, "/studio")
+                    self.assertEqual(st, 200)
+                    html_text = html_bytes.decode("utf-8")
+                    self.assertIn("studio-test-token", html_text)
+
+                # 3. Unauthenticated studio API returns 401
+                st, _h, _ = _http_request(base, f"/api/studio/geometry?project={board_copy}")
+                self.assertEqual(st, 401)
+                st, _h, _ = _http_request(base, f"/api/studio/snapshots?project={board_copy}")
+                self.assertEqual(st, 401)
+
+                hdr = {TOKEN_HEADER: "studio-test-token"}
+
+                # 4. Authenticated geometry & snapshots fetch
+                st, _h, body = _http_request(
+                    base,
+                    f"/api/studio/geometry?project={urllib.request.quote(str(board_copy))}",
+                    headers=hdr,
+                )
+                self.assertEqual(st, 200)
+                geom_res = json.loads(body.decode("utf-8"))
+                self.assertTrue(geom_res["ok"])
+                self.assertGreater(geom_res["audit"]["M1_silkscreen_audit"]["total_conflict_count"], 0)
+
+                st, _h, body = _http_request(
+                    base,
+                    f"/api/studio/snapshots?project={urllib.request.quote(str(board_copy))}",
+                    headers=hdr,
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(body.decode("utf-8"))["ok"])
+
+                # 5. Preview does not mutate disk
+                pcb_file = next((board_copy / "pcb").glob("*.epcb2"))
+                before_bytes = pcb_file.read_bytes()
+                st, _h, body = _http_request(
+                    base,
+                    "/api/studio/preview",
+                    method="POST",
+                    headers=hdr,
+                    payload={
+                        "project": str(board_copy),
+                        "command": "silkscreen",
+                        "options": {"pad_margin_mil": 2.0},
+                    },
+                )
+                self.assertEqual(st, 200)
+                prev_res = json.loads(body.decode("utf-8"))
+                self.assertTrue(prev_res["ok"])
+                self.assertGreater(prev_res["diff_meta"]["summary"]["moved_count"], 0)
+                self.assertEqual(prev_res["summary"]["after_conflicts"], 0)
+                self.assertEqual(pcb_file.read_bytes(), before_bytes)
+
+                # 6. Import .epro2 over HTTP & verify discovery in /api/projects
+                b64 = _pack_sample_epro2_b64(SAMPLES_DIR / "usb_hub_board")
+                st, _h, body = _http_request(
+                    base,
+                    "/api/studio/import-epro2",
+                    method="POST",
+                    headers=hdr,
+                    payload={"filename": "usb.epro2", "content_base64": b64, "sanitize": True},
+                )
+                self.assertEqual(st, 200)
+                imp_res = json.loads(body.decode("utf-8"))
+                self.assertTrue(imp_res["ok"])
+                self.assertTrue(Path(imp_res["project"]["manifest"]).is_file())
+                self.assertTrue(Path(imp_res["project"]["path"]).is_dir())
+
+                st, _h, body = _http_request(base, "/api/projects", headers=hdr)
+                self.assertEqual(st, 200)
+                proj_paths = {p["path"] for p in json.loads(body.decode("utf-8"))["projects"]}
+                self.assertIn(imp_res["project"]["path"], proj_paths)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2)
+
+    def test_launcher_with_mocked_pywebview(self) -> None:
+        fake_webview = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dist = Path(tmp)
+            (fake_dist / "index.html").write_text("<html><head></head><body>ok</body></html>", encoding="utf-8")
+            with (
+                mock.patch("layout_polish.studio.launcher.find_studio_dist_dir", return_value=fake_dist),
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+            ):
+                res = launch_studio(host="127.0.0.1", port=0, use_browser=False)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["mode"], "pywebview")
+                fake_webview.create_window.assert_called_once()
+                fake_webview.start.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

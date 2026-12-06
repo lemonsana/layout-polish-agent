@@ -58,6 +58,7 @@ from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
 from layout_polish.parser.epcb2_writer import ACTIVE_SESSION_WARNING, REBUILD_POUR_WARNING
+from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.server.lifecycle import (
     TOKEN_ENV_VAR,
     TOKEN_HEADER,
@@ -70,13 +71,17 @@ from layout_polish.server.live_snapshot import (
     LiveSnapshot,
     LiveSnapshotManager,
 )
+from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
+from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 EDA_ORIGIN_SUFFIXES = ("lceda.cn", "easyeda.com", "jlceda.cn", "jlc.com")
 LOCAL_ORIGIN_SCHEMES = ("app", "eda", "lceda")
 CLIENT_HEADER = "X-LayoutPolish-Client"
-ALLOWED_HANDSHAKE_CLIENTS = frozenset({"jlceda-eext", "layout-polish-ui", "layout-polish-cli"})
+ALLOWED_HANDSHAKE_CLIENTS = frozenset(
+    {"jlceda-eext", "layout-polish-ui", "layout-polish-cli", "layout-polish-studio"}
+)
 RULES_MODEL_ID = "rules"
 _LOG_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
 _MAX_DRAIN_BYTES = 65536
@@ -100,6 +105,7 @@ class BridgeBackend:
         eval_md_path: Path | None = None,
         live_snapshot_dir: Path | None = None,
         max_live_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+        studio_workspace_dir: Path | None = None,
     ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
@@ -118,6 +124,7 @@ class BridgeBackend:
             base_dir=live_snapshot_dir,
             max_upload_bytes=max_live_upload_bytes,
         )
+        self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         load_local_env(self.env_path)
 
     def cleanup(self) -> None:
@@ -134,6 +141,8 @@ class BridgeBackend:
             "auth_required": True,
             "token_header": TOKEN_HEADER,
             "live_canvas_supported": True,
+            "studio_supported": True,
+            "studio_ui_ready": find_studio_dist_dir() is not None,
         }
 
     # ---- live canvas snapshots -----------------------------------------
@@ -782,6 +791,237 @@ class BridgeBackend:
             return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
         return self._respond(intent, payload.get("project"), dry_run, notices, model_id=model_id)
 
+    # ---- Studio Phase 1 endpoints --------------------------------------
+    def _studio_board_audit_dict(self, snap: Any) -> dict[str, Any]:
+        pcb = snap.pcb
+        board_summary = {
+            "pcb_title": pcb.title,
+            "stats": {
+                "components": len(pcb.components),
+                "tracks": len(pcb.tracks),
+                "vias": len(pcb.vias),
+                "pours": len(pcb.pours),
+                "nets": len(pcb.nets),
+            },
+            "M1_silkscreen_audit": snap.silk.to_dict(),
+            "M2_right_acute_angles": {
+                "total": len(snap.angles),
+                "acute_count": sum(1 for a in snap.angles if a.severity == "ACUTE"),
+                "right_angle_count": sum(1 for a in snap.angles if a.severity == "RIGHT_ANGLE"),
+                "chamferable_count": sum(1 for a in snap.angles if not a.is_branch),
+                "branch_acute_count": sum(1 for a in snap.angles if a.is_branch),
+                "samples": [a.to_dict() for a in snap.angles[:10]],
+            },
+            "M3_decoupling_audit": snap.decouple.to_dict(),
+            "M4_diff_pairs": [d.to_dict() for d in snap.diff_audit.pairs],
+            "M4_diff_pair_audit": snap.diff_audit.to_dict(),
+            "M5_ground_system": snap.ground.to_dict(),
+        }
+        board_summary["recommendations"] = services.build_board_recommendations(board_summary)
+        return board_summary
+
+    def studio_geometry(
+        self,
+        project: str | None,
+        *,
+        pcb_index: int | None = None,
+        compare_snapshot: str | None = None,
+        vendor: str = RULES_MODEL_ID,
+    ) -> dict[str, Any]:
+        resolved = self.resolve_project(project, None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+        live_snap = self._resolve_live_snapshot(resolved)
+        target_path: str | Path = live_snap.manifest_path if live_snap is not None else resolved
+        eff_pcb_idx = live_snap.active_pcb_index if (live_snap is not None and pcb_index is None) else pcb_index
+
+        proj = load_eprj3_project(target_path)
+        if not proj.pcbs:
+            raise FileNotFoundError(f"工程 {resolved} 中未找到 PCB 文件")
+
+        eff_vendor, v_notices = self._effective_vendor(vendor, None)
+        endpoint = None if eff_vendor == RULES_MODEL_ID else resolve_endpoint(eff_vendor)
+
+        sel_idx = 0 if eff_pcb_idx is None else int(eff_pcb_idx)
+        if sel_idx < 0 or sel_idx >= len(proj.pcbs):
+            raise ValueError(f"pcb_index 超出范围：{sel_idx}（有效范围 0..{len(proj.pcbs) - 1}）")
+        pcb = proj.pcbs[sel_idx]
+
+        snap = services._audit_single_snapshot(pcb, proj.schematic, endpoint=endpoint)
+        geom = serialize_pcb_geometry(
+            pcb,
+            silk_audit=snap.silk,
+            angles=snap.angles,
+            decouple_audit=snap.decouple,
+            diff_audit=snap.diff_audit,
+            ground_audit=snap.ground,
+        )
+        audit_dict = self._studio_board_audit_dict(snap)
+
+        compare_geom: dict[str, Any] | None = None
+        if compare_snapshot and live_snap is None:
+            snap_file = self.studio_workspace.resolve_snapshot(resolved, compare_snapshot)
+            cmp_pcb = load_pcb_file(snap_file)
+            cmp_snap = services._audit_single_snapshot(cmp_pcb, proj.schematic, endpoint=endpoint)
+            compare_geom = serialize_pcb_geometry(
+                cmp_pcb,
+                silk_audit=cmp_snap.silk,
+                angles=cmp_snap.angles,
+                decouple_audit=cmp_snap.decouple,
+                diff_audit=cmp_snap.diff_audit,
+                ground_audit=cmp_snap.ground,
+            )
+
+        snapshots = [] if live_snap is not None else self.studio_workspace.list_snapshots(resolved)
+        return {
+            "ok": True,
+            "project": resolved,
+            "project_name": proj.name,
+            "pcb_count": len(proj.pcbs),
+            "pcb_index": sel_idx,
+            "pcb_titles": [p.title for p in proj.pcbs],
+            "geometry": geom,
+            "audit": audit_dict,
+            "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
+            "snapshots": snapshots,
+            "compare_geometry": compare_geom,
+            "notices": v_notices,
+        }
+
+    def studio_snapshots(self, project: str | None) -> dict[str, Any]:
+        resolved = self.resolve_project(project, None)
+        if not resolved:
+            raise ValueError("请先选择工程")
+        live_snap = self._resolve_live_snapshot(resolved)
+        if live_snap is not None:
+            return {"ok": True, "project": resolved, "snapshots": []}
+        return {
+            "ok": True,
+            "project": resolved,
+            "snapshots": self.studio_workspace.list_snapshots(resolved),
+        }
+
+    def studio_import_epro2(self, payload: dict[str, Any]) -> dict[str, Any]:
+        filename = str(payload.get("filename") or "board.epro2")
+        content_b64 = str(payload.get("content_base64") or "")
+        project_name = payload.get("project_name")
+        sanitize = bool(payload.get("sanitize", False))
+        imported = self.studio_workspace.import_epro2_base64(
+            filename,
+            content_b64,
+            project_name=str(project_name) if project_name else None,
+            sanitize=sanitize,
+        )
+        proj_entry = imported["project"]
+        proj_dir = str(proj_entry["path"])
+        if proj_dir not in self.recent_paths:
+            self.recent_paths.insert(0, proj_dir)
+        return {"ok": True, **imported}
+
+    def studio_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
+        command = str(payload.get("command") or "").strip().lower()
+        if command not in ("silkscreen", "pin-labels", "chamfer"):
+            raise ValueError(f"Studio 预演仅支持 silkscreen / pin-labels / chamfer，收到：{command}")
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+
+        pcb_index_raw = payload.get("pcb_index")
+        pcb_index = int(pcb_index_raw) if pcb_index_raw is not None else None
+        raw_opts = dict(payload.get("options") or {})
+        if pcb_index is not None:
+            raw_opts.setdefault("pcb_index", pcb_index)
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        notices: list[str] = []
+
+        t0 = time.perf_counter()
+        res = self.execute(
+            command,
+            resolved,
+            raw_opts,
+            dry_run=True,
+            model_id=model_id,
+            notices=notices,
+        )
+        boards = res.get("boards") or []
+        if not boards:
+            raise ValueError("未获取到板卡优化结果")
+        board_res = boards[0]
+        canvas_ops = board_res.get("canvas_ops") or {}
+
+        geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+        before_geom = geom_bundle["geometry"]
+        after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
+
+        return {
+            "ok": True,
+            "command": command,
+            "project": resolved,
+            "pcb_index": geom_bundle["pcb_index"],
+            "result": res,
+            "summary": board_res.get("summary") or {},
+            "canvas_ops": canvas_ops,
+            "before_geometry": before_geom,
+            "after_geometry": after_geom,
+            "diff_meta": diff_meta,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            "notices": notices,
+        }
+
+    def studio_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        command = str(payload.get("command") or "").strip().lower()
+        if command not in ("silkscreen", "pin-labels", "chamfer"):
+            raise ValueError(f"Studio 写回仅支持 silkscreen / pin-labels / chamfer，收到：{command}")
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+        live_snap = self._resolve_live_snapshot(resolved)
+        if live_snap is not None:
+            raise ValueError("当前为画布快照，无法写回本地磁盘；请切换到本地或导入的 .eprj3 工程")
+
+        pcb_index_raw = payload.get("pcb_index")
+        pcb_index = int(pcb_index_raw) if pcb_index_raw is not None else None
+        raw_opts = dict(payload.get("options") or {})
+        if pcb_index is not None:
+            raw_opts.setdefault("pcb_index", pcb_index)
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        notices: list[str] = []
+
+        t0 = time.perf_counter()
+        res = self.execute(
+            command,
+            resolved,
+            raw_opts,
+            dry_run=False,
+            model_id=model_id,
+            notices=notices,
+        )
+        self._annotate_writeback_warnings(
+            command,
+            resolved,
+            res,
+            is_dry_run=False,
+            exec_notices=notices,
+        )
+        boards = res.get("boards") or []
+        board_res = boards[0] if boards else {}
+        geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+
+        return {
+            "ok": True,
+            "command": command,
+            "project": resolved,
+            "pcb_index": geom_bundle["pcb_index"],
+            "result": res,
+            "summary": board_res.get("summary") or {},
+            "geometry": geom_bundle["geometry"],
+            "audit": geom_bundle["audit"],
+            "snapshots": geom_bundle["snapshots"],
+            "warnings": res.get("writeback_warnings") or [],
+            "notices": notices,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+        }
+
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
@@ -958,6 +1198,56 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _serve_studio(self, rel_path: str) -> None:
+            studio_dir = find_studio_dist_dir()
+            if studio_dir is None:
+                self._json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Studio 前端尚未构建，请先在 studio/ 执行 npm run build"},
+                )
+                return
+            rel = rel_path.lstrip("/")
+            if not rel:
+                rel = "index.html"
+            target = (studio_dir / rel).resolve()
+            if target != studio_dir and studio_dir not in target.parents:
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden"})
+                return
+            if not target.is_file():
+                # SPA fallback for client routes without extension
+                if "." not in Path(rel).name:
+                    target = (studio_dir / "index.html").resolve()
+                else:
+                    self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                    return
+            if target.name == "index.html":
+                html = target.read_text(encoding="utf-8")
+                inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(expected_token)};</script>\n    "
+                if "</head>" in html:
+                    html = html.replace("</head>", inject + "</head>", 1)
+                elif "<head>" in html:
+                    html = html.replace("<head>", "<head>\n    " + inject, 1)
+                body = html.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "SAMEORIGIN")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = target.read_bytes()
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _serve_report(self, token: str) -> None:
             target = backend.resolve_report_file(token)
             if target is None or not target.is_file():
@@ -995,6 +1285,13 @@ def make_handler(
                 self._static(path[len("/static/"):])
                 return
 
+            if path == "/studio":
+                self._serve_studio("index.html")
+                return
+            if path.startswith("/studio/"):
+                self._serve_studio(path[len("/studio/"):])
+                return
+
             auth_routes = {
                 "/api/commands": backend.commands,
                 "/api/models": backend.models,
@@ -1006,6 +1303,29 @@ def make_handler(
                 if not self._token_ok():
                     return
                 self._dispatch(auth_routes[path])
+            elif path == "/api/studio/geometry":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                proj_arg = (qs.get("project") or [""])[0] or None
+                pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
+                pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
+                cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
+                vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
+                self._dispatch(
+                    lambda: backend.studio_geometry(
+                        proj_arg,
+                        pcb_index=pcb_idx,
+                        compare_snapshot=cmp_snap,
+                        vendor=vendor_arg,
+                    )
+                )
+            elif path == "/api/studio/snapshots":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                proj_arg = (qs.get("project") or [""])[0] or None
+                self._dispatch(lambda: backend.studio_snapshots(proj_arg))
             elif path.startswith("/reports/"):
                 if not self._token_ok(allow_query_token=True):
                     return
@@ -1087,7 +1407,7 @@ def make_handler(
 
             max_body_bytes = (
                 backend.live_snapshots.max_upload_bytes
-                if path == "/api/live/snapshot"
+                if path in ("/api/live/snapshot", "/api/studio/import-epro2")
                 else DEFAULT_MAX_POST_BYTES
             )
             try:
@@ -1114,6 +1434,9 @@ def make_handler(
                 "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
                 "/api/live/snapshot": lambda: backend.upload_live_snapshot(payload),
                 "/api/live/cleanup": lambda: backend.cleanup_live_snapshots(payload),
+                "/api/studio/import-epro2": lambda: backend.studio_import_epro2(payload),
+                "/api/studio/preview": lambda: backend.studio_preview(payload),
+                "/api/studio/apply": lambda: backend.studio_apply(payload),
                 "/api/models/key": lambda: backend.set_model_key(
                     str(payload.get("vendor", "")),
                     None

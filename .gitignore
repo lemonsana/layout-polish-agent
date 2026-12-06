@@ -17,3 +17,5 @@ samples/eprj3_test/
 output/
 .layout_polish_backups/
 *.bak
+studio/node_modules/
+.layout_polish_studio_workspace/

@@ -1,0 +1,726 @@
+"""Structured PCB geometry & diagnostic overlay serializer for LayoutPolish Studio.
+
+All PCB world coordinates stay in EasyEDA data-origin space (mil, Cartesian Y-up),
+matching `PcbModel` and Hard Invariant #3. Frontend viewports perform Y-flip on render.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import TYPE_CHECKING, Any
+
+from layout_polish.checkers.copper_index import deduplicate_layer_regions
+from layout_polish.optimizers.geometry2d import _iter_pour_polygons, decode_outline_polygons
+from layout_polish.parser.eprj3_loader import PcbModel, silkscreen_bbox_for_pose
+from layout_polish.report.svg_renderer import _compute_view_box
+
+if TYPE_CHECKING:
+    from layout_polish.checkers.decoupling import DecouplingAuditSummary
+    from layout_polish.checkers.diff_pair import DiffPairAuditResult
+    from layout_polish.checkers.ground_plane import GroundAuditSummary
+    from layout_polish.checkers.right_angle import CornerIssue
+    from layout_polish.optimizers.silkscreen import SilkscreenAuditReport
+
+STUDIO_GEOMETRY_SCHEMA = "studio-geometry-v1"
+
+
+def _round_pts(pts: list[tuple[float, float]]) -> list[list[float]]:
+    return [[round(float(x), 1), round(float(y), 1)] for x, y in pts]
+
+
+def _build_overlays(
+    pcb: PcbModel,
+    *,
+    silk_audit: SilkscreenAuditReport | None = None,
+    angles: list[CornerIssue] | None = None,
+    decouple_audit: DecouplingAuditSummary | None = None,
+    diff_audit: DiffPairAuditResult | None = None,
+    ground_audit: GroundAuditSummary | None = None,
+) -> list[dict[str, Any]]:
+    overlays: list[dict[str, Any]] = []
+    comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
+
+    # M1: Silkscreen issues
+    if silk_audit is not None:
+        m1_groups = (
+            ("PAD_OVERLAP", "ERROR", "压焊盘/过孔", silk_audit.pad_overlaps),
+            ("SILK_OVERLAP", "WARN", "丝印互叠", silk_audit.silk_overlaps),
+            ("OUT_OF_BOARD", "ERROR", "出板框", silk_audit.out_of_board),
+            ("NON_STANDARD_ANGLE", "WARN", "非标朝向", silk_audit.non_standard_angles),
+            ("UNDERSIZED_TEXT", "WARN", "字高/线宽偏小", silk_audit.undersized_text),
+        )
+        for idx_g, (kind, sev, label, rows) in enumerate(m1_groups):
+            for idx_r, row in enumerate(rows):
+                des = str(row.get("designator") or row.get("a") or "")
+                other = str(row.get("b") or "")
+                comp = comp_by_des.get(des)
+                bbox = (
+                    [round(v, 2) for v in comp.silkscreen.approx_bbox()]
+                    if comp is not None and comp.silkscreen is not None
+                    else row.get("bbox_mil")
+                )
+                rx = row.get("x_mil")
+                ry = row.get("y_mil")
+                if (rx is None or ry is None) and bbox and len(bbox) == 4:
+                    rx = round((bbox[0] + bbox[2]) * 0.5, 2)
+                    ry = round((bbox[1] + bbox[3]) * 0.5, 2)
+                detail_parts = []
+                if row.get("pad"):
+                    detail_parts.append(f"碰撞焊盘 {row['pad']}")
+                if other:
+                    detail_parts.append(f"与 {other} 重叠")
+                if row.get("detail"):
+                    detail_parts.append(str(row["detail"]))
+                if row.get("angle") is not None:
+                    detail_parts.append(f"角度 {row['angle']}°")
+                if row.get("fontSize_mil") is not None:
+                    detail_parts.append(
+                        f"字高 {row['fontSize_mil']} mil / 线宽 {row.get('strokeWidth_mil', '')} mil"
+                    )
+                title = f"{des} {label}".strip() if des else label
+                overlays.append(
+                    {
+                        "id": f"M1-{idx_g}-{idx_r}",
+                        "module": "M1",
+                        "severity": sev,
+                        "kind": kind,
+                        "title": title,
+                        "detail": "；".join(detail_parts) or label,
+                        "x": rx,
+                        "y": ry,
+                        "bbox": bbox,
+                        "designator": des,
+                        "layer_id": row.get("layerId"),
+                    }
+                )
+
+    # M2: Right / Acute angles
+    if angles:
+        for idx, ang in enumerate(angles):
+            overlays.append(
+                {
+                    "id": f"M2-{idx}",
+                    "module": "M2",
+                    "severity": "ERROR" if ang.severity == "ACUTE" else "WARN",
+                    "kind": ang.severity,
+                    "title": f"{ang.net_name or 'NO_NET'} {ang.angle_deg:.1f}° {'锐角' if ang.severity == 'ACUTE' else '直角'}",
+                    "detail": (
+                        f"层 L{ang.layer_id} 拐点 ({ang.x:.1f}, {ang.y:.1f}) mil"
+                        + (" · T型分支" if ang.is_branch else " · 可自动 45° 倒角")
+                    ),
+                    "x": round(ang.x, 2),
+                    "y": round(ang.y, 2),
+                    "net": ang.net_name,
+                    "layer_id": ang.layer_id,
+                    "auto_chamferable": not ang.is_branch,
+                }
+            )
+
+    # M3: Decoupling issues
+    if decouple_audit is not None:
+        for idx, iss in enumerate(decouple_audit.issues):
+            overlays.append(
+                {
+                    "id": f"M3-{idx}",
+                    "module": "M3",
+                    "severity": iss.severity,
+                    "kind": iss.issue_type,
+                    "title": f"{iss.ic_designator}.{iss.ic_pad_num} [{iss.power_net}] {iss.issue_type}",
+                    "detail": iss.detail
+                    or (
+                        f"最近电容 {iss.nearest_cap or '无'}"
+                        + (f" ({iss.distance_mm:.2f} mm)" if iss.distance_mm is not None else "")
+                    ),
+                    "x": round(iss.x_mil, 2) if iss.x_mil is not None else None,
+                    "y": round(iss.y_mil, 2) if iss.y_mil is not None else None,
+                    "designator": iss.ic_designator,
+                    "net": iss.power_net,
+                    "layer_id": iss.layer_id,
+                }
+            )
+
+    # M4: Differential pairs & decoupled split segments
+    if diff_audit is not None:
+        for idx, pair in enumerate(diff_audit.pairs):
+            coupling = getattr(pair, "coupling", None)
+            if coupling is not None and coupling.decoupled_segments:
+                for s_idx, seg in enumerate(coupling.decoupled_segments):
+                    pts = (
+                        seg.points_mil
+                        if len(seg.points_mil) >= 2
+                        else [(seg.start_x_mil, seg.start_y_mil), (seg.end_x_mil, seg.end_y_mil)]
+                    )
+                    mid = pts[len(pts) // 2]
+                    overlays.append(
+                        {
+                            "id": f"M4-{idx}-dec-{s_idx}",
+                            "module": "M4",
+                            "severity": "WARN",
+                            "kind": "DECOUPLED_SPLIT",
+                            "title": f"{pair.pos_net}/{pair.neg_net} 解耦分叉 ({pair.protocol})",
+                            "detail": f"失耦段长 {seg.length_mm:.2f} mm，最大间距 {seg.max_spacing_mm:.2f} mm",
+                            "x": round(mid[0], 2),
+                            "y": round(mid[1], 2),
+                            "net": pair.pos_net,
+                            "layer_id": seg.layer_id,
+                            "points": _round_pts(pts),
+                        }
+                    )
+            if pair.status != "OK":
+                # Pick first track midpoint on pos_net as focus coordinate
+                focus_x, focus_y = None, None
+                for tr in pcb.tracks:
+                    if tr.net_name in (pair.pos_net, pair.neg_net):
+                        focus_x = round((tr.x1 + tr.x2) * 0.5, 2)
+                        focus_y = round((tr.y1 + tr.y2) * 0.5, 2)
+                        break
+                overlays.append(
+                    {
+                        "id": f"M4-{idx}",
+                        "module": "M4",
+                        "severity": "ERROR" if pair.status == "UNROUTED" else "WARN",
+                        "kind": f"DIFF_{pair.status}",
+                        "title": f"{pair.pos_net}/{pair.neg_net} ({pair.protocol}) Skew={pair.skew_mm:.3f}mm",
+                        "detail": pair.reason
+                        or f"P={pair.pos_length_mm:.2f}mm, N={pair.neg_length_mm:.2f}mm, 阈值={pair.skew_threshold_mm:.2f}mm",
+                        "x": focus_x,
+                        "y": focus_y,
+                        "net": pair.pos_net,
+                    }
+                )
+
+    # M5: Power modules, split-plane crossings, analog/power mixing, ground issues
+    if ground_audit is not None:
+        for idx, pm in enumerate(ground_audit.power_modules):
+            bx1, by1, bx2, by2 = pm.bbox_mil
+            overlays.append(
+                {
+                    "id": f"M5-pm-{idx}",
+                    "module": "M5",
+                    "severity": pm.status if pm.status in ("ERROR", "WARN") else "INFO",
+                    "kind": f"POWER_MODULE_{pm.module_type}",
+                    "title": f"{pm.designator} ({pm.model}) GND 覆盖 {pm.ic_gnd_coverage_pct:.0f}%",
+                    "detail": (
+                        f"{pm.module_type} · VIN={pm.vin_net or '-'} VOUT={pm.vout_net or '-'} "
+                        f"· 回流{'连续' if pm.return_path_continuous else '割裂'}"
+                    ),
+                    "x": round((bx1 + bx2) * 0.5, 2),
+                    "y": round((by1 + by2) * 0.5, 2),
+                    "bbox": [round(v, 2) for v in pm.bbox_mil],
+                    "designator": pm.designator,
+                    "layer_id": pm.layer_id,
+                }
+            )
+        for idx, sc in enumerate(ground_audit.split_crossings[:60]):
+            overlays.append(
+                {
+                    "id": f"M5-split-{idx}",
+                    "module": "M5",
+                    "severity": sc.severity,
+                    "kind": sc.kind,
+                    "title": f"{sc.net_name} 跨参考缝 ({sc.from_ground}→{sc.to_ground or '空洞'})",
+                    "detail": sc.detail,
+                    "x": round(sc.x_mil, 2),
+                    "y": round(sc.y_mil, 2),
+                    "segment": [
+                        round(sc.entry_x_mil, 2),
+                        round(sc.entry_y_mil, 2),
+                        round(sc.exit_x_mil, 2),
+                        round(sc.exit_y_mil, 2),
+                    ],
+                    "net": sc.net_name,
+                    "layer_id": sc.layer_id,
+                }
+            )
+        for idx, dm in enumerate(ground_audit.domain_mixing[:30]):
+            overlays.append(
+                {
+                    "id": f"M5-mix-{idx}",
+                    "module": "M5",
+                    "severity": dm.severity,
+                    "kind": dm.kind,
+                    "title": f"混排: {dm.analog_item} ↔ {dm.power_item} ({dm.distance_mm:.1f}mm)",
+                    "detail": dm.detail,
+                    "x": round(dm.x_mil, 2),
+                    "y": round(dm.y_mil, 2),
+                    "segment": [
+                        round(dm.x_mil, 2),
+                        round(dm.y_mil, 2),
+                        round(dm.power_x_mil, 2),
+                        round(dm.power_y_mil, 2),
+                    ],
+                    "designator": dm.analog_item,
+                }
+            )
+        for idx, gi in enumerate(ground_audit.issues[:40]):
+            # Avoid duplicating split crossings already emitted above when they share coords/title
+            overlays.append(
+                {
+                    "id": f"M5-iss-{idx}",
+                    "module": "M5",
+                    "severity": gi.severity,
+                    "kind": gi.code,
+                    "title": gi.title,
+                    "detail": gi.detail,
+                    "x": round(gi.x_mil, 2) if gi.x_mil is not None else None,
+                    "y": round(gi.y_mil, 2) if gi.y_mil is not None else None,
+                    "net": gi.net_name,
+                    "designator": gi.designator,
+                    "layer_id": gi.layer_id,
+                }
+            )
+
+    return overlays
+
+
+def serialize_pcb_geometry(
+    pcb: PcbModel,
+    *,
+    silk_audit: SilkscreenAuditReport | None = None,
+    angles: list[CornerIssue] | None = None,
+    decouple_audit: DecouplingAuditSummary | None = None,
+    diff_audit: DiffPairAuditResult | None = None,
+    ground_audit: GroundAuditSummary | None = None,
+) -> dict[str, Any]:
+    """Serialize `PcbModel` and M1-M5 diagnostic overlays into `studio-geometry-v1` JSON."""
+    vx, vy, vw, vh = _compute_view_box(pcb)
+    bounds = {
+        "min_x": round(vx, 2),
+        "min_y": round(-(vy + vh), 2),
+        "max_x": round(vx + vw, 2),
+        "max_y": round(-vy, 2),
+        "width": round(vw, 2),
+        "height": round(vh, 2),
+        "svg_viewbox": [round(vx, 2), round(vy, 2), round(vw, 2), round(vh, 2)],
+    }
+
+    outlines = [_round_pts(poly) for poly in decode_outline_polygons(pcb.board_outline) if len(poly) >= 3]
+    cutouts = [_round_pts(poly) for poly in decode_outline_polygons(pcb.board_cutouts) if len(poly) >= 3]
+
+    keepouts: list[dict[str, Any]] = []
+    for kr in pcb.keepout_regions:
+        polys = [_round_pts(poly) for poly in _iter_pour_polygons(kr.path) if len(poly) >= 3]
+        if polys:
+            keepouts.append(
+                {
+                    "layer_id": int(kr.layer_id),
+                    "prohibit_types": list(kr.prohibit_types),
+                    "polygons": polys,
+                }
+            )
+
+    pours: list[dict[str, Any]] = []
+    pour_layers = sorted({p.layer_id for p in pcb.pours})
+    for lid in pour_layers:
+        regions, _ = deduplicate_layer_regions(pcb, lid, allowed_nets=None)
+        for reg in regions:
+            outer = _round_pts(reg.outer)
+            if len(outer) < 3:
+                continue
+            holes = [_round_pts(h) for h in reg.holes if len(h) >= 3]
+            pours.append(
+                {
+                    "layer_id": int(lid),
+                    "net": reg.net_name,
+                    "outer": outer,
+                    "holes": holes,
+                }
+            )
+
+    pcb_arcs = list(getattr(pcb, "arcs", ()))
+    rendered_arc_ids = {a.arc_id for a in pcb_arcs}
+    tracks: list[dict[str, Any]] = []
+    for tr in pcb.tracks:
+        if tr.is_arc and tr.source_arc_id in rendered_arc_ids:
+            continue
+        tracks.append(
+            {
+                "id": tr.line_id,
+                "net": tr.net_name,
+                "layer_id": int(tr.layer_id),
+                "x1": round(tr.x1, 2),
+                "y1": round(tr.y1, 2),
+                "x2": round(tr.x2, 2),
+                "y2": round(tr.y2, 2),
+                "w": round(max(2.5, tr.width or 6.0), 2),
+                "locked": bool(tr.locked),
+            }
+        )
+
+    arcs: list[dict[str, Any]] = []
+    for arc in pcb_arcs:
+        arcs.append(
+            {
+                "id": arc.arc_id,
+                "net": arc.net_name,
+                "layer_id": int(arc.layer_id),
+                "x1": round(arc.start_x, 2),
+                "y1": round(arc.start_y, 2),
+                "x2": round(arc.end_x, 2),
+                "y2": round(arc.end_y, 2),
+                "angle": round(arc.angle, 2),
+                "w": round(max(2.5, arc.width or 6.0), 2),
+                "length": round(arc.arc_length, 2),
+                "points": _round_pts(arc.points),
+            }
+        )
+
+    pads: list[dict[str, Any]] = []
+    footprint_outlines: list[dict[str, Any]] = []
+    designators: list[dict[str, Any]] = []
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            pads.append(
+                {
+                    "id": p.pad_id,
+                    "comp_id": p.component_id,
+                    "designator": p.designator,
+                    "pad_num": p.pad_num,
+                    "net": p.net_name,
+                    "layer_id": int(p.layer_id),
+                    "x": round(p.x, 2),
+                    "y": round(p.y, 2),
+                    "w": round(max(4.0, p.width), 2),
+                    "h": round(max(4.0, p.height), 2),
+                    "angle": round(p.angle, 2),
+                    "tht": bool(p.is_through_hole),
+                }
+            )
+        for gfx in getattr(comp, "outline_graphics", ()):
+            if gfx.layer_id not in (3, 4) or len(gfx.points) < 2:
+                continue
+            footprint_outlines.append(
+                {
+                    "designator": comp.designator,
+                    "layer_id": int(gfx.layer_id),
+                    "closed": bool(gfx.closed),
+                    "w": round(max(1.5, min(8.0, gfx.width or 4.0)), 2),
+                    "points": _round_pts(gfx.points),
+                }
+            )
+        sk = comp.silkscreen
+        if sk is not None and sk.visible and sk.designator:
+            designators.append(
+                {
+                    "attr_id": sk.attr_id,
+                    "comp_id": sk.component_id,
+                    "designator": sk.designator,
+                    "layer_id": int(sk.layer_id),
+                    "x": round(sk.x, 2),
+                    "y": round(sk.y, 2),
+                    "angle": round(sk.angle, 2),
+                    "font_size": round(sk.font_size, 2),
+                    "stroke_width": round(sk.stroke_width, 2),
+                    "origin": sk.origin,
+                    "mirror": bool(sk.mirror),
+                    "locked": bool(sk.locked),
+                    "bbox": [round(v, 2) for v in sk.approx_bbox()],
+                }
+            )
+
+    vias: list[dict[str, Any]] = [
+        {
+            "id": v.via_id,
+            "net": v.net_name,
+            "x": round(v.x, 2),
+            "y": round(v.y, 2),
+            "d": round(max(6.0, v.diameter), 2),
+            "hole_d": round(max(3.0, v.hole_diameter), 2),
+        }
+        for v in pcb.vias
+    ]
+
+    strings: list[dict[str, Any]] = [
+        {
+            "string_id": st.string_id,
+            "text": st.text,
+            "layer_id": int(st.layer_id),
+            "x": round(st.x, 2),
+            "y": round(st.y, 2),
+            "angle": round(st.angle, 2),
+            "font_size": round(st.font_size, 2),
+            "stroke_width": round(st.stroke_width, 2),
+            "origin": st.origin,
+            "mirror": bool(st.mirror),
+            "locked": bool(st.locked),
+            "bbox": [round(v, 2) for v in st.approx_bbox()],
+        }
+        for st in pcb.silkscreen_texts
+    ]
+
+    overlays = _build_overlays(
+        pcb,
+        silk_audit=silk_audit,
+        angles=angles,
+        decouple_audit=decouple_audit,
+        diff_audit=diff_audit,
+        ground_audit=ground_audit,
+    )
+
+    diff_nets: dict[str, str] = {}
+    if diff_audit is not None:
+        for pair in diff_audit.pairs:
+            tag = "WARN" if pair.status == "WARN" else "OK"
+            diff_nets[pair.pos_net] = tag
+            diff_nets[pair.neg_net] = tag
+
+    analog_zone = None
+    if ground_audit is not None:
+        az = ground_audit.domain_zones.get("ANALOG")
+        if az and az.get("bbox_mil"):
+            analog_zone = {
+                "bbox": [round(float(v), 2) for v in az["bbox_mil"]],
+                "count": int(az.get("count", 0) or 0),
+                "designators": list(az.get("designators") or []),
+            }
+
+    return {
+        "schema_version": STUDIO_GEOMETRY_SCHEMA,
+        "pcb_title": pcb.title,
+        "bounds": bounds,
+        "stats": {
+            "components": len(pcb.components),
+            "tracks": len(tracks),
+            "arcs": len(arcs),
+            "vias": len(vias),
+            "pours": len(pours),
+            "nets": len(pcb.nets),
+            "silkscreen_designators": len(designators),
+            "silkscreen_strings": len(strings),
+        },
+        "layers": [
+            {"id": "board", "label": "板框与禁布区"},
+            {"id": "pours-L2", "label": "底层铺铜 (L2)"},
+            {"id": "pours-inner", "label": "内层铺铜"},
+            {"id": "pours-L1", "label": "顶层铺铜 (L1)"},
+            {"id": "tracks-L2", "label": "底层走线 (L2)"},
+            {"id": "tracks-inner", "label": "内层走线"},
+            {"id": "tracks-L1", "label": "顶层走线 (L1)"},
+            {"id": "pads", "label": "焊盘"},
+            {"id": "vias", "label": "过孔"},
+            {"id": "footprint-outlines", "label": "封装外框"},
+            {"id": "silkscreen", "label": "丝印位号与标脚"},
+            {"id": "overlays", "label": "M1–M5 诊断红线"},
+        ],
+        "outlines": outlines,
+        "cutouts": cutouts,
+        "keepouts": keepouts,
+        "pours": pours,
+        "tracks": tracks,
+        "arcs": arcs,
+        "pads": pads,
+        "vias": vias,
+        "footprint_outlines": footprint_outlines,
+        "silkscreen": {
+            "designators": designators,
+            "strings": strings,
+        },
+        "diff_nets": diff_nets,
+        "analog_zone": analog_zone,
+        "overlays": overlays,
+    }
+
+
+def apply_canvas_ops_to_geometry(
+    base_geom: dict[str, Any],
+    canvas_ops: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply `live-canvas-ops-v1` changes in memory to produce `(after_geom, diff_meta)`."""
+    after = dict(base_geom)
+    after["silkscreen"] = {
+        "designators": copy.deepcopy(base_geom.get("silkscreen", {}).get("designators", [])),
+        "strings": copy.deepcopy(base_geom.get("silkscreen", {}).get("strings", [])),
+    }
+    after["tracks"] = copy.deepcopy(base_geom.get("tracks", []))
+    after["stats"] = dict(base_geom.get("stats", {}))
+
+    ops = canvas_ops or {}
+    moved_designators: list[dict[str, Any]] = []
+    added_strings: list[dict[str, Any]] = []
+    modified_tracks: list[dict[str, Any]] = []
+    added_tracks: list[dict[str, Any]] = []
+
+    designators = after["silkscreen"]["designators"]
+    by_attr_id = {str(d.get("attr_id", "")): d for d in designators if d.get("attr_id")}
+    by_des = {str(d.get("designator", "")): d for d in designators if d.get("designator")}
+
+    for mod in ops.get("modify_attributes") or []:
+        if not isinstance(mod, dict):
+            continue
+        pid = str(mod.get("primitiveId") or "")
+        des = str(mod.get("designator") or "")
+        target = by_attr_id.get(pid) or by_des.get(des)
+        if target is None:
+            continue
+        old_bbox = list(target.get("bbox") or [0.0, 0.0, 0.0, 0.0])
+        old_cx = round((old_bbox[0] + old_bbox[2]) * 0.5, 2)
+        old_cy = round((old_bbox[1] + old_bbox[3]) * 0.5, 2)
+        old_angle = float(target.get("angle", 0.0))
+
+        new_x = float(mod.get("x", target.get("x", 0.0)))
+        new_y = float(mod.get("y", target.get("y", 0.0)))
+        new_angle = float(mod.get("rotation", target.get("angle", 0.0)))
+        new_fs = float(mod.get("fontSize", target.get("font_size", 35.0)))
+        new_sw = float(mod.get("lineWidth", target.get("stroke_width", 6.0)))
+        origin = str(mod.get("origin") or target.get("origin") or "LEFT_BOTTOM")
+        mirror = bool(mod.get("mirror", target.get("mirror", False)))
+
+        new_bbox = [
+            round(v, 2)
+            for v in silkscreen_bbox_for_pose(
+                str(target.get("designator") or des),
+                new_x,
+                new_y,
+                new_angle,
+                new_fs,
+                origin=origin,
+                mirror=mirror,
+                stroke_width=new_sw,
+            )
+        ]
+        target["x"] = round(new_x, 2)
+        target["y"] = round(new_y, 2)
+        target["angle"] = round(new_angle, 2)
+        target["font_size"] = round(new_fs, 2)
+        target["stroke_width"] = round(new_sw, 2)
+        target["origin"] = origin
+        target["mirror"] = mirror
+        target["bbox"] = new_bbox
+        target["is_modified"] = True
+
+        new_cx = round((new_bbox[0] + new_bbox[2]) * 0.5, 2)
+        new_cy = round((new_bbox[1] + new_bbox[3]) * 0.5, 2)
+        moved_designators.append(
+            {
+                "designator": str(target.get("designator") or des),
+                "attr_id": str(target.get("attr_id") or pid),
+                "from_cx": old_cx,
+                "from_cy": old_cy,
+                "to_cx": new_cx,
+                "to_cy": new_cy,
+                "from_angle": round(old_angle, 1),
+                "to_angle": round(new_angle, 1),
+                "old_bbox": old_bbox,
+                "new_bbox": new_bbox,
+            }
+        )
+
+    strings = after["silkscreen"]["strings"]
+    for idx, cs in enumerate(ops.get("create_strings") or []):
+        if not isinstance(cs, dict):
+            continue
+        text = str(cs.get("text") or "")
+        x = float(cs.get("x", 0.0))
+        y = float(cs.get("y", 0.0))
+        angle = float(cs.get("rotation", 0.0))
+        fs = float(cs.get("fontSize", 35.0))
+        sw = float(cs.get("lineWidth", 6.0))
+        origin = str(cs.get("origin") or "LEFT_BOTTOM")
+        mirror = bool(cs.get("mirror", False))
+        bbox = [
+            round(v, 2)
+            for v in silkscreen_bbox_for_pose(
+                text,
+                x,
+                y,
+                angle,
+                fs,
+                origin=origin,
+                mirror=mirror,
+                stroke_width=sw,
+            )
+        ]
+        item = {
+            "string_id": f"preview_str_{idx + 1}",
+            "text": text,
+            "layer_id": int(cs.get("layer", 3)),
+            "x": round(x, 2),
+            "y": round(y, 2),
+            "angle": round(angle, 2),
+            "font_size": round(fs, 2),
+            "stroke_width": round(sw, 2),
+            "origin": origin,
+            "mirror": mirror,
+            "locked": False,
+            "bbox": bbox,
+            "is_new": True,
+        }
+        strings.append(item)
+        added_strings.append(
+            {
+                "designator": str(cs.get("designator") or ""),
+                "pin_number": str(cs.get("pinNumber") or ""),
+                "text": text,
+                "x": round((bbox[0] + bbox[2]) * 0.5, 2),
+                "y": round((bbox[1] + bbox[3]) * 0.5, 2),
+                "bbox": bbox,
+            }
+        )
+
+    tracks = after["tracks"]
+    track_by_id = {str(t.get("id") or ""): t for t in tracks if t.get("id")}
+    for ml in ops.get("modify_lines") or []:
+        if not isinstance(ml, dict):
+            continue
+        lid = str(ml.get("primitiveId") or "")
+        t = track_by_id.get(lid)
+        if t is None:
+            continue
+        old_coords = [t["x1"], t["y1"], t["x2"], t["y2"]]
+        t["x1"] = round(float(ml.get("startX", t["x1"])), 2)
+        t["y1"] = round(float(ml.get("startY", t["y1"])), 2)
+        t["x2"] = round(float(ml.get("endX", t["x2"])), 2)
+        t["y2"] = round(float(ml.get("endY", t["y2"])), 2)
+        t["is_modified"] = True
+        modified_tracks.append(
+            {
+                "id": lid,
+                "old": old_coords,
+                "new": [t["x1"], t["y1"], t["x2"], t["y2"]],
+            }
+        )
+
+    for idx, cl in enumerate(ops.get("create_lines") or []):
+        if not isinstance(cl, dict):
+            continue
+        seg = {
+            "id": f"preview_chamfer_{idx + 1}",
+            "net": str(cl.get("net") or ""),
+            "layer_id": int(cl.get("layer", 1)),
+            "x1": round(float(cl.get("startX", 0.0)), 2),
+            "y1": round(float(cl.get("startY", 0.0)), 2),
+            "x2": round(float(cl.get("endX", 0.0)), 2),
+            "y2": round(float(cl.get("endY", 0.0)), 2),
+            "w": round(max(2.5, float(cl.get("lineWidth", 6.0))), 2),
+            "locked": False,
+            "is_new": True,
+        }
+        tracks.append(seg)
+        added_tracks.append(
+            {
+                "x1": seg["x1"],
+                "y1": seg["y1"],
+                "x2": seg["x2"],
+                "y2": seg["y2"],
+                "w": seg["w"],
+                "layer_id": seg["layer_id"],
+                "net": seg["net"],
+            }
+        )
+
+    after["stats"]["tracks"] = len(tracks)
+    after["stats"]["silkscreen_strings"] = len(strings)
+
+    diff_meta = {
+        "moved_designators": moved_designators,
+        "added_strings": added_strings,
+        "modified_tracks": modified_tracks,
+        "added_tracks": added_tracks,
+        "summary": {
+            "moved_count": len(moved_designators),
+            "added_strings_count": len(added_strings),
+            "modified_tracks_count": len(modified_tracks),
+            "added_tracks_count": len(added_tracks),
+        },
+    }
+    return after, diff_meta
