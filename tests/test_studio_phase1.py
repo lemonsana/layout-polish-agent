@@ -33,8 +33,12 @@ from layout_polish.studio.geometry import (  # noqa: E402
     apply_canvas_ops_to_geometry,
     serialize_pcb_geometry,
 )
-from layout_polish.studio.launcher import find_studio_dist_dir, launch_studio  # noqa: E402
-from layout_polish.studio.workspace import StudioWorkspaceManager  # noqa: E402
+from layout_polish.studio.launcher import StudioJsApi, find_studio_dist_dir, launch_studio  # noqa: E402
+from layout_polish.studio.workspace import (  # noqa: E402
+    StudioWorkspaceManager,
+    default_samples_dirs,
+    get_bundle_root,
+)
 
 SAMPLES_DIR = ROOT / "samples"
 
@@ -347,6 +351,72 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                 self.assertEqual(res["mode"], "pywebview")
                 fake_webview.create_window.assert_called_once()
                 fake_webview.start.assert_called_once()
+
+    def test_busy_port_fallback_and_js_api_dialogs(self) -> None:
+        import socket
+
+        fake_webview = mock.MagicMock()
+        fake_webview.FileDialog.FOLDER = 20
+        fake_webview.FileDialog.OPEN = 10
+        api = StudioJsApi(fake_webview)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sample_epro2 = tmp_path / "demo.epro2"
+            sample_epro2.write_bytes(b"PK\x03\x04demo")
+
+            fake_win = mock.MagicMock()
+            fake_win.create_file_dialog.side_effect = [[str(tmp_path)], [str(sample_epro2)]]
+            api.bind_window(fake_win)
+
+            folder_res = api.pick_project_folder()
+            self.assertTrue(folder_res["ok"])
+            self.assertEqual(folder_res["path"], str(tmp_path))
+
+            file_res = api.pick_epro2_file()
+            self.assertTrue(file_res["ok"])
+            self.assertEqual(file_res["filename"], "demo.epro2")
+            self.assertEqual(base64.b64decode(file_res["content_base64"]), b"PK\x03\x04demo")
+
+            fake_dist = tmp_path / "dist"
+            fake_dist.mkdir()
+            (fake_dist / "index.html").write_text("<html><head></head><body>ok</body></html>", encoding="utf-8")
+
+            # Occupy an ephemeral port to verify launch_studio automatically falls back to port=0
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            busy_port = sock.getsockname()[1]
+            try:
+                with (
+                    mock.patch("layout_polish.studio.launcher.find_studio_dist_dir", return_value=fake_dist),
+                    mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                ):
+                    res = launch_studio(host="127.0.0.1", port=busy_port, use_browser=False)
+                    self.assertTrue(res["ok"])
+                    self.assertNotEqual(res["port"], busy_port)
+            finally:
+                sock.close()
+
+    def test_bundle_root_and_png_to_ico_builder(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            from build_studio_exe import png_to_ico  # type: ignore[import-not-found]
+        finally:
+            sys.path.pop(0)
+
+        self.assertTrue(any(d.name == "samples" for d in default_samples_dirs()))
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+            sys, "_MEIPASS", str(ROOT), create=True
+        ):
+            self.assertEqual(get_bundle_root(), ROOT.resolve())
+
+        logo_png = ROOT / "extensions" / "layout-polish-eext" / "images" / "logo.png"
+        with tempfile.TemporaryDirectory() as tmp:
+            ico_out = png_to_ico(logo_png, Path(tmp) / "studio.ico")
+            raw = ico_out.read_bytes()
+            self.assertEqual(raw[:6], b"\x00\x00\x01\x00\x01\x00")
+            self.assertIn(b"\x89PNG\r\n\x1a\n", raw[22:32])
 
 
 if __name__ == "__main__":

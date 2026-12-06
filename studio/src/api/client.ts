@@ -10,6 +10,18 @@ import type {
 declare global {
   interface Window {
     __LP_SESSION_TOKEN__?: string;
+    pywebview?: {
+      api?: {
+        pick_project_folder?: () => Promise<{ ok: boolean; path?: string; cancelled?: boolean; error?: string }>;
+        pick_epro2_file?: () => Promise<{
+          ok: boolean;
+          filename?: string;
+          content_base64?: string;
+          cancelled?: boolean;
+          error?: string;
+        }>;
+      };
+    };
   }
 }
 

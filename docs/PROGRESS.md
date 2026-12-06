@@ -6,7 +6,7 @@
 
 ## 1. 当前总体状态
 
-- **当前版本**：`v0.9.0`（在 v0.8.0 完整底座与 v0.9.0 Live Canvas 画布直连模式基础上，已完成 **Phase 1 · 双轨协同独立桌面工作台 `LayoutPolish Studio` MVP**：Vite + React + TypeScript + Tailwind 三栏专业 EDA 工作台 + 全屏交互式 SVG CAD 画布 + 拉杆/双栏前后对比 + 参数实时预演 + 安全写回与 `.epcb2.bak` 快照时间线 + `.epro2` 全窗拖放解包导入 + `pywebview` Edge WebView2 桌面壳，并完整保留 `.eext` 实时直连与 CLI/MCP 能力）
+- **当前版本**：`v0.9.0`（已完成 **Phase 1 · 双轨协同独立桌面工作台 `LayoutPolish Studio` MVP + Qoder 悬浮胶囊 / VS Code / Obsidian 极简 UI 重构 + 零黑框双击运行 Windows `.exe` 打包器**：`FloatingRail` 悬浮圆角胶囊导航 + 单一可折叠 `ContextDrawer` 工作区 + 浅色/Obsidian 深色双主题 + 原生文件夹/文件对话框 + `scripts/build_studio_exe.py` 一键生成 `dist/LayoutPolishStudio.exe`，完整保留 `.eext` 实时直连与 CLI/MCP 能力）
 - **实测环境**：`JLCEDA Pro 4.1.123.e61f456f`（Windows，Python `3.13.4`）
 - **仓库地址**：https://github.com/lemonsana/layout-polish-agent
 - **赛事立项状态**：已在立创开源平台提交立项申请（当前状态：**审核中**）
@@ -46,11 +46,11 @@
   - 新增 `src/layout_polish/server/live_snapshot.py`（`LiveSnapshotManager`）与受 `X-LayoutPolish-Token` / Origin 白名单 / 体积上限（`413`）/ `.epru` 解压炸弹门禁保护的 `/api/live/snapshot`、`/api/live/snapshots`、`/api/live/cleanup` 接口：支持 `.epro2` base64 受控临时目录解包 + 活跃 PCB UUID/名称精确匹配、`getDocumentSource` + `getDocumentFootprintSources`（及空封装时组件焊盘回退合成）降级组装，并在桥接停机与 LRU 淘汰时自动清理临时目录；
   - 升级 `extensions/layout-polish-eext/dist/index.js` 与 `src/layout_polish/server/static/`（`index.html`、`style.css`、`renderers.js`、`app.js`）：提供置顶选项「当前画布（实时直连）」（完整保留本地 `.eprj3` 磁盘模式）、iframe 直调 + `sys_MessageBus.rpcService` 双通道容错、单命令组原子应用（支持 `Ctrl+Z` 撤销、异常自动回滚、M2 可选自动 `rebuildAllCopperRegions()`）、应用后自动复抓支持一键生成前后红线对比报告，以及 M1–M5 告警明细点击即调用 `navigateToCoordinates(x, y)` 居中跳转画布；
   - 升级版本至 `v0.9.0` 并打包生成 `dist/layout-polish-agent_v0.9.0.eext`（同步 `extensions/layout-polish-eext/iframe/index.html`），新增 `tests/test_live_canvas.py` 并补充 `tests/test_bridge_and_ui.py` / `tests/test_eext_extension.py`，全量测试全部通过且经 JLCEDA Pro V4.1.123 实机闭环验证单命令组 M1+M2+铺铜重建与单步 `Ctrl+Z` 完整撤销。
-- [x] **双轨协同独立桌面工作台 Phase 1（`studio/` & `src/layout_polish/studio/`）**：
-  - 完成 `studio/`（Vite + React 18 + TypeScript + Tailwind CSS）三栏专业工作台构建并随包输出至 `src/layout_polish/studio/web_dist/`；
-  - 新增 `src/layout_polish/studio/`（`geometry.py`、`workspace.py`、`launcher.py`、`__main__.py`）与 `server/app.py` 路由 `/studio`、`/api/studio/{geometry,snapshots,import-epro2,preview,apply}` 及 CLI 子命令 `layout-polish studio` / `layout-polish-studio`；
-  - 支持全屏缩放拖拽画布、M1–M5 告警列表点击居中脉冲聚焦、Dry-Run 0.1s 参数实时调参 + 拉杆对比（Split Curtain）/ 同步双栏对比、安全写回与 `.epcb2.bak` 快照时间线对比、全窗拖放 `.epro2` 解包导入、12 家模型配置弹窗与可选 `pywebview` 原生窗口启动；
-  - 新增 `tests/test_studio_phase1.py`，全量测试 **110/110** 通过。
+- [x] **双轨协同独立桌面工作台 Phase 1 & 极简 UI / 零黑框 `.exe`（`studio/`、`src/layout_polish/studio/`、`scripts/build_studio_exe.py`）**：
+  - 完成 `studio/`（Vite + React 18 + TypeScript + Tailwind CSS）重构为 **Qoder 悬浮胶囊侧边栏 + VS Code / Obsidian 极简风格**（`FloatingRail.tsx` + 单一可折叠 `ContextDrawer.tsx` + 面包屑 `TopBar.tsx` + Qoder 浅色/Obsidian 深色双主题），构建产物随包输出至 `src/layout_polish/studio/web_dist/`；
+  - 新增 `src/layout_polish/studio/`（`geometry.py`、`workspace.py`、`launcher.py`、`__main__.py`）与 `server/app.py` 路由 `/studio`、`/api/studio/{geometry,snapshots,import-epro2,preview,apply}` 及 `StudioJsApi` 原生系统对话框、`SO_REUSEADDR` 端口冲突自动避让与 CLI 子命令 `layout-polish studio` / `layout-polish-studio`；
+  - 新增 `scripts/build_studio_exe.py`（纯标准库 PNG 转 ICO + `--windowed --noconsole --onefile`），生成双击即跑的零黑框桌面可执行文件 `dist/LayoutPolishStudio.exe`（PE Subsystem=2 GUI，内置 3 套脱敏测试板，绝不包含 `_raw_epro2`）；
+  - 新增 `tests/test_studio_phase1.py`，全量测试 **112/112** 通过。
 - [x] **工程化基础设施**：`tests/` 共 14 个自动化测试套件（全量通过）、`.gitattributes` 强制 LF 换行、完整分层 `AGENTS.md` 规则、4 个按需 `.agents/skills/` 技能及 `docs/` 真相源文档。
 
 ---
@@ -72,7 +72,20 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-06 · Studio Phase 1 独立桌面工作台 MVP）
+## 5. 最新会话交接摘要（2026-12-06 · Studio 极简 UI 重构 & 零黑框双击 `.exe` 交付）
+
+- **本次会话完成**：
+  - **UI 极简重构（Qoder 悬浮胶囊侧边栏 + VS Code / Obsidian 风格）**：新增 `studio/src/components/FloatingRail.tsx`（左侧圆角悬浮胶囊导航 + 顶部 `+` 快速导入菜单 + 底部设置/主题/在线状态徽标）与单一可折叠 `ContextDrawer.tsx`（`工作区与快照`、`体检 M1–M5`、`调优与写回`、`图层`、`AI 副驾驶`、`诊断报告`），精简 `TopBar.tsx` 面包屑与居中视图切换，支持 Qoder 浅色（默认）与 Obsidian 深色一键切换，点击当前 Rail 图标即可折叠抽屉释放 ~95% 全屏画布；
+  - **冻结桌面端加固与原生对话框**：在 `src/layout_polish/studio/workspace.py` 与 `launcher.py` 中新增 `get_bundle_root()`、`default_samples_dirs()`、`StudioJsApi`（通过 `window.pywebview.api` 调起 Windows 原生文件夹/文件选择器）、`_ensure_std_streams()`（兼容 `--noconsole` 无控制台流）以及 `_is_tcp_port_open` 主动探测（彻底解决 Windows `SO_REUSEADDR` 导致 8765 被占用时静默撞车问题）；
+  - **零黑框 Windows 单文件 `.exe` 构建器**：新增 `scripts/build_studio_exe.py`（纯 Python 将 `logo.png` 封入 `.ico` 图标并检查 PE `Subsystem=2` GUI），成功构建 `dist/LayoutPolishStudio.exe`（19.3 MB，零黑框），实机启动验证 `/api/health`、`studio_ui_ready: true`、`/studio` 与内置 3 套公开板卡加载通过。
+- **验证状态**：
+  - `studio/` 前端构建 `tsc --noEmit && vite build` 通过；
+  - `python scripts/build_studio_exe.py --skip-frontend-build` 输出 `dist/LayoutPolishStudio.exe`（19.3 MB，PE Subsystem=2 GUI）并完成实机启动冒烟；
+  - `PYTHONPATH=src python -m unittest discover -s tests -v` **112/112 全部通过（OK）**。
+
+---
+
+### 上一次会话交接摘要（2026-12-06 · Studio Phase 1 独立桌面工作台 MVP）
 
 - **本次会话完成**：
   - **规则核查与双轨协同确立**：核实嘉立创 EDA「AI驱动硬件开发工具生态热身赛」官方规则，确认在单一参赛项目内采用「独立桌面工作台为主端 + 保留 `.eext` Live Canvas 扩展」的双轨协同方案完全合规。

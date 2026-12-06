@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -14,7 +16,77 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from layout_polish.studio.workspace import find_studio_dist_dir
+from layout_polish.studio.workspace import default_samples_dirs, find_studio_dist_dir
+
+
+class StudioJsApi:
+    """Native desktop bridge exposed to `window.pywebview.api` inside the `.exe` / WebView2 shell."""
+
+    def __init__(self, webview_mod: Any = None) -> None:
+        self._webview = webview_mod
+        self._window: Any = None
+
+    def bind_window(self, window: Any) -> None:
+        self._window = window
+
+    def _folder_dialog_type(self) -> Any:
+        if self._webview is not None:
+            fd = getattr(self._webview, "FileDialog", None)
+            if fd is not None and hasattr(fd, "FOLDER"):
+                return fd.FOLDER
+            return getattr(self._webview, "FOLDER_DIALOG", 20)
+        return 20
+
+    def _open_dialog_type(self) -> Any:
+        if self._webview is not None:
+            fd = getattr(self._webview, "FileDialog", None)
+            if fd is not None and hasattr(fd, "OPEN"):
+                return fd.OPEN
+            return getattr(self._webview, "OPEN_DIALOG", 10)
+        return 10
+
+    def pick_project_folder(self) -> dict[str, Any]:
+        """Prompt the user to pick a local `.eprj3` project folder via native OS dialog."""
+        if self._window is None:
+            return {"ok": False, "error": "桌面窗口未就绪"}
+        res = self._window.create_file_dialog(self._folder_dialog_type())
+        if not res:
+            return {"ok": False, "cancelled": True}
+        selected = str(res[0] if isinstance(res, (list, tuple)) else res)
+        return {"ok": True, "path": selected}
+
+    def pick_epro2_file(self) -> dict[str, Any]:
+        """Prompt the user to pick a `.epro2` archive and return base64 payload."""
+        if self._window is None:
+            return {"ok": False, "error": "桌面窗口未就绪"}
+        res = self._window.create_file_dialog(
+            self._open_dialog_type(),
+            allow_multiple=False,
+            file_types=("JLCEDA Pro Archive (*.epro2;*.zip)", "All files (*.*)"),
+        )
+        if not res:
+            return {"ok": False, "cancelled": True}
+        file_path = Path(str(res[0] if isinstance(res, (list, tuple)) else res))
+        if not file_path.is_file():
+            return {"ok": False, "error": f"文件不存在：{file_path}"}
+        raw = file_path.read_bytes()
+        return {
+            "ok": True,
+            "filename": file_path.name,
+            "content_base64": base64.b64encode(raw).decode("ascii"),
+        }
+
+
+def _is_tcp_port_open(host: str, port: int) -> bool:
+    """Return True if a service is already listening on `(host, port)`."""
+    if port <= 0:
+        return False
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
 
 
 def _find_edge_or_chrome() -> str | None:
@@ -86,6 +158,9 @@ def launch_studio(
     auto_open: bool = True,
 ) -> dict[str, Any]:
     """Start local bridge server and open LayoutPolish Studio in pywebview or browser app mode."""
+    from layout_polish.server.app import BridgeBackend, _ensure_std_streams, create_server
+
+    _ensure_std_streams()
     dist_dir = find_studio_dist_dir()
     if dist_dir is None and not dev_url:
         raise FileNotFoundError(
@@ -93,14 +168,28 @@ def launch_studio(
             "请先在 studio/ 目录执行 npm run build。"
         )
 
-    from layout_polish.server.app import create_server
-
-    httpd = create_server(
-        host=host,
-        port=port,
+    backend = BridgeBackend(
         lceda_bin=lceda_bin,
-        write_state=True,
+        samples_dirs=default_samples_dirs(),
     )
+    bind_port = 0 if (port != 0 and _is_tcp_port_open(host, port)) else port
+    try:
+        httpd = create_server(
+            host=host,
+            port=bind_port,
+            backend=backend,
+            write_state=True,
+        )
+    except OSError:
+        if bind_port == 0:
+            raise
+        httpd = create_server(
+            host=host,
+            port=0,
+            backend=backend,
+            write_state=True,
+        )
+
     actual_port = int(httpd.server_address[1])
     token = httpd.session_token
     url = _build_studio_url(host, actual_port, token, project=project, dev_url=dev_url)
@@ -123,26 +212,30 @@ def launch_studio(
 
         if webview_mod is not None:
             mode = "pywebview"
-            webview_mod.create_window(
-                "LayoutPolish Studio — JLCEDA PCB 智能体检与丝印工作台",
+            js_api = StudioJsApi(webview_mod)
+            window = webview_mod.create_window(
+                "LayoutPolish Studio",
                 url,
                 width=width,
                 height=height,
-                min_size=(1100, 700),
-                background_color="#0B0F17",
+                min_size=(1060, 680),
+                background_color="#F5F5F7",
+                js_api=js_api,
             )
+            js_api.bind_window(window)
             start_kw: dict[str, Any] = {}
             if os.name == "nt":
                 start_kw["gui"] = "edgechromium"
             webview_mod.start(**start_kw)
         else:
-            if not use_browser:
+            if not use_browser and sys.stderr is not None:
                 print(
                     "[LayoutPolish Studio] 未检测到可选依赖 pywebview，已切换为独立浏览器窗口模式。\n"
                     '如需原生桌面窗口，可执行：pip install -e ".[studio]"',
                     file=sys.stderr,
                 )
-            print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
+            if sys.stderr is not None:
+                print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
             if auto_open:
                 _open_standalone_browser_window(url)
             try:
@@ -173,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", default=None, help="可选：启动时自动加载的 .eprj3 工程路径")
     parser.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
     parser.add_argument("--browser", action="store_true", help="强制使用独立浏览器 App 模式而非 pywebview")
-    parser.add_argument("--dev-url", default=None, help="可选：Vite 开发服务器地址（例如 http://127.0.0.1:5173）")
+    parser.add_argument("--dev-url", default=None, help="可选：Vite 前端开发服务器地址（例如 http://127.0.0.1:5173）")
     parser.add_argument("--width", type=int, default=1440, help="窗口默认宽度（默认 1440）")
     parser.add_argument("--height", type=int, default=900, help="窗口默认高度（默认 900）")
     args = parser.parse_args(argv)

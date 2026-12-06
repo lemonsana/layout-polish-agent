@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import sys
 import tempfile
 import zipfile
 from datetime import datetime
@@ -19,9 +20,39 @@ DEFAULT_STUDIO_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
 DEFAULT_STUDIO_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 
 
+def get_bundle_root() -> Path:
+    """Return PyInstaller `_MEIPASS` root when frozen, otherwise the repository root."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS")).resolve()
+    return services.REPO_ROOT
+
+
+def default_samples_dirs() -> list[Path]:
+    """Return existing sample directories for both source runs and frozen `.exe` bundles."""
+    candidates: list[Path] = [
+        get_bundle_root() / "samples",
+    ]
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "samples")
+    candidates.extend([services.REPO_ROOT / "samples", Path.cwd() / "samples"])
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for c in candidates:
+        try:
+            r = c.resolve()
+        except OSError:
+            continue
+        if r.is_dir() and r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
 def find_studio_dist_dir() -> Path | None:
-    """Locate built Studio SPA assets (`web_dist/` inside package or `studio/dist/`)."""
+    """Locate built Studio SPA assets (frozen bundle, package `web_dist/`, or `studio/dist/`)."""
+    bundle_root = get_bundle_root()
     candidates = [
+        bundle_root / "layout_polish" / "studio" / "web_dist",
         Path(__file__).resolve().parent / "web_dist",
         services.REPO_ROOT / "studio" / "dist",
     ]
@@ -37,6 +68,8 @@ class StudioWorkspaceManager:
     def __init__(self, workspace_dir: str | Path | None = None) -> None:
         if workspace_dir is not None:
             self.workspace_dir = Path(workspace_dir).resolve()
+        elif getattr(sys, "frozen", False):
+            self.workspace_dir = (Path.home() / ".layout_polish" / "studio_workspace").resolve()
         else:
             self.workspace_dir = (services.REPO_ROOT / ".layout_polish_studio_workspace").resolve()
 

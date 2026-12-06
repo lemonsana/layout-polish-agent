@@ -1,6 +1,7 @@
 export type ThemeMode = "dark" | "light";
 export type ViewportMode = "inspect" | "split" | "side-by-side";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
+export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "report";
 
 export interface ProjectEntry {
   name: string;

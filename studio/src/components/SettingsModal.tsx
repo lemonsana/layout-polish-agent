@@ -63,7 +63,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await onRefreshModels();
       setApiKey("");
       setStatusMsg(
-        `已保存 ${selectedVendor}（${res.model}），状态：${res.configured ? "已就绪" : "待配 Key"}`
+        `已保存 ${selectedVendor}（${res.model}）：${res.configured ? "已就绪" : "待配 Key"}`
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
@@ -79,7 +79,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await studioApi.testModel(selectedVendor);
       setStatusMsg(
         res.ok
-          ? `连通性正常（${res.model || selectedVendor}，${res.latency_ms ?? 0} ms）`
+          ? `连通正常（${res.model || selectedVendor}，${res.latency_ms ?? 0} ms）`
           : `测试未通过：${res.detail || "未知错误"}`
       );
     } catch (err) {
@@ -102,31 +102,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-2xl rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-[#1C1C1F]">
+        <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800">
           <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              12 家大模型配置 & 嘉立创 EDA CLI 环境检测
+            <Cpu className="h-4 w-4 text-zinc-600 dark:text-zinc-300" />
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              大模型配置 & 嘉立创 EDA CLI 检测
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="max-h-[78vh] space-y-5 overflow-y-auto p-5">
-          {/* 12 vendor readiness chips */}
           <div>
-            <div className="mb-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-              OpenAI 兼容厂商接入状态（API Key 仅保存在本地 `.env`，绝不上传 Git）
+            <div className="mb-2 text-xs text-zinc-500 dark:text-zinc-400">
+              12 家 OpenAI 兼容厂商（密钥仅保存于本机 `.env`）
             </div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
               {vendorList.map((v) => {
                 const active = v.id === selectedVendor;
                 return (
@@ -136,14 +135,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onClick={() => handleVendorChange(v.id)}
                     className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
                       active
-                        ? "border-amber-400 bg-amber-400/10 text-amber-700 dark:text-amber-300"
-                        : "border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300"
+                        ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-200 dark:bg-zinc-100 dark:text-zinc-950"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300"
                     }`}
                   >
                     <span className="truncate font-medium">{v.label}</span>
                     <span
-                      className={`ml-1.5 h-2 w-2 shrink-0 rounded-full ${
-                        v.configured ? "bg-emerald-400" : "bg-slate-400/50"
+                      className={`ml-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                        v.configured ? "bg-emerald-500" : "bg-zinc-400/50"
                       }`}
                     />
                   </button>
@@ -152,50 +151,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Vendor form */}
-          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-800 dark:text-slate-200">
-                当前编辑：{selectedVendor}
+              <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+                {selectedVendor}
               </span>
-              <span className="text-slate-500">
-                环境变量：{currentVendor?.env || "-"} ·{" "}
-                {currentVendor?.configured ? "已配置" : "未配置"}
+              <span className="text-zinc-500">
+                {currentVendor?.env || "-"} · {currentVendor?.configured ? "已配置" : "未配置"}
               </span>
             </div>
 
             <div className="grid gap-2.5 sm:grid-cols-2">
               <div className="sm:col-span-2">
-                <label className="mb-1 block text-[11px] text-slate-500">
-                  API Key（留空保存可仅修改模型名/接口地址）
+                <label className="mb-1 block text-[11px] text-zinc-500">
+                  API Key（留空保存可仅修改模型或接口地址）
                 </label>
-                <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900">
-                  <KeyRound className="h-3.5 w-3.5 text-slate-400" />
+                <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-950">
+                  <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
                   <input
                     type="password"
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
                     placeholder="sk-... / AIza..."
-                    className="w-full bg-transparent text-xs outline-none dark:text-slate-100"
+                    className="w-full bg-transparent text-xs outline-none dark:text-zinc-100"
                   />
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-slate-500">模型名称</label>
+                <label className="mb-1 block text-[11px] text-zinc-500">模型名称</label>
                 <input
                   type="text"
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-slate-500">Base URL</label>
+                <label className="mb-1 block text-[11px] text-zinc-500">Base URL</label>
                 <input
                   type="text"
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
             </div>
@@ -205,7 +202,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="button"
                 disabled={loading}
                 onClick={handleSave}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"
               >
                 {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 保存到 .env
@@ -214,35 +211,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="button"
                 disabled={loading}
                 onClick={handleTest}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
               >
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
                 测试连通性
               </button>
-              {statusMsg && (
-                <span className="text-xs text-amber-600 dark:text-amber-300">{statusMsg}</span>
-              )}
+              {statusMsg && <span className="text-xs text-zinc-600 dark:text-zinc-300">{statusMsg}</span>}
             </div>
           </div>
 
-          {/* JLCEDA CLI Doctor */}
-          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                <Stethoscope className="h-3.5 w-3.5 text-sky-400" />
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                <Stethoscope className="h-3.5 w-3.5 text-zinc-500" />
                 嘉立创 EDA 专业版 CLI 检测（lceda-pro doctor）
               </div>
               <button
                 type="button"
                 disabled={loading}
                 onClick={handleDoctor}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
               >
                 运行检测
               </button>
             </div>
             {doctorText && (
-              <pre className="max-h-40 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-300">
+              <pre className="max-h-40 overflow-auto rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] text-emerald-300">
                 {doctorText}
               </pre>
             )}

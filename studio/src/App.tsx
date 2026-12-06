@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { UploadCloud } from "lucide-react";
 import { studioApi } from "./api/client";
-import { LeftSidebar } from "./components/LeftSidebar";
+import { ContextDrawer } from "./components/ContextDrawer";
+import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
-import { RightInspector } from "./components/RightInspector";
 import { SettingsModal } from "./components/SettingsModal";
 import { TopBar } from "./components/TopBar";
 import type {
@@ -16,6 +16,7 @@ import type {
   OverlayItem,
   PreviewResponse,
   ProjectEntry,
+  RailTab,
   SnapshotItem,
   StudioGeometry,
   ThemeMode,
@@ -48,9 +49,18 @@ function readFileAsBase64(file: File): Promise<string> {
 }
 
 export function App() {
-  const [theme, setTheme] = useState<ThemeMode>("dark");
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem("lp_studio_theme");
+      return saved === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const [activeTab, setActiveTab] = useState<RailTab>("workspace");
+  const [drawerOpen, setDrawerOpen] = useState(true);
+
   const [bridgeOnline, setBridgeOnline] = useState(false);
-  const [bridgeVersion, setBridgeVersion] = useState("0.9.0");
   const [projects, setProjects] = useState<ProjectEntry[]>([]);
   const [selectedProject, setSelectedProject] = useState("");
   const [pcbTitles, setPcbTitles] = useState<string[]>([]);
@@ -77,15 +87,18 @@ export function App() {
 
   const [models, setModels] = useState<ModelVendor[]>([]);
   const [selectedModel, setSelectedModel] = useState("rules");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem("lp_studio_theme", theme);
+    } catch {
+      // ignore
+    }
   }, [theme]);
 
   const loadModels = useCallback(async () => {
@@ -145,7 +158,6 @@ export function App() {
         const h = await studioApi.getHealth();
         if (cancelled) return;
         setBridgeOnline(Boolean(h.ok));
-        setBridgeVersion(h.version || "0.9.0");
         const [projRes] = await Promise.all([studioApi.getProjects(), loadModels()]);
         if (cancelled) return;
         const list = projRes.projects || [];
@@ -167,6 +179,15 @@ export function App() {
       cancelled = true;
     };
   }, [loadBoard, loadModels]);
+
+  const handleSelectRailTab = (tab: RailTab) => {
+    if (drawerOpen && activeTab === tab) {
+      setDrawerOpen(false);
+    } else {
+      setActiveTab(tab);
+      setDrawerOpen(true);
+    }
+  };
 
   const handleSelectProject = async (path: string) => {
     setSelectedProject(path);
@@ -193,14 +214,31 @@ export function App() {
     await handleSelectProject(entry.path);
   };
 
-  const handleImportFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const file = files[0];
+  const handleOpenFolder = async () => {
+    const nativePick = window.pywebview?.api?.pick_project_folder;
+    if (nativePick) {
+      try {
+        const picked = await nativePick();
+        if (picked.ok && picked.path) {
+          await handleAddProjectPath(picked.path);
+        } else if (picked.error) {
+          setBannerError(picked.error);
+        }
+        return;
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    setActiveTab("workspace");
+    setDrawerOpen(true);
+  };
+
+  const importBase64Archive = async (filename: string, b64: string) => {
     setBusy(true);
     setBannerError(null);
     try {
-      const b64 = await readFileAsBase64(file);
-      const res = await studioApi.importEpro2(file.name, b64, false);
+      const res = await studioApi.importEpro2(filename, b64, false);
       const entry = res.project;
       setProjects((prev) => [entry, ...prev.filter((p) => p.path !== entry.path)]);
       setSelectedProject(entry.path);
@@ -210,6 +248,40 @@ export function App() {
       setBannerError(err instanceof Error ? err.message : String(err));
       setBusy(false);
     }
+  };
+
+  const handleImportFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    try {
+      const b64 = await readFileAsBase64(file);
+      await importBase64Archive(file.name, b64);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportEpro2Click = async () => {
+    const nativePick = window.pywebview?.api?.pick_epro2_file;
+    if (nativePick) {
+      try {
+        const picked = await nativePick();
+        if (picked.ok && picked.filename && picked.content_base64) {
+          await importBase64Archive(picked.filename, picked.content_base64);
+        } else if (picked.error) {
+          setBannerError(picked.error);
+        }
+        return;
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    const inp = document.createElement("input");
+    inp.type = "file";
+    inp.accept = ".epro2,.zip";
+    inp.onchange = () => void handleImportFiles(inp.files);
+    inp.click();
   };
 
   const handleRunPreview = async (
@@ -232,7 +304,7 @@ export function App() {
       setCompareAfter(res.after_geometry);
       setDiffMeta(res.diff_meta);
       setCompareLabel(
-        `Dry-Run 预演 (${command})：挪动 ${res.diff_meta.summary.moved_count} · 标脚 ${res.diff_meta.summary.added_strings_count} · 倒角 ${res.diff_meta.summary.added_tracks_count}`
+        `Dry-Run 预演 (${command}) · 挪动 ${res.diff_meta.summary.moved_count} · 标脚 ${res.diff_meta.summary.added_strings_count} · 倒角 ${res.diff_meta.summary.added_tracks_count}`
       );
       setViewportMode("split");
       return res;
@@ -338,9 +410,15 @@ export function App() {
     }
   };
 
+  const currentProjectObj = projects.find((p) => p.path === selectedProject);
+  const currentProjectName = currentProjectObj?.name || "";
+  const currentPcbTitle = geometry?.pcb_title || pcbTitles[pcbIndex] || "";
+  const hasCompare = Boolean(compareBefore && compareAfter);
+  const issueCount = geometry?.overlays?.length || 0;
+
   return (
     <div
-      className="relative flex h-full w-full flex-col bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+      className="relative flex h-full w-full flex-col bg-[#F5F5F7] text-zinc-900 dark:bg-[#141416] dark:text-zinc-100"
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -355,58 +433,90 @@ export function App() {
       }}
     >
       <TopBar
-        projects={projects}
-        selectedProject={selectedProject}
-        onSelectProject={(p) => void handleSelectProject(p)}
-        pcbTitles={pcbTitles}
-        pcbIndex={pcbIndex}
-        onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}
-        onImportClick={() => {
-          const inp = document.createElement("input");
-          inp.type = "file";
-          inp.accept = ".epro2,.zip";
-          inp.onchange = () => void handleImportFiles(inp.files);
-          inp.click();
+        projectName={currentProjectName}
+        pcbTitle={currentPcbTitle}
+        drawerOpen={drawerOpen}
+        onToggleDrawer={() => setDrawerOpen((d) => !d)}
+        hasCompare={hasCompare}
+        viewportMode={viewportMode}
+        onChangeViewportMode={setViewportMode}
+        onExitCompare={() => {
+          setSelectedSnapshot(null);
+          setCompareBefore(null);
+          setCompareAfter(null);
+          setDiffMeta(null);
+          setViewportMode("inspect");
         }}
         onRefreshAudit={() => void loadBoard(selectedProject, pcbIndex, selectedSnapshot)}
         onGenerateReport={() => void handleGenerateReport()}
         onOpenSettings={() => setSettingsOpen(true)}
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-        bridgeOnline={bridgeOnline}
-        bridgeVersion={bridgeVersion}
         busy={busy}
+        hasProject={Boolean(selectedProject)}
       />
 
       {bannerError && (
-        <div className="flex items-center justify-between border-b border-rose-500/40 bg-rose-500/15 px-4 py-1.5 text-xs text-rose-300">
+        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-600 dark:text-rose-300">
           <span>{bannerError}</span>
-          <button
-            type="button"
-            onClick={() => setBannerError(null)}
-            className="text-rose-200 underline"
-          >
+          <button type="button" onClick={() => setBannerError(null)} className="underline">
             关闭
           </button>
         </div>
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <LeftSidebar
-          collapsed={sidebarCollapsed}
-          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        {/* Qoder-style detached floating rounded pill sidebar */}
+        <FloatingRail
+          activeTab={activeTab}
+          drawerOpen={drawerOpen}
+          onSelectTab={handleSelectRailTab}
+          onOpenFolder={() => void handleOpenFolder()}
+          onImportEpro2={() => void handleImportEpro2Click()}
+          onOpenSettings={() => setSettingsOpen(true)}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          bridgeOnline={bridgeOnline}
+          issueCount={issueCount}
+        />
+
+        {/* Single collapsible Obsidian/Qoder context drawer */}
+        <ContextDrawer
+          open={drawerOpen}
+          activeTab={activeTab}
           projects={projects}
           selectedProject={selectedProject}
           onSelectProject={(p) => void handleSelectProject(p)}
+          onOpenFolder={() => void handleOpenFolder()}
           onAddProjectPath={handleAddProjectPath}
           onImportFiles={(f) => void handleImportFiles(f)}
           snapshots={snapshots}
           selectedSnapshot={selectedSnapshot}
           onSelectSnapshot={(id) => void handleSelectSnapshot(id)}
+          pcbTitles={pcbTitles}
+          pcbIndex={pcbIndex}
+          onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}
+          audit={audit}
+          overlays={geometry?.overlays || []}
+          activeModule={activeModule}
+          onChangeActiveModule={setActiveModule}
+          selectedOverlay={selectedOverlay}
+          onSelectOverlay={handleSelectOverlay}
+          onRunPreview={handleRunPreview}
+          onRunApply={handleRunApply}
+          lastPreview={lastPreview}
+          lastApply={lastApply}
           layers={layers}
           onChangeLayers={setLayers}
+          models={models}
+          selectedModel={selectedModel}
+          onSelectModel={setSelectedModel}
+          onRunAdvise={handleRunAdvise}
+          onSendChat={handleSendChat}
+          onGenerateReport={() => void handleGenerateReport()}
+          busy={busy}
+          projectLoaded={Boolean(selectedProject)}
         />
 
+        {/* Framed interactive PCB stage */}
         <PcbViewport
           geometry={geometry}
           compareBefore={compareBefore}
@@ -414,40 +524,12 @@ export function App() {
           diffMeta={diffMeta}
           compareLabel={compareLabel}
           viewportMode={viewportMode}
-          onChangeViewportMode={setViewportMode}
           layers={layers}
           activeModule={activeModule}
           selectedOverlay={selectedOverlay}
           onSelectOverlay={handleSelectOverlay}
           focusTrigger={focusTrigger}
           loading={busy}
-          onExitCompare={() => {
-            setSelectedSnapshot(null);
-            setCompareBefore(null);
-            setCompareAfter(null);
-            setDiffMeta(null);
-            setViewportMode("inspect");
-          }}
-        />
-
-        <RightInspector
-          audit={audit}
-          overlays={geometry?.overlays || []}
-          activeModule={activeModule}
-          onChangeActiveModule={setActiveModule}
-          selectedOverlay={selectedOverlay}
-          onSelectOverlay={handleSelectOverlay}
-          models={models}
-          selectedModel={selectedModel}
-          onSelectModel={setSelectedModel}
-          onRunPreview={handleRunPreview}
-          onRunApply={handleRunApply}
-          lastPreview={lastPreview}
-          lastApply={lastApply}
-          onRunAdvise={handleRunAdvise}
-          onSendChat={handleSendChat}
-          busy={busy}
-          projectLoaded={Boolean(selectedProject)}
         />
       </div>
 
@@ -459,9 +541,9 @@ export function App() {
       />
 
       {dragOver && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 border-4 border-dashed border-amber-400 bg-slate-950/80 backdrop-blur-sm">
-          <UploadCloud className="h-12 w-12 text-amber-400" />
-          <p className="text-base font-semibold text-amber-200">
+        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 border-4 border-dashed border-zinc-900 bg-white/80 backdrop-blur-sm dark:border-zinc-200 dark:bg-black/75">
+          <UploadCloud className="h-10 w-10 text-zinc-700 dark:text-zinc-200" />
+          <p className="text-sm font-medium text-zinc-800 dark:text-zinc-100">
             松开以导入 `.epro2` 工程并立即开始 PCB 体检
           </p>
         </div>
