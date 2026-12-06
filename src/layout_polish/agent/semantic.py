@@ -102,10 +102,11 @@ _ALLOWED_PROTOCOLS = {"USB", "CAN", "RS485", "ETH", "LVDS", "HDMI", "MIPI", "PCI
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    """Extract a JSON object from raw LLM text (handles ```json fences and prose wrappers)."""
+    """Extract a JSON object from raw LLM text (handles `<think>`, ```json fences, and prose wrappers)."""
     text = (raw_text or "").strip()
     if not text:
         return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
     # Strip markdown code fences if present
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S | re.I)
     if fence:

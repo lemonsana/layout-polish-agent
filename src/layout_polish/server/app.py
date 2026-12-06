@@ -1,0 +1,1138 @@
+"""On-demand lightweight HTTP bridge between the JLCEDA Pro popup UI and Python engines.
+
+Stdlib only (``http.server``). Binds to 127.0.0.1 by default, validates the ``Host``
+header (anti DNS-rebinding), and only answers cross-origin calls from local / JLCEDA
+origins, so arbitrary web pages cannot drive write-back operations.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import webbrowser
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from layout_polish import __version__, services
+from layout_polish.agent.eval_matrix import (
+    DEFAULT_LOG_OUT,
+    DEFAULT_MD_OUT,
+    run_multi_model_eval,
+)
+from layout_polish.agent.intent import (
+    COMMAND_SPECS,
+    Intent,
+    apply_flags,
+    parse_slash_command,
+    public_command_specs,
+    route_by_rules,
+    route_with_llm,
+)
+from layout_polish.agent.llm_client import (
+    DEFAULT_VENDOR_PRESETS,
+    RECOMMENDED_VENDOR,
+    ModelEndpoint,
+    describe_endpoint_status,
+    get_preset_endpoint,
+    is_endpoint_configured,
+    load_local_env,
+    probe_local_service,
+    redact_secrets,
+    resolve_endpoint,
+    save_env_key,
+    test_endpoint,
+)
+from layout_polish.agent.recommender import generate_focused_advice
+from layout_polish.agent.summarize import help_text, summarize
+from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
+from layout_polish.parser.epcb2_writer import ACTIVE_SESSION_WARNING, REBUILD_POUR_WARNING
+from layout_polish.server.lifecycle import (
+    TOKEN_ENV_VAR,
+    TOKEN_HEADER,
+    remove_bridge_state,
+    write_bridge_state,
+)
+
+STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+EDA_ORIGIN_SUFFIXES = ("lceda.cn", "easyeda.com", "jlceda.cn", "jlc.com")
+LOCAL_ORIGIN_SCHEMES = ("app", "eda", "lceda")
+CLIENT_HEADER = "X-LayoutPolish-Client"
+ALLOWED_HANDSHAKE_CLIENTS = frozenset({"jlceda-eext", "layout-polish-ui", "layout-polish-cli"})
+RULES_MODEL_ID = "rules"
+_LOG_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
+_MAX_DRAIN_BYTES = 65536
+
+
+class BridgeBackend:
+    """Transport-independent request logic (unit-testable without sockets)."""
+
+    def __init__(
+        self,
+        lceda_bin: str | None = None,
+        samples_dirs: list[Path] | None = None,
+        env_path: Path | None = None,
+        report_dir: Path | None = None,
+        eval_log_path: Path | None = None,
+        eval_md_path: Path | None = None,
+    ) -> None:
+        self.lceda_bin = lceda_bin
+        self.samples_dirs = samples_dirs
+        self.env_path = env_path
+        self.report_dir = (
+            Path(report_dir)
+            if report_dir is not None
+            else (Path(tempfile.gettempdir()) / "layout_polish_reports")
+        )
+        self.eval_log_path = Path(eval_log_path) if eval_log_path is not None else DEFAULT_LOG_OUT
+        self.eval_md_path = Path(eval_md_path) if eval_md_path is not None else DEFAULT_MD_OUT
+        self.recent_paths: list[str] = []
+        self._write_lock = threading.Lock()
+        self._report_registry: dict[str, Path] = {}
+        load_local_env(self.env_path)
+
+    # ---- metadata -------------------------------------------------------
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "name": "LayoutPolish Agent",
+            "version": __version__,
+            "pid": os.getpid(),
+            "auth_required": True,
+            "token_header": TOKEN_HEADER,
+        }
+
+    def commands(self) -> dict[str, Any]:
+        return {"ok": True, "commands": public_command_specs()}
+
+    def models(self) -> dict[str, Any]:
+        load_local_env(self.env_path)
+        items: list[dict[str, Any]] = [
+            {
+                "id": RULES_MODEL_ID,
+                "label": "规则引擎",
+                "model": "offline",
+                "configured": True,
+                "ready": True,
+                "is_local": True,
+            }
+        ]
+        for preset in DEFAULT_VENDOR_PRESETS:
+            ep = resolve_endpoint(preset.vendor) or preset
+            status = describe_endpoint_status(ep, probe_local=False)
+            items.append(
+                {
+                    "id": ep.vendor,
+                    "label": ep.vendor,
+                    "model": ep.model,
+                    "default_model": preset.model,
+                    "base_url": ep.base_url,
+                    "default_base_url": preset.base_url,
+                    "configured": bool(status["configured"]),
+                    "ready": bool(status["ready"]),
+                    "is_local": bool(status["is_local"]),
+                    "pending_env": status["pending_env"],
+                    "reason": status["reason"],
+                    "recommended": ep.vendor == RECOMMENDED_VENDOR,
+                    "env": ep.api_key_env,
+                    "fallback_envs": list(ep.fallback_key_envs),
+                    "model_env": ep.model_env,
+                    "base_url_env": ep.base_url_env,
+                }
+            )
+        return {"ok": True, "recommended_vendor": RECOMMENDED_VENDOR, "models": items}
+
+    def set_model_key(
+        self,
+        vendor: str,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Save API key (and optional Base URL / Model overrides) into local gitignored `.env`."""
+        preset = get_preset_endpoint(vendor.strip())
+        if preset is None:
+            raise ValueError(f"未找到模型厂商：{vendor}")
+        if api_key is not None:
+            save_env_key(preset.api_key_env, api_key, env_path=self.env_path)
+        if base_url is not None:
+            clean_url = base_url.strip()
+            save_env_key(
+                preset.base_url_env,
+                "" if clean_url == preset.base_url else clean_url,
+                env_path=self.env_path,
+            )
+        if model is not None:
+            clean_model = model.strip()
+            save_env_key(
+                preset.model_env,
+                "" if clean_model == preset.model else clean_model,
+                env_path=self.env_path,
+            )
+        resolved = resolve_endpoint(preset.vendor) or preset
+        return {
+            "ok": True,
+            "vendor": resolved.vendor,
+            "env": resolved.api_key_env,
+            "model": resolved.model,
+            "base_url": resolved.base_url,
+            "configured": is_endpoint_configured(resolved),
+        }
+
+    def test_model(self, vendor: str) -> dict[str, Any]:
+        """Verify live connectivity to ``vendor`` using currently saved `.env` / environment config."""
+        load_local_env(self.env_path)
+        ep = _find_endpoint(vendor.strip())
+        if ep is None:
+            raise ValueError(f"未找到模型厂商：{vendor}")
+        return test_endpoint(ep)
+
+    def projects(self, include_sessions: bool = True) -> dict[str, Any]:
+        items = services.discover_projects(
+            samples_dirs=self.samples_dirs,
+            extra_paths=self.recent_paths,
+            lceda_bin=self.lceda_bin,
+            include_sessions=include_sessions,
+        )
+        return {"ok": True, "projects": items}
+
+    def add_project(self, path: str) -> dict[str, Any]:
+        p = Path(path.strip().strip('"'))
+        manifest = (
+            p
+            if p.suffix.lower() == ".eprj3"
+            else next(iter(sorted(p.glob("*.eprj3"))), None)
+            if p.is_dir()
+            else None
+        )
+        if manifest is None or not manifest.is_file():
+            raise FileNotFoundError(f"未找到 .eprj3 工程：{path}")
+        key = str(manifest.parent)
+        if key not in self.recent_paths:
+            self.recent_paths.insert(0, key)
+        return {"ok": True, "project": services._project_entry(manifest, "recent")}
+
+    # ---- reports & eval-models -----------------------------------------
+    def _register_report(self, path: Path) -> str:
+        resolved = path.resolve()
+        token = resolved.name
+        existing = self._report_registry.get(token)
+        if existing is not None and existing != resolved:
+            token = f"{resolved.stem}_{abs(hash(str(resolved))) % 10000:04d}{resolved.suffix}"
+        self._report_registry[token] = resolved
+        return token
+
+    def resolve_report_file(self, token_or_path: str) -> Path | None:
+        raw = token_or_path.strip()
+        if not raw:
+            return None
+        if "/" not in raw and "\\" not in raw:
+            reg = self._report_registry.get(raw)
+            if reg is not None and reg.is_file():
+                return reg
+            rdir = self.report_dir.resolve()
+            cand = (rdir / raw).resolve()
+            if rdir in cand.parents and cand.is_file():
+                return cand
+            return None
+        cand_path = Path(raw).resolve()
+        if cand_path in self._report_registry.values() and cand_path.is_file():
+            return cand_path
+        rdir = self.report_dir.resolve()
+        if rdir in cand_path.parents and cand_path.is_file():
+            return cand_path
+        return None
+
+    def open_report_in_browser(self, payload: dict[str, Any]) -> dict[str, Any]:
+        key = str(payload.get("report_id") or payload.get("path") or "").strip()
+        target = self.resolve_report_file(key)
+        if target is None:
+            raise FileNotFoundError(f"未找到已生成的报告文件：{key}")
+        opened = webbrowser.open(target.as_uri())
+        return {"ok": True, "opened": bool(opened), "path": str(target)}
+
+    def _live_readiness(self, *, probe_local: bool = False) -> list[dict[str, Any]]:
+        load_local_env(self.env_path)
+        out: list[dict[str, Any]] = []
+        for preset in DEFAULT_VENDOR_PRESETS:
+            ep = resolve_endpoint(preset.vendor) or preset
+            st = describe_endpoint_status(ep, probe_local=probe_local)
+            out.append(
+                {
+                    "vendor": st["vendor"],
+                    "model": st["model"],
+                    "configured": bool(st["configured"]),
+                    "ready": bool(st["ready"]),
+                    "is_local": bool(st["is_local"]),
+                    "pending_env": st["pending_env"],
+                    "reason": st["reason"],
+                }
+            )
+        return out
+
+    def get_eval_models(self) -> dict[str, Any]:
+        cached_log: dict[str, Any] | None = None
+        if self.eval_log_path.is_file():
+            try:
+                loaded = json.loads(self.eval_log_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cached_log = loaded
+            except (OSError, ValueError):
+                cached_log = None
+        readiness = self._live_readiness(probe_local=False)
+        if cached_log is None:
+            vendors_stub = [
+                {
+                    "vendor": r["vendor"],
+                    "model": r["model"],
+                    "status": "SKIPPED_LOCAL_UNAVAILABLE" if r["is_local"] else "SKIPPED_UNCONFIGURED",
+                    "pending_env": r["pending_env"],
+                    "tasks_passed": 0,
+                    "tasks_total": 8,
+                    "schema_pass_rate": 0.0,
+                    "avg_key_hit_rate": 0.0,
+                    "anti_hallucination_rate": 0.0,
+                    "avg_latency_ms": 0,
+                }
+                for r in readiness
+            ]
+            cached_log = {
+                "schema_version": "t6-eval-v1",
+                "mode": "cached-empty",
+                "summary": {
+                    "total_vendors": len(vendors_stub),
+                    "tested_vendors": 0,
+                    "passed_vendors": 0,
+                    "partial_vendors": 0,
+                    "skipped_vendors": len(vendors_stub),
+                    "tasks_per_vendor": 8,
+                },
+                "vendors": vendors_stub,
+            }
+        return {
+            "ok": True,
+            "cached": True,
+            "log": cached_log,
+            "live_readiness": readiness,
+        }
+
+    def run_eval_models(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = payload or {}
+        load_local_env(self.env_path)
+        raw_vendors = opts.get("vendors")
+        vendors: list[str] | None = None
+        if isinstance(raw_vendors, list) and raw_vendors:
+            vendors = [str(v).strip() for v in raw_vendors if str(v).strip()]
+        elif isinstance(raw_vendors, str) and raw_vendors.strip():
+            vendors = [v.strip() for v in raw_vendors.split(",") if v.strip()]
+
+        raw_tasks = opts.get("tasks")
+        task_filter: set[str] | None = None
+        if isinstance(raw_tasks, list) and raw_tasks:
+            task_filter = {str(t).strip() for t in raw_tasks if str(t).strip()}
+        elif isinstance(raw_tasks, str) and raw_tasks.strip():
+            task_filter = {t.strip() for t in raw_tasks.split(",") if t.strip()}
+
+        save_files = bool(opts.get("save", False))
+        probe_local = bool(opts.get("probe_local", True))
+        samples_dir = self.samples_dirs[0] if self.samples_dirs else None
+
+        res = run_multi_model_eval(
+            vendors=vendors,
+            task_filter=task_filter,
+            samples_dir=samples_dir,
+            timeout=int(opts.get("timeout", 45)),
+            md_out=self.eval_md_path if save_files else None,
+            log_out=self.eval_log_path if save_files else None,
+            probe_local=probe_local,
+        )
+        return {
+            "ok": True,
+            "cached": False,
+            "log": res["log"],
+            "live_readiness": self._live_readiness(probe_local=False),
+        }
+
+    # ---- execution ------------------------------------------------------
+    def resolve_project(self, project: str | None, hint: str | None) -> str | None:
+        for candidate in (hint, project):
+            if not candidate:
+                continue
+            p = Path(candidate)
+            if p.exists():
+                return candidate
+            target_name = p.stem.lower() if p.suffix.lower() == ".eprj3" else p.name.lower()
+            for include_sessions in (False, True):
+                for item in self.projects(include_sessions=include_sessions)["projects"]:
+                    if item["name"].lower() in (candidate.lower(), target_name):
+                        return item["path"]
+        return project or None
+
+    def _effective_vendor(self, model_id: str | None, explicit_vendor: str | None = None) -> tuple[str, list[str]]:
+        if explicit_vendor and explicit_vendor.strip():
+            v = explicit_vendor.strip()
+            if v.lower() == RULES_MODEL_ID:
+                return RULES_MODEL_ID, []
+            ep = resolve_endpoint(v)
+            if ep is None:
+                raise ValueError(f"未知模型厂商：{v}")
+            return ep.vendor, []
+        if not model_id or model_id == RULES_MODEL_ID:
+            return RULES_MODEL_ID, []
+        ep = resolve_endpoint(model_id)
+        if ep is None:
+            return RULES_MODEL_ID, [f"未找到模型预设「{model_id}」，已回退离线规则引擎。"]
+        if ep.vendor == "Ollama-Local":
+            ok, msg = probe_local_service(ep, timeout=0.6)
+            if not ok:
+                return RULES_MODEL_ID, [f"Ollama 本地服务未启动（{msg}），已使用离线规则引擎。"]
+            return ep.vendor, []
+        if not is_endpoint_configured(ep):
+            return RULES_MODEL_ID, [f"未配置 {ep.api_key_env}，已使用离线确定性规则引擎。"]
+        return ep.vendor, []
+
+    def execute(
+        self,
+        command: str,
+        project: str | None,
+        kwargs: dict[str, Any],
+        dry_run: bool,
+        *,
+        model_id: str | None = None,
+        notices: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if command not in COMMAND_SPECS:
+            raise ValueError(f"未知命令：{command}")
+        spec = COMMAND_SPECS[command]
+        if spec["needs_project"] and not project:
+            raise ValueError("请先选择工程（点击输入框下方的文件夹图标，或输入 @ 选择）")
+        bin_ = self.lceda_bin
+        opts = dict(kwargs)
+        extra_notices = notices if notices is not None else []
+
+        if command == "audit":
+            explicit_v = opts.pop("vendor", None)
+            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
+            extra_notices.extend(v_notes)
+            return services.build_audit_report(project, vendor=vendor, **opts)  # type: ignore[arg-type]
+
+        if command == "validate":
+            return services.run_validate(project, lceda_bin=bin_)  # type: ignore[arg-type]
+
+        if command == "doctor":
+            return services.run_doctor(lceda_bin=bin_)
+
+        if command == "projects":
+            return self.projects()
+
+        if command == "help":
+            return {"text": help_text()}
+
+        if command == "eval-models":
+            refresh = bool(opts.pop("refresh", False))
+            if refresh or opts.get("vendors") or opts.get("tasks"):
+                return self.run_eval_models(opts)
+            return self.get_eval_models()
+
+        if command == "advise":
+            explicit_v = opts.pop("vendor", None)
+            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
+            extra_notices.extend(v_notes)
+            focus = str(opts.pop("focus", None) or "M3").upper()
+            audit_report = services.build_audit_report(project, **opts)  # type: ignore[arg-type]
+            boards = audit_report.get("boards") or []
+            if not boards:
+                raise ValueError("工程中未找到 PCB 文件")
+            ep = None if vendor == RULES_MODEL_ID else resolve_endpoint(vendor)
+            advice = generate_focused_advice(boards[0], focus, endpoint=ep)
+            extra_notices.extend(advice.get("notices") or [])
+            return advice
+
+        if command == "report":
+            explicit_v = opts.pop("vendor", None)
+            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
+            extra_notices.extend(v_notes)
+            out_opt = opts.pop("out", None)
+            compare_opt = opts.pop("compare_after", None)
+            open_browser = bool(opts.pop("open_browser", False))
+            if out_opt:
+                out_path = Path(str(out_opt))
+            else:
+                self.report_dir.mkdir(parents=True, exist_ok=True)
+                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(str(project)).stem or "board").strip("_") or "board"
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                out_path = self.report_dir / f"{stem}_{stamp}.html"
+            compare_resolved: str | None = None
+            if compare_opt:
+                compare_resolved = self.resolve_project(None, str(compare_opt)) or str(compare_opt)
+            res = services.run_report(
+                project,  # type: ignore[arg-type]
+                out=out_path,
+                compare_after=compare_resolved,
+                vendor=vendor,
+                **opts,
+            )
+            token = self._register_report(out_path)
+            res["report_id"] = token
+            res["report_url"] = f"/reports/{token}"
+            if open_browser:
+                res["browser_opened"] = bool(webbrowser.open(out_path.resolve().as_uri()))
+            return res
+
+        if command == "pin-labels":
+            explicit_v = opts.pop("vendor", None)
+            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
+            extra_notices.extend(v_notes)
+            if dry_run:
+                return services.run_pin_labels(project, vendor=vendor, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
+            with self._write_lock:
+                return services.run_pin_labels(project, vendor=vendor, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
+
+        runner = services.run_silkscreen if command == "silkscreen" else services.run_chamfer
+        if dry_run:
+            return runner(project, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
+        with self._write_lock:
+            return runner(project, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
+
+    def _annotate_writeback_warnings(
+        self,
+        command: str,
+        resolved: str | None,
+        result: dict[str, Any],
+        *,
+        is_dry_run: bool,
+        exec_notices: list[str],
+    ) -> None:
+        """Attach active EDA session & M2 pour-rebuild reminders for write-capable commands."""
+        if not isinstance(result, dict):
+            return
+        collected_warnings: list[str] = []
+        active_sessions: list[dict[str, Any]] = []
+
+        if is_dry_run:
+            if resolved:
+                active_sessions = detect_open_eda_sessions(resolved, lceda_bin=self.lceda_bin)
+                if active_sessions:
+                    collected_warnings.append(ACTIVE_SESSION_WARNING)
+        else:
+            for board in result.get("boards") or []:
+                if not isinstance(board, dict):
+                    continue
+                wb = board.get("writeback")
+                if not isinstance(wb, dict):
+                    continue
+                sess_list = wb.get("active_eda_sessions")
+                if isinstance(sess_list, list) and sess_list:
+                    active_sessions.extend(sess_list)
+                wb_warnings = list(wb.get("warnings") or [])
+                if command == "chamfer" and wb.get("changed"):
+                    wb["rebuild_pour_recommended"] = True
+                    if REBUILD_POUR_WARNING not in wb_warnings:
+                        wb_warnings.append(REBUILD_POUR_WARNING)
+                        wb["warnings"] = wb_warnings
+                collected_warnings.extend(str(w) for w in wb_warnings if w)
+
+        deduped_warnings: list[str] = []
+        for w in collected_warnings:
+            if w and w not in deduped_warnings:
+                deduped_warnings.append(w)
+            if w and w not in exec_notices:
+                exec_notices.append(w)
+
+        if active_sessions:
+            result["active_eda_sessions"] = active_sessions
+        if deduped_warnings:
+            result["writeback_warnings"] = deduped_warnings
+
+    def _respond(
+        self,
+        intent: Intent,
+        project: str | None,
+        dry_run: bool,
+        notices: list[str],
+        *,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        command = intent.command
+        assert command is not None
+        resolved = self.resolve_project(project, intent.project_hint)
+        writes = bool(COMMAND_SPECS[command]["writes"])
+        effective_dry_run = bool(dry_run and writes)
+        exec_notices = list(notices)
+        t0 = time.perf_counter()
+        result = self.execute(
+            command,
+            resolved,
+            intent.options,
+            dry_run=effective_dry_run,
+            model_id=model_id,
+            notices=exec_notices,
+        )
+        if writes:
+            self._annotate_writeback_warnings(
+                command,
+                resolved,
+                result,
+                is_dry_run=effective_dry_run,
+                exec_notices=exec_notices,
+            )
+        reply = help_text() if command == "help" else summarize(command, result)
+        return {
+            "ok": True,
+            "reply": reply,
+            "command": command,
+            "intent": intent.to_dict(),
+            "project": resolved,
+            "options": intent.options,
+            "result": result,
+            "dry_run": effective_dry_run,
+            "pending_write": effective_dry_run,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            "notices": exec_notices + intent.errors,
+        }
+
+    def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Direct command execution (quick-action buttons and "confirm write-back")."""
+        command = str(payload.get("command", "")).lower()
+        if command not in COMMAND_SPECS:
+            raise ValueError(f"未知命令：{command}")
+        errors: list[str] = []
+        raw = payload.get("options") or {}
+        kwargs = apply_flags(command, raw, errors) if any(str(k).startswith("--") for k in raw) else dict(raw)
+        intent = Intent(command=command, options=kwargs, source="button", errors=errors)
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        return self._respond(
+            intent,
+            payload.get("project"),
+            bool(payload.get("dry_run", True)),
+            [],
+            model_id=model_id,
+        )
+
+    def advise(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Generate targeted remediation advice for M2/M3/M4/M5 using real audit data (+ optional LLM)."""
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择工程后再生成整改方案")
+        focus = str(payload.get("focus") or "M3").upper()
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        vendor, notices = self._effective_vendor(model_id)
+        endpoint = _find_endpoint(vendor) if vendor != RULES_MODEL_ID else None
+
+        t0 = time.perf_counter()
+        audit_report = services.build_audit_report(resolved)
+        boards = audit_report.get("boards") or []
+        if not boards:
+            raise ValueError("工程中未找到 PCB 文件")
+        advice = generate_focused_advice(boards[0], focus, endpoint=endpoint)
+        notices.extend(advice.get("notices") or [])
+        reply = advice.get("llm_advice") or f"已基于真实体检数据生成「{advice['title']}」（共 {len(advice['steps'])} 条操作建议）。"
+        return {
+            "ok": True,
+            "reply": reply,
+            "command": "advise",
+            "intent": {"command": "advise", "source": "llm" if advice["source"] != "rules" else "rules"},
+            "project": resolved,
+            "result": advice,
+            "dry_run": True,
+            "pending_write": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            "notices": notices,
+        }
+
+    def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        message = str(payload.get("message", "")).strip()
+        if not message:
+            raise ValueError("消息为空")
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        dry_run = not bool(payload.get("yolo", False))
+        notices: list[str] = []
+
+        if message.startswith("/"):
+            intent = parse_slash_command(message)
+        elif model_id != RULES_MODEL_ID:
+            endpoint = _find_endpoint(model_id)
+            try:
+                if endpoint is None:
+                    raise RuntimeError(f"未知模型 {model_id}")
+                if endpoint.vendor == "Ollama-Local":
+                    ok, msg = probe_local_service(endpoint, timeout=0.6)
+                    if not ok:
+                        raise RuntimeError(f"Ollama 本地服务不可达：{msg}")
+                intent = route_with_llm(message, endpoint)
+            except Exception as exc:  # network / key / JSON errors -> offline fallback
+                notices.append(f"大模型调用失败，已回退规则引擎：{redact_secrets(str(exc))}")
+                intent = route_by_rules(message)
+        else:
+            intent = route_by_rules(message)
+
+        if intent.command is None:
+            reply = intent.reply or (
+                "；".join(intent.errors) if intent.errors else "我没太理解你的需求。\n" + help_text()
+            )
+            return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
+        return self._respond(intent, payload.get("project"), dry_run, notices, model_id=model_id)
+
+
+def _find_endpoint(model_id: str) -> ModelEndpoint | None:
+    return resolve_endpoint(model_id)
+
+
+def origin_allowed(origin: str | None, extra: list[str]) -> bool:
+    if origin is None:
+        return True
+    clean = origin.strip()
+    if not clean:
+        return True
+    if clean.lower() == "null":
+        return False
+    if "*" in extra or clean in extra:
+        return True
+    parsed = urlparse(clean)
+    scheme = parsed.scheme.lower()
+    if scheme in LOCAL_ORIGIN_SCHEMES:
+        return True
+    if scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in LOCAL_HOSTS or any(host == s or host.endswith("." + s) for s in EDA_ORIGIN_SUFFIXES)
+
+
+def make_handler(
+    backend: BridgeBackend,
+    allow_origins: list[str],
+    bound_host: str,
+    *,
+    session_token: str | None = None,
+    allow_handshake: bool = True,
+) -> type[BaseHTTPRequestHandler]:
+    expected_token = (session_token or "").strip() or secrets.token_urlsafe(32)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"LayoutPolish/{__version__}"
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # quieter console & redact query tokens
+            if not self.path.startswith("/static/") and sys.stderr is not None:
+                safe_args = tuple(
+                    _LOG_TOKEN_RE.sub(r"\1***", a) if isinstance(a, str) else a
+                    for a in args
+                )
+                super().log_message(fmt, *safe_args)
+
+        # ---- helpers ----
+        def _host_ok(self) -> bool:
+            raw = (self.headers.get("Host") or "").strip().lower()
+            if raw.startswith("["):
+                end = raw.find("]")
+                host = raw[: end + 1] if end != -1 else raw
+            else:
+                host = raw.rsplit(":", 1)[0]
+            return host in LOCAL_HOSTS or host == bound_host.lower()
+
+        def _cors(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin and origin_allowed(origin, allow_origins):
+                self.send_header("Access-Control-Allow-Origin", origin.strip())
+                self.send_header("Vary", "Origin")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    f"Content-Type, {TOKEN_HEADER}, {CLIENT_HEADER}",
+                )
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _guard(self) -> bool:
+            if not self._host_ok():
+                if self.command == "POST":
+                    self._drain_small_body()
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "非法 Host 头"})
+                return False
+            origin = self.headers.get("Origin")
+            if not origin_allowed(origin, allow_origins):
+                if self.command == "POST":
+                    self._drain_small_body()
+                self.log_message("rejected origin %s (use --allow-origin to permit)", origin)
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"Origin 未授权：{origin}"})
+                return False
+            return True
+
+        def _token_ok(self, *, allow_query_token: bool = False) -> bool:
+            provided = (self.headers.get(TOKEN_HEADER) or "").strip()
+            if not provided and allow_query_token:
+                qs = parse_qs(urlparse(self.path).query)
+                vals = qs.get("token") or []
+                provided = str(vals[0]).strip() if vals else ""
+            if not provided or not secrets.compare_digest(provided, expected_token):
+                if self.command == "POST":
+                    self._drain_small_body()
+                self._json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {
+                        "ok": False,
+                        "error": f"未授权：缺少或无效的 {TOKEN_HEADER} 会话令牌",
+                        "auth_required": True,
+                    },
+                )
+                return False
+            return True
+
+        def _serve_index(self) -> None:
+            target = (STATIC_DIR / "index.html").resolve()
+            if STATIC_DIR not in target.parents or not target.is_file():
+                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            html = target.read_text(encoding="utf-8")
+            inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(expected_token)};</script>\n    "
+            anchor = '<script src="/static/renderers.js"></script>'
+            if anchor in html:
+                html = html.replace(anchor, inject + anchor, 1)
+            body = html.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _handle_handshake(self) -> None:
+            if not allow_handshake:
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "桥接已禁用自动握手，请通过本地状态文件传递令牌"})
+                return
+            client_id = (self.headers.get(CLIENT_HEADER) or "").strip().lower()
+            if client_id not in ALLOWED_HANDSHAKE_CLIENTS:
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": f"握手拒绝：缺少有效的 {CLIENT_HEADER} 客户端标识"},
+                )
+                return
+            fetch_mode = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
+            fetch_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+            if fetch_mode == "navigate" or fetch_dest in ("document", "iframe"):
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "握手拒绝：不允许通过页面导航触发"})
+                return
+            self._json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "token": expected_token,
+                    "header": TOKEN_HEADER,
+                    "version": __version__,
+                    "pid": os.getpid(),
+                },
+            )
+
+        def _static(self, rel: str) -> None:
+            target = (STATIC_DIR / rel).resolve()
+            if STATIC_DIR not in target.parents or not target.is_file():
+                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            body = target.read_bytes()
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_report(self, token: str) -> None:
+            target = backend.resolve_report_file(token)
+            if target is None or not target.is_file():
+                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "report not found"})
+                return
+            body = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self._cors()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        # ---- verbs ----
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            if not self._guard():
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._guard():
+                return
+            path = urlparse(self.path).path
+            if path == "/api/health":
+                self._dispatch(backend.health)
+                return
+            if path in ("/", "/index.html"):
+                self._serve_index()
+                return
+            if path.startswith("/static/"):
+                self._static(path[len("/static/"):])
+                return
+
+            auth_routes = {
+                "/api/commands": backend.commands,
+                "/api/models": backend.models,
+                "/api/projects": backend.projects,
+                "/api/eval-models": backend.get_eval_models,
+            }
+            if path in auth_routes:
+                if not self._token_ok():
+                    return
+                self._dispatch(auth_routes[path])
+            elif path.startswith("/reports/"):
+                if not self._token_ok(allow_query_token=True):
+                    return
+                self._serve_report(path[len("/reports/"):])
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def _read_body(self) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                while True:
+                    size_line = self.rfile.readline().strip()
+                    if not size_line:
+                        break
+                    size = int(size_line.split(b";", 1)[0], 16)
+                    if size == 0:
+                        while True:
+                            trailer = self.rfile.readline()
+                            if trailer in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _drain_small_body(self, max_bytes: int = _MAX_DRAIN_BYTES) -> None:
+            """Drain small POST payloads before returning 401/403 to avoid TCP RST on Windows."""
+            try:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    remaining = max_bytes
+                    while remaining > 0:
+                        size_line = self.rfile.readline().strip()
+                        if not size_line:
+                            break
+                        size = int(size_line.split(b";", 1)[0], 16)
+                        if size == 0:
+                            while True:
+                                trailer = self.rfile.readline()
+                                if trailer in (b"\r\n", b"\n", b""):
+                                    break
+                            break
+                        if size > remaining:
+                            break
+                        self.rfile.read(size)
+                        self.rfile.readline()
+                        remaining -= size
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                if 0 < length <= max_bytes:
+                    self.rfile.read(length)
+            except (OSError, ValueError):
+                pass
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._guard():
+                return
+            path = urlparse(self.path).path
+            if path == "/api/auth/handshake":
+                self._drain_small_body()
+                self._handle_handshake()
+                return
+
+            if not self._token_ok():
+                return
+
+            try:
+                raw = self._read_body()
+                payload = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体不是合法 JSON"})
+                return
+
+            if path == "/api/shutdown":
+                self._json(HTTPStatus.OK, {"ok": True, "stopping": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
+            routes = {
+                "/api/chat": lambda: backend.chat(payload),
+                "/api/run": lambda: backend.run(payload),
+                "/api/advise": lambda: backend.advise(payload),
+                "/api/eval-models": lambda: backend.run_eval_models(payload),
+                "/api/reports/open": lambda: backend.open_report_in_browser(payload),
+                "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
+                "/api/models/key": lambda: backend.set_model_key(
+                    str(payload.get("vendor", "")),
+                    None
+                    if "api_key" not in payload or payload.get("api_key") is None
+                    else str(payload.get("api_key", "")),
+                    base_url=None
+                    if "base_url" not in payload or payload.get("base_url") is None
+                    else str(payload.get("base_url", "")),
+                    model=None
+                    if "model" not in payload or payload.get("model") is None
+                    else str(payload.get("model", "")),
+                ),
+                "/api/models/test": lambda: backend.test_model(str(payload.get("vendor", ""))),
+            }
+            if path in routes:
+                self._dispatch(routes[path])
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def _dispatch(self, fn: Any) -> None:
+            try:
+                self._json(HTTPStatus.OK, fn())
+            except (FileNotFoundError, ValueError) as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+            except Exception as exc:
+                if sys.stderr is not None:
+                    traceback.print_exc()
+                self._json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+                )
+
+    return Handler
+
+
+class BridgeHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer carrying its per-session auth token & auto-cleaned local state file."""
+
+    session_token: str = ""
+    state_file: Path | None = None
+    _state_dir: Path | None = None
+
+    def server_close(self) -> None:
+        try:
+            if self.state_file is not None:
+                remove_bridge_state(
+                    int(self.server_address[1]),
+                    expected_token=self.session_token,
+                    state_dir=self._state_dir,
+                )
+                self.state_file = None
+        finally:
+            super().server_close()
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    lceda_bin: str | None = None,
+    allow_origins: list[str] | None = None,
+    backend: BridgeBackend | None = None,
+    session_token: str | None = None,
+    state_dir: Path | None = None,
+    write_state: bool = True,
+    allow_handshake: bool = True,
+) -> BridgeHTTPServer:
+    backend = backend or BridgeBackend(lceda_bin=lceda_bin)
+    token = (
+        (session_token or "").strip()
+        or os.environ.get(TOKEN_ENV_VAR, "").strip()
+        or secrets.token_urlsafe(32)
+    )
+    httpd = BridgeHTTPServer(
+        (host, port),
+        make_handler(
+            backend,
+            list(allow_origins or []),
+            host,
+            session_token=token,
+            allow_handshake=allow_handshake,
+        ),
+    )
+    httpd.daemon_threads = True
+    httpd.session_token = token
+    httpd._state_dir = state_dir
+    if write_state:
+        actual_port = int(httpd.server_address[1])
+        httpd.state_file = write_bridge_state(host, actual_port, token, state_dir=state_dir)
+    return httpd
+
+
+def _ensure_std_streams() -> None:
+    """Under Windows ``pythonw.exe`` / detached mode, ``sys.stdout`` and ``sys.stderr`` can be ``None``."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_path = Path(tempfile.gettempdir()) / "layout_polish_bridge.log"
+        stream = log_path.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    lceda_bin: str | None = None,
+    allow_origins: list[str] | None = None,
+    open_browser: bool = False,
+    session_token: str | None = None,
+    state_dir: Path | None = None,
+) -> None:
+    _ensure_std_streams()
+    httpd = create_server(
+        host,
+        port,
+        lceda_bin=lceda_bin,
+        allow_origins=allow_origins,
+        session_token=session_token,
+        state_dir=state_dir,
+    )
+    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{httpd.server_address[1]}/"
+    print(f"LayoutPolish 本地桥接服务已启动：{url}")
+    if httpd.state_file is not None:
+        print(f"会话鉴权已启用（{TOKEN_HEADER}），本地状态文件：{httpd.state_file}")
+    print("在嘉立创 EDA 顶部菜单「LayoutPolish → 打开 LayoutPolish 工作台」即可使用；按 Ctrl+C 停止。")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        httpd.server_close()

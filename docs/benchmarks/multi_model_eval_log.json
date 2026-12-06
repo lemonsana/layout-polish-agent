@@ -1,0 +1,1707 @@
+{
+  "schema_version": "t6-eval-v1",
+  "generated_at_utc": "2026-12-05T10:55:48Z",
+  "mode": "live",
+  "git": {
+    "commit_short": "a92feba",
+    "commit_full": "a92febaf2891b605a3ba4066cf487aa5c3047e2f",
+    "branch": "main",
+    "dirty": true
+  },
+  "reproduce_command": "python scripts/eval_models.py",
+  "dataset": [
+    {
+      "board": "stm32f405_board",
+      "components": 62,
+      "tracks": 979,
+      "vias": 139,
+      "pours": 5,
+      "nets": 71,
+      "has_schematic": true
+    },
+    {
+      "board": "current_0_20ma_board",
+      "components": 78,
+      "tracks": 710,
+      "vias": 162,
+      "pours": 7,
+      "nets": 47,
+      "has_schematic": true
+    },
+    {
+      "board": "usb_hub_board",
+      "components": 66,
+      "tracks": 1014,
+      "vias": 150,
+      "pours": 6,
+      "nets": 47,
+      "has_schematic": true
+    }
+  ],
+  "task_definitions": [
+    {
+      "task_id": "m1_pin_labels_current",
+      "category": "M1_PIN_LABELS",
+      "board": "current_0_20ma_board",
+      "title": "M1 排针与端子语义标脚（0-20mA 混合信号板 14 脚）",
+      "expected_summary": "CN1/CN2->IOUT+GND, CN3->VIN+GND, H1->GND/3V3/SCL/SDA, H2->3V3/SWCLK/SWDIO/GND (14/14)"
+    },
+    {
+      "task_id": "m1_pin_labels_usbhub",
+      "category": "M1_PIN_LABELS",
+      "board": "usb_hub_board",
+      "title": "M1 排针语义标脚（USB Hub 板 8 脚）",
+      "expected_summary": "H1->GND/3V3/SCL/SDA, H2->GND/SWDIO/SWCLK/3V3 (8/8)"
+    },
+    {
+      "task_id": "m4_implicit_diff_stm32",
+      "category": "M4_DIFF_PAIR",
+      "board": "stm32f405_board",
+      "title": "M4 隐式 USB 差分对发现（PA12/PA11）",
+      "expected_summary": "implicit_pairs 命中 USB PA12/PA11，不误排除 USB_D+/D-，不误判晶振/单端信号"
+    },
+    {
+      "task_id": "m4_analog_excl_current",
+      "category": "M4_DIFF_PAIR",
+      "board": "current_0_20ma_board",
+      "title": "M4 运放/电流检测 IN+/IN- 去误报",
+      "expected_summary": "exclude_analog_pairs 命中 IN+/IN-，保留 USB_D+/USB_D-，不把运放/UART/SWD 误判为差分对"
+    },
+    {
+      "task_id": "m5_domains_current",
+      "category": "M5_DOMAINS",
+      "board": "current_0_20ma_board",
+      "title": "M5 模拟/开关电源/线性电源/数字功能域标注（0-20mA 板）",
+      "expected_summary": "U1->POWER_SWITCHING, U2->POWER_LINEAR, U4/U5/U7/U8->ANALOG, U6->DIGITAL, USB1->INTERFACE + 模拟网络"
+    },
+    {
+      "task_id": "m5_domains_usbhub",
+      "category": "M5_DOMAINS",
+      "board": "usb_hub_board",
+      "title": "M5 模拟/电源/数字功能域标注（USB Hub 板）",
+      "expected_summary": "U2->POWER_LINEAR, U4/U5->ANALOG, U8->DIGITAL, U3->DIGITAL/INTERFACE, USB1->INTERFACE + VS1/VS2 模拟网"
+    },
+    {
+      "task_id": "m3_remediation_stm32",
+      "category": "M3_M5_REMEDIATION",
+      "board": "stm32f405_board",
+      "title": "M3 去耦拓扑整改摘要（STM32F405 板）",
+      "expected_summary": "priority=P0, 覆盖 REVERSED_ORDER+DAISY_CHAIN/GND_VIA_TOO_FAR，引用真位号 U4/U5/C* 与真网络"
+    },
+    {
+      "task_id": "m5_remediation_current",
+      "category": "M3_M5_REMEDIATION",
+      "board": "current_0_20ma_board",
+      "title": "M5 电源地回流与混排整改摘要（0-20mA 板）",
+      "expected_summary": "保持统一地(KEEP_UNIFIED_GND/FIX_RETURN_PLANE)，覆盖 U1/U2 与模拟混排 PA5/D1/D4 及地过孔/覆盖率建议"
+    }
+  ],
+  "summary": {
+    "total_vendors": 12,
+    "tested_vendors": 2,
+    "passed_vendors": 1,
+    "partial_vendors": 1,
+    "skipped_vendors": 10,
+    "tasks_per_vendor": 8
+  },
+  "vendors": [
+    {
+      "vendor": "Google-Gemini",
+      "model": "gemini-3.5-flash-lite",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "fallback_key_envs": [
+        "GOOGLE_API_KEY"
+      ],
+      "status": "PASS",
+      "pending_env": "",
+      "reason": "live evaluated",
+      "tasks_passed": 8,
+      "tasks_total": 8,
+      "schema_pass_rate": 1.0,
+      "avg_key_hit_rate": 0.9688,
+      "anti_hallucination_rate": 1.0,
+      "avg_latency_ms": 5840,
+      "total_latency_ms": 46720,
+      "task_results": [
+        {
+          "task_id": "m1_pin_labels_current",
+          "category": "M1_PIN_LABELS",
+          "board": "current_0_20ma_board",
+          "title": "M1 排针与端子语义标脚（0-20mA 混合信号板 14 脚）",
+          "expected_summary": "CN1/CN2->IOUT+GND, CN3->VIN+GND, H1->GND/3V3/SCL/SDA, H2->3V3/SWCLK/SWDIO/GND (14/14)",
+          "latency_ms": 6328,
+          "error": null,
+          "usage": {
+            "completion_tokens": 318,
+            "prompt_tokens": 732,
+            "total_tokens": 1050
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 14,
+            "total_checks": 14,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "命中 14/14 (100%), 幻觉=0",
+            "details": {
+              "predicted_count": 14,
+              "missed": {}
+            }
+          },
+          "raw_excerpt": "```json\n{\"headers\":[{\"designator\":\"CN1\",\"interface_type\":\"CURRENT_OUT\",\"pins\":[{\"pin\":\"1\",\"label\":\"IOUT\",\"confidence\":0.99},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"CN2\",\"interface_type\":\"CURRENT_OUT\",\"pins\":[{\"pin\":\"1\",\"label\":\"IOUT\",\"confidence\":0.99},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"CN3\",\"interface_type\":\"VOLTAGE_IN\",\"pins\":[{\"pin\":\"1\",\"label\":\"VIN\",\"confidence\":0.99},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"H1\",\"interface_ty",
+          "parsed_json": {
+            "headers": [
+              {
+                "designator": "CN1",
+                "interface_type": "CURRENT_OUT",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "IOUT",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "CN2",
+                "interface_type": "CURRENT_OUT",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "IOUT",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "CN3",
+                "interface_type": "VOLTAGE_IN",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "VIN",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "H1",
+                "interface_type": "I2C",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SCL",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "4",
+                    "label": "SDA",
+                    "confidence": 0.95
+                  }
+                ]
+              },
+              {
+                "designator": "H2",
+                "interface_type": "SWD",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "SWCLK",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SWDIO",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "4",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m1_pin_labels_usbhub",
+          "category": "M1_PIN_LABELS",
+          "board": "usb_hub_board",
+          "title": "M1 排针语义标脚（USB Hub 板 8 脚）",
+          "expected_summary": "H1->GND/3V3/SCL/SDA, H2->GND/SWDIO/SWCLK/3V3 (8/8)",
+          "latency_ms": 5697,
+          "error": null,
+          "usage": {
+            "completion_tokens": 223,
+            "prompt_tokens": 480,
+            "total_tokens": 703
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 8,
+            "total_checks": 8,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "命中 8/8 (100%), 幻觉=0",
+            "details": {
+              "predicted_count": 8,
+              "missed": {}
+            }
+          },
+          "raw_excerpt": "{\"headers\": [{\"designator\": \"H1\", \"interface_type\": \"I2C\", \"pins\": [{\"pin\": \"1\", \"label\": \"GND\", \"confidence\": 0.99}, {\"pin\": \"2\", \"label\": \"3V3\", \"confidence\": 0.99}, {\"pin\": \"3\", \"label\": \"SCL\", \"confidence\": 0.99}, {\"pin\": \"4\", \"label\": \"SDA\", \"confidence\": 0.99}]}, {\"designator\": \"H2\", \"interface_type\": \"SWD\", \"pins\": [{\"pin\": \"1\", \"label\": \"GND\", \"confidence\": 0.99}, {\"pin\": \"2\", \"label\": \"SWDIO\", \"confidence\": 0.99}, {\"pin\": \"3\", \"label\": \"SWCLK\", \"confidence\": 0.99}, {\"pin\": \"4\", \"label\":",
+          "parsed_json": {
+            "headers": [
+              {
+                "designator": "H1",
+                "interface_type": "I2C",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SCL",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "4",
+                    "label": "SDA",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "H2",
+                "interface_type": "SWD",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "SWDIO",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SWCLK",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "4",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m4_implicit_diff_stm32",
+          "category": "M4_DIFF_PAIR",
+          "board": "stm32f405_board",
+          "title": "M4 隐式 USB 差分对发现（PA12/PA11）",
+          "expected_summary": "implicit_pairs 命中 USB PA12/PA11，不误排除 USB_D+/D-，不误判晶振/单端信号",
+          "latency_ms": 5096,
+          "error": null,
+          "usage": {
+            "completion_tokens": 120,
+            "prompt_tokens": 3085,
+            "total_tokens": 3205
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 3,
+            "total_checks": 3,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 3/3 (100%), 幻觉=0",
+            "details": {
+              "found_pa12_pa11": true,
+              "no_bad_excl": true,
+              "no_false_imp": true
+            }
+          },
+          "raw_excerpt": "```json\n{\n  \"implicit_pairs\": [\n    {\n      \"protocol\": \"USB\",\n      \"pos_net\": \"PA12\",\n      \"neg_net\": \"PA11\",\n      \"confidence\": 0.95,\n      \"reason\": \"Connected to USB Type-C connector Dp/Dn pins (USB1 A6/A7, B6/B7) representing high-speed USB differential data lines.\"\n    }\n  ],\n  \"exclude_analog_pairs\": []\n}\n```",
+          "parsed_json": {
+            "implicit_pairs": [
+              {
+                "protocol": "USB",
+                "pos_net": "PA12",
+                "neg_net": "PA11",
+                "confidence": 0.95,
+                "reason": "Connected to USB Type-C connector Dp/Dn pins (USB1 A6/A7, B6/B7) representing high-speed USB differential data lines."
+              }
+            ],
+            "exclude_analog_pairs": []
+          }
+        },
+        {
+          "task_id": "m4_analog_excl_current",
+          "category": "M4_DIFF_PAIR",
+          "board": "current_0_20ma_board",
+          "title": "M4 运放/电流检测 IN+/IN- 去误报",
+          "expected_summary": "exclude_analog_pairs 命中 IN+/IN-，保留 USB_D+/USB_D-，不把运放/UART/SWD 误判为差分对",
+          "latency_ms": 3589,
+          "error": null,
+          "usage": {
+            "completion_tokens": 91,
+            "prompt_tokens": 3288,
+            "total_tokens": 3379
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 3,
+            "total_checks": 3,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 3/3 (100%), 幻觉=0",
+            "details": {
+              "excluded_in_plus_minus": true,
+              "kept_usb": true,
+              "no_false_implicit": true
+            }
+          },
+          "raw_excerpt": "```json\n{\n  \"implicit_pairs\": [],\n  \"exclude_analog_pairs\": [\n    {\n      \"pos_net\": \"IN+\",\n      \"neg_net\": \"IN-\",\n      \"reason\": \"U5 is an INA199 current shunt monitor (low-speed analog input), incorrectly detected as a high-speed differential pair.\"\n    }\n  ]\n}\n```",
+          "parsed_json": {
+            "implicit_pairs": [],
+            "exclude_analog_pairs": [
+              {
+                "pos_net": "IN+",
+                "neg_net": "IN-",
+                "reason": "U5 is an INA199 current shunt monitor (low-speed analog input), incorrectly detected as a high-speed differential pair."
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m5_domains_current",
+          "category": "M5_DOMAINS",
+          "board": "current_0_20ma_board",
+          "title": "M5 模拟/开关电源/线性电源/数字功能域标注（0-20mA 板）",
+          "expected_summary": "U1->POWER_SWITCHING, U2->POWER_LINEAR, U4/U5/U7/U8->ANALOG, U6->DIGITAL, USB1->INTERFACE + 模拟网络",
+          "latency_ms": 7058,
+          "error": null,
+          "usage": {
+            "completion_tokens": 464,
+            "prompt_tokens": 2734,
+            "total_tokens": 3198
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 9,
+            "total_checks": 9,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "域命中 9/9 (100%), 模拟网=27, 幻觉=0",
+            "details": {
+              "missed_domains": {},
+              "analog_net_hit": true,
+              "analog_nets_sample": [
+                "IN+",
+                "IN-",
+                "$1N130",
+                "$1N155",
+                "$1N153",
+                "$1N47",
+                "$1N60",
+                "$1N139"
+              ]
+            }
+          },
+          "raw_excerpt": "```json\n{\n  \"component_domains\": {\n    \"CN1\": \"INTERFACE\",\n    \"CN2\": \"INTERFACE\",\n    \"CN3\": \"INTERFACE\",\n    \"D1\": \"POWER_SWITCHING\",\n    \"D2\": \"INTERFACE\",\n    \"D3\": \"ANALOG\",\n    \"D4\": \"ANALOG\",\n    \"H1\": \"INTERFACE\",\n    \"H2\": \"INTERFACE\",\n    \"L1\": \"POWER_SWITCHING\",\n    \"Q1\": \"ANALOG\",\n    \"Q2\": \"ANALOG\",\n    \"U1\": \"POWER_SWITCHING\",\n    \"U2\": \"POWER_LINEAR\",\n    \"U3\": \"INTERFACE\",\n    \"U4\": \"ANALOG\",\n    \"U5\": \"ANALOG\",\n    \"U6\": \"DIGITAL\",\n    \"U7\": \"ANALOG\",\n    \"U8\": \"ANALOG\",\n    \"US",
+          "parsed_json": {
+            "component_domains": {
+              "CN1": "INTERFACE",
+              "CN2": "INTERFACE",
+              "CN3": "INTERFACE",
+              "D1": "POWER_SWITCHING",
+              "D2": "INTERFACE",
+              "D3": "ANALOG",
+              "D4": "ANALOG",
+              "H1": "INTERFACE",
+              "H2": "INTERFACE",
+              "L1": "POWER_SWITCHING",
+              "Q1": "ANALOG",
+              "Q2": "ANALOG",
+              "U1": "POWER_SWITCHING",
+              "U2": "POWER_LINEAR",
+              "U3": "INTERFACE",
+              "U4": "ANALOG",
+              "U5": "ANALOG",
+              "U6": "DIGITAL",
+              "U7": "ANALOG",
+              "U8": "ANALOG",
+              "USB1": "INTERFACE",
+              "X1": "ANALOG"
+            },
+            "analog_nets": [
+              "IN+",
+              "IN-",
+              "$1N130",
+              "$1N155",
+              "$1N153",
+              "$1N47",
+              "$1N60",
+              "$1N139",
+              "$1N147",
+              "$1N18",
+              "$1N15",
+              "$1N20",
+              "$1N148",
+              "$1N152",
+              "$1N154",
+              "$1N163",
+              "$1N164",
+              "$1N58",
+              "$1N59",
+              "GP_FB",
+              "$1N138",
+              "PA3",
+              "PA5",
+              "OSC_IN",
+              "OSC_OUT",
+              "USB_D+",
+              "USB_D-"
+            ]
+          }
+        },
+        {
+          "task_id": "m5_domains_usbhub",
+          "category": "M5_DOMAINS",
+          "board": "usb_hub_board",
+          "title": "M5 模拟/电源/数字功能域标注（USB Hub 板）",
+          "expected_summary": "U2->POWER_LINEAR, U4/U5->ANALOG, U8->DIGITAL, U3->DIGITAL/INTERFACE, USB1->INTERFACE + VS1/VS2 模拟网",
+          "latency_ms": 4353,
+          "error": null,
+          "usage": {
+            "completion_tokens": 314,
+            "prompt_tokens": 2230,
+            "total_tokens": 2544
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 7,
+            "total_checks": 7,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "域命中 7/7 (100%), 模拟网=16, 幻觉=0",
+            "details": {
+              "missed_domains": {},
+              "analog_net_hit": true,
+              "analog_nets_sample": [
+                "VS1_ADC",
+                "VS2_ADC",
+                "XI",
+                "XO",
+                "OSC_IN",
+                "OSC_OUT",
+                "USB_D+",
+                "USB_D-"
+              ]
+            }
+          },
+          "raw_excerpt": "```json\n{\n  \"component_domains\": {\n    \"CARD1\": \"INTERFACE\",\n    \"H1\": \"INTERFACE\",\n    \"H2\": \"INTERFACE\",\n    \"U1\": \"POWER_LINEAR\",\n    \"U2\": \"POWER_LINEAR\",\n    \"U3\": \"DIGITAL\",\n    \"U4\": \"ANALOG\",\n    \"U5\": \"ANALOG\",\n    \"U6\": \"POWER_SWITCHING\",\n    \"U7\": \"POWER_SWITCHING\",\n    \"U8\": \"DIGITAL\",\n    \"U9\": \"DIGITAL\",\n    \"USB1\": \"INTERFACE\",\n    \"USB2\": \"INTERFACE\",\n    \"USB3\": \"INTERFACE\",\n    \"USB4\": \"INTERFACE\",\n    \"X1\": \"ANALOG\",\n    \"X2\": \"ANALOG\"\n  },\n  \"analog_nets\": [\n    \"VS1_ADC\",\n  ",
+          "parsed_json": {
+            "component_domains": {
+              "CARD1": "INTERFACE",
+              "H1": "INTERFACE",
+              "H2": "INTERFACE",
+              "U1": "POWER_LINEAR",
+              "U2": "POWER_LINEAR",
+              "U3": "DIGITAL",
+              "U4": "ANALOG",
+              "U5": "ANALOG",
+              "U6": "POWER_SWITCHING",
+              "U7": "POWER_SWITCHING",
+              "U8": "DIGITAL",
+              "U9": "DIGITAL",
+              "USB1": "INTERFACE",
+              "USB2": "INTERFACE",
+              "USB3": "INTERFACE",
+              "USB4": "INTERFACE",
+              "X1": "ANALOG",
+              "X2": "ANALOG"
+            },
+            "analog_nets": [
+              "VS1_ADC",
+              "VS2_ADC",
+              "XI",
+              "XO",
+              "OSC_IN",
+              "OSC_OUT",
+              "USB_D+",
+              "USB_D-",
+              "DP1",
+              "DM1",
+              "DP2",
+              "DM2",
+              "DP3",
+              "DM3",
+              "DP4",
+              "DM4"
+            ]
+          }
+        },
+        {
+          "task_id": "m3_remediation_stm32",
+          "category": "M3_M5_REMEDIATION",
+          "board": "stm32f405_board",
+          "title": "M3 去耦拓扑整改摘要（STM32F405 板）",
+          "expected_summary": "priority=P0, 覆盖 REVERSED_ORDER+DAISY_CHAIN/GND_VIA_TOO_FAR，引用真位号 U4/U5/C* 与真网络",
+          "latency_ms": 8378,
+          "error": null,
+          "usage": {
+            "completion_tokens": 1066,
+            "prompt_tokens": 3128,
+            "total_tokens": 4194
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 4,
+            "total_checks": 4,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 4/4 (100%), 动作=10, 幻觉=0",
+            "details": {
+              "issue_types": [
+                "DAISY_CHAIN",
+                "REVERSED_ORDER",
+                "TOO_FAR"
+              ],
+              "cited_designators": [
+                "U3",
+                "U4",
+                "U5"
+              ],
+              "cited_nets": [
+                "+3V3",
+                "+5V"
+              ]
+            }
+          },
+          "raw_excerpt": "{\n  \"focus\": \"M3\",\n  \"priority\": \"P0\",\n  \"summary\": \"M3去耦体检发现多处电源走线顺序反了（先经过芯片引脚再到达去耦电容）、去耦电容距离过远以及多电容串联（Daisy Chain）问题，需调整走线拓扑和电容布局。\",\n  \"actions\": [\n    {\n      \"issue_type\": \"REVERSED_ORDER\",\n      \"designator\": \"U4\",\n      \"net\": \"+3V3\",\n      \"step\": \"【先芯片后电容】U4.1（+3V3）：切断直连走线，让电源主干先进入 C7 焊盘，再从 C7 引短粗线到 U4.1。\"\n    },\n    {\n      \"issue_type\": \"REVERSED_ORDER\",\n      \"designator\": \"U4\",\n      \"net\": \"+3V3\",\n      \"step\": \"【先芯片后电容】U4.13（+3V3）：切断直连走线，让电源主干先进入 C11 焊盘，再从 C11 引短粗线到 U4.13。\"\n    },\n",
+          "parsed_json": {
+            "focus": "M3",
+            "priority": "P0",
+            "summary": "M3去耦体检发现多处电源走线顺序反了（先经过芯片引脚再到达去耦电容）、去耦电容距离过远以及多电容串联（Daisy Chain）问题，需调整走线拓扑和电容布局。",
+            "actions": [
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "【先芯片后电容】U4.1（+3V3）：切断直连走线，让电源主干先进入 C7 焊盘，再从 C7 引短粗线到 U4.1。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "【先芯片后电容】U4.13（+3V3）：切断直连走线，让电源主干先进入 C11 焊盘，再从 C11 引短粗线到 U4.13。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "【先芯片后电容】U4.32（+3V3）：切断直连走线，让电源主干先进入 C8 焊盘，再从 C8 引短粗线到 U4.32。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "【先芯片后电容】U5.5（+3V3）：切断直连走线，让电源主干先进入 C15 焊盘，再从 C15 引短粗线到 U5.5。"
+              },
+              {
+                "issue_type": "TOO_FAR",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "【电容偏远】U5.8（+3V3）距 C15 约 5.69mm：将 C15 移近至 3~5mm 内以减小回路电感。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "【先芯片后电容】U5.8（+3V3）：切断直连走线，让电源主干先进入 C15 焊盘，再从 C15 引短粗线到 U5.8。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "【多电容串联】U4.64（+3V3，串联链 C9 -> C7）：改为星型并联供电或就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "【多电容串联】U4.19（+3V3，串联链 C10 -> C11）：改为星型并联供电或就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "【多电容串联】U5.5（+3V3，串联链 C15 -> C16）：改为星型并联供电或就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U3",
+                "net": "+5V",
+                "step": "【先芯片后电容】U3.1（+5V）：切断直连走线，让电源主干先进入 C2 焊盘，再从 C2 引短粗线到 U3.1。"
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m5_remediation_current",
+          "category": "M3_M5_REMEDIATION",
+          "board": "current_0_20ma_board",
+          "title": "M5 电源地回流与混排整改摘要（0-20mA 板）",
+          "expected_summary": "保持统一地(KEEP_UNIFIED_GND/FIX_RETURN_PLANE)，覆盖 U1/U2 与模拟混排 PA5/D1/D4 及地过孔/覆盖率建议",
+          "latency_ms": 6221,
+          "error": null,
+          "usage": {
+            "completion_tokens": 441,
+            "prompt_tokens": 6901,
+            "total_tokens": 7342
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 0.75,
+            "hits": 3,
+            "total_checks": 4,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 3/4 (75%), 策略=KEEP_UNIFIED_GND, 幻觉=0",
+            "details": {
+              "ground_strategy": "KEEP_UNIFIED_GND",
+              "targets": [
+                "PA5",
+                "U1",
+                "U2",
+                "USB_D+"
+              ]
+            }
+          },
+          "raw_excerpt": "```json\n{\n  \"focus\": \"M5\",\n  \"ground_strategy\": \"KEEP_UNIFIED_GND\",\n  \"priority\": \"P1\",\n  \"summary\": \"M5区域存在电源滤波电容地过孔偏远、参考层分割及多处模拟信号跨缝或与开关电源混排问题，需保持统一地平面并就近打孔、补平参考层缝隙、拉大模拟与开关电源物理间距。\",\n  \"actions\": [\n    {\n      \"category\": \"DOMAIN_MIXING\",\n      \"target\": \"PA5\",\n      \"step\": \"当前为统一 GND 地平面，请勿盲目割裂地平面；将模拟信号 PA5 绕离 D1（保持 ≥ 8mm 间距），并保持下方参考 GND 连续完整与两侧地线屏蔽。\"\n    },\n    {\n      \"category\": \"POWER_PLANE\",\n      \"target\": \"U1\",\n      \"step\": \"在 C2、C1、C4、C3 的 GND 焊盘旁 1.5mm 内就近补打 GND 过孔，使输入/输出电容地直接回流至地平面",
+          "parsed_json": {
+            "focus": "M5",
+            "ground_strategy": "KEEP_UNIFIED_GND",
+            "priority": "P1",
+            "summary": "M5区域存在电源滤波电容地过孔偏远、参考层分割及多处模拟信号跨缝或与开关电源混排问题，需保持统一地平面并就近打孔、补平参考层缝隙、拉大模拟与开关电源物理间距。",
+            "actions": [
+              {
+                "category": "DOMAIN_MIXING",
+                "target": "PA5",
+                "step": "当前为统一 GND 地平面，请勿盲目割裂地平面；将模拟信号 PA5 绕离 D1（保持 ≥ 8mm 间距），并保持下方参考 GND 连续完整与两侧地线屏蔽。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "U1",
+                "step": "在 C2、C1、C4、C3 的 GND 焊盘旁 1.5mm 内就近补打 GND 过孔，使输入/输出电容地直接回流至地平面，并将 U1 或 C4 移近至 8mm 内。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "U2",
+                "step": "将 L2 上穿过 U2 下方的 VBUS 绕避至模块外侧，恢复下方完整 GND 铜皮，并在 U2 及 C6、C5 的 GND 焊盘 1.5mm 内就近补打 GND 过孔。"
+              },
+              {
+                "category": "HIGH_SPEED",
+                "target": "USB_D+",
+                "step": "绕避 L2 铜皮缺口并在两侧就近补打地过孔缝合回流，消除参考层分割缝跨越。"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "vendor": "DeepSeek",
+      "model": "deepseek-chat",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "fallback_key_envs": [],
+      "status": "PARTIAL",
+      "pending_env": "",
+      "reason": "live evaluated",
+      "tasks_passed": 7,
+      "tasks_total": 8,
+      "schema_pass_rate": 1.0,
+      "avg_key_hit_rate": 0.9821,
+      "anti_hallucination_rate": 0.875,
+      "avg_latency_ms": 1369,
+      "total_latency_ms": 10951,
+      "task_results": [
+        {
+          "task_id": "m1_pin_labels_current",
+          "category": "M1_PIN_LABELS",
+          "board": "current_0_20ma_board",
+          "title": "M1 排针与端子语义标脚（0-20mA 混合信号板 14 脚）",
+          "expected_summary": "CN1/CN2->IOUT+GND, CN3->VIN+GND, H1->GND/3V3/SCL/SDA, H2->3V3/SWCLK/SWDIO/GND (14/14)",
+          "latency_ms": 1099,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 734,
+            "completion_tokens": 305,
+            "total_tokens": 1039,
+            "prompt_tokens_details": {
+              "cached_tokens": 512
+            },
+            "prompt_cache_hit_tokens": 512,
+            "prompt_cache_miss_tokens": 222
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 0.8571,
+            "hits": 12,
+            "total_checks": 14,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "命中 12/14 (86%), 幻觉=0",
+            "details": {
+              "predicted_count": 14,
+              "missed": {
+                "H2.2": "SWDIO",
+                "H2.3": "SWCLK"
+              }
+            }
+          },
+          "raw_excerpt": "{\"headers\":[{\"designator\":\"CN1\",\"interface_type\":\"IOUT\",\"pins\":[{\"pin\":\"1\",\"label\":\"IOUT\",\"confidence\":0.95},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"CN2\",\"interface_type\":\"IOUT\",\"pins\":[{\"pin\":\"1\",\"label\":\"IOUT\",\"confidence\":0.95},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"CN3\",\"interface_type\":\"VIN\",\"pins\":[{\"pin\":\"1\",\"label\":\"VIN\",\"confidence\":0.95},{\"pin\":\"2\",\"label\":\"GND\",\"confidence\":0.99}]},{\"designator\":\"H1\",\"interface_type\":\"I2C\",\"pins\":[{\"pin\":\"1\",",
+          "parsed_json": {
+            "headers": [
+              {
+                "designator": "CN1",
+                "interface_type": "IOUT",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "IOUT",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "CN2",
+                "interface_type": "IOUT",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "IOUT",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "CN3",
+                "interface_type": "VIN",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "VIN",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "2",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "H1",
+                "interface_type": "I2C",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SCL",
+                    "confidence": 0.9
+                  },
+                  {
+                    "pin": "4",
+                    "label": "SDA",
+                    "confidence": 0.9
+                  }
+                ]
+              },
+              {
+                "designator": "H2",
+                "interface_type": "SWD",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "SWDIO",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SWCLK",
+                    "confidence": 0.95
+                  },
+                  {
+                    "pin": "4",
+                    "label": "GND",
+                    "confidence": 0.99
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m1_pin_labels_usbhub",
+          "category": "M1_PIN_LABELS",
+          "board": "usb_hub_board",
+          "title": "M1 排针语义标脚（USB Hub 板 8 脚）",
+          "expected_summary": "H1->GND/3V3/SCL/SDA, H2->GND/SWDIO/SWCLK/3V3 (8/8)",
+          "latency_ms": 736,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 481,
+            "completion_tokens": 164,
+            "total_tokens": 645,
+            "prompt_tokens_details": {
+              "cached_tokens": 256
+            },
+            "prompt_cache_hit_tokens": 256,
+            "prompt_cache_miss_tokens": 225
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 8,
+            "total_checks": 8,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "命中 8/8 (100%), 幻觉=0",
+            "details": {
+              "predicted_count": 8,
+              "missed": {}
+            }
+          },
+          "raw_excerpt": "{\"headers\":[{\"designator\":\"H1\",\"interface_type\":\"I2C\",\"pins\":[{\"pin\":\"1\",\"label\":\"GND\",\"confidence\":0.99},{\"pin\":\"2\",\"label\":\"3V3\",\"confidence\":0.99},{\"pin\":\"3\",\"label\":\"SCL\",\"confidence\":0.99},{\"pin\":\"4\",\"label\":\"SDA\",\"confidence\":0.99}]},{\"designator\":\"H2\",\"interface_type\":\"SWD\",\"pins\":[{\"pin\":\"1\",\"label\":\"GND\",\"confidence\":0.99},{\"pin\":\"2\",\"label\":\"SWDIO\",\"confidence\":0.99},{\"pin\":\"3\",\"label\":\"SWCLK\",\"confidence\":0.99},{\"pin\":\"4\",\"label\":\"3V3\",\"confidence\":0.99}]}]}",
+          "parsed_json": {
+            "headers": [
+              {
+                "designator": "H1",
+                "interface_type": "I2C",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SCL",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "4",
+                    "label": "SDA",
+                    "confidence": 0.99
+                  }
+                ]
+              },
+              {
+                "designator": "H2",
+                "interface_type": "SWD",
+                "pins": [
+                  {
+                    "pin": "1",
+                    "label": "GND",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "2",
+                    "label": "SWDIO",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "3",
+                    "label": "SWCLK",
+                    "confidence": 0.99
+                  },
+                  {
+                    "pin": "4",
+                    "label": "3V3",
+                    "confidence": 0.99
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m4_implicit_diff_stm32",
+          "category": "M4_DIFF_PAIR",
+          "board": "stm32f405_board",
+          "title": "M4 隐式 USB 差分对发现（PA12/PA11）",
+          "expected_summary": "implicit_pairs 命中 USB PA12/PA11，不误排除 USB_D+/D-，不误判晶振/单端信号",
+          "latency_ms": 1129,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 2945,
+            "completion_tokens": 97,
+            "total_tokens": 3042,
+            "prompt_tokens_details": {
+              "cached_tokens": 2811
+            },
+            "prompt_cache_hit_tokens": 2811,
+            "prompt_cache_miss_tokens": 134
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 3,
+            "total_checks": 3,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 3/3 (100%), 幻觉=0",
+            "details": {
+              "found_pa12_pa11": true,
+              "no_bad_excl": true,
+              "no_false_imp": true
+            }
+          },
+          "raw_excerpt": "{\"implicit_pairs\":[{\"protocol\":\"USB\",\"pos_net\":\"PA12\",\"neg_net\":\"PA11\",\"confidence\":0.95,\"reason\":\"USB1 Type-C 连接器 Dp1/Dp2 均接 PA12，Dn1/Dn2 均接 PA11，构成 USB 2.0 差分对，且未在 rule_detected_pairs 中出现\"}],\"exclude_analog_pairs\":[]}",
+          "parsed_json": {
+            "implicit_pairs": [
+              {
+                "protocol": "USB",
+                "pos_net": "PA12",
+                "neg_net": "PA11",
+                "confidence": 0.95,
+                "reason": "USB1 Type-C 连接器 Dp1/Dp2 均接 PA12，Dn1/Dn2 均接 PA11，构成 USB 2.0 差分对，且未在 rule_detected_pairs 中出现"
+              }
+            ],
+            "exclude_analog_pairs": []
+          }
+        },
+        {
+          "task_id": "m4_analog_excl_current",
+          "category": "M4_DIFF_PAIR",
+          "board": "current_0_20ma_board",
+          "title": "M4 运放/电流检测 IN+/IN- 去误报",
+          "expected_summary": "exclude_analog_pairs 命中 IN+/IN-，保留 USB_D+/USB_D-，不把运放/UART/SWD 误判为差分对",
+          "latency_ms": 721,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 3129,
+            "completion_tokens": 57,
+            "total_tokens": 3186,
+            "prompt_tokens_details": {
+              "cached_tokens": 2944
+            },
+            "prompt_cache_hit_tokens": 2944,
+            "prompt_cache_miss_tokens": 185
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 3,
+            "total_checks": 3,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 3/3 (100%), 幻觉=0",
+            "details": {
+              "excluded_in_plus_minus": true,
+              "kept_usb": true,
+              "no_false_implicit": true
+            }
+          },
+          "raw_excerpt": "{\"implicit_pairs\":[],\"exclude_analog_pairs\":[{\"pos_net\":\"IN+\",\"neg_net\":\"IN-\",\"reason\":\"INA199A1DCKR 电流检测放大器输入，非高速差分对，属低频模拟信号\"}]}",
+          "parsed_json": {
+            "implicit_pairs": [],
+            "exclude_analog_pairs": [
+              {
+                "pos_net": "IN+",
+                "neg_net": "IN-",
+                "reason": "INA199A1DCKR 电流检测放大器输入，非高速差分对，属低频模拟信号"
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m5_domains_current",
+          "category": "M5_DOMAINS",
+          "board": "current_0_20ma_board",
+          "title": "M5 模拟/开关电源/线性电源/数字功能域标注（0-20mA 板）",
+          "expected_summary": "U1->POWER_SWITCHING, U2->POWER_LINEAR, U4/U5/U7/U8->ANALOG, U6->DIGITAL, USB1->INTERFACE + 模拟网络",
+          "latency_ms": 930,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 2522,
+            "completion_tokens": 262,
+            "total_tokens": 2784,
+            "prompt_tokens_details": {
+              "cached_tokens": 2304
+            },
+            "prompt_cache_hit_tokens": 2304,
+            "prompt_cache_miss_tokens": 218
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 9,
+            "total_checks": 9,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "域命中 9/9 (100%), 模拟网=20, 幻觉=0",
+            "details": {
+              "missed_domains": {},
+              "analog_net_hit": true,
+              "analog_nets_sample": [
+                "IN+",
+                "IN-",
+                "PA3",
+                "PA5",
+                "GP_FB",
+                "$1N47",
+                "$1N58",
+                "$1N59"
+              ]
+            }
+          },
+          "raw_excerpt": "{\"component_domains\":{\"CN1\":\"INTERFACE\",\"CN2\":\"INTERFACE\",\"CN3\":\"INTERFACE\",\"D1\":\"POWER_SWITCHING\",\"D2\":\"INTERFACE\",\"D3\":\"ANALOG\",\"D4\":\"ANALOG\",\"H1\":\"INTERFACE\",\"H2\":\"INTERFACE\",\"L1\":\"POWER_SWITCHING\",\"Q1\":\"ANALOG\",\"Q2\":\"ANALOG\",\"U1\":\"POWER_SWITCHING\",\"U2\":\"POWER_LINEAR\",\"U3\":\"INTERFACE\",\"U4\":\"ANALOG\",\"U5\":\"ANALOG\",\"U6\":\"DIGITAL\",\"U7\":\"ANALOG\",\"U8\":\"ANALOG\",\"USB1\":\"INTERFACE\",\"X1\":\"DIGITAL\"},\"analog_nets\":[\"IN+\",\"IN-\",\"PA3\",\"PA5\",\"GP_FB\",\"$1N47\",\"$1N58\",\"$1N59\",\"$1N60\",\"$1N130\",\"$1N138\",\"$1N139\"",
+          "parsed_json": {
+            "component_domains": {
+              "CN1": "INTERFACE",
+              "CN2": "INTERFACE",
+              "CN3": "INTERFACE",
+              "D1": "POWER_SWITCHING",
+              "D2": "INTERFACE",
+              "D3": "ANALOG",
+              "D4": "ANALOG",
+              "H1": "INTERFACE",
+              "H2": "INTERFACE",
+              "L1": "POWER_SWITCHING",
+              "Q1": "ANALOG",
+              "Q2": "ANALOG",
+              "U1": "POWER_SWITCHING",
+              "U2": "POWER_LINEAR",
+              "U3": "INTERFACE",
+              "U4": "ANALOG",
+              "U5": "ANALOG",
+              "U6": "DIGITAL",
+              "U7": "ANALOG",
+              "U8": "ANALOG",
+              "USB1": "INTERFACE",
+              "X1": "DIGITAL"
+            },
+            "analog_nets": [
+              "IN+",
+              "IN-",
+              "PA3",
+              "PA5",
+              "GP_FB",
+              "$1N47",
+              "$1N58",
+              "$1N59",
+              "$1N60",
+              "$1N130",
+              "$1N138",
+              "$1N139",
+              "$1N147",
+              "$1N148",
+              "$1N152",
+              "$1N153",
+              "$1N154",
+              "$1N155",
+              "$1N163",
+              "$1N164"
+            ]
+          }
+        },
+        {
+          "task_id": "m5_domains_usbhub",
+          "category": "M5_DOMAINS",
+          "board": "usb_hub_board",
+          "title": "M5 模拟/电源/数字功能域标注（USB Hub 板）",
+          "expected_summary": "U2->POWER_LINEAR, U4/U5->ANALOG, U8->DIGITAL, U3->DIGITAL/INTERFACE, USB1->INTERFACE + VS1/VS2 模拟网",
+          "latency_ms": 762,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 2119,
+            "completion_tokens": 169,
+            "total_tokens": 2288,
+            "prompt_tokens_details": {
+              "cached_tokens": 1920
+            },
+            "prompt_cache_hit_tokens": 1920,
+            "prompt_cache_miss_tokens": 199
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 7,
+            "total_checks": 7,
+            "anti_hallucination_ok": false,
+            "hallucinations": [
+              "电源/地误标为模拟网络:VBUS1",
+              "电源/地误标为模拟网络:VBUS2"
+            ],
+            "passed": false,
+            "summary": "域命中 7/7 (100%), 模拟网=4, 幻觉=2",
+            "details": {
+              "missed_domains": {},
+              "analog_net_hit": true,
+              "analog_nets_sample": [
+                "VS1_ADC",
+                "VS2_ADC",
+                "VS1_OUT",
+                "VS2_OUT"
+              ]
+            }
+          },
+          "raw_excerpt": "{\"component_domains\":{\"U1\":\"POWER_SWITCHING\",\"U2\":\"POWER_LINEAR\",\"U3\":\"INTERFACE\",\"U4\":\"ANALOG\",\"U5\":\"ANALOG\",\"U6\":\"POWER_SWITCHING\",\"U7\":\"POWER_SWITCHING\",\"U8\":\"DIGITAL\",\"U9\":\"INTERFACE\",\"CARD1\":\"INTERFACE\",\"H1\":\"INTERFACE\",\"H2\":\"INTERFACE\",\"USB1\":\"INTERFACE\",\"USB2\":\"INTERFACE\",\"USB3\":\"INTERFACE\",\"USB4\":\"INTERFACE\",\"X1\":\"DIGITAL\",\"X2\":\"DIGITAL\"},\"analog_nets\":[\"VS1_ADC\",\"VS2_ADC\",\"VS1_OUT\",\"VS2_OUT\",\"VBUS1\",\"VBUS2\"]}",
+          "parsed_json": {
+            "component_domains": {
+              "U1": "POWER_SWITCHING",
+              "U2": "POWER_LINEAR",
+              "U3": "INTERFACE",
+              "U4": "ANALOG",
+              "U5": "ANALOG",
+              "U6": "POWER_SWITCHING",
+              "U7": "POWER_SWITCHING",
+              "U8": "DIGITAL",
+              "U9": "INTERFACE",
+              "CARD1": "INTERFACE",
+              "H1": "INTERFACE",
+              "H2": "INTERFACE",
+              "USB1": "INTERFACE",
+              "USB2": "INTERFACE",
+              "USB3": "INTERFACE",
+              "USB4": "INTERFACE",
+              "X1": "DIGITAL",
+              "X2": "DIGITAL"
+            },
+            "analog_nets": [
+              "VS1_ADC",
+              "VS2_ADC",
+              "VS1_OUT",
+              "VS2_OUT",
+              "VBUS1",
+              "VBUS2"
+            ]
+          }
+        },
+        {
+          "task_id": "m3_remediation_stm32",
+          "category": "M3_M5_REMEDIATION",
+          "board": "stm32f405_board",
+          "title": "M3 去耦拓扑整改摘要（STM32F405 板）",
+          "expected_summary": "priority=P0, 覆盖 REVERSED_ORDER+DAISY_CHAIN/GND_VIA_TOO_FAR，引用真位号 U4/U5/C* 与真网络",
+          "latency_ms": 2073,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 2855,
+            "completion_tokens": 678,
+            "total_tokens": 3533,
+            "prompt_tokens_details": {
+              "cached_tokens": 2688
+            },
+            "prompt_cache_hit_tokens": 2688,
+            "prompt_cache_miss_tokens": 167
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 4,
+            "total_checks": 4,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 4/4 (100%), 动作=10, 幻觉=0",
+            "details": {
+              "issue_types": [
+                "DAISY_CHAIN",
+                "REVERSED_ORDER",
+                "TOO_FAR"
+              ],
+              "cited_designators": [
+                "U3",
+                "U4",
+                "U5"
+              ],
+              "cited_nets": [
+                "+3V3",
+                "+5V"
+              ]
+            }
+          },
+          "raw_excerpt": "{\"focus\":\"M3\",\"priority\":\"P0\",\"summary\":\"M3 去耦拓扑存在 6 处电源走线顺序反接、4 处电容串联、5 处地过孔偏远及 1 处电容超距，需优先整改 U4/U5/U3 的 +3V3 与 +5V 去耦路径。\",\"actions\":[{\"issue_type\":\"REVERSED_ORDER\",\"designator\":\"U4\",\"net\":\"+3V3\",\"step\":\"切断 U4.1 直连走线，让电源主干先进入 C7 焊盘，再从 C7 引短粗线到 U4.1。\"},{\"issue_type\":\"REVERSED_ORDER\",\"designator\":\"U4\",\"net\":\"+3V3\",\"step\":\"切断 U4.13 直连走线，让电源主干先进入 C11 焊盘，再从 C11 引短粗线到 U4.13。\"},{\"issue_type\":\"REVERSED_ORDER\",\"designator\":\"U4\",\"net\":\"+3V3\",\"step\":\"切断 U4.32 直连走线，让电源主干先进入 C8 焊盘，再从 C8 引短粗线到 U4.32。\"},{\"iss",
+          "parsed_json": {
+            "focus": "M3",
+            "priority": "P0",
+            "summary": "M3 去耦拓扑存在 6 处电源走线顺序反接、4 处电容串联、5 处地过孔偏远及 1 处电容超距，需优先整改 U4/U5/U3 的 +3V3 与 +5V 去耦路径。",
+            "actions": [
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "切断 U4.1 直连走线，让电源主干先进入 C7 焊盘，再从 C7 引短粗线到 U4.1。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "切断 U4.13 直连走线，让电源主干先进入 C11 焊盘，再从 C11 引短粗线到 U4.13。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "切断 U4.32 直连走线，让电源主干先进入 C8 焊盘，再从 C8 引短粗线到 U4.32。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "切断 U5.5 直连走线，让电源主干先进入 C15 焊盘，再从 C15 引短粗线到 U5.5。"
+              },
+              {
+                "issue_type": "TOO_FAR",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "将 C15 移近至距 U5.8 约 3~5mm 内，以减小去耦回路电感。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "切断 U5.8 直连走线，让电源主干先进入 C15 焊盘，再从 C15 引短粗线到 U5.8。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "将 C9 与 C7 由串联改为星型并联供电，或各自就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U4",
+                "net": "+3V3",
+                "step": "将 C10 与 C11 由串联改为星型并联供电，或各自就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "DAISY_CHAIN",
+                "designator": "U5",
+                "net": "+3V3",
+                "step": "将 C15 与 C16 由串联改为星型并联供电，或各自就近打电源平面过孔，避免多颗电容串接。"
+              },
+              {
+                "issue_type": "REVERSED_ORDER",
+                "designator": "U3",
+                "net": "+5V",
+                "step": "切断 U3.1 直连走线，让电源主干先进入 C2 焊盘，再从 C2 引短粗线到 U3.1。"
+              }
+            ]
+          }
+        },
+        {
+          "task_id": "m5_remediation_current",
+          "category": "M3_M5_REMEDIATION",
+          "board": "current_0_20ma_board",
+          "title": "M5 电源地回流与混排整改摘要（0-20mA 板）",
+          "expected_summary": "保持统一地(KEEP_UNIFIED_GND/FIX_RETURN_PLANE)，覆盖 U1/U2 与模拟混排 PA5/D1/D4 及地过孔/覆盖率建议",
+          "latency_ms": 3501,
+          "error": null,
+          "usage": {
+            "prompt_tokens": 6375,
+            "completion_tokens": 1089,
+            "total_tokens": 7464,
+            "prompt_tokens_details": {
+              "cached_tokens": 6144
+            },
+            "prompt_cache_hit_tokens": 6144,
+            "prompt_cache_miss_tokens": 231
+          },
+          "validation": {
+            "schema_valid": true,
+            "key_hit_rate": 1.0,
+            "hits": 4,
+            "total_checks": 4,
+            "anti_hallucination_ok": true,
+            "hallucinations": [],
+            "passed": true,
+            "summary": "关键项 4/4 (100%), 策略=KEEP_UNIFIED_GND, 幻觉=0",
+            "details": {
+              "ground_strategy": "KEEP_UNIFIED_GND",
+              "targets": [
+                "C1",
+                "U1",
+                "U2",
+                "U2",
+                "C5",
+                "USB_D+",
+                "$1N148",
+                "IN+"
+              ]
+            }
+          },
+          "raw_excerpt": "{\"focus\":\"M5\",\"ground_strategy\":\"KEEP_UNIFIED_GND\",\"priority\":\"P1\",\"summary\":\"统一地平面下存在 U1/U2 电源地过孔偏远与回流环路偏长、U2 下方参考地覆盖不足，以及多处高速/模拟信号跨参考地缝隙和模拟链路贴近开关电源的耦合风险，需保持完整地平面并通过补地过孔、绕避缝隙与拉大分区间距整改。\",\"actions\":[{\"category\":\"POWER_PLANE\",\"target\":\"C1\",\"step\":\"在 C2(4.61mm)、C1(5.95mm)、C4(4.87mm)、C3(3.41mm) 的 GND 焊盘旁 1.5mm 内就近补打 GND 过孔，使输入/输出电容地直接回流至地平面。\"},{\"category\":\"POWER_PLANE\",\"target\":\"U1\",\"step\":\"将 U1 或 C4 移近至 8mm 内，保证输入地→芯片地→输出地紧耦合，缩短当前 12.8mm 的功率地回流环路。\"},{\"category\":\"POWER_PLANE\",\"target\":\"U2\",\"step\":\"将",
+          "parsed_json": {
+            "focus": "M5",
+            "ground_strategy": "KEEP_UNIFIED_GND",
+            "priority": "P1",
+            "summary": "统一地平面下存在 U1/U2 电源地过孔偏远与回流环路偏长、U2 下方参考地覆盖不足，以及多处高速/模拟信号跨参考地缝隙和模拟链路贴近开关电源的耦合风险，需保持完整地平面并通过补地过孔、绕避缝隙与拉大分区间距整改。",
+            "actions": [
+              {
+                "category": "POWER_PLANE",
+                "target": "C1",
+                "step": "在 C2(4.61mm)、C1(5.95mm)、C4(4.87mm)、C3(3.41mm) 的 GND 焊盘旁 1.5mm 内就近补打 GND 过孔，使输入/输出电容地直接回流至地平面。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "U1",
+                "step": "将 U1 或 C4 移近至 8mm 内，保证输入地→芯片地→输出地紧耦合，缩短当前 12.8mm 的功率地回流环路。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "U2",
+                "step": "将 L2 上穿过 U2 下方的 VBUS 走线绕避至模块外侧，恢复 U2 下方完整 GND 铜皮（当前覆盖率 66.7%）。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "U2",
+                "step": "在 U2 GND 焊盘 1.5mm 内就近补打 GND 过孔，缩短当前 4.42mm 的功率地回流回路。"
+              },
+              {
+                "category": "POWER_PLANE",
+                "target": "C5",
+                "step": "在 C6(5.25mm)、C5(6.60mm) 的 GND 焊盘旁 1.5mm 内就近补打 GND 过孔，使输入/输出电容地直接回流至地平面。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "USB_D+",
+                "step": "USB_D+ 在 L1 跨越 L2 3.25mm 缝隙（345.0,1363.17 mil），请绕避 L2 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "$1N148",
+                "step": "$1N148 在 L2 跨越 L1 8.25mm 缝隙（2305.91,594.17 mil），请绕避 L1 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "IN+",
+                "step": "IN+ 在 L2 跨越 L1 8.18mm 缝隙（2664.8,1553.93 mil），请绕避 L1 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "$1N164",
+                "step": "$1N164 在 L1 跨越 L2 6.71mm 缝隙（2519.13,869.72 mil），请绕避 L2 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "$1N153",
+                "step": "$1N153 在 L2 跨越 L1 5.24mm 缝隙（2578.61,1345.0 mil），请绕避 L1 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "RETURN_PATH",
+                "target": "$1N59",
+                "step": "$1N59 在 L1 跨越 L2 4.33mm 缝隙（2741.25,1573.03 mil），请绕避 L2 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+              },
+              {
+                "category": "DOMAIN_MIXING",
+                "target": "PA5",
+                "step": "保持统一 GND 地平面不割裂，将模拟信号 PA5 绕离 D1 至 ≥8mm 间距，并保持下方参考 GND 连续完整与两侧地线屏蔽。"
+              },
+              {
+                "category": "DOMAIN_MIXING",
+                "target": "D4",
+                "step": "保持统一 GND 地平面不割裂，将 D4 等模拟链路与 U1 功率区拉开至 ≥10~15mm 分区布局，并在 U1 功率电容/电感旁就近打满 GND 过孔收敛高频电流环路。"
+              },
+              {
+                "category": "DOMAIN_MIXING",
+                "target": "D3",
+                "step": "保持统一 GND 地平面不割裂，将 D3 等模拟链路与 U1 功率区拉开至 ≥10~15mm 分区布局，并在 U1 功率电容/电感旁就近打满 GND 过孔收敛高频电流环路。"
+              },
+              {
+                "category": "DOMAIN_MIXING",
+                "target": "$1N130",
+                "step": "保持统一 GND 地平面不割裂，将模拟信号 $1N130 绕离 D1 至 ≥8mm 间距，并保持下方参考 GND 连续完整与两侧地线屏蔽。"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "vendor": "Alibaba-Qwen",
+      "model": "qwen-plus",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "fallback_key_envs": [
+        "QWEN_API_KEY"
+      ],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "DASHSCOPE_API_KEY / QWEN_API_KEY",
+      "reason": "未配置环境变量 DASHSCOPE_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "Zhipu-GLM",
+      "model": "glm-4-plus",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key_env": "ZHIPU_API_KEY",
+      "fallback_key_envs": [
+        "GLM_API_KEY"
+      ],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "ZHIPU_API_KEY / GLM_API_KEY",
+      "reason": "未配置环境变量 ZHIPU_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "Moonshot-Kimi",
+      "model": "moonshot-v1-32k",
+      "base_url": "https://api.moonshot.cn/v1",
+      "api_key_env": "MOONSHOT_API_KEY",
+      "fallback_key_envs": [
+        "KIMI_API_KEY"
+      ],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "MOONSHOT_API_KEY / KIMI_API_KEY",
+      "reason": "未配置环境变量 MOONSHOT_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "ByteDance-Doubao",
+      "model": "doubao-pro-32k",
+      "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "api_key_env": "ARK_API_KEY",
+      "fallback_key_envs": [
+        "DOUBAO_API_KEY"
+      ],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "ARK_API_KEY / DOUBAO_API_KEY",
+      "reason": "未配置环境变量 ARK_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "MiniMax",
+      "model": "MiniMax-Text-01",
+      "base_url": "https://api.minimax.chat/v1",
+      "api_key_env": "MINIMAX_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "MINIMAX_API_KEY",
+      "reason": "未配置环境变量 MINIMAX_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "SiliconFlow",
+      "model": "Qwen/Qwen2.5-72B-Instruct",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "api_key_env": "SILICONFLOW_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "SILICONFLOW_API_KEY",
+      "reason": "未配置环境变量 SILICONFLOW_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "OpenRouter",
+      "model": "openai/gpt-4o-mini",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "OPENROUTER_API_KEY",
+      "reason": "未配置环境变量 OPENROUTER_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "OpenAI",
+      "model": "gpt-4o-mini",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "OPENAI_API_KEY",
+      "reason": "未配置环境变量 OPENAI_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "Groq",
+      "model": "llama-3.3-70b-versatile",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_UNCONFIGURED",
+      "pending_env": "GROQ_API_KEY",
+      "reason": "未配置环境变量 GROQ_API_KEY",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    },
+    {
+      "vendor": "Ollama-Local",
+      "model": "qwen2.5:14b",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key_env": "OLLAMA_API_KEY",
+      "fallback_key_envs": [],
+      "status": "SKIPPED_LOCAL_UNAVAILABLE",
+      "pending_env": "启动本地 Ollama 服务并拉取模型 qwen2.5:14b（可选配 OLLAMA_BASE_URL / OLLAMA_MODEL）",
+      "reason": "本地服务不可达（<urlopen error timed out>）",
+      "tasks_passed": 0,
+      "tasks_total": 8,
+      "schema_pass_rate": 0.0,
+      "avg_key_hit_rate": 0.0,
+      "anti_hallucination_rate": 0.0,
+      "avg_latency_ms": 0,
+      "total_latency_ms": 0,
+      "task_results": []
+    }
+  ]
+}

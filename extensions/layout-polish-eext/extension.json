@@ -1,0 +1,125 @@
+{
+	"name": "layout-polish-agent",
+	"uuid": "7c4e8a2f1d9b4e30a6f5c2d8b1e490a3",
+	"displayName": "LayoutPolish Agent",
+	"description": "嘉立创 EDA 专业版 v0.8 PCB 中后期智能体检与丝印无碰撞美化助手（M1-M5 + T6 多模型横评）",
+	"version": "0.8.0",
+	"publisher": "lemonsana",
+	"engines": {
+		"eda": "^3.2.0"
+	},
+	"license": "MIT",
+	"repository": {
+		"type": "extension-store",
+		"url": "https://github.com/lemonsana/layout-polish-agent"
+	},
+	"categories": "Other",
+	"keywords": [
+		"PCB",
+		"AI",
+		"Silkscreen",
+		"DRC",
+		"LayoutPolish"
+	],
+	"images": {
+		"logo": "./images/logo.png"
+	},
+	"homepage": "https://github.com/lemonsana/layout-polish-agent",
+	"bugs": "https://github.com/lemonsana/layout-polish-agent/issues",
+	"activationEvents": {
+		"onStartupFinished": true
+	},
+	"entry": "./dist/index",
+	"dependentExtensions": {},
+	"headerMenus": {
+		"home": [
+			{
+				"id": "lp_menu_home",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_home_workbench",
+						"title": "打开 LayoutPolish 工作台 (Alt+Shift+L)",
+						"registerFn": "openWorkbench"
+					},
+					{
+						"id": "lp_home_start_bridge",
+						"title": "一键启动本地桥接",
+						"registerFn": "startBridge"
+					},
+					{
+						"id": "lp_home_bridge",
+						"title": "检测本地桥接状态",
+						"registerFn": "checkBridge"
+					},
+					{
+						"id": "lp_home_about",
+						"title": "关于 LayoutPolish v0.8",
+						"registerFn": "about"
+					}
+				]
+			}
+		],
+		"sch": [
+			{
+				"id": "lp_menu_sch",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_sch_workbench",
+						"title": "打开 LayoutPolish 工作台 (Alt+Shift+L)",
+						"registerFn": "openWorkbench"
+					},
+					{
+						"id": "lp_sch_start_bridge",
+						"title": "一键启动本地桥接",
+						"registerFn": "startBridge"
+					},
+					{
+						"id": "lp_sch_bridge",
+						"title": "检测本地桥接状态",
+						"registerFn": "checkBridge"
+					},
+					{
+						"id": "lp_sch_about",
+						"title": "关于 LayoutPolish v0.8",
+						"registerFn": "about"
+					}
+				]
+			}
+		],
+		"pcb": [
+			{
+				"id": "lp_menu_pcb",
+				"title": "LayoutPolish",
+				"menuItems": [
+					{
+						"id": "lp_pcb_workbench",
+						"title": "打开 LayoutPolish 工作台 (Alt+Shift+L)",
+						"registerFn": "openWorkbench"
+					},
+					{
+						"id": "lp_pcb_start_bridge",
+						"title": "一键启动本地桥接",
+						"registerFn": "startBridge"
+					},
+					{
+						"id": "lp_pcb_scan",
+						"title": "PCB 丝印与图元快检",
+						"registerFn": "quickPcbScan"
+					},
+					{
+						"id": "lp_pcb_bridge",
+						"title": "检测本地桥接状态",
+						"registerFn": "checkBridge"
+					},
+					{
+						"id": "lp_pcb_about",
+						"title": "关于 LayoutPolish v0.8",
+						"registerFn": "about"
+					}
+				]
+			}
+		]
+	}
+}

@@ -19,7 +19,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from layout_polish.bridge.lceda_cli import CliResult, LcedaCli
+from layout_polish.bridge.lceda_cli import CliResult, LcedaCli, detect_open_eda_sessions
+
+ACTIVE_SESSION_WARNING = (
+    "检测到目标工程正在嘉立创 EDA 中打开：请勿在 EDA 窗口直接按 Ctrl+S"
+    "（以免内存旧状态覆盖磁盘写回结果），请关闭当前工程后重新打开以加载最新磁盘修改。"
+)
+REBUILD_POUR_WARNING = (
+    "本次写回修改了铜皮走线（如 M2 45° 倒角）：在嘉立创 EDA 重新打开工程后，"
+    "请执行「重建铺铜」（Shift+B）以更新铺铜避让与间距。"
+)
+_COPPER_TRACK_TYPES = frozenset({"LINE", "ARC"})
 
 
 class Epcb2ValidationError(RuntimeError):
@@ -55,6 +65,9 @@ class WriteBackResult:
     validation_summary: dict[str, Any] | None = None
     preexisting_error_count: int = 0
     rolled_back: bool = False
+    active_eda_sessions: list[dict[str, Any]] = field(default_factory=list)
+    rebuild_pour_recommended: bool = False
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +83,9 @@ class WriteBackResult:
             "validation_summary": self.validation_summary,
             "preexisting_error_count": self.preexisting_error_count,
             "rolled_back": self.rolled_back,
+            "active_eda_sessions": list(self.active_eda_sessions),
+            "rebuild_pour_recommended": self.rebuild_pour_recommended,
+            "warnings": list(self.warnings),
         }
 
 
@@ -161,6 +177,7 @@ class Epcb2Writer:
         self._updated_count = 0
         self._added_count = 0
         self._deleted_count = 0
+        self._mutated_types: set[str] = set()
         self._parse(self._original_bytes.decode("utf-8", errors="replace"))
 
     def _parse(self, raw_text: str) -> None:
@@ -301,6 +318,7 @@ class Epcb2Writer:
             new_inner.update(copy.deepcopy(patch))
         ticket = self._mutate_entry(entry, new_inner)
         self._updated_count += 1
+        self._mutated_types.add(rec_type)
         return ticket
 
     def add_record(self, rec_type: str, inner: dict[str, Any], rec_id: str | None = None) -> tuple[str, int]:
@@ -314,6 +332,7 @@ class Epcb2Writer:
         self._entries.append(_LogEntry(rec_type, elem_id, outer, copy.deepcopy(inner), raw_line=None))
         self._all_ids.add(elem_id)
         self._added_count += 1
+        self._mutated_types.add(rec_type)
         return elem_id, ticket
 
     def upsert_record(self, rec_type: str, rec_id: str, inner: dict[str, Any]) -> int:
@@ -321,6 +340,7 @@ class Epcb2Writer:
         if idx is not None:
             ticket = self._mutate_entry(self._entries[idx], copy.deepcopy(inner))
             self._updated_count += 1
+            self._mutated_types.add(rec_type)
             return ticket
         _, ticket = self.add_record(rec_type, inner, rec_id=rec_id)
         return ticket
@@ -336,6 +356,7 @@ class Epcb2Writer:
                 deleted.extend(self.delete_record("TEARDROP", td_id, cascade_teardrops=False))
         self._mutate_entry(self._entries[idx], None)
         self._deleted_count += 1
+        self._mutated_types.add(rec_type)
         deleted.append((rec_type, rec_id))
         return deleted
 
@@ -411,6 +432,8 @@ class Epcb2Writer:
         cli: LcedaCli | None = None,
         lceda_bin: str | None = None,
         force: bool = False,
+        check_open_sessions: bool = True,
+        rebuild_pour_hint: bool | None = None,
     ) -> WriteBackResult:
         """Snapshot, write LF `.epcb2` atomically, validate with `lceda-pro`, and rollback on error."""
         if not self.has_changes and not force:
@@ -422,10 +445,11 @@ class Epcb2Writer:
             _atomic_write_bytes(self.pcb_path, payload_bytes)
             summary: dict[str, Any] | None = None
             preexisting = 0
+            lceda_client: Any = cli
             if validate:
-                lceda = cli or LcedaCli(executable=lceda_bin)
+                lceda_client = cli or LcedaCli(executable=lceda_bin)
                 ok, summary, new_probs, preexisting = self._validate_written(
-                    lceda, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
+                    lceda_client, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
                 )
                 if not ok:
                     restore_snapshot(snapshot_path, self.pcb_path)
@@ -436,6 +460,25 @@ class Epcb2Writer:
                         problems=new_probs,
                         rolled_back=True,
                     )
+
+            active_sessions: list[dict[str, Any]] = []
+            if check_open_sessions:
+                active_sessions = detect_open_eda_sessions(
+                    self.pcb_path,
+                    cli=lceda_client,
+                    lceda_bin=lceda_bin,
+                )
+
+            rebuild_pour = (
+                bool(rebuild_pour_hint)
+                if rebuild_pour_hint is not None
+                else bool(_COPPER_TRACK_TYPES & self._mutated_types)
+            )
+            warnings: list[str] = []
+            if active_sessions:
+                warnings.append(ACTIVE_SESSION_WARNING)
+            if rebuild_pour:
+                warnings.append(REBUILD_POUR_WARNING)
 
             self._original_bytes = payload_bytes
             res = WriteBackResult(
@@ -451,8 +494,12 @@ class Epcb2Writer:
                 validation_summary=summary,
                 preexisting_error_count=preexisting,
                 rolled_back=False,
+                active_eda_sessions=active_sessions,
+                rebuild_pour_recommended=rebuild_pour,
+                warnings=warnings,
             )
             self._updated_count = self._added_count = self._deleted_count = 0
+            self._mutated_types.clear()
             return res
         except Epcb2ValidationError:
             raise

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish import services
+from layout_polish.agent.eval_matrix import add_eval_arguments, run_eval_from_args
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
     RECOMMENDED_VENDOR,
@@ -17,6 +18,7 @@ from layout_polish.agent.llm_client import (
     test_endpoint,
 )
 from layout_polish.agent.recommender import generate_focused_advice
+from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
 
@@ -87,27 +89,6 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_report(args: argparse.Namespace) -> int:
-    try:
-        payload = services.run_report(
-            args.project,
-            out=args.out,
-            compare_after=args.compare_after,
-            max_decouple_mm=args.max_decouple_mm,
-            max_gnd_via_mm=args.max_gnd_via_mm,
-            max_skew_mm=args.max_skew_mm,
-            board_margin_mil=args.board_margin_mil,
-            vendor=args.vendor,
-            timeout=args.timeout,
-        )
-    except ValueError as exc:
-        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
-        return 1
-    _emit(payload)
-    return 0
-
-
 def cmd_silkscreen(args: argparse.Namespace) -> int:
     payload = services.run_silkscreen(
         args.project,
@@ -128,27 +109,6 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
         backup_dir=args.backup_dir,
     )
     _emit(payload, args.out)
-    return 0
-
-
-def cmd_report(args: argparse.Namespace) -> int:
-    try:
-        payload = services.run_report(
-            args.project,
-            out=args.out,
-            compare_after=args.compare_after,
-            max_decouple_mm=args.max_decouple_mm,
-            max_gnd_via_mm=args.max_gnd_via_mm,
-            max_skew_mm=args.max_skew_mm,
-            board_margin_mil=args.board_margin_mil,
-            vendor=args.vendor,
-            timeout=args.timeout,
-        )
-    except ValueError as exc:
-        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
-        return 1
-    _emit(payload)
     return 0
 
 
@@ -180,27 +140,6 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
         return 1
     _emit(payload, args.out)
-    return 0
-
-
-def cmd_report(args: argparse.Namespace) -> int:
-    try:
-        payload = services.run_report(
-            args.project,
-            out=args.out,
-            compare_after=args.compare_after,
-            max_decouple_mm=args.max_decouple_mm,
-            max_gnd_via_mm=args.max_gnd_via_mm,
-            max_skew_mm=args.max_skew_mm,
-            board_margin_mil=args.board_margin_mil,
-            vendor=args.vendor,
-            timeout=args.timeout,
-        )
-    except ValueError as exc:
-        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
-        return 1
-    _emit(payload)
     return 0
 
 
@@ -259,6 +198,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             vendor=args.vendor,
             timeout=args.timeout,
+            pcb_index=args.pcb_index,
+            pcb_title=args.pcb_title,
+            all_boards=True if args.all_boards else None,
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -266,6 +208,117 @@ def cmd_report(args: argparse.Namespace) -> int:
         return 1
     _emit(payload)
     return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from layout_polish.mcp_server import serve_stdio
+
+    return serve_stdio(framing=args.framing, lceda_bin=args.lceda_bin)
+
+
+def cmd_eval_models(args: argparse.Namespace) -> int:
+    try:
+        rc, payload = run_eval_from_args(args, reproduce_command="python -m layout_polish.cli eval-models")
+    except ValueError as exc:
+        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
+        _emit({"ok": False, "error": f"{exc}（可选：{known}）"})
+        return 1
+    _emit(payload)
+    return rc
+
+
+def cmd_build_eext(args: argparse.Namespace) -> int:
+    out_path = build_eext(
+        output_dir=args.out_dir,
+        extension_src=DEFAULT_EXTENSION_SRC,
+        default_port=args.port,
+        refresh_logo=not args.no_refresh_logo,
+        sync_iframe=args.sync_iframe,
+    )
+    _emit(
+        {
+            "ok": True,
+            "eext_path": str(out_path),
+            "size_bytes": out_path.stat().st_size,
+            "port": args.port,
+            "logo_png": str(DEFAULT_EXTENSION_SRC / "images" / "logo.png"),
+            "logo_svg": str(DEFAULT_EXTENSION_SRC / "images" / "logo.svg"),
+        }
+    )
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    if args.background:
+        from layout_polish.server.lifecycle import start_bridge_background
+
+        res = start_bridge_background(
+            host=args.host,
+            port=args.port,
+            lceda_bin=args.lceda_bin,
+            open_browser=args.open,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+
+    from layout_polish.server.app import serve
+
+    serve(
+        host=args.host,
+        port=args.port,
+        lceda_bin=args.lceda_bin,
+        allow_origins=args.allow_origin,
+        open_browser=args.open,
+    )
+    return 0
+
+
+def cmd_bridge(args: argparse.Namespace) -> int:
+    from layout_polish.server.lifecycle import (
+        bridge_status,
+        handle_bridge_uri,
+        protocol_status,
+        register_protocol,
+        start_bridge_background,
+        stop_bridge,
+        unregister_protocol,
+    )
+
+    action = args.bridge_action
+    if action == "status":
+        res = bridge_status(host=args.host, port=args.port)
+        _emit(res)
+        return 0
+    if action == "start":
+        res = start_bridge_background(
+            host=args.host,
+            port=args.port,
+            lceda_bin=args.lceda_bin,
+            open_browser=args.open,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if action == "stop":
+        res = stop_bridge(host=args.host, port=args.port)
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if action == "register-protocol":
+        res = register_protocol()
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if action == "unregister-protocol":
+        res = unregister_protocol()
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if action == "protocol-status":
+        res = protocol_status()
+        _emit(res)
+        return 0
+    if action == "handle-uri":
+        res = handle_bridge_uri(args.uri or "", default_port=args.port, lceda_bin=args.lceda_bin)
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -369,6 +422,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
     p_rep.add_argument("--out", default="layout_polish_report.html", help="输出 HTML 报告路径（默认 layout_polish_report.html）")
     p_rep.add_argument("--compare-after", default=None, help="可选：整改后的 .eprj3/.epcb2 路径，生成双栏前后可视化对比报告")
+    p_rep.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块目标板")
+    p_rep.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡名称/文件名选择单块目标板")
+    p_rep.add_argument("--all-boards", action="store_true", help="多 PCB 工程中强制输出全部板卡分板报告与汇总页")
     p_rep.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_rep.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
     p_rep.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
@@ -376,6 +432,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--vendor", default="rules", help=f"M4/M5 语义推理模式（默认 rules 离线原理图规则；可传 {RECOMMENDED_VENDOR} 等厂商）")
     p_rep.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     p_rep.set_defaults(func=cmd_report)
+
+    p_ev = sub.add_parser("eval-models", help="运行多厂商大模型横向兼容评测矩阵并生成脱敏日志与 Markdown 对比表")
+    add_eval_arguments(p_ev)
+    p_ev.set_defaults(func=cmd_eval_models)
+
+    p_be = sub.add_parser("build-eext", help="打包 v0.8 嘉立创 EDA 扩展（.eext，内联工作台 + 同款矢量丝印图标）")
+    p_be.add_argument("--out-dir", default="dist", help="输出 .eext 目录（默认 dist/）")
+    p_be.add_argument("--port", type=int, default=8765, help="扩展工作台默认连接的本地桥接端口（默认 8765）")
+    p_be.add_argument("--no-refresh-logo", action="store_true", help="保留现有 images/logo.png 不重新渲染")
+    p_be.add_argument("--sync-iframe", action="store_true", help="同步刷新工作区 extensions/layout-polish-eext/iframe/index.html")
+    p_be.set_defaults(func=cmd_build_eext)
+
+    p_srv = sub.add_parser("serve", help="启动按需轻量本地 HTTP 桥接服务（供嘉立创 EDA 弹窗工作台 / 浏览器调用）")
+    p_srv.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）")
+    p_srv.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    p_srv.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="额外允许跨源调用的 Origin（可重复；传 * 放开全部，仅建议调试时使用）",
+    )
+    p_srv.add_argument("--open", action="store_true", help="启动后在默认浏览器打开工作台预览")
+    p_srv.add_argument("--background", action="store_true", help="按需在后台轻量启动并立即返回 JSON 状态（不安装开机自启）")
+    p_srv.set_defaults(func=cmd_serve)
+
+    p_br = sub.add_parser(
+        "bridge",
+        help="按需启停、探测与一键唤醒协议管理（start / stop / status / register-protocol / unregister-protocol / protocol-status / handle-uri）",
+    )
+    p_br.add_argument(
+        "bridge_action",
+        choices=[
+            "start",
+            "stop",
+            "status",
+            "register-protocol",
+            "unregister-protocol",
+            "protocol-status",
+            "handle-uri",
+        ],
+        help="操作：start / stop / status / register-protocol / unregister-protocol / protocol-status / handle-uri",
+    )
+    p_br.add_argument("uri", nargs="?", default=None, help="供 handle-uri 使用的 layoutpolish:// 协议地址")
+    p_br.add_argument("--host", default="127.0.0.1", help="桥接监听地址（默认 127.0.0.1）")
+    p_br.add_argument("--port", type=int, default=8765, help="桥接监听端口（默认 8765）")
+    p_br.add_argument("--open", action="store_true", help="start 时顺带在浏览器打开工作台预览")
+    p_br.set_defaults(func=cmd_bridge)
+
+    p_mcp = sub.add_parser("mcp", help="启动零第三方依赖的标准 stdio JSON-RPC 2.0 MCP Server")
+    p_mcp.add_argument(
+        "--framing",
+        choices=["auto", "ndjson", "content-length"],
+        default="auto",
+        help="stdio 传输帧格式（默认 auto：自动镜像客户端 Content-Length 或 NDJSON）",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     return p
 
