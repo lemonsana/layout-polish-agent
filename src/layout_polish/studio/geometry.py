@@ -372,7 +372,9 @@ def serialize_pcb_geometry(
         for p in comp.pads:
             pads.append(
                 {
-                    "id": p.pad_id,
+                    # `pad_id` is only unique inside its FOOTPRINT document, so qualify it with the
+                    # owning component to keep the id globally unique for frontend list keys.
+                    "id": f"{p.component_id}:{p.pad_id}",
                     "comp_id": p.component_id,
                     "designator": p.designator,
                     "pad_num": p.pad_num,

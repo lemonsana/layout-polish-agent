@@ -124,6 +124,21 @@ class TestStudioGeometrySerialization(unittest.TestCase):
             self.assertEqual(len(geom["bounds"]["svg_viewbox"]), 4)
             self.assertGreater(len(geom["overlays"]), 0)
 
+            # Pads must come from placed components only (world coords), never from raw FOOTPRINT
+            # library documents, and every serialized id must be unique so React list keys are stable.
+            self.assertEqual(len(geom["pads"]), sum(len(c.pads) for c in pcb.components.values()))
+            pad_ids = [p["id"] for p in geom["pads"]]
+            self.assertEqual(len(pad_ids), len(set(pad_ids)))
+
+            outline_xs = [pt[0] for poly in geom["outlines"] for pt in poly]
+            outline_ys = [pt[1] for poly in geom["outlines"] for pt in poly]
+            tol = 1.0
+            for pad in geom["pads"]:
+                self.assertGreaterEqual(pad["x"], min(outline_xs) - tol, f"{board_name} {pad['id']} x")
+                self.assertLessEqual(pad["x"], max(outline_xs) + tol, f"{board_name} {pad['id']} x")
+                self.assertGreaterEqual(pad["y"], min(outline_ys) - tol, f"{board_name} {pad['id']} y")
+                self.assertLessEqual(pad["y"], max(outline_ys) + tol, f"{board_name} {pad['id']} y")
+
         # Verify apply_canvas_ops_to_geometry for M1 silkscreen, M1 pin-labels, and M2 chamfer
         stm_proj = load_eprj3_project(SAMPLES_DIR / "stm32f405_board")
         stm_pcb = stm_proj.pcbs[0]

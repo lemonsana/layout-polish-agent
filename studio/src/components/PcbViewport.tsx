@@ -88,6 +88,7 @@ function pourColor(net: string, layerId: number): string {
 interface SvgLayerProps {
   geom: StudioGeometry;
   viewBox: ViewBox;
+  unitsPerPx: number;
   layers: LayerVisibility;
   activeModule: ModuleId;
   selectedOverlay: OverlayItem | null;
@@ -101,6 +102,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
   ({
     geom,
     viewBox,
+    unitsPerPx,
     layers,
     activeModule,
     selectedOverlay,
@@ -456,11 +458,12 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                     <circle
                       cx={ov.x}
                       cy={-ov.y}
-                      r={(isSelected ? 14 : 9) * strokeScale}
+                      r={(isSelected ? 10 : ov.severity === "ERROR" ? 6 : 3.2) * unitsPerPx}
                       fill={col}
-                      fillOpacity={0.2}
+                      fillOpacity={isSelected ? 0.3 : ov.severity === "ERROR" ? 0.18 : 0.1}
                       stroke={col}
-                      strokeWidth={2 * strokeScale}
+                      strokeOpacity={ov.severity === "ERROR" || isSelected ? 1 : 0.65}
+                      strokeWidth={1.5 * unitsPerPx}
                     />
                   )}
                 </g>
@@ -473,10 +476,10 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                 <circle
                   cx={selectedOverlay.x}
                   cy={-selectedOverlay.y}
-                  r={22 * strokeScale}
+                  r={18 * unitsPerPx}
                   fill="none"
                   stroke="#FFCC00"
-                  strokeWidth={2.6 * strokeScale}
+                  strokeWidth={2.2 * unitsPerPx}
                   className="focus-pulse pointer-events-none"
                 />
               )}
@@ -570,6 +573,17 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   } | null>(null);
   const [cursorCoord, setCursorCoord] = useState<{ x: number; y: number } | null>(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
+  const [canvasPx, setCanvasPx] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => setCanvasPx({ w: el.clientWidth || 1200, h: el.clientHeight || 800 });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const primaryGeom = compareAfter || geometry;
   const baseViewBox = useMemo<ViewBox>(() => {
@@ -675,6 +689,12 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   const effectiveMode: ViewportMode = hasCompare ? viewportMode : "inspect";
   const vbStr = `${viewBox.x.toFixed(1)} ${viewBox.y.toFixed(1)} ${viewBox.w.toFixed(1)} ${viewBox.h.toFixed(1)}`;
   const zoomPct = Math.round((baseViewBox.w / Math.max(1, viewBox.w)) * 100);
+  // Side-by-side renders two SVGs inside one container, so each pane is half as wide.
+  const paneCount = effectiveMode === "side-by-side" ? 2 : 1;
+  const unitsPerPx = Math.max(
+    viewBox.w / Math.max(1, canvasPx.w / paneCount),
+    viewBox.h / Math.max(1, canvasPx.h)
+  );
 
   return (
     <main className="relative flex h-full w-full flex-col overflow-hidden bg-[#0C1017]">
@@ -813,6 +833,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <BoardSvgContent
                   geom={compareBefore}
                   viewBox={viewBox}
+                  unitsPerPx={unitsPerPx}
                   layers={layers}
                   activeModule={activeModule}
                   selectedOverlay={selectedOverlay}
@@ -829,6 +850,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <BoardSvgContent
                   geom={compareAfter}
                   viewBox={viewBox}
+                  unitsPerPx={unitsPerPx}
                   layers={layers}
                   activeModule={activeModule}
                   selectedOverlay={selectedOverlay}
@@ -846,6 +868,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
               <BoardSvgContent
                 geom={compareAfter}
                 viewBox={viewBox}
+                unitsPerPx={unitsPerPx}
                 layers={layers}
                 activeModule={activeModule}
                 selectedOverlay={selectedOverlay}
@@ -863,6 +886,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <BoardSvgContent
                   geom={compareBefore}
                   viewBox={viewBox}
+                  unitsPerPx={unitsPerPx}
                   layers={layers}
                   activeModule={activeModule}
                   selectedOverlay={selectedOverlay}
@@ -892,6 +916,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             <BoardSvgContent
               geom={primaryGeom}
               viewBox={viewBox}
+              unitsPerPx={unitsPerPx}
               layers={layers}
               activeModule={activeModule}
               selectedOverlay={selectedOverlay}
