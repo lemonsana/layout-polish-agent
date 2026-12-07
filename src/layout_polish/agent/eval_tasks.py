@@ -586,8 +586,10 @@ def build_fixed_eval_suite(
     m5_sys = (
         "你是资深硬件 PCB Layout 工程师。根据器件位号、型号、原理图功能框与连接网络，"
         "将各核心器件精确分类为 POWER_SWITCHING（开关电源 DCDC 及其电感/续流二极管）、POWER_LINEAR（LDO 线性稳压）、"
-        "ANALOG（运放/电流检测/DAC/ADC 等模拟链路）、DIGITAL（MCU/Hub/数字控制）或 INTERFACE（USB/接插件），"
-        "并列出敏感模拟信号网络（严禁填入 GND/+3V3/+5V/VBUS 等电源地网络或未出现于输入的位号/网络）。\n"
+        "ANALOG（运放/电流检测/DAC/ADC 等模拟链路）、DIGITAL（MCU/Hub/数字控制）或 INTERFACE（USB/接插件）。\n"
+        "重要护栏：analog_nets 仅填写运放/电流检测/DAC/ADC/传感器等真实敏感模拟信号网络；"
+        "严禁填入任何电源或地网络（如 GND/AGND/PGND/+3V3/+5V/VCC/VDD/VBUS/VBUS1/VBUS2/VIN/VBAT/VSYS）、"
+        "数字/USB 总线网络，或未出现于输入的位号/网络；若输入为纯数字或 USB 接口板，analog_nets 必须输出 []。\n"
         '严格仅输出 JSON 对象：{"component_domains":{"U1":"POWER_SWITCHING"},"analog_nets":["PA5"]}'
     )
     m5_cur_gt = {

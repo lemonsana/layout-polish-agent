@@ -21,6 +21,7 @@ from layout_polish.agent.llm_client import (
     redact_secrets,
     resolve_endpoint,
     resolve_llm_endpoint,
+    resolve_preset_endpoint_from_env,
 )
 from layout_polish.agent.semantic import extract_json_object
 from layout_polish.parser.eprj3_loader import load_eprj3_project
@@ -75,8 +76,23 @@ def collect_dataset_metadata(samples_dir: Path | None = None) -> list[dict[str, 
     return rows
 
 
-def resolve_target_endpoints(vendors: Sequence[str] | None = None) -> list[ModelEndpoint]:
-    """Resolve the active unified OpenAI-compatible endpoint or explicit preset names."""
+def resolve_target_endpoints(
+    vendors: Sequence[str] | None = None,
+    *,
+    all_presets: bool = False,
+) -> list[ModelEndpoint]:
+    """Resolve active OpenAI-compatible endpoint, explicit presets, or all presets from `.env`."""
+    if all_presets:
+        resolved_all: list[ModelEndpoint] = []
+        seen_all: set[str] = set()
+        for preset in DEFAULT_VENDOR_PRESETS:
+            ep = resolve_preset_endpoint_from_env(preset.vendor) or preset
+            key = f"{ep.vendor}:{ep.base_url}:{ep.model}"
+            if key not in seen_all:
+                seen_all.add(key)
+                resolved_all.append(ep)
+        return resolved_all
+
     if not vendors:
         return [resolve_llm_endpoint()]
 
@@ -86,7 +102,17 @@ def resolve_target_endpoints(vendors: Sequence[str] | None = None) -> list[Model
         name = raw.strip()
         if not name:
             continue
-        ep = resolve_endpoint(name)
+        if name.lower() == "llm":
+            ep = resolve_llm_endpoint()
+        else:
+            ep = resolve_preset_endpoint_from_env(name)
+            if ep is not None and not ep.api_key and not ep.is_local:
+                # Fall back to standard resolve_endpoint when unified LLM_API_KEY is configured
+                ep_std = resolve_endpoint(name)
+                if ep_std is not None and ep_std.api_key:
+                    ep = ep_std
+            elif ep is None:
+                ep = resolve_endpoint(name)
         if ep is None:
             known = ", ".join(["llm", *(p.vendor for p in DEFAULT_VENDOR_PRESETS)])
             raise ValueError(f"未知模型配置：{name}（支持：{known}）")
@@ -308,10 +334,38 @@ def render_markdown_report(log: dict[str, Any]) -> str:
 
     skipped = [vr for vr in (log.get("vendors") or []) if vr["status"].startswith("SKIPPED")]
     if skipped:
-        lines.extend(["## 4. 待配环境变量清单（复测即可补全 10+ 家矩阵）", ""])
+        lines.extend(["## 4. 待配环境变量清单（复测即可补全 ≥8~10 家矩阵）", ""])
         for vr in skipped:
             lines.append(f"- **{vr['vendor']}**（默认模型 `{vr['model']}`，`{vr['base_url']}`）：{vr['pending_env'] or vr['api_key_env']}")
         lines.append("")
+
+    lines.extend(
+        [
+            "## 5. 一键补跑命令清单（OpenRouter / SiliconFlow / 免费本地 Ollama）",
+            "",
+            "未配置的海外与国内多厂商可通过 **OpenRouter 单 Key** 或 **SiliconFlow 国内聚合 Key** 一键刷齐 ≥8~10 个模型，所有命令均自动脱敏输出：",
+            "",
+            "```powershell",
+            "# 1) 全量多厂商预设重跑（读取 .env 中已配厂商 Key + 自动探测本地 Ollama/vLLM）",
+            '$env:PYTHONPATH = "src"; python scripts/eval_models.py --all-presets --timeout 45',
+            "",
+            "# 2) OpenRouter 单 Key 跨厂商横向评测（Claude / GPT-4o / Gemini / Llama / Qwen）",
+            '$env:LLM_BASE_URL = "https://openrouter.ai/api/v1"; $env:LLM_API_KEY = "<YOUR_OPENROUTER_KEY>"',
+            'foreach ($m in @("anthropic/claude-3.5-sonnet","openai/gpt-4o-mini","google/gemini-2.5-flash","meta-llama/llama-3.3-70b-instruct","qwen/qwen-2.5-72b-instruct")) {',
+            '  $env:LLM_MODEL = $m; python scripts/eval_models.py --timeout 60',
+            "}",
+            "",
+            "# 3) SiliconFlow 硅基流动国内直连（免费/高性价比 Qwen / DeepSeek / GLM）",
+            '$env:LLM_BASE_URL = "https://api.siliconflow.cn/v1"; $env:LLM_API_KEY = "<YOUR_SILICONFLOW_KEY>"; $env:LLM_MODEL = "Qwen/Qwen2.5-72B-Instruct"',
+            "python scripts/eval_models.py --timeout 60",
+            "",
+            "# 4) 本地零密钥 Ollama（示例拉取 qwen2.5:14b 后直接评测）",
+            "ollama pull qwen2.5:14b",
+            '$env:LLM_BASE_URL = "http://127.0.0.1:11434/v1"; $env:LLM_MODEL = "qwen2.5:14b"; python scripts/eval_models.py --timeout 60',
+            "```",
+            "",
+        ]
+    )
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -319,6 +373,7 @@ def render_markdown_report(log: dict[str, Any]) -> str:
 def run_multi_model_eval(
     *,
     vendors: Sequence[str] | None = None,
+    all_presets: bool = False,
     task_filter: set[str] | None = None,
     samples_dir: Path | None = None,
     timeout: int = 45,
@@ -331,7 +386,7 @@ def run_multi_model_eval(
 ) -> dict[str, Any]:
     """Run the T6 multi-vendor evaluation suite and optionally persist Markdown + JSON logs."""
     load_local_env()
-    endpoints = resolve_target_endpoints(vendors)
+    endpoints = resolve_target_endpoints(vendors, all_presets=all_presets)
     sdir = samples_dir or (REPO_ROOT / "samples")
     cases = build_fixed_eval_suite(sdir, task_filter=task_filter)
     dataset_meta = collect_dataset_metadata(sdir)
@@ -422,6 +477,7 @@ def add_eval_arguments(parser: Any) -> None:
     parser.add_argument("--md-out", default=str(DEFAULT_MD_OUT), help="Markdown 横评报告输出路径")
     parser.add_argument("--log-out", default=str(DEFAULT_LOG_OUT), help="零密钥脱敏 JSON 日志输出路径")
     parser.add_argument("--no-local-probe", action="store_true", help="跳过本地 Ollama 服务预探测")
+    parser.add_argument("--all-presets", action="store_true", help="遍历全部预设厂商，按 .env 对应厂商 Key 或本地探测实测并记录未配置项")
     parser.add_argument("--require-live", action="store_true", help="若没有任何实测通过的厂商则返回非零退出码")
 
 
@@ -437,6 +493,7 @@ def run_eval_from_args(args: Any, *, reproduce_command: str) -> tuple[int, dict[
     samples_dir = Path(args.samples_dir) if args.samples_dir else None
     res = run_multi_model_eval(
         vendors=vendors,
+        all_presets=bool(getattr(args, "all_presets", False)),
         task_filter=task_filter,
         samples_dir=samples_dir,
         timeout=args.timeout,

@@ -49,7 +49,8 @@ _LDO_PART_RE = re.compile(
     re.I,
 )
 _REGULATOR_EXCLUDE_RE = re.compile(
-    r"(?:CH21[37]\w*|SY6280|TPS20\d\d|CH34\d\w*|CH33\d\w*|GL823\w*|STM32\w*|GD32\w*)",
+    r"(?:CH21[37]\w*|SY6280|TPS20\d\d|CH34\d\w*|CH33\d\w*|GL823\w*|STM32\w*|GD32\w*|"
+    r"SN74\w*|74HC\w*|74LVC\w*|CD74\w*|TPS229\w*|AP228\w*|RT974\w*)",
     re.I,
 )
 _DCDC_DESC_KW = ("降压型", "升压型", "升降压", "dc-dc", "dcdc", "buck", "boost", "开关稳压", "switching regulator")
@@ -64,9 +65,11 @@ _ANALOG_DESC_EXTRA_KW = ("分辨率(位)", "dac", "adc", "基准电压", "voltag
 _ANALOG_BLOCK_RE = re.compile(r"(模拟|采集|运放|电流输出|电压采集|传感器|afe|adc|dac|analog|audio|sensor)", re.I)
 _DIGITAL_BUS_NET_RE = re.compile(
     r"^(?:USB|DP\d*|DM\d*|SCL|SDA|I2C|SPI|SCK|MISO|MOSI|NSS|CS|UART|TXD?|RXD?|"
-    r"SWDIO|SWCLK|JTAG|NRST|BOOT\d*|PA\d+|PB\d+|PC\d+|PD\d+|PE\d+|PF\d+|KEY\d*|LED\d*|EN\d*|OVCUR)",
+    r"SWDIO|SWCLK|JTAG|NRST|BOOT\d*|PA\d+|PB\d+|PC\d+|PD\d+|PE\d+|PF\d+|GPIO\d*|"
+    r"\w+_SCL|\w+_SDA|\w+_UART\w*|\w+_BOOT\w*|\w+_RST\w*|\w+_EN|KEY\d*|LED\d*|EN\d*|OVCUR)",
     re.I,
 )
+_NON_ANALOG_POWER_NET_RE = re.compile(r"^(?:VBUS\d*|VIN\d*|VBAT\d*|VSYS\d*|VOUT\d*|\+?\d+V\d*)$", re.I)
 _CLOCK_NET_RE = re.compile(r"^(?:OSC_?IN|OSC_?OUT|XTAL\w*|MCLK|BCLK|LRCLK|SWCLK|SD_?SCK|SD_?CLK|XO|XI|\w*CLK\d*)$", re.I)
 
 _ALLOWED_DOMAINS = {"POWER_SWITCHING", "POWER_LINEAR", "ANALOG", "DIGITAL", "INTERFACE"}
@@ -233,17 +236,16 @@ def _detect_power_modules(
 
     modules: list[PowerModuleCandidate] = []
     for des in sorted(comp_by_des):
-        if not re.match(r"^(?:U|IC|VR|REG|PS)\d", des, re.I):
+        if not re.match(r"^(?:U|IC|VR|REG|PS|LDO)\d", des, re.I):
             continue
         comp = comp_by_des[des]
         if len(comp.pads) < 3 or len(comp.pads) > 16:
             continue
         sc = schematic.get_component(des) if schematic else None
         model, blob, block = _comp_blob(comp, sc)
-        if _REGULATOR_EXCLUDE_RE.search(blob):
-            continue
-
         low = blob.lower()
+        if _REGULATOR_EXCLUDE_RE.search(blob) or "负载开关" in low or "逻辑门" in low:
+            continue
         # Gather pin semantics
         sw_net = ""
         vin_net = ""
@@ -275,7 +277,11 @@ def _detect_power_modules(
 
         linked_ind = inductor_by_net.get(sw_net, [None])[0] if sw_net else None
         is_dcdc_sig = bool(_DCDC_PART_RE.search(blob)) or any(k in low for k in _DCDC_DESC_KW)
-        is_ldo_sig = bool(_LDO_PART_RE.search(blob)) or any(k in low for k in _LDO_DESC_KW)
+        is_ldo_sig = (
+            bool(_LDO_PART_RE.search(blob))
+            or any(k in low for k in _LDO_DESC_KW)
+            or bool(re.match(r"^LDO\d+", des, re.I))
+        )
 
         if linked_ind is not None and (is_dcdc_sig or not is_ldo_sig):
             module_type = "DCDC"
@@ -505,8 +511,11 @@ def infer_domain_semantics(
             sys_prompt = (
                 "你是资深硬件 PCB Layout 工程师。根据器件位号、型号、原理图功能框和连接网络，"
                 "标注各核心器件所属功能域（POWER_SWITCHING / POWER_LINEAR / ANALOG / DIGITAL / INTERFACE），"
-                "并列出未明确命名的敏感模拟信号网络。\n"
-                "严禁编造不在输入中的位号或网络名！严格仅输出 JSON 对象：\n"
+                "并列出敏感模拟信号网络。\n"
+                "重要护栏：analog_nets 仅填写运放/电流检测/DAC/ADC/传感器等真实模拟信号网络；"
+                "严禁填入任何电源或地网络（如 GND/AGND/PGND/+3V3/+5V/VCC/VDD/VBUS/VBUS1/VBUS2/VIN/VBAT/VSYS）或数字/USB 总线网络；"
+                "若输入为纯数字或 USB 接口板，analog_nets 必须输出 []；严禁编造不在输入中的位号或网络名。\n"
+                "严格仅输出 JSON 对象：\n"
                 '{"component_domains":{"U1":"POWER_SWITCHING"},"analog_nets":["PA5"]}'
             )
             try:
@@ -531,7 +540,12 @@ def infer_domain_semantics(
                                 domains[d_clean] = v_clean
                     for net in parsed.get("analog_nets") or []:
                         n_clean = str(net).strip()
-                        if n_clean in valid_nets and not GND_NET_RE.match(n_clean) and not POWER_NET_RE.match(n_clean):
+                        if (
+                            n_clean in valid_nets
+                            and not GND_NET_RE.match(n_clean)
+                            and not POWER_NET_RE.match(n_clean)
+                            and not _NON_ANALOG_POWER_NET_RE.match(n_clean)
+                        ):
                             analog_nets.add(n_clean)
                 else:
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线规则结果。")

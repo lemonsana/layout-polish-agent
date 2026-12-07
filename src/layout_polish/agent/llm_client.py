@@ -265,10 +265,74 @@ def get_preset_endpoint(vendor: str) -> ModelEndpoint | None:
 
 
 def get_endpoint_api_key(endpoint: ModelEndpoint | None = None) -> str:
-    """Read the API key from ``endpoint.api_key`` or unified ``LLM_API_KEY``."""
+    """Read the API key from ``endpoint.api_key``, its preset env var, or unified ``LLM_API_KEY``."""
     if endpoint is not None and endpoint.api_key.strip():
         return endpoint.api_key.strip()
+    if endpoint is not None and endpoint.api_key_env.strip():
+        dedicated = (os.environ.get(endpoint.api_key_env.strip()) or "").strip()
+        if dedicated:
+            return dedicated
     return (os.environ.get(ENV_LLM_API_KEY) or "").strip()
+
+
+VENDOR_PRESET_KEY_ENVS: dict[str, str] = {
+    "Google-Gemini": "GEMINI_API_KEY",
+    "DeepSeek": "DEEPSEEK_API_KEY",
+    "OpenAI": "OPENAI_API_KEY",
+    "Anthropic-Claude": "ANTHROPIC_API_KEY",
+    "Alibaba-Qwen": "DASHSCOPE_API_KEY",
+    "Zhipu-GLM": "ZHIPU_API_KEY",
+    "Moonshot-Kimi": "MOONSHOT_API_KEY",
+    "ByteDance-Doubao": "ARK_API_KEY",
+    "SiliconFlow": "SILICONFLOW_API_KEY",
+    "OpenRouter": "OPENROUTER_API_KEY",
+    "Ollama-Local": "",
+    "vLLM-Local": "",
+}
+
+
+def sanitize_no_proxy(raw: str | None) -> str:
+    """Normalize Windows `NO_PROXY` strings (`[::1]`, `;` delimiters, extra spaces) for urllib."""
+    if not raw:
+        return ""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).replace(";", ",").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if item.startswith("[") and item.endswith("]"):
+            item = item[1:-1].strip()
+        if item and item not in seen:
+            seen.add(item)
+            tokens.append(item)
+    return ",".join(tokens)
+
+
+def resolve_preset_endpoint_from_env(vendor: str) -> ModelEndpoint | None:
+    """Resolve a named preset reading its dedicated env key (and optional unified `LLM_*` if matching)."""
+    preset = get_preset_endpoint(vendor)
+    if preset is None:
+        return None
+    key_env = VENDOR_PRESET_KEY_ENVS.get(preset.vendor, ENV_LLM_API_KEY) or ENV_LLM_API_KEY
+    api_key = (os.environ.get(key_env) or "").strip() if key_env else ""
+    unified_url = (os.environ.get(ENV_LLM_BASE_URL) or "").strip().rstrip("/")
+    preset_host = urllib.parse.urlparse(preset.base_url).netloc.lower()
+    unified_host = urllib.parse.urlparse(unified_url).netloc.lower() if unified_url else ""
+    model_name = preset.model
+    base_url = preset.base_url
+    if unified_host and preset_host and unified_host == preset_host:
+        base_url = unified_url or preset.base_url
+        model_name = (os.environ.get(ENV_LLM_MODEL) or "").strip() or preset.model
+        if not api_key:
+            api_key = (os.environ.get(ENV_LLM_API_KEY) or "").strip()
+    return ModelEndpoint(
+        vendor=preset.vendor,
+        model=model_name,
+        base_url=base_url,
+        api_key_env=key_env if key_env != ENV_LLM_API_KEY else ENV_LLM_API_KEY,
+        api_key=api_key,
+    )
 
 
 def validate_endpoint(endpoint: ModelEndpoint, *, require_api_key: bool = True) -> None:
@@ -466,6 +530,7 @@ def describe_endpoint_status(endpoint: ModelEndpoint, *, probe_local: bool = Fal
     except LLMConfigError as exc:
         config_error = str(exc)
 
+    key_env = (endpoint.api_key_env or "").strip() or ENV_LLM_API_KEY
     has_key = bool(get_endpoint_api_key(endpoint))
     if config_error:
         ready = False
@@ -483,14 +548,14 @@ def describe_endpoint_status(endpoint: ModelEndpoint, *, probe_local: bool = Fal
             pending = ""
     else:
         ready = has_key
-        reason = f"{ENV_LLM_API_KEY} configured" if has_key else f"未配置环境变量 {ENV_LLM_API_KEY}"
-        pending = "" if has_key else ENV_LLM_API_KEY
+        reason = f"{key_env} configured" if has_key else f"未配置环境变量 {key_env}"
+        pending = "" if has_key else key_env
 
     return {
         "vendor": endpoint.vendor,
         "model": endpoint.model,
         "base_url": endpoint.base_url,
-        "api_key_env": ENV_LLM_API_KEY,
+        "api_key_env": key_env,
         "base_url_env": ENV_LLM_BASE_URL,
         "model_env": ENV_LLM_MODEL,
         "is_local": is_local,
@@ -517,29 +582,33 @@ def _normalize_message_content(raw_content: Any) -> str:
     return str(raw_content)
 
 
+def _urlopen_safe(req: urllib.request.Request, *, url: str, timeout: int) -> Any:
+    """Open URL with sanitized Windows `NO_PROXY` and direct bypass for local loopback."""
+    for env_name in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(env_name)
+        if raw:
+            cleaned = sanitize_no_proxy(raw)
+            if cleaned and cleaned != raw:
+                os.environ[env_name] = cleaned
+    if is_local_base_url(url) and getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def call_chat_completion(
     endpoint: ModelEndpoint,
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.1,
     timeout: int = 60,
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`)."""
     validate_endpoint(endpoint, require_api_key=True)
     api_key = get_endpoint_api_key(endpoint)
 
     url = endpoint.base_url.rstrip("/") + "/chat/completions"
-    body = json.dumps(
-        {
-            "model": endpoint.model,
-            "temperature": temperature,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-    ).encode("utf-8")
-
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -548,13 +617,39 @@ def call_chat_completion(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    def _post(use_response_format: dict[str, Any] | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": endpoint.model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if use_response_format is not None:
+            payload["response_format"] = use_response_format
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with _urlopen_safe(req, url=url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    downgraded = False
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _post(response_format)
     except urllib.error.HTTPError as err:
-        detail = redact_secrets(_extract_http_error_detail(err), [api_key])
-        raise RuntimeError(f"{endpoint.vendor} 请求失败 (HTTP {err.code})：{detail}") from err
+        if response_format is not None and err.code in (400, 422):
+            try:
+                data = _post(None)
+                downgraded = True
+            except urllib.error.HTTPError as retry_err:
+                detail = redact_secrets(_extract_http_error_detail(retry_err), [api_key])
+                raise RuntimeError(f"{endpoint.vendor} 请求失败 (HTTP {retry_err.code})：{detail}") from retry_err
+            except (urllib.error.URLError, TimeoutError, OSError) as retry_err:
+                safe_err = redact_secrets(str(retry_err), [api_key])
+                raise RuntimeError(f"{endpoint.vendor} 网络连接失败：{safe_err}") from retry_err
+        else:
+            detail = redact_secrets(_extract_http_error_detail(err), [api_key])
+            raise RuntimeError(f"{endpoint.vendor} 请求失败 (HTTP {err.code})：{detail}") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         hint = ""
         if "generativelanguage.googleapis.com" in endpoint.base_url:
@@ -567,7 +662,15 @@ def call_chat_completion(
         raise RuntimeError(f"{endpoint.vendor} 返回格式异常：缺少 choices 字段")
     msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
     content = _normalize_message_content(msg.get("content") if isinstance(msg, dict) else None)
-    return {"vendor": endpoint.vendor, "model": endpoint.model, "content": content, "usage": data.get("usage")}
+    out: dict[str, Any] = {
+        "vendor": endpoint.vendor,
+        "model": endpoint.model,
+        "content": content,
+        "usage": data.get("usage"),
+    }
+    if downgraded:
+        out["response_format_downgraded"] = True
+    return out
 
 
 def test_endpoint(endpoint: ModelEndpoint, timeout: int = 20) -> dict[str, Any]:

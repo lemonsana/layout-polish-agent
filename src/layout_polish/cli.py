@@ -55,6 +55,19 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    fail_on = getattr(args, "fail_on", "none") or "none"
+    if args.vendor.lower() != "rules" and resolve_endpoint(args.vendor) is None:
+        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
+        _emit(
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error_type": "ENV_OR_ARG_ERROR",
+                "error": f"未知模型厂商：{args.vendor}（可选：rules, {known}）",
+            },
+            args.out,
+        )
+        return 2
     try:
         report = services.build_audit_report(
             args.project,
@@ -65,12 +78,44 @@ def cmd_audit(args: argparse.Namespace) -> int:
             vendor=args.vendor,
             timeout=args.timeout,
         )
-    except ValueError as exc:
-        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
-        return 1
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        _emit(
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error_type": "ENV_OR_ARG_ERROR",
+                "error": str(exc),
+            },
+            args.out,
+        )
+        return 2
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in ("未知模型厂商", "LLM_", "环境变量", "--fail-on")):
+            _emit(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error_type": "ENV_OR_ARG_ERROR",
+                    "error": msg,
+                },
+                args.out,
+            )
+            return 2
+        _emit(
+            {
+                "ok": False,
+                "exit_code": 3,
+                "error_type": "PARSE_FAILURE",
+                "error": f"工程解析失败：{msg}",
+            },
+            args.out,
+        )
+        return 3
+    ci_gate = services.evaluate_audit_exit_status(report, fail_on=fail_on)
+    report["ci_gate"] = ci_gate
     _emit(report, args.out)
-    return 0
+    return int(ci_gate["exit_code"])
 
 
 def cmd_chamfer(args: argparse.Namespace) -> int:
@@ -83,9 +128,12 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
         include_acute=not args.right_angle_only,
         dry_run=args.dry_run,
         validate=not args.no_validate,
+        verify_drc=bool(getattr(args, "verify_drc", False)),
         backup_dir=args.backup_dir,
     )
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 0
 
 
@@ -107,9 +155,12 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
         repack_all=args.repack_all,
         dry_run=args.dry_run,
         validate=not args.no_validate,
+        verify_drc=bool(getattr(args, "verify_drc", False)),
         backup_dir=args.backup_dir,
     )
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 0
 
 
@@ -133,6 +184,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             timeout=args.timeout,
             dry_run=args.dry_run,
             validate=not args.no_validate,
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             backup_dir=args.backup_dir,
         )
     except ValueError as exc:
@@ -140,6 +192,8 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
         return 1
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 0
 
 
@@ -364,6 +418,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_aud.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    p_aud.add_argument(
+        "--fail-on",
+        choices=["none", "error", "warn"],
+        default="none",
+        help="CI 退出码门禁（默认 none；error=存在 ERROR 返回 1；warn=存在 ERROR/WARN 返回 1；退出码 0=pass/1=阻断/2=环境参数错/3=解析失败）",
+    )
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 
@@ -375,6 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--right-angle-only", action="store_true", help="仅修复直角拐点（82°..95°），跳过锐角")
     p_ch.add_argument("--dry-run", action="store_true", help="仅预演分析并输出前后对比，不修改磁盘文件")
     p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_ch.add_argument("--verify-drc", action="store_true", help="写回前后调用原生 JLCEDA PCB_Drc.checkDetailed() 门禁复验，新增违例时自动回滚")
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
@@ -394,6 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--seed", type=int, default=42, help="模拟退火确定性随机种子（默认 42）")
     p_sk.add_argument("--dry-run", action="store_true", help="仅预演求解并输出前后对比，不修改磁盘文件")
     p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_sk.add_argument("--verify-drc", action="store_true", help="写回前后调用原生 JLCEDA PCB_Drc.checkDetailed() 门禁复验，新增违例时自动回滚")
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
@@ -412,6 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
     p_pl.add_argument("--dry-run", action="store_true", help="仅预演语义推理与无碰撞选位，不修改磁盘文件")
     p_pl.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_pl.add_argument("--verify-drc", action="store_true", help="写回前后调用原生 JLCEDA PCB_Drc.checkDetailed() 门禁复验，新增违例时自动回滚")
     p_pl.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_pl.add_argument("--out", default=None, help="将 JSON 标脚报告保存到文件")
     p_pl.set_defaults(func=cmd_pin_labels)

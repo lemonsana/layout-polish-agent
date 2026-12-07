@@ -24,6 +24,7 @@ from layout_polish.agent.intent import (
 )
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
+from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
@@ -32,6 +33,7 @@ from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.parser.epcb2_writer import restore_snapshot
 from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
@@ -132,6 +134,143 @@ def build_audit_report(
     return report
 
 
+def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") -> dict[str, Any]:
+    """Compute CI gate summary and standardized exit code (0=pass, 1=blocked)."""
+    mode = (fail_on or "none").strip().lower()
+    if mode not in ("none", "error", "warn"):
+        raise ValueError(f"无效的 --fail-on 级别：{fail_on}（可选：none, error, warn）")
+
+    totals = {
+        "M1": {"error": 0, "warn": 0},
+        "M2": {"error": 0, "warn": 0},
+        "M3": {"error": 0, "warn": 0},
+        "M4": {"error": 0, "warn": 0},
+        "M5": {"error": 0, "warn": 0},
+    }
+    for board in report.get("boards", []) or []:
+        if not isinstance(board, dict):
+            continue
+        m1 = board.get("M1_silkscreen_audit") or {}
+        totals["M1"]["error"] += int(m1.get("pad_overlap_count", 0)) + int(m1.get("out_of_board_count", 0))
+        totals["M1"]["warn"] += (
+            int(m1.get("silk_overlap_count", 0))
+            + int(m1.get("non_standard_angle_count", 0))
+            + int(m1.get("undersized_text_count", 0))
+        )
+
+        m2 = board.get("M2_right_acute_angles") or {}
+        totals["M2"]["error"] += int(m2.get("acute_count", 0))
+        totals["M2"]["warn"] += int(m2.get("right_angle_count", 0))
+
+        m3 = board.get("M3_decoupling_audit") or {}
+        counts_by_type = m3.get("counts_by_type") or {}
+        err_types = {"REVERSED_ORDER", "NO_CAP", "NO_CAP_FOUND", "MISSING_CAP"}
+        for s in m3.get("samples") or []:
+            if isinstance(s, dict) and str(s.get("severity", "")).upper() == "ERROR" and s.get("issue"):
+                err_types.add(str(s["issue"]))
+        m3_err = sum(int(v) for k, v in counts_by_type.items() if k in err_types)
+        m3_total = int(m3.get("issue_count", 0))
+        totals["M3"]["error"] += m3_err
+        totals["M3"]["warn"] += max(0, m3_total - m3_err)
+
+        m4 = board.get("M4_diff_pair_audit") or {}
+        pairs = m4.get("pairs")
+        if isinstance(pairs, list) and pairs:
+            totals["M4"]["error"] += sum(
+                1 for p in pairs if isinstance(p, dict) and str(p.get("status", "")).upper() == "ERROR"
+            )
+            totals["M4"]["warn"] += sum(
+                1
+                for p in pairs
+                if isinstance(p, dict)
+                and (str(p.get("status", "")).upper() == "WARN" or str(p.get("coupling_status", "")).upper() == "WARN")
+            )
+        else:
+            totals["M4"]["warn"] += int(m4.get("warn_count", 0)) + int(m4.get("coupling_warn_count", 0))
+
+        m5 = board.get("M5_ground_system") or {}
+        m5_err = int(m5.get("error_count", 0))
+        m5_issues = int(m5.get("issue_count", 0))
+        m5_warn = max(0, m5_issues - m5_err)
+        if m5_issues == 0 and m5_err == 0:
+            m5_warn += len(m5.get("warnings") or [])
+        totals["M5"]["error"] += m5_err
+        totals["M5"]["warn"] += m5_warn
+
+    total_errors = sum(v["error"] for v in totals.values())
+    total_warns = sum(v["warn"] for v in totals.values())
+    blocked = (mode == "error" and total_errors > 0) or (mode == "warn" and (total_errors + total_warns) > 0)
+    return {
+        "fail_on": mode,
+        "passed": not blocked,
+        "exit_code": 1 if blocked else 0,
+        "error_count": total_errors,
+        "warn_count": total_warns,
+        "by_module": totals,
+    }
+
+
+def _apply_drc_gate(
+    target: str | Path,
+    pcbs: list[PcbModel],
+    reports: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+    verify_drc: bool,
+    before_snap: Any,
+    lceda_bin: str | None = None,
+    drc_cli: Any = None,
+) -> dict[str, Any] | None:
+    if not verify_drc:
+        return None
+    if dry_run:
+        return {
+            "available": False,
+            "status": "DRY_RUN_SKIPPED",
+            "passed": None,
+            "rolled_back": False,
+            "before_count": 0,
+            "after_count": 0,
+            "new_count": 0,
+            "resolved_count": 0,
+            "before_violations": [],
+            "after_violations": [],
+            "new_violations": [],
+            "resolved_violations": [],
+            "reason": "dry-run 模式未修改磁盘，已跳过写回前后原生 DRC 门禁。",
+            "notices": [],
+        }
+    if before_snap is None or not before_snap.available:
+        return compare_drc_snapshots(before_snap, None).to_dict()
+
+    changed_boards = [
+        b for b in reports if isinstance(b.get("writeback"), dict) and b["writeback"].get("changed")
+    ]
+    if not changed_boards:
+        return compare_drc_snapshots(before_snap, before_snap).to_dict()
+
+    pcb_names = [p.title for p in pcbs if p.title]
+    need_rebuild = any(bool(b["writeback"].get("rebuild_pour_recommended")) for b in changed_boards)
+    after_snap = capture_drc_snapshot(
+        target,
+        cli=drc_cli,
+        lceda_bin=lceda_bin,
+        pcb_names=pcb_names or None,
+        rebuild_pours=need_rebuild,
+    )
+    gate = compare_drc_snapshots(before_snap, after_snap)
+    if gate.passed is False:
+        for b in changed_boards:
+            wb = b["writeback"]
+            snap_p = wb.get("snapshot_path")
+            pcb_p = wb.get("pcb_path")
+            if snap_p and pcb_p:
+                restore_snapshot(Path(snap_p), Path(pcb_p))
+                wb["rolled_back"] = True
+        gate.rolled_back = True
+    return gate.to_dict()
+
+
 def run_pin_labels(
     target: str | Path,
     *,
@@ -150,6 +289,19 @@ def run_pin_labels(
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
     dry_run = bool(opts.pop("dry_run", False))
+    verify_drc = bool(opts.pop("verify_drc", False))
+    drc_cli = opts.pop("drc_cli", None)
+    before_snap = (
+        capture_drc_snapshot(
+            target,
+            cli=drc_cli,
+            lceda_bin=lceda_bin,
+            pcb_names=[p.title for p in pcbs if p.title] or None,
+            rebuild_pours=False,
+        )
+        if (verify_drc and not dry_run)
+        else None
+    )
     reports = [
         generate_pin_labels(
             pcb,
@@ -162,7 +314,7 @@ def run_pin_labels(
         ).to_dict()
         for pcb in pcbs
     ]
-    return {
+    payload: dict[str, Any] = {
         "project": name,
         "vendor": vendor,
         "has_schematic": schematic is not None,
@@ -170,6 +322,19 @@ def run_pin_labels(
         "board_count": len(reports),
         "boards": reports,
     }
+    drc_gate = _apply_drc_gate(
+        target,
+        pcbs,
+        reports,
+        dry_run=dry_run,
+        verify_drc=verify_drc,
+        before_snap=before_snap,
+        lceda_bin=lceda_bin,
+        drc_cli=drc_cli,
+    )
+    if drc_gate is not None:
+        payload["drc_gate"] = drc_gate
+    return payload
 
 
 def run_silkscreen(
@@ -185,8 +350,34 @@ def run_silkscreen(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    verify_drc = bool(opts.pop("verify_drc", False))
+    drc_cli = opts.pop("drc_cli", None)
+    before_snap = (
+        capture_drc_snapshot(
+            target,
+            cli=drc_cli,
+            lceda_bin=lceda_bin,
+            pcb_names=[p.title for p in pcbs if p.title] or None,
+            rebuild_pours=False,
+        )
+        if (verify_drc and not dry_run)
+        else None
+    )
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    payload: dict[str, Any] = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    drc_gate = _apply_drc_gate(
+        target,
+        pcbs,
+        reports,
+        dry_run=dry_run,
+        verify_drc=verify_drc,
+        before_snap=before_snap,
+        lceda_bin=lceda_bin,
+        drc_cli=drc_cli,
+    )
+    if drc_gate is not None:
+        payload["drc_gate"] = drc_gate
+    return payload
 
 
 def run_chamfer(
@@ -202,8 +393,34 @@ def run_chamfer(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    verify_drc = bool(opts.pop("verify_drc", False))
+    drc_cli = opts.pop("drc_cli", None)
+    before_snap = (
+        capture_drc_snapshot(
+            target,
+            cli=drc_cli,
+            lceda_bin=lceda_bin,
+            pcb_names=[p.title for p in pcbs if p.title] or None,
+            rebuild_pours=False,
+        )
+        if (verify_drc and not dry_run)
+        else None
+    )
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    payload: dict[str, Any] = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    drc_gate = _apply_drc_gate(
+        target,
+        pcbs,
+        reports,
+        dry_run=dry_run,
+        verify_drc=verify_drc,
+        before_snap=before_snap,
+        lceda_bin=lceda_bin,
+        drc_cli=drc_cli,
+    )
+    if drc_gate is not None:
+        payload["drc_gate"] = drc_gate
+    return payload
 
 
 def _audit_single_snapshot(

@@ -72,7 +72,17 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-06 · Studio 极简 UI 重构 & 零黑框双击 `.exe` 交付）
+## 5. 最新会话交接摘要（2026-12-07 · 原生 DRC 复验门禁 + SHA-256 逐字节回滚证明 + 官方板误报校准 + G0→G2 消融与 T6 加固）
+
+- **本次会话完成**：
+  - **原生 `PCB_Drc.checkDetailed()` 写回前后门禁与标准 CI 退出码契约**：实机 `lceda-pro doc api --class-name PCB_Drc` 核验后新增 `src/layout_polish/bridge/drc_gate.py`，始终复制隔离临时 `.eprj3` 副本打开 headless 会话并仅销毁自有 `session_id`，采用多集违例差集对比、拒绝 `state="incomplete"` / `failedItems>0`（不轻信 `ok:true`）、倒角类修改自动先 `rebuildAllCopperRegions()`、无客户端离线优雅降级；在 `services.py` 与 `cli.py` 为 `chamfer` / `silkscreen` / `pin-labels` 接入 `--verify-drc` 自动回滚门禁，为 `audit` 固化 `--fail-on [none|error|warn]`（`0=pass / 1=阻断 / 2=环境或参数错 / 3=解析失败`）。
+  - **SHA-256 逐字节回滚硬断言测试**：新增 `tests/test_drc_and_rollback.py`，覆盖 `format validate` 失败、写回异常处理、缺失 ID/参数越界、DRC 新增违例及 `incomplete` 状态拦截的整目录树 `.eprj3` 前后 SHA-256 100% 逐字节一致断言，以及实机 `usb_hub_board` 倒角写回前后原生 `PCB_Drc.checkDetailed()` 零新增违例实测。
+  - **官方开源板泛化与误报率（FPR）校准**：引入并全量脱敏 2 块嘉立创官方开源工程 `samples/official_ref/eprj3_example` 与 `samples/official_ref/ra6e2_eprj3`（零个人 UUID/本地路径泄露，全部通过 `format validate` 且 `RA6E2 PCB1` 原生 DRC 0 违例），校准 `checkers/split_plane_audit.py`（屏蔽过孔/通孔焊盘反焊盘洞与同域 DC 电源轨跨分割误报）、`domain_semantics.py`（支持无型号 `LDO1` 位号、排除 `SN74*`/`TPS229*` 逻辑门与负载开关、过滤数字 GPIO）、`ground_plane.py`（屏蔽 `USB*_VBUS`）与 `diff_pair.py`（屏蔽 `XTAL_*`/`OSC_*` 晶振差分对）；产出 `docs/benchmarks/official_boards_eval.md` 与隔离 `pin-labels --verify-drc`（写入 37 条丝印、0 新增 DRC 违例）实测验证。
+  - **T6 多厂商评测加固与 G0→G2 定量消融**：加固 `llm_client.py`（`response_format` 拒收自动降级重试、`sanitize_no_proxy` 清洗 Windows `[::1]`/分号并直连本地回环、支持 `--all-presets` 按 `.env` 对应厂商密钥真实评测），升级 M5 域标注护栏消除 `VBUS1/VBUS2` 误入 `analog_nets`；新增 `src/layout_polish/agent/ablation.py` 与 `scripts/run_ablation.py` 实测 **G0（裸 LLM Macro-F1 = 14.8%）vs G2（确定性引擎 + AI 护栏 Macro-F1 = 100.0%，幻觉率 0.0%）**，真实更新 `docs/benchmarks/multi_model_eval.md`（`DeepSeek` 实测 **8/8 = 100%**、Key 命中 **98.2%**、防幻觉 **100%**；`Google-Gemini` 如实记录网络超时；附 OpenRouter/SiliconFlow/Ollama 一键补跑清单）与 `docs/benchmarks/ablation_g0_vs_g2.md`。
+
+---
+
+### 上一次会话交接摘要（2026-12-06 · Studio 极简 UI 重构 & 零黑框双击 `.exe` 交付）
 
 - **本次会话完成**：
   - **UI 极简重构（Qoder 悬浮胶囊侧边栏 + VS Code / Obsidian 风格）**：新增 `studio/src/components/FloatingRail.tsx`（左侧圆角悬浮胶囊导航 + 顶部 `+` 快速导入菜单 + 底部设置/主题/在线状态徽标）与单一可折叠 `ContextDrawer.tsx`（`工作区与快照`、`体检 M1–M5`、`调优与写回`、`图层`、`AI 副驾驶`、`诊断报告`），精简 `TopBar.tsx` 面包屑与居中视图切换，支持 Qoder 浅色（默认）与 Obsidian 深色一键切换，点击当前 Rail 图标即可折叠抽屉释放 ~95% 全屏画布；

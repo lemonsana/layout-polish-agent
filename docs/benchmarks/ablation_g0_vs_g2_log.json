@@ -1,0 +1,551 @@
+{
+  "schema_version": "g0-vs-g2-ablation-v1",
+  "generated_at_utc": "2026-12-07T13:28:52Z",
+  "git": {
+    "commit_short": "4ba3214",
+    "commit_full": "4ba321438dc9428bafa82153893eec5e722df53c",
+    "branch": "feat/drc-gate-eval-t6",
+    "dirty": true
+  },
+  "vendor": "DeepSeek",
+  "model": "deepseek-chat",
+  "boards_evaluated": [
+    "stm32f405_board",
+    "current_0_20ma_board",
+    "usb_hub_board"
+  ],
+  "aggregate": {
+    "g0_avg_macro_f1": 0.1482,
+    "g2_avg_macro_f1": 1.0,
+    "g0_avg_hallucination_rate": 0.0,
+    "g2_avg_hallucination_rate": 0.0,
+    "g0_total_hallucinations": 0,
+    "g2_total_hallucinations": 0,
+    "g0_avg_latency_ms": 6222,
+    "g2_avg_latency_ms": 3607
+  },
+  "results": [
+    {
+      "board": "stm32f405_board",
+      "pcb_title": "PCB1",
+      "truth_counts": {
+        "m1_silkscreen": 14,
+        "m2_angles": 5,
+        "m3_decoupling": 3,
+        "m4_diff_pairs": 2,
+        "m5_power_ics": 1,
+        "m5_split_nets": 22
+      },
+      "g0": {
+        "group": "G0_BARE_LLM",
+        "schema_valid": true,
+        "response_format_downgraded": false,
+        "latency_ms": 765,
+        "usage": {
+          "prompt_tokens": 11434,
+          "completion_tokens": 67,
+          "total_tokens": 11501,
+          "prompt_tokens_details": {
+            "cached_tokens": 11264
+          },
+          "prompt_cache_hit_tokens": 11264,
+          "prompt_cache_miss_tokens": 170
+        },
+        "error": null,
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 14,
+            "pred_count": 0,
+            "truth_count": 14,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M2_angles": {
+            "tp": 0,
+            "fp": 2,
+            "fn": 5,
+            "pred_count": 2,
+            "truth_count": 5,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M3_decoupling": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 3,
+            "pred_count": 0,
+            "truth_count": 3,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M4_diff_pairs": {
+            "tp": 1,
+            "fp": 0,
+            "fn": 1,
+            "pred_count": 1,
+            "truth_count": 2,
+            "precision": 1.0,
+            "recall": 0.5,
+            "f1": 0.6667
+          },
+          "M5_power_ics": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 1,
+            "pred_count": 0,
+            "truth_count": 1,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M5_split_crossings": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 22,
+            "pred_count": 0,
+            "truth_count": 22,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          }
+        },
+        "macro_f1": 0.1111,
+        "total_cited_entities": 2,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": false
+      },
+      "g2": {
+        "group": "G2_ENGINE_PLUS_AI_GUARDRAILS",
+        "schema_valid": true,
+        "latency_ms": 3612,
+        "semantic_sources": {
+          "m4": "DeepSeek",
+          "m5": "DeepSeek"
+        },
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 14,
+            "truth_count": 14,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M2_angles": {
+            "tp": 5,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 5,
+            "truth_count": 5,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M3_decoupling": {
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 3,
+            "truth_count": 3,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M4_diff_pairs": {
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 2,
+            "truth_count": 2,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_power_ics": {
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 1,
+            "truth_count": 1,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_split_crossings": {
+            "tp": 22,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 22,
+            "truth_count": 22,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          }
+        },
+        "macro_f1": 1.0,
+        "total_cited_entities": 41,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": true
+      }
+    },
+    {
+      "board": "current_0_20ma_board",
+      "pcb_title": "PCB1",
+      "truth_counts": {
+        "m1_silkscreen": 21,
+        "m2_angles": 2,
+        "m3_decoupling": 7,
+        "m4_diff_pairs": 1,
+        "m5_power_ics": 2,
+        "m5_split_nets": 19
+      },
+      "g0": {
+        "group": "G0_BARE_LLM",
+        "schema_valid": true,
+        "response_format_downgraded": false,
+        "latency_ms": 5969,
+        "usage": {
+          "prompt_tokens": 11230,
+          "completion_tokens": 65,
+          "total_tokens": 11295,
+          "prompt_tokens_details": {
+            "cached_tokens": 11008
+          },
+          "prompt_cache_hit_tokens": 11008,
+          "prompt_cache_miss_tokens": 222
+        },
+        "error": null,
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 21,
+            "pred_count": 0,
+            "truth_count": 21,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M2_angles": {
+            "tp": 0,
+            "fp": 2,
+            "fn": 2,
+            "pred_count": 2,
+            "truth_count": 2,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M3_decoupling": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 7,
+            "pred_count": 0,
+            "truth_count": 7,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M4_diff_pairs": {
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 1,
+            "truth_count": 1,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_power_ics": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 2,
+            "pred_count": 0,
+            "truth_count": 2,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M5_split_crossings": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 19,
+            "pred_count": 0,
+            "truth_count": 19,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          }
+        },
+        "macro_f1": 0.1667,
+        "total_cited_entities": 4,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": false
+      },
+      "g2": {
+        "group": "G2_ENGINE_PLUS_AI_GUARDRAILS",
+        "schema_valid": true,
+        "latency_ms": 3663,
+        "semantic_sources": {
+          "m4": "DeepSeek",
+          "m5": "DeepSeek"
+        },
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 21,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 21,
+            "truth_count": 21,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M2_angles": {
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 2,
+            "truth_count": 2,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M3_decoupling": {
+            "tp": 7,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 7,
+            "truth_count": 7,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M4_diff_pairs": {
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 1,
+            "truth_count": 1,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_power_ics": {
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 2,
+            "truth_count": 2,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_split_crossings": {
+            "tp": 19,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 19,
+            "truth_count": 19,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          }
+        },
+        "macro_f1": 1.0,
+        "total_cited_entities": 49,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": true
+      }
+    },
+    {
+      "board": "usb_hub_board",
+      "pcb_title": "PCB1",
+      "truth_counts": {
+        "m1_silkscreen": 25,
+        "m2_angles": 4,
+        "m3_decoupling": 7,
+        "m4_diff_pairs": 5,
+        "m5_power_ics": 1,
+        "m5_split_nets": 24
+      },
+      "g0": {
+        "group": "G0_BARE_LLM",
+        "schema_valid": true,
+        "response_format_downgraded": false,
+        "latency_ms": 11932,
+        "usage": {
+          "prompt_tokens": 11171,
+          "completion_tokens": 87,
+          "total_tokens": 11258,
+          "prompt_tokens_details": {
+            "cached_tokens": 11008
+          },
+          "prompt_cache_hit_tokens": 11008,
+          "prompt_cache_miss_tokens": 163
+        },
+        "error": null,
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 25,
+            "pred_count": 0,
+            "truth_count": 25,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M2_angles": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 4,
+            "pred_count": 0,
+            "truth_count": 4,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M3_decoupling": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 7,
+            "pred_count": 0,
+            "truth_count": 7,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M4_diff_pairs": {
+            "tp": 5,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 5,
+            "truth_count": 5,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_power_ics": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 1,
+            "pred_count": 0,
+            "truth_count": 1,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "M5_split_crossings": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 24,
+            "pred_count": 0,
+            "truth_count": 24,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0
+          }
+        },
+        "macro_f1": 0.1667,
+        "total_cited_entities": 10,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": false
+      },
+      "g2": {
+        "group": "G2_ENGINE_PLUS_AI_GUARDRAILS",
+        "schema_valid": true,
+        "latency_ms": 3547,
+        "semantic_sources": {
+          "m4": "DeepSeek",
+          "m5": "DeepSeek"
+        },
+        "modules": {
+          "M1_silkscreen": {
+            "tp": 25,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 25,
+            "truth_count": 25,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M2_angles": {
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 4,
+            "truth_count": 4,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M3_decoupling": {
+            "tp": 7,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 7,
+            "truth_count": 7,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M4_diff_pairs": {
+            "tp": 5,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 5,
+            "truth_count": 5,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_power_ics": {
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 1,
+            "truth_count": 1,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "M5_split_crossings": {
+            "tp": 24,
+            "fp": 0,
+            "fn": 0,
+            "pred_count": 24,
+            "truth_count": 24,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          }
+        },
+        "macro_f1": 1.0,
+        "total_cited_entities": 61,
+        "hallucinated_count": 0,
+        "hallucination_rate": 0.0,
+        "hallucinated_samples": [],
+        "numeric_grounded": true
+      }
+    }
+  ]
+}
