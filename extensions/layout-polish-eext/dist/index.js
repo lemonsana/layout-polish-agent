@@ -18,11 +18,19 @@ var edaEsbuildExportName = (function () {
 	var RPC_LIVE_APPLY = "lp_live_apply";
 	var RPC_LIVE_NAVIGATE = "lp_live_navigate";
 
+	var TOKEN_HEADER = "X-LayoutPolish-Token";
 	var initialized = false;
 	var rpcRegistered = false;
 	var isOpen = false;
 	var isVisible = false;
 	var warnedOffline = false;
+	var cachedBridgeToken = null;
+	var fallbackSyncSessionId = "eext-" + Math.random().toString(36).slice(2, 10);
+	var syncPollTimer = null;
+	var syncPollingStarted = false;
+	var syncPollInFlight = false;
+	var pollBackoffMs = 2000;
+	var MAX_POLL_BACKOFF_MS = 30000;
 
 	function readState(obj, getterName, propKey) {
 		if (!obj) return undefined;
@@ -608,9 +616,21 @@ var edaEsbuildExportName = (function () {
 				counts.created_lines += 1;
 			}
 
-			if (autoRebuildPours && eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
-				var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
-				counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+			var syncWarnings = [];
+			var canRebuildPours = Boolean(
+				eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+			);
+			var poursActuallyRebuilt = false;
+			if (autoRebuildPours) {
+				if (canRebuildPours) {
+					var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+					counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+					poursActuallyRebuilt = true;
+				} else {
+					var rebuildWarn = "当前嘉立创 EDA API 不支持 rebuildAllCopperRegions，已跳过自动重铺铜；请按 Shift+B 手动重建铺铜。";
+					syncWarnings.push(rebuildWarn);
+					skippedOps.push(rebuildWarn);
+				}
 			}
 
 			await eda.pcb_Document.commitCommandGroup(groupId);
@@ -619,7 +639,9 @@ var edaEsbuildExportName = (function () {
 				groupId: groupId,
 				groupName: groupName,
 				counts: counts,
-				poursRebuilt: Boolean(autoRebuildPours),
+				poursRebuilt: poursActuallyRebuilt,
+				capabilities: { rebuildAllCopperRegions: canRebuildPours },
+				warnings: syncWarnings,
 				skipped: skippedOps
 			};
 		} catch (applyErr) {
@@ -687,6 +709,7 @@ var edaEsbuildExportName = (function () {
 					var text = await resp.text();
 					var data = JSON.parse(text || "{}");
 					if (data && data.ok && typeof data.token === "string" && data.token) {
+						cachedBridgeToken = data.token;
 						try {
 							if (eda.sys_Storage && typeof eda.sys_Storage.setExtensionUserConfig === "function") {
 								await eda.sys_Storage.setExtensionUserConfig(TOKEN_STORAGE_KEY, {
@@ -725,6 +748,202 @@ var edaEsbuildExportName = (function () {
 			}
 		} catch (_) {}
 		return { ok: false, url: url, version: null, liveCanvas: false };
+	}
+
+	function probeLiveCapabilities() {
+		return {
+			rebuildAllCopperRegions: Boolean(
+				eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+			),
+			navigateToCoordinates: Boolean(
+				eda.pcb_Document && typeof eda.pcb_Document.navigateToCoordinates === "function"
+			),
+			beginCommandGroup: Boolean(
+				eda.pcb_Document && typeof eda.pcb_Document.beginCommandGroup === "function"
+			),
+			saveProject: Boolean(
+				eda.dmt_Project && typeof eda.dmt_Project.saveProject === "function"
+			)
+		};
+	}
+
+	async function resolveSyncSessionInfo() {
+		var ctx = { projectName: "", documentUuid: "", pcbTitle: "" };
+		try {
+			ctx = await liveGetContext();
+		} catch (_) {}
+		var docUuid = String((ctx && ctx.documentUuid) || "");
+		var pcbTitle = String((ctx && (ctx.pcbTitle || ctx.projectName)) || "");
+		var sid = docUuid || fallbackSyncSessionId;
+		return {
+			session_id: sid,
+			document_uuid: docUuid,
+			title: pcbTitle || sid,
+			pcb_title: pcbTitle,
+			client_version: VERSION,
+			capabilities: probeLiveCapabilities()
+		};
+	}
+
+	async function bridgeRequest(path, method, payload, retryAuth) {
+		if (!eda.sys_ClientUrl || typeof eda.sys_ClientUrl.request !== "function") {
+			throw new Error("当前扩展环境缺少 sys_ClientUrl.request");
+		}
+		var token = cachedBridgeToken || (await handshakeBridgeToken());
+		if (!token) {
+			throw new Error("未能从本地桥接握手获取会话令牌");
+		}
+		var url = "http://127.0.0.1:" + DEFAULT_PORT + path;
+		var hdrs = { "Content-Type": "application/json" };
+		hdrs[TOKEN_HEADER] = token;
+		var bodyStr = payload !== undefined && payload !== null ? JSON.stringify(payload) : undefined;
+		var resp = await eda.sys_ClientUrl.request(url, method || "GET", bodyStr, { headers: hdrs });
+		var text = resp && typeof resp.text === "function" ? await resp.text() : "{}";
+		if (resp && resp.status === 401 && retryAuth !== false) {
+			cachedBridgeToken = null;
+			token = await handshakeBridgeToken();
+			if (token) {
+				hdrs[TOKEN_HEADER] = token;
+				resp = await eda.sys_ClientUrl.request(url, method || "GET", bodyStr, { headers: hdrs });
+				text = resp && typeof resp.text === "function" ? await resp.text() : "{}";
+			}
+		}
+		var data = {};
+		try {
+			data = JSON.parse(text || "{}");
+		} catch (_) {}
+		if (!resp || resp.status >= 400 || data.ok === false) {
+			throw new Error((data && data.error) || ("HTTP " + (resp ? resp.status : "ERR")));
+		}
+		return data;
+	}
+
+	async function executeRemoteCommand(cmd, sessionInfo) {
+		var cmdId = cmd && cmd.command_id;
+		var kind = cmd && cmd.kind;
+		var payload = (cmd && cmd.payload) || {};
+		try {
+			var resPayload = {};
+			var snapshotAfter = null;
+			if (kind === "navigate") {
+				resPayload = await liveNavigate(payload);
+			} else if (kind === "capture_snapshot") {
+				snapshotAfter = await liveCaptureSnapshot();
+				resPayload = { captured: true, title: (snapshotAfter && snapshotAfter.active_pcb_title) || "" };
+			} else if (kind === "apply_canvas_ops") {
+				resPayload = await liveApplyCanvasOps({
+					canvas_ops: payload.canvas_ops || {},
+					groupName: payload.group_name || "LayoutPolish Studio 应用",
+					rebuild_pours: Boolean(payload.auto_rebuild_pours)
+				});
+				if (payload.capture_after !== false) {
+					try {
+						snapshotAfter = await liveCaptureSnapshot();
+					} catch (_) {}
+				}
+				var msg = "Studio 远程改动已应用（可 Ctrl+Z 撤销）";
+				if (resPayload && resPayload.warnings && resPayload.warnings.length > 0) {
+					toast(msg + " — " + resPayload.warnings[0], "warning", 6);
+				} else {
+					toast(msg, "success", 4);
+				}
+			} else {
+				throw new Error("未知的远程指令类型：" + kind);
+			}
+
+			await bridgeRequest("/api/live/sync/result", "POST", {
+				command_id: cmdId,
+				session_id: sessionInfo.session_id,
+				ok: true,
+				result: resPayload,
+				snapshot_payload: snapshotAfter
+			});
+		} catch (cmdErr) {
+			try {
+				await bridgeRequest("/api/live/sync/result", "POST", {
+					command_id: cmdId,
+					session_id: sessionInfo.session_id,
+					ok: false,
+					error: errMsg(cmdErr)
+				});
+			} catch (_) {}
+		}
+	}
+
+	function scheduleRemotePoll(delayMs) {
+		if (syncPollTimer !== null) {
+			try { clearTimeout(syncPollTimer); } catch (_) {}
+			syncPollTimer = null;
+		}
+		syncPollTimer = setTimeout(runRemotePollIteration, Math.max(200, delayMs || 500));
+	}
+
+	async function runRemotePollIteration() {
+		syncPollTimer = null;
+		if (syncPollInFlight) {
+			scheduleRemotePoll(1500);
+			return;
+		}
+		syncPollInFlight = true;
+		try {
+			var info = await resolveSyncSessionInfo();
+			var body = {
+				session_id: info.session_id,
+				document_uuid: info.document_uuid,
+				title: info.title,
+				pcb_title: info.pcb_title,
+				client_version: info.client_version,
+				capabilities: info.capabilities,
+				wait_ms: 8000
+			};
+			var res = await bridgeRequest("/api/live/sync/poll", "POST", body);
+			pollBackoffMs = 2000;
+			var cmds = Array.isArray(res && res.commands) ? res.commands : [];
+			for (var i = 0; i < cmds.length; i++) {
+				await executeRemoteCommand(cmds[i], info);
+			}
+			syncPollInFlight = false;
+			scheduleRemotePoll(cmds.length > 0 ? 250 : 600);
+		} catch (_) {
+			syncPollInFlight = false;
+			var nextDelay = pollBackoffMs;
+			pollBackoffMs = Math.min(MAX_POLL_BACKOFF_MS, Math.round(pollBackoffMs * 1.8));
+			scheduleRemotePoll(nextDelay);
+		}
+	}
+
+	function startRemoteSyncLoop() {
+		if (syncPollingStarted) return;
+		syncPollingStarted = true;
+		scheduleRemotePoll(400);
+	}
+
+	async function pushCanvasToStudio() {
+		activate();
+		startRemoteSyncLoop();
+		var st = await probeBridgeHealth();
+		if (!st.ok) {
+			toast("未检测到运行中的本地桥接，请先启动 Studio 或运行 `bridge start`", "warning", 5);
+			return false;
+		}
+		try {
+			var snap = await liveCaptureSnapshot();
+			var info = await resolveSyncSessionInfo();
+			var res = await bridgeRequest("/api/live/sync/push", "POST", {
+				session_id: info.session_id,
+				document_uuid: info.document_uuid,
+				title: info.title,
+				client_version: VERSION,
+				capabilities: info.capabilities,
+				snapshot: snap
+			});
+			var ref = (res && (res.project_id || res.project_ref)) || "live";
+			toast("已推送画布到 Studio（" + ref + "），已开启远程联动轮询", "success", 5);
+			return res;
+		} catch (err) {
+			showDialog("推送画布到 Studio 失败", errMsg(err));
+			return false;
+		}
 	}
 
 	async function openOrShowPopup() {
@@ -844,6 +1063,7 @@ var edaEsbuildExportName = (function () {
 		var st = await probeBridgeHealth();
 		if (st.ok) {
 			await handshakeBridgeToken();
+			startRemoteSyncLoop();
 			toast("LayoutPolish 本地桥接已就绪 (v" + st.version + " · " + st.url + ")", "success", 4);
 			showDialog(
 				"LayoutPolish 本地桥接已连接",
@@ -868,6 +1088,10 @@ var edaEsbuildExportName = (function () {
 		var docType = props && props.documentType;
 		if (docType !== 4 && docType !== 2 && docType !== 3 && docType !== "pcb" && docType !== "schematicPage") return;
 		var st = await probeBridgeHealth();
+		if (st.ok) {
+			startRemoteSyncLoop();
+			return;
+		}
 		if (!st.ok) {
 			warnedOffline = true;
 			toast(
@@ -905,6 +1129,8 @@ var edaEsbuildExportName = (function () {
 				eda.dmt_Event.addEditorTabEventListener(TAB_LISTENER_ID, "open", handleTabOpened);
 			}
 		} catch (_) {}
+
+		startRemoteSyncLoop();
 	}
 
 	async function quickPcbScan() {
@@ -986,6 +1212,7 @@ var edaEsbuildExportName = (function () {
 		activate: activate,
 		openWorkbench: openWorkbench,
 		toggleWorkbench: toggleWorkbench,
+		pushCanvasToStudio: pushCanvasToStudio,
 		startBridge: startBridge,
 		quickPcbScan: quickPcbScan,
 		checkBridge: checkBridge,

@@ -8,6 +8,7 @@ origins, so arbitrary web pages cannot drive write-back operations.
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
@@ -71,12 +72,15 @@ from layout_polish.server.lifecycle import (
     remove_bridge_state,
     write_bridge_state,
 )
+from layout_polish.checkers.smt_cost import analyze_project_smt_cost
+from layout_polish.report.assembly_drawing import generate_assembly_drawing
 from layout_polish.server.live_snapshot import (
     DEFAULT_MAX_UPLOAD_BYTES,
     LIVE_PROJECT_PREFIX,
     LiveSnapshot,
     LiveSnapshotManager,
 )
+from layout_polish.server.live_sync import LiveSyncManager
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
@@ -130,6 +134,7 @@ class BridgeBackend:
             base_dir=live_snapshot_dir,
             max_upload_bytes=max_live_upload_bytes,
         )
+        self.live_sync = LiveSyncManager()
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         load_local_env(self.env_path)
 
@@ -154,7 +159,20 @@ class BridgeBackend:
     # ---- live canvas snapshots -----------------------------------------
     def upload_live_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
         snap = self.live_snapshots.ingest_payload(payload)
-        return {"ok": True, **snap.to_public_dict()}
+        pub = snap.to_public_dict()
+        raw_sid = str(payload.get("session_id") or payload.get("document_uuid") or snap.active_pcb_uuid or "").strip()
+        if raw_sid and (payload.get("session_id") or payload.get("client_version") or payload.get("capabilities")):
+            self.live_sync.record_pushed_snapshot(
+                session_id=raw_sid,
+                project_id=str(pub["project_ref"]),
+                title=snap.active_pcb_title or snap.project_name,
+                document_uuid=snap.active_pcb_uuid,
+                meta={
+                    "client_version": payload.get("client_version"),
+                    "capabilities": payload.get("capabilities"),
+                },
+            )
+        return {"ok": True, **pub}
 
     def list_live_snapshots(self) -> dict[str, Any]:
         return {"ok": True, "snapshots": self.live_snapshots.list_snapshots()}
@@ -1032,6 +1050,210 @@ class BridgeBackend:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
         }
 
+    # ---- Studio T7 & Phase 2 Live Sync ---------------------------------
+    def _resolve_studio_target(self, project: str | None, pcb_index: int | None = None) -> tuple[str, Path, int | None]:
+        resolved = self.resolve_project(project, None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+        live_snap = self._resolve_live_snapshot(resolved)
+        target_path: Path = Path(live_snap.manifest_path) if live_snap is not None else Path(resolved)
+        eff_idx = live_snap.active_pcb_index if (live_snap is not None and pcb_index is None) else pcb_index
+        return resolved, target_path, eff_idx
+
+    def studio_smt_cost(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pcb_raw = payload.get("pcb_index")
+        pcb_idx = int(pcb_raw) if pcb_raw not in (None, "") else None
+        resolved, target_path, eff_idx = self._resolve_studio_target(
+            str(payload.get("project") or "").strip() or None,
+            pcb_idx,
+        )
+        res = analyze_project_smt_cost(target_path, pcb_index=eff_idx)
+        return {**res, "project": resolved, "pcb_index": res.get("selected_pcb_index", eff_idx or 0)}
+
+    def studio_assembly_export(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pcb_raw = payload.get("pcb_index")
+        pcb_idx = int(pcb_raw) if pcb_raw not in (None, "") else None
+        resolved, target_path, eff_idx = self._resolve_studio_target(
+            str(payload.get("project") or "").strip() or None,
+            pcb_idx,
+        )
+        side = str(payload.get("side") or "both").strip().lower()
+        fmt = str(payload.get("format") or "html").strip().lower()
+        if fmt not in ("html", "svg"):
+            fmt = "html"
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        stamp = int(time.time() * 1000)
+        safe_stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in Path(target_path).stem)[:48] or "board"
+        out_path = self.report_dir / f"{safe_stem}_{side}_{stamp}_assembly.{fmt}"
+        res = generate_assembly_drawing(
+            target_path,
+            out=out_path,
+            side=side,
+            format=fmt,
+            pcb_index=eff_idx,
+        )
+        token = self._register_report(Path(res["output_path"]))
+        return {
+            **res,
+            "project": resolved,
+            "report_id": token,
+            "report_url": f"/reports/{token}",
+            "download_url": f"/reports/{token}?download=1",
+        }
+
+    def live_sync_status(self, session_id: str | None = None) -> dict[str, Any]:
+        return self.live_sync.get_status(session_id=session_id)
+
+    def live_sync_register(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.live_sync.register_session(payload)
+
+    def live_sync_push(self, payload: dict[str, Any]) -> dict[str, Any]:
+        snap_payload = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else payload
+        snap_res = self.upload_live_snapshot(snap_payload)
+        sess = self.live_sync.record_pushed_snapshot(
+            session_id=str(payload.get("session_id") or snap_res.get("active_pcb_uuid") or snap_res.get("project_ref") or ""),
+            project_id=str(snap_res["project_ref"]),
+            title=str(snap_res.get("active_pcb_title") or snap_res.get("project_name") or "LivePCB"),
+            document_uuid=str(snap_res.get("active_pcb_uuid") or ""),
+            meta={
+                "client_version": payload.get("client_version") or snap_payload.get("client_version"),
+                "capabilities": payload.get("capabilities") or snap_payload.get("capabilities"),
+            },
+        )
+        return {
+            "ok": True,
+            "project_id": snap_res["project_ref"],
+            "project_ref": snap_res["project_ref"],
+            "snapshot": snap_res,
+            "session": sess,
+        }
+
+    def live_sync_poll(
+        self,
+        session_id: str | None,
+        *,
+        wait_ms: int = 0,
+        session_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        return self.live_sync.poll_commands(sid, wait_ms=wait_ms, session_meta=session_meta)
+
+    def live_sync_navigate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            x = float(payload["x"])
+            y = float(payload["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("navigate 需要合法的数值坐标 x, y") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("navigate 坐标必须为有限数值")
+        cmd_payload = {
+            "x": round(x, 3),
+            "y": round(y, 3),
+            "width": float(payload["width"]) if payload.get("width") is not None else 260.0,
+            "height": float(payload["height"]) if payload.get("height") is not None else 260.0,
+            "designator": str(payload.get("designator") or ""),
+            "label": str(payload.get("label") or ""),
+        }
+        session_id = str(payload.get("session_id") or "").strip() or None
+        cmd = self.live_sync.enqueue_command(kind="navigate", payload=cmd_payload, session_id=session_id)
+        wait_ms = int(payload.get("wait_ms") or 0)
+        latest = self.live_sync.get_command(cmd.command_id, wait_ms=wait_ms) or cmd
+        return {"ok": True, "command": latest.to_dict()}
+
+    def live_sync_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "").strip() or None
+        canvas_ops = payload.get("canvas_ops")
+        command_name = str(payload.get("command") or "").strip().lower()
+        before_project = str(payload.get("project") or "").strip() or None
+        preview_bundle: dict[str, Any] | None = None
+
+        if not isinstance(canvas_ops, dict):
+            if command_name not in ("silkscreen", "pin-labels", "chamfer"):
+                raise ValueError("需传入 canvas_ops 或支持的 command（silkscreen / pin-labels / chamfer）")
+            if not before_project:
+                # Try resolving project_id from connected active session
+                st = self.live_sync.get_status(session_id=session_id)
+                active = st.get("active_session") or {}
+                before_project = active.get("project_id") or None
+            preview_bundle = self.studio_preview(
+                {
+                    "project": before_project,
+                    "command": command_name,
+                    "options": payload.get("options") or {},
+                    "pcb_index": payload.get("pcb_index"),
+                    "model": payload.get("model") or RULES_MODEL_ID,
+                }
+            )
+            canvas_ops = preview_bundle.get("canvas_ops") or {}
+
+        cmd_payload = {
+            "command": command_name or "canvas_ops",
+            "group_name": str(payload.get("group_name") or f"LayoutPolish {command_name or 'apply'}"),
+            "auto_rebuild_pours": bool(payload.get("auto_rebuild_pours", command_name == "chamfer")),
+            "capture_after": bool(payload.get("capture_after", True)),
+            "before_project": before_project,
+            "canvas_ops": canvas_ops,
+        }
+        cmd = self.live_sync.enqueue_command(kind="apply_canvas_ops", payload=cmd_payload, session_id=session_id)
+        wait_ms = int(payload.get("wait_ms") or 0)
+        latest = self.live_sync.get_command(cmd.command_id, wait_ms=wait_ms) or cmd
+        out: dict[str, Any] = {
+            "ok": True,
+            "command": latest.to_dict(),
+            "before_project": before_project,
+            "total_ops": int(canvas_ops.get("total_ops", 0) or 0),
+        }
+        if preview_bundle is not None:
+            out["diff_meta"] = preview_bundle.get("diff_meta")
+            out["summary"] = preview_bundle.get("summary")
+        return out
+
+    def live_sync_request_capture(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "").strip() or None
+        cmd = self.live_sync.enqueue_command(kind="capture_snapshot", payload={}, session_id=session_id)
+        wait_ms = int(payload.get("wait_ms") or 0)
+        latest = self.live_sync.get_command(cmd.command_id, wait_ms=wait_ms) or cmd
+        return {"ok": True, "command": latest.to_dict()}
+
+    def live_sync_result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        command_id = str(payload.get("command_id") or "").strip()
+        if not command_id:
+            raise ValueError("command_id 不能为空")
+        ok_flag = bool(payload.get("ok", True))
+        res_data = dict(payload.get("result") or {}) if isinstance(payload.get("result"), dict) else {}
+        session_id = str(payload.get("session_id") or "").strip() or None
+
+        snap_payload = payload.get("snapshot_payload")
+        if isinstance(snap_payload, dict):
+            snap_res = self.upload_live_snapshot(snap_payload)
+            self.live_sync.record_pushed_snapshot(
+                session_id=session_id or str(snap_res.get("active_pcb_uuid") or snap_res.get("project_ref") or ""),
+                project_id=str(snap_res["project_ref"]),
+                title=str(snap_res.get("active_pcb_title") or snap_res.get("project_name") or "LivePCB"),
+                document_uuid=str(snap_res.get("active_pcb_uuid") or ""),
+            )
+            res_data["after_project_ref"] = snap_res["project_ref"]
+            res_data["after_snapshot"] = snap_res
+
+        return self.live_sync.submit_result(
+            command_id=command_id,
+            ok=ok_flag,
+            result=res_data,
+            error=str(payload.get("error") or ""),
+            session_id=session_id,
+        )
+
+    def live_sync_get_command(self, command_id: str | None, *, wait_ms: int = 0) -> dict[str, Any]:
+        cid = (command_id or "").strip()
+        if not cid:
+            raise ValueError("command_id 不能为空")
+        cmd = self.live_sync.get_command(cid, wait_ms=wait_ms)
+        if cmd is None:
+            raise ValueError(f"未找到指令：{cid}")
+        return {"ok": True, "command": cmd.to_dict()}
+
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
@@ -1264,11 +1486,17 @@ def make_handler(
                 self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "report not found"})
                 return
             body = target.read_bytes()
+            qs = parse_qs(urlparse(self.path).query)
+            force_dl = (qs.get("download") or ["0"])[0].lower() in ("1", "true", "yes")
+            ctype = "image/svg+xml; charset=utf-8" if target.suffix.lower() == ".svg" else "text/html; charset=utf-8"
             self.send_response(HTTPStatus.OK)
             self._cors()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if force_dl:
+                safe_name = target.name.replace('"', "")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
             self.end_headers()
             self.wfile.write(body)
 
@@ -1336,6 +1564,33 @@ def make_handler(
                 qs = parse_qs(urlparse(self.path).query)
                 proj_arg = (qs.get("project") or [""])[0] or None
                 self._dispatch(lambda: backend.studio_snapshots(proj_arg))
+            elif path == "/api/studio/smt-cost":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                proj_arg = (qs.get("project") or [""])[0] or None
+                pcb_raw = (qs.get("pcb_index") or [None])[0]
+                self._dispatch(lambda: backend.studio_smt_cost({"project": proj_arg, "pcb_index": pcb_raw}))
+            elif path == "/api/live/sync/status":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                sid = (qs.get("session_id") or [""])[0] or None
+                self._dispatch(lambda: backend.live_sync_status(sid))
+            elif path == "/api/live/sync/poll":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                sid = (qs.get("session_id") or [""])[0] or None
+                wait_raw = (qs.get("wait_ms") or ["0"])[0]
+                self._dispatch(lambda: backend.live_sync_poll(sid, wait_ms=int(wait_raw or 0)))
+            elif path == "/api/live/sync/command":
+                if not self._token_ok():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                cid = (qs.get("command_id") or [""])[0] or None
+                wait_raw = (qs.get("wait_ms") or ["0"])[0]
+                self._dispatch(lambda: backend.live_sync_get_command(cid, wait_ms=int(wait_raw or 0)))
             elif path.startswith("/reports/"):
                 if not self._token_ok(allow_query_token=True):
                     return
@@ -1417,7 +1672,7 @@ def make_handler(
 
             max_body_bytes = (
                 backend.live_snapshots.max_upload_bytes
-                if path in ("/api/live/snapshot", "/api/studio/import-epro2")
+                if path in ("/api/live/snapshot", "/api/live/sync/push", "/api/live/sync/result", "/api/studio/import-epro2")
                 else DEFAULT_MAX_POST_BYTES
             )
             try:
@@ -1447,6 +1702,19 @@ def make_handler(
                 "/api/studio/import-epro2": lambda: backend.studio_import_epro2(payload),
                 "/api/studio/preview": lambda: backend.studio_preview(payload),
                 "/api/studio/apply": lambda: backend.studio_apply(payload),
+                "/api/studio/smt-cost": lambda: backend.studio_smt_cost(payload),
+                "/api/studio/assembly-export": lambda: backend.studio_assembly_export(payload),
+                "/api/live/sync/register": lambda: backend.live_sync_register(payload),
+                "/api/live/sync/push": lambda: backend.live_sync_push(payload),
+                "/api/live/sync/poll": lambda: backend.live_sync_poll(
+                    str(payload.get("session_id") or "") or None,
+                    wait_ms=int(payload.get("wait_ms") or 0),
+                    session_meta=payload,
+                ),
+                "/api/live/sync/navigate": lambda: backend.live_sync_navigate(payload),
+                "/api/live/sync/apply": lambda: backend.live_sync_apply(payload),
+                "/api/live/sync/request-capture": lambda: backend.live_sync_request_capture(payload),
+                "/api/live/sync/result": lambda: backend.live_sync_result(payload),
                 "/api/models/key": lambda: backend.set_model_key(
                     str(payload.get("vendor", RECOMMENDED_VENDOR)),
                     None

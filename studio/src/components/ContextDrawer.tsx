@@ -22,6 +22,7 @@ import type {
   BoardAudit,
   ChatMessage,
   LayerVisibility,
+  LiveSyncStatusResponse,
   ModelVendor,
   ModuleId,
   OverlayItem,
@@ -31,6 +32,8 @@ import type {
   RecommendationItem,
   SnapshotItem,
 } from "../types/studio";
+import { LiveSyncPanel } from "./LiveSyncPanel";
+import { T7ToolsPanel } from "./T7ToolsPanel";
 
 interface ContextDrawerProps {
   open: boolean;
@@ -87,6 +90,16 @@ interface ContextDrawerProps {
   validateNotice?: string | null;
   busy: boolean;
   projectLoaded: boolean;
+  liveSyncStatus?: LiveSyncStatusResponse | null;
+  liveSyncBusy?: boolean;
+  onRefreshLiveSync?: () => void;
+  onLoadLiveCanvas?: (projectId: string) => void;
+  onRequestLiveCapture?: () => void;
+  onLocateInJlceda?: (ov: OverlayItem) => void;
+  onApplyToJlceda?: (
+    command: "silkscreen" | "pin-labels" | "chamfer",
+    options: Record<string, unknown>
+  ) => Promise<void>;
 }
 
 const LAYER_ITEMS: Array<{
@@ -152,6 +165,13 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   validateNotice,
   busy,
   projectLoaded,
+  liveSyncStatus = null,
+  liveSyncBusy = false,
+  onRefreshLiveSync,
+  onLoadLiveCanvas,
+  onRequestLiveCapture,
+  onLocateInJlceda,
+  onApplyToJlceda,
 }) => {
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
@@ -284,6 +304,16 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
       {/* Tab 1: Workspace */}
       {activeTab === "workspace" && (
         <div className="flex-1 space-y-5 overflow-y-auto p-3.5">
+          {onRefreshLiveSync && onLoadLiveCanvas && onRequestLiveCapture && (
+            <LiveSyncPanel
+              status={liveSyncStatus}
+              busy={liveSyncBusy}
+              activeProject={selectedProject}
+              onRefresh={onRefreshLiveSync}
+              onLoadLiveCanvas={onLoadLiveCanvas}
+              onRequestCapture={onRequestLiveCapture}
+            />
+          )}
           <div>
             <div className="mb-2 flex items-center justify-between px-1">
               <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">工作区</span>
@@ -424,6 +454,18 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 })}
               </div>
             )}
+
+            {liveSyncStatus?.connected && onApplyToJlceda && (
+              <button
+                type="button"
+                disabled={!projectLoaded || busy || liveSyncBusy}
+                onClick={() => void onApplyToJlceda(optCommand, currentOptions())}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/25 disabled:opacity-45 dark:text-emerald-300"
+              >
+                {liveSyncBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowUpRight className="h-3.5 w-3.5" />}
+                应用到嘉立创画布 (Ctrl+Z 可撤)
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -542,6 +584,31 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
                       {ov.detail}
                     </div>
+                    {ov.x !== null && ov.y !== null && onLocateInJlceda && liveSyncStatus?.connected && (
+                      <div className="mt-2">
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectOverlay(ov);
+                            onLocateInJlceda(ov);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onSelectOverlay(ov);
+                              onLocateInJlceda(ov);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 transition hover:bg-sky-500/25 dark:text-sky-300"
+                        >
+                          <Crosshair className="h-2.5 w-2.5" />
+                          在嘉立创中定位
+                        </span>
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -682,6 +749,18 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+
+            {liveSyncStatus?.connected && onApplyToJlceda && (
+              <button
+                type="button"
+                disabled={!projectLoaded || busy || liveSyncBusy}
+                onClick={() => void onApplyToJlceda(optCommand, currentOptions())}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/25 disabled:opacity-45 dark:text-emerald-300"
+              >
+                {liveSyncBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowUpRight className="h-3.5 w-3.5" />}
+                应用到嘉立创画布 (Ctrl+Z 可撤)
+              </button>
             )}
           </div>
 
@@ -922,6 +1001,15 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             </button>
           </form>
         </div>
+      )}
+
+      {/* Tab: T7 Cost & Assembly */}
+      {activeTab === "t7" && (
+        <T7ToolsPanel
+          project={selectedProject}
+          pcbIndex={pcbIndex}
+          projectLoaded={projectLoaded}
+        />
       )}
 
       {/* Tab 6: Report & Recommendations */}

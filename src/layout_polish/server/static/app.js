@@ -660,12 +660,33 @@
             );
             counts.created_lines += 1;
           }
-          if (rebuildPours && edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
-            const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
-            counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+          const warnings = [];
+          let poursRebuilt = false;
+          const canRebuildPours = Boolean(
+            edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+          );
+          if (rebuildPours) {
+            if (canRebuildPours) {
+              const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
+              counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+              poursRebuilt = true;
+            } else {
+              const msg = "当前嘉立创 EDA API 不支持 rebuildAllCopperRegions，已跳过自动重铺铜；请按 Shift+B 手动重建铺铜。";
+              warnings.push(msg);
+              skippedOps.push(msg);
+            }
           }
           await edaApi.pcb_Document.commitCommandGroup(groupId);
-          return { ok: true, groupId, groupName, counts, poursRebuilt: Boolean(rebuildPours), skipped: skippedOps };
+          return {
+            ok: true,
+            groupId,
+            groupName,
+            counts,
+            poursRebuilt,
+            capabilities: { rebuildAllCopperRegions: canRebuildPours },
+            warnings,
+            skipped: skippedOps,
+          };
         } catch (err) {
           try { await edaApi.pcb_Document.rollbackCommandGroup(groupId); } catch (_) {}
           throw new Error("画布应用失败，已自动回滚全部修改（" + (err && err.message ? err.message : String(err)) + "）");

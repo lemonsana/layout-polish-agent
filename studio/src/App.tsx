@@ -11,6 +11,7 @@ import type {
   ChatMessage,
   DiffMeta,
   LayerVisibility,
+  LiveSyncStatusResponse,
   ModelVendor,
   ModuleId,
   OverlayItem,
@@ -102,6 +103,8 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<LiveSyncStatusResponse | null>(null);
+  const [liveSyncBusy, setLiveSyncBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [validateNotice, setValidateNotice] = useState<string | null>(null);
 
@@ -193,6 +196,24 @@ export function App() {
       cancelled = true;
     };
   }, [loadBoard, loadModels]);
+
+  const refreshLiveSync = useCallback(async () => {
+    try {
+      const st = await studioApi.getLiveSyncStatus();
+      setLiveSyncStatus(st);
+    } catch {
+      // keep silent when offline
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!bridgeOnline) return;
+    void refreshLiveSync();
+    const id = window.setInterval(() => {
+      void refreshLiveSync();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [bridgeOnline, refreshLiveSync]);
 
   const handleSelectRailTab = (tab: RailTab) => {
     if (drawerOpen && activeTab === tab) {
@@ -385,6 +406,116 @@ export function App() {
     }
   };
 
+  const handleLoadLiveCanvas = async (projectRef: string) => {
+    if (!projectRef) return;
+    setSelectedProject(projectRef);
+    setSelectedSnapshot(null);
+    await loadBoard(projectRef, 0, null);
+  };
+
+  const handleRequestLiveCapture = async () => {
+    setLiveSyncBusy(true);
+    setBannerError(null);
+    try {
+      const res = await studioApi.liveSyncRequestCapture(
+        liveSyncStatus?.active_session?.session_id,
+        8000
+      );
+      let cmd = res.command;
+      if (cmd.status === "pending" || cmd.status === "dispatched") {
+        const waited = await studioApi.getLiveSyncCommand(cmd.command_id, 6000);
+        cmd = waited.command;
+      }
+      await refreshLiveSync();
+      const afterRef = String(cmd.result?.after_project_ref || "");
+      if (cmd.status === "failed") {
+        setBannerError(cmd.error || "嘉立创画布抓取失败");
+      } else if (afterRef) {
+        await handleLoadLiveCanvas(afterRef);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveSyncBusy(false);
+    }
+  };
+
+  const handleLocateInJlceda = async (ov: OverlayItem) => {
+    if (ov.x === null || ov.y === null) return;
+    setLiveSyncBusy(true);
+    try {
+      const res = await studioApi.liveSyncNavigate({
+        x: ov.x,
+        y: ov.y,
+        designator: ov.title,
+        label: ov.detail,
+        session_id: liveSyncStatus?.active_session?.session_id,
+        wait_ms: 2500,
+      });
+      if (res.command.status === "failed") {
+        setBannerError(res.command.error || "嘉立创画布定位失败");
+      }
+      await refreshLiveSync();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveSyncBusy(false);
+    }
+  };
+
+  const handleApplyToJlceda = async (
+    command: "silkscreen" | "pin-labels" | "chamfer",
+    options: Record<string, unknown>
+  ) => {
+    if (!selectedProject) return;
+    const beforeGeom = geometry;
+    setLiveSyncBusy(true);
+    setBannerError(null);
+    try {
+      const res = await studioApi.liveSyncApply({
+        project: selectedProject,
+        command,
+        options,
+        canvas_ops: lastPreview?.command === command ? lastPreview.canvas_ops : undefined,
+        pcb_index: pcbIndex,
+        model: selectedModel,
+        auto_rebuild_pours: command === "chamfer",
+        capture_after: true,
+        session_id: liveSyncStatus?.active_session?.session_id,
+        wait_ms: 12000,
+      });
+      let cmd = res.command;
+      for (let i = 0; i < 3 && (cmd.status === "pending" || cmd.status === "dispatched"); i += 1) {
+        const poll = await studioApi.getLiveSyncCommand(cmd.command_id, 5000);
+        cmd = poll.command;
+      }
+      await refreshLiveSync();
+      if (cmd.status === "failed") {
+        setBannerError(cmd.error || "应用到嘉立创画布失败");
+        return;
+      }
+      const afterRef = String(cmd.result?.after_project_ref || "");
+      if (afterRef) {
+        const bundle = await studioApi.getGeometry(afterRef, { pcbIndex: 0 });
+        setSelectedProject(afterRef);
+        setGeometry(bundle.geometry);
+        setAudit(bundle.audit);
+        setSnapshots(bundle.snapshots || []);
+        if (beforeGeom) {
+          setCompareBefore(beforeGeom);
+          setCompareAfter(bundle.geometry);
+          setDiffMeta(lastPreview?.command === command ? lastPreview.diff_meta : null);
+          setCompareLabel(`嘉立创画布实时写回对比 (${command} · 可 Ctrl+Z 撤销)`);
+          setViewportMode(command === "silkscreen" ? "onion" : "split");
+        }
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveSyncBusy(false);
+    }
+  };
+
   const handleRunAdvise = async (focus: "M2" | "M3" | "M4" | "M5"): Promise<string> => {
     if (!selectedProject) return "请先选择工程";
     setBusy(true);
@@ -555,6 +686,7 @@ export function App() {
         onSelectOverlay={handleSelectOverlay}
         focusTrigger={focusTrigger}
         loading={busy}
+        drawerOpen={drawerOpen}
       />
 
       {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
@@ -623,6 +755,13 @@ export function App() {
             validateNotice={validateNotice}
             busy={busy}
             projectLoaded={Boolean(selectedProject)}
+            liveSyncStatus={liveSyncStatus}
+            liveSyncBusy={liveSyncBusy}
+            onRefreshLiveSync={() => void refreshLiveSync()}
+            onLoadLiveCanvas={(id) => void handleLoadLiveCanvas(id)}
+            onRequestLiveCapture={() => void handleRequestLiveCapture()}
+            onLocateInJlceda={(ov) => void handleLocateInJlceda(ov)}
+            onApplyToJlceda={handleApplyToJlceda}
           />
           </div>
         </div>

@@ -99,6 +99,11 @@
 						"registerFn": "openWorkbench"
 					},
 					{
+						"id": "lp_pcb_push_studio",
+						"title": "推送当前画布到 Studio",
+						"registerFn": "pushCanvasToStudio"
+					},
+					{
 						"id": "lp_pcb_start_bridge",
 						"title": "一键启动本地桥接",
 						"registerFn": "startBridge"

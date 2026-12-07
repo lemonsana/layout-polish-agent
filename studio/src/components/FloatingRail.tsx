@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Coins,
   FileText,
   FolderOpen,
   Gauge,
@@ -41,6 +42,7 @@ const RAIL_ITEMS: Array<{
   { id: "optimize", label: "丝印与倒角调优", icon: SlidersHorizontal },
   { id: "layers", label: "图层控制", icon: Layers },
   { id: "ai", label: "AI 副驾驶", icon: Sparkles },
+  { id: "t7", label: "SMT 降本与装配图", icon: Coins },
   { id: "report", label: "诊断报告", icon: FileText },
 ];
 

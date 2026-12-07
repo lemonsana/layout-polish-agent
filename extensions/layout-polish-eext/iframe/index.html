@@ -4532,12 +4532,33 @@ body.win-gesture {
             );
             counts.created_lines += 1;
           }
-          if (rebuildPours && edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
-            const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
-            counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+          const warnings = [];
+          let poursRebuilt = false;
+          const canRebuildPours = Boolean(
+            edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+          );
+          if (rebuildPours) {
+            if (canRebuildPours) {
+              const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
+              counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+              poursRebuilt = true;
+            } else {
+              const msg = "当前嘉立创 EDA API 不支持 rebuildAllCopperRegions，已跳过自动重铺铜；请按 Shift+B 手动重建铺铜。";
+              warnings.push(msg);
+              skippedOps.push(msg);
+            }
           }
           await edaApi.pcb_Document.commitCommandGroup(groupId);
-          return { ok: true, groupId, groupName, counts, poursRebuilt: Boolean(rebuildPours), skipped: skippedOps };
+          return {
+            ok: true,
+            groupId,
+            groupName,
+            counts,
+            poursRebuilt,
+            capabilities: { rebuildAllCopperRegions: canRebuildPours },
+            warnings,
+            skipped: skippedOps,
+          };
         } catch (err) {
           try { await edaApi.pcb_Document.rollbackCommandGroup(groupId); } catch (_) {}
           throw new Error("画布应用失败，已自动回滚全部修改（" + (err && err.message ? err.message : String(err)) + "）");
@@ -4927,7 +4948,7 @@ body.win-gesture {
       const diskProjects = projRes.projects || [];
       const liveEntry = LiveCanvasBridge.isAvailable() ? makeLiveCanvasProject(liveCtx) : null;
       projectsCache = liveEntry ? [liveEntry, ...diskProjects] : diskProjects;
-      const recVendor = modRes.recommended_vendor || "Google-Gemini";
+      const recVendor = modRes.recommended_vendor || "llm";
       const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
       if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
         state.model = recModel.id;
@@ -4977,19 +4998,19 @@ body.win-gesture {
     if (!cur) return;
     if (dom.modelNameInput) {
       dom.modelNameInput.placeholder = "默认 " + (cur.default_model || cur.model || "");
-      dom.modelNameInput.value = cur.model && cur.default_model && cur.model !== cur.default_model ? cur.model : "";
+      dom.modelNameInput.value = cur.model || "";
     }
     if (dom.baseUrlInput) {
-      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "接口地址 Base URL（可选）";
-      dom.baseUrlInput.value = cur.base_url && cur.default_base_url && cur.base_url !== cur.default_base_url ? cur.base_url : "";
+      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "OpenAI 兼容接口地址 (LLM_BASE_URL)";
+      dom.baseUrlInput.value = cur.base_url || "";
     }
     if (dom.apiKeyInput) {
       if (cur.is_local) {
-        dom.apiKeyInput.placeholder = "本地 Ollama 无需填写 Key（可直接点击「测试」）";
+        dom.apiKeyInput.placeholder = "本地 Ollama/vLLM 无需填写 Key（可直接点击「测试」）";
       } else {
         dom.apiKeyInput.placeholder = cur.configured
-          ? "已配置 Key（留空保存保留原 Key，或填新 Key 覆盖）"
-          : "粘贴 " + (cur.env || "API Key");
+          ? "已配置 LLM_API_KEY（留空保存保留原 Key，或填新 Key 覆盖）"
+          : "粘贴 " + (cur.env || "LLM_API_KEY");
       }
     }
   }
@@ -5012,8 +5033,8 @@ body.win-gesture {
       dom.vendorSelect.value = prev;
     } else if (state.model !== "rules" && Array.from(dom.vendorSelect.options).some((o) => o.value === state.model)) {
       dom.vendorSelect.value = state.model;
-    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "Google-Gemini")) {
-      dom.vendorSelect.value = "Google-Gemini";
+    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "llm")) {
+      dom.vendorSelect.value = "llm";
     }
     syncVendorAdvancedInputs();
   }

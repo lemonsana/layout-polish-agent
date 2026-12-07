@@ -1,9 +1,13 @@
 import type {
   ApplyResponse,
+  AssemblyExportResponse,
   GeometryBundleResponse,
+  LiveSyncCommand,
+  LiveSyncStatusResponse,
   ModelVendor,
   PreviewResponse,
   ProjectEntry,
+  SmtCostResponse,
   SnapshotItem,
 } from "../types/studio";
 
@@ -256,6 +260,95 @@ class StudioApiClient {
       method: "POST",
       body: JSON.stringify({ command: "validate", project, options: {} }),
     });
+  }
+
+  async reportUrlWithToken(reportPath: string): Promise<string> {
+    const token = await this.ensureToken();
+    const sep = reportPath.includes("?") ? "&" : "?";
+    return `${this.url(reportPath)}${sep}token=${encodeURIComponent(token)}`;
+  }
+
+  async getSmtCost(project: string, pcbIndex?: number | null): Promise<SmtCostResponse> {
+    return this.request("/api/studio/smt-cost", {
+      method: "POST",
+      body: JSON.stringify({
+        project,
+        ...(pcbIndex != null ? { pcb_index: pcbIndex } : {}),
+      }),
+    });
+  }
+
+  async exportAssembly(payload: {
+    project: string;
+    side?: "top" | "bottom" | "both";
+    format?: "html" | "svg";
+    pcb_index?: number | null;
+  }): Promise<AssemblyExportResponse> {
+    return this.request("/api/studio/assembly-export", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getLiveSyncStatus(sessionId?: string | null): Promise<LiveSyncStatusResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.request(`/api/live/sync/status${qs}`);
+  }
+
+  async liveSyncNavigate(payload: {
+    x: number;
+    y: number;
+    width?: number;
+    height?: number;
+    designator?: string;
+    label?: string;
+    session_id?: string | null;
+    wait_ms?: number;
+  }): Promise<{ ok: boolean; command: LiveSyncCommand }> {
+    return this.request("/api/live/sync/navigate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async liveSyncApply(payload: {
+    project?: string | null;
+    command?: "silkscreen" | "pin-labels" | "chamfer";
+    options?: Record<string, unknown>;
+    canvas_ops?: Record<string, unknown>;
+    group_name?: string;
+    auto_rebuild_pours?: boolean;
+    capture_after?: boolean;
+    session_id?: string | null;
+    pcb_index?: number | null;
+    model?: string;
+    wait_ms?: number;
+  }): Promise<{
+    ok: boolean;
+    command: LiveSyncCommand;
+    before_project?: string | null;
+    total_ops: number;
+  }> {
+    return this.request("/api/live/sync/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async liveSyncRequestCapture(sessionId?: string | null, waitMs = 6000): Promise<{ ok: boolean; command: LiveSyncCommand }> {
+    return this.request("/api/live/sync/request-capture", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(sessionId ? { session_id: sessionId } : {}),
+        wait_ms: waitMs,
+      }),
+    });
+  }
+
+  async getLiveSyncCommand(commandId: string, waitMs = 0): Promise<{ ok: boolean; command: LiveSyncCommand }> {
+    const qs = new URLSearchParams({ command_id: commandId });
+    if (waitMs > 0) qs.set("wait_ms", String(waitMs));
+    return this.request(`/api/live/sync/command?${qs.toString()}`);
   }
 }
 

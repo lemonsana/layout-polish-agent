@@ -29,11 +29,13 @@ from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.checkers.smt_cost import analyze_project_smt_cost
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
 from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
+from layout_polish.report.assembly_drawing import generate_assembly_drawing
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -908,3 +910,33 @@ def discover_projects(
                 if not m.parent.name.startswith("_"):
                     add(m, "samples")
     return found
+
+
+def run_smt_cost(
+    target: str | Path,
+    *,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """T7-A: Analyze JLCPCB SMT Extended-to-Basic passive replacement savings (`.eprj3` or `.epcb2`)."""
+    return analyze_project_smt_cost(target, pcb_index=pcb_index, pcb_title=pcb_title)
+
+
+def run_assembly(
+    target: str | Path,
+    *,
+    out: str | Path | None = None,
+    side: str = "both",
+    format: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """T7-B: Export standalone interactive SVG/HTML soldering assembly drawing (`.eprj3` or `.epcb2`)."""
+    return generate_assembly_drawing(
+        target,
+        out=out,
+        side=side,
+        format=format,
+        pcb_index=pcb_index,
+        pcb_title=pcb_title,
+    )

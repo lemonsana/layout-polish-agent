@@ -256,6 +256,28 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
             required=("project",),
         ),
+        _tool(
+            "analyze_smt_cost",
+            "Read-only T7-A JLCPCB SMT Extended-to-Basic passive cost-saving advisor with strict physical 0402/0603/0805 verification.",
+            {
+                "project": p_proj,
+                **board_sel,
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "generate_assembly_drawing",
+            "T7-B offline interactive SVG/HTML soldering assembly drawing exporter (auto bottom horizontal mirror with forward-readable designators).",
+            {
+                "project": p_proj,
+                "out": {"type": "string", "description": "Optional output .html or .svg file path."},
+                "side": {"type": "string", "enum": ["top", "bottom", "both"], "default": "both"},
+                "format": {"type": "string", "enum": ["html", "svg"]},
+                **board_sel,
+            },
+            required=("project",),
+        ),
     ]
 
 
@@ -364,6 +386,10 @@ class McpServer:
             return services.run_workflow_pipeline(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
+        if name == "analyze_smt_cost":
+            return services.run_smt_cost(args.pop("project"), **args)
+        if name == "generate_assembly_drawing":
+            return services.run_assembly(args.pop("project"), **args)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

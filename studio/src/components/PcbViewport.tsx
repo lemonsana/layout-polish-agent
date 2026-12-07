@@ -3,6 +3,8 @@ import {
   Columns2,
   Crosshair,
   Eye,
+  FlipHorizontal2,
+  Layers2,
   Maximize2,
   MoveHorizontal,
   RefreshCw,
@@ -37,6 +39,7 @@ interface PcbViewportProps {
   onSelectOverlay: (ov: OverlayItem) => void;
   focusTrigger: number;
   loading: boolean;
+  drawerOpen?: boolean;
 }
 
 interface ViewBox {
@@ -96,6 +99,7 @@ interface SvgLayerProps {
   onHoverInfo: (info: string | null) => void;
   diffMeta?: DiffMeta | null;
   showDiffHighlights?: boolean;
+  mirrored?: boolean;
 }
 
 const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
@@ -110,6 +114,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
     onHoverInfo,
     diffMeta,
     showDiffHighlights,
+    mirrored = false,
   }) => {
     const strokeScale = Math.max(1, Math.min(8, Math.max(viewBox.w, viewBox.h) / 500));
 
@@ -357,7 +362,11 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
               const cy = -((sk.bbox[1] + sk.bbox[3]) * 0.5);
               const fs = Math.max(14, sk.font_size * 0.92);
               const col = sk.is_modified ? "#34d399" : sk.layer_id === 3 ? "#f8fafc" : "#38bdf8";
-              const rot = Math.abs(sk.angle) > 0.1 ? `rotate(${-sk.angle} ${cx} ${cy})` : undefined;
+              const rot = mirrored
+                ? `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(-1 1) rotate(${sk.angle}) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+                : Math.abs(sk.angle) > 0.1
+                  ? `rotate(${-sk.angle} ${cx} ${cy})`
+                  : undefined;
               return (
                 <text
                   key={sk.attr_id || sk.designator}
@@ -370,6 +379,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                   textAnchor="middle"
                   dominantBaseline="central"
                   fillOpacity={0.94}
+                  data-upright-mirrored={mirrored ? "true" : undefined}
                   transform={rot}
                   onMouseEnter={() =>
                     onHoverInfo(`丝印 ${sk.designator} (${sk.angle}° · ${sk.font_size} mil)`)
@@ -385,7 +395,11 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
               const cy = -((st.bbox[1] + st.bbox[3]) * 0.5);
               const fs = Math.max(14, st.font_size * 0.92);
               const col = st.is_new ? "#22d3ee" : "#fde047";
-              const rot = Math.abs(st.angle) > 0.1 ? `rotate(${-st.angle} ${cx} ${cy})` : undefined;
+              const rot = mirrored
+                ? `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(-1 1) rotate(${st.angle}) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+                : Math.abs(st.angle) > 0.1
+                  ? `rotate(${-st.angle} ${cx} ${cy})`
+                  : undefined;
               return (
                 <text
                   key={st.string_id}
@@ -398,6 +412,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                   textAnchor="middle"
                   dominantBaseline="central"
                   fillOpacity={0.95}
+                  data-upright-mirrored={mirrored ? "true" : undefined}
                   transform={rot}
                 >
                   {st.text}
@@ -583,11 +598,13 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   onSelectOverlay,
   focusTrigger,
   loading,
+  drawerOpen = true,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [viewBox, setViewBox] = useState<ViewBox>({ x: -100, y: -900, w: 1000, h: 1000 });
   const [splitPct, setSplitPct] = useState(50);
   const [draggingSplit, setDraggingSplit] = useState(false);
+  const [bottomMirrored, setBottomMirrored] = useState(false);
   const [panState, setPanState] = useState<{
     startX: number;
     startY: number;
@@ -614,6 +631,11 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     return { x: vb[0], y: vb[1], w: vb[2], h: vb[3] };
   }, [primaryGeom]);
 
+  const mirrorCx = baseViewBox.x + baseViewBox.w * 0.5;
+  const mirrorTransform = bottomMirrored
+    ? `translate(${(2 * mirrorCx).toFixed(1)} 0) scale(-1 1)`
+    : undefined;
+
   const fitView = useCallback(() => {
     setViewBox(baseViewBox);
   }, [baseViewBox]);
@@ -628,8 +650,9 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     const spanW = Math.min(baseViewBox.w * 0.35, Math.max(420, baseViewBox.w * 0.22));
     const aspect = baseViewBox.h / Math.max(1, baseViewBox.w);
     const spanH = spanW * aspect;
+    const targetX = bottomMirrored ? 2 * mirrorCx - selectedOverlay.x : selectedOverlay.x;
     setViewBox({
-      x: selectedOverlay.x - spanW * 0.5,
+      x: targetX - spanW * 0.5,
       y: -selectedOverlay.y - spanH * 0.5,
       w: spanW,
       h: spanH,
@@ -668,7 +691,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
       }
       const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
       const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
-      const wx = viewBox.x + rx * viewBox.w;
+      const screenWx = viewBox.x + rx * viewBox.w;
+      const wx = bottomMirrored ? 2 * mirrorCx - screenWx : screenWx;
       const wy = -(viewBox.y + ry * viewBox.h);
       setCursorCoord({ x: wx, y: wy });
 
@@ -718,8 +742,57 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     viewBox.h / Math.max(1, canvasPx.h)
   );
 
+  const onionVectors = useMemo(() => {
+    if (!compareBefore || !compareAfter) return [];
+    if (diffMeta && diffMeta.moved_designators.length > 0) {
+      return diffMeta.moved_designators;
+    }
+    const afterByKey = new Map<string, typeof compareAfter.silkscreen.designators[number]>();
+    for (const d of compareAfter.silkscreen.designators) {
+      afterByKey.set(d.attr_id || d.designator, d);
+    }
+    const vectors: DiffMeta["moved_designators"] = [];
+    for (const b of compareBefore.silkscreen.designators) {
+      const a = afterByKey.get(b.attr_id || b.designator);
+      if (!a) continue;
+      const fromCx = (b.bbox[0] + b.bbox[2]) * 0.5;
+      const fromCy = (b.bbox[1] + b.bbox[3]) * 0.5;
+      const toCx = (a.bbox[0] + a.bbox[2]) * 0.5;
+      const toCy = (a.bbox[1] + a.bbox[3]) * 0.5;
+      if (Math.hypot(toCx - fromCx, toCy - fromCy) > 1.0) {
+        vectors.push({
+          designator: b.designator,
+          attr_id: b.attr_id,
+          from_cx: fromCx,
+          from_cy: fromCy,
+          to_cx: toCx,
+          to_cy: toCy,
+          from_angle: b.angle,
+          to_angle: a.angle,
+          old_bbox: b.bbox,
+          new_bbox: a.bbox,
+        });
+      }
+    }
+    return vectors;
+  }, [compareBefore, compareAfter, diffMeta]);
+
+  const strokeScale = Math.max(1, Math.min(8, Math.max(viewBox.w, viewBox.h) / 500));
+
   return (
     <main className="relative flex h-full w-full flex-col overflow-hidden bg-[#0C1017]">
+      {bottomMirrored && (
+        <div
+          data-badge="bottom-mirrored"
+          className={`pointer-events-none fixed top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-950/90 px-2.5 py-1 font-mono text-[11px] font-bold tracking-wide text-sky-200 shadow-lg backdrop-blur-xl transition-all duration-200 ${
+            drawerOpen ? "left-[392px]" : "left-[76px]"
+          }`}
+        >
+          <FlipHorizontal2 className="h-3.5 w-3.5 text-sky-400" />
+          BOTTOM VIEW (MIRRORED)
+        </div>
+      )}
+
       {/* Top-center floating frosted-glass compare pill (only visible when comparing) */}
       {hasCompare && (
         <div className="pointer-events-auto absolute left-1/2 top-3 z-20 flex -translate-x-1/2 flex-col items-center gap-1.5">
@@ -762,6 +835,18 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => onChangeViewportMode?.("onion")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                effectiveMode === "onion"
+                  ? "bg-lime-300 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Layers2 className="h-3 w-3" />
+              洋葱皮
+            </button>
+            <button
+              type="button"
               onClick={() => onExitCompare?.()}
               className="rounded-lg px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/10 hover:text-rose-400"
             >
@@ -776,8 +861,22 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
         </div>
       )}
 
-      {/* Top-right floating frosted-glass control capsule (Refresh + Zoom) */}
+      {/* Top-right floating frosted-glass control capsule (Bottom Mirror + Refresh + Zoom) */}
       <div className="studio-hud-glass pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-0.5 rounded-xl px-1.5 py-1">
+        <button
+          type="button"
+          onClick={() => setBottomMirrored((m) => !m)}
+          title="底面水平镜像翻转 (Bottom View Mirrored)"
+          className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition ${
+            bottomMirrored
+              ? "bg-sky-500 text-white shadow-sm"
+              : "text-zinc-300 hover:bg-white/10 hover:text-white"
+          }`}
+        >
+          <FlipHorizontal2 className="h-3.5 w-3.5" />
+          <span>底面镜像</span>
+        </button>
+        <div className="mx-0.5 h-3.5 w-px bg-white/15" />
         {onRefreshAudit && (
           <>
             <button
@@ -852,16 +951,19 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 Before（改造前）
               </div>
               <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-                <BoardSvgContent
-                  geom={compareBefore}
-                  viewBox={viewBox}
-                  unitsPerPx={unitsPerPx}
-                  layers={layers}
-                  activeModule={activeModule}
-                  selectedOverlay={selectedOverlay}
-                  onSelectOverlay={onSelectOverlay}
-                  onHoverInfo={setHoverInfo}
-                />
+                <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
+                  <BoardSvgContent
+                    geom={compareBefore}
+                    viewBox={viewBox}
+                    unitsPerPx={unitsPerPx}
+                    layers={layers}
+                    activeModule={activeModule}
+                    selectedOverlay={selectedOverlay}
+                    onSelectOverlay={onSelectOverlay}
+                    onHoverInfo={setHoverInfo}
+                    mirrored={bottomMirrored}
+                  />
+                </g>
               </svg>
             </div>
             <div className="relative h-full w-full">
@@ -869,6 +971,195 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 After（改造后）
               </div>
               <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+                <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
+                  <BoardSvgContent
+                    geom={compareAfter}
+                    viewBox={viewBox}
+                    unitsPerPx={unitsPerPx}
+                    layers={layers}
+                    activeModule={activeModule}
+                    selectedOverlay={selectedOverlay}
+                    onSelectOverlay={onSelectOverlay}
+                    onHoverInfo={setHoverInfo}
+                    diffMeta={diffMeta}
+                    showDiffHighlights
+                    mirrored={bottomMirrored}
+                  />
+                </g>
+              </svg>
+            </div>
+          </div>
+        ) : effectiveMode === "onion" && compareBefore && compareAfter ? (
+          <div className="relative h-full w-full">
+            <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+              <defs>
+                <marker
+                  id="onion-arrow"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#a3e635" />
+                </marker>
+              </defs>
+              <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
+                <BoardSvgContent
+                  geom={compareAfter}
+                  viewBox={viewBox}
+                  unitsPerPx={unitsPerPx}
+                  layers={{
+                    ...layers,
+                    silkscreen: false,
+                    pourOpacity: Math.min(layers.pourOpacity, 0.14),
+                  }}
+                  activeModule={activeModule}
+                  selectedOverlay={selectedOverlay}
+                  onSelectOverlay={onSelectOverlay}
+                  onHoverInfo={setHoverInfo}
+                  diffMeta={diffMeta}
+                  showDiffHighlights
+                  mirrored={bottomMirrored}
+                />
+                {/* Onion Diff Layer 1: Old silkscreen (translucent red-gray) */}
+                <g data-layer="onion-old-silkscreen">
+                  {compareBefore.silkscreen.designators.map((sk) => {
+                    const cx = (sk.bbox[0] + sk.bbox[2]) * 0.5;
+                    const cy = -((sk.bbox[1] + sk.bbox[3]) * 0.5);
+                    const fs = Math.max(14, sk.font_size * 0.92);
+                    const rot = bottomMirrored
+                      ? `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(-1 1) rotate(${sk.angle}) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+                      : Math.abs(sk.angle) > 0.1
+                        ? `rotate(${-sk.angle} ${cx} ${cy})`
+                        : undefined;
+                    return (
+                      <g key={`old-${sk.attr_id || sk.designator}`}>
+                        <rect
+                          x={sk.bbox[0]}
+                          y={-sk.bbox[3]}
+                          width={Math.max(4, sk.bbox[2] - sk.bbox[0])}
+                          height={Math.max(4, sk.bbox[3] - sk.bbox[1])}
+                          fill="#ef4444"
+                          fillOpacity={0.12}
+                          stroke="#9ca3af"
+                          strokeWidth={1.2 * strokeScale}
+                          strokeDasharray={`${3 * strokeScale},${2 * strokeScale}`}
+                        />
+                        <text
+                          x={cx}
+                          y={cy}
+                          fill="#f87171"
+                          fillOpacity={0.48}
+                          fontSize={fs}
+                          fontFamily="monospace"
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          data-upright-mirrored={bottomMirrored ? "true" : undefined}
+                          transform={rot}
+                        >
+                          {sk.designator}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+                {/* Onion Diff Layer 2: Displacement vector arrows */}
+                <g data-layer="onion-vectors">
+                  {onionVectors.map((mv, idx) => (
+                    <g key={`vec-${mv.designator}-${idx}`}>
+                      <circle cx={mv.from_cx} cy={-mv.from_cy} r={3.2 * strokeScale} fill="#f87171" fillOpacity={0.85} />
+                      <line
+                        x1={mv.from_cx}
+                        y1={-mv.from_cy}
+                        x2={mv.to_cx}
+                        y2={-mv.to_cy}
+                        stroke="#a3e635"
+                        strokeWidth={2.2 * strokeScale}
+                        strokeOpacity={0.92}
+                        markerEnd="url(#onion-arrow)"
+                      />
+                    </g>
+                  ))}
+                </g>
+                {/* Onion Diff Layer 3: New silkscreen (bright yellow-green) */}
+                <g data-layer="onion-new-silkscreen">
+                  {compareAfter.silkscreen.designators.map((sk) => {
+                    const cx = (sk.bbox[0] + sk.bbox[2]) * 0.5;
+                    const cy = -((sk.bbox[1] + sk.bbox[3]) * 0.5);
+                    const fs = Math.max(14, sk.font_size * 0.92);
+                    const rot = bottomMirrored
+                      ? `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(-1 1) rotate(${sk.angle}) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+                      : Math.abs(sk.angle) > 0.1
+                        ? `rotate(${-sk.angle} ${cx} ${cy})`
+                        : undefined;
+                    return (
+                      <text
+                        key={`new-${sk.attr_id || sk.designator}`}
+                        x={cx}
+                        y={cy}
+                        fill="#bef264"
+                        fillOpacity={0.96}
+                        fontSize={fs}
+                        fontFamily="monospace"
+                        fontWeight="700"
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        data-upright-mirrored={bottomMirrored ? "true" : undefined}
+                        transform={rot}
+                        onMouseEnter={() =>
+                          setHoverInfo(`新丝印 ${sk.designator} (${sk.angle}° · ${sk.font_size} mil)`)
+                        }
+                        onMouseLeave={() => setHoverInfo(null)}
+                      >
+                        {sk.designator}
+                      </text>
+                    );
+                  })}
+                  {compareAfter.silkscreen.strings.map((st) => {
+                    const cx = (st.bbox[0] + st.bbox[2]) * 0.5;
+                    const cy = -((st.bbox[1] + st.bbox[3]) * 0.5);
+                    const fs = Math.max(14, st.font_size * 0.92);
+                    const rot = bottomMirrored
+                      ? `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(-1 1) rotate(${st.angle}) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+                      : Math.abs(st.angle) > 0.1
+                        ? `rotate(${-st.angle} ${cx} ${cy})`
+                        : undefined;
+                    return (
+                      <text
+                        key={`new-str-${st.string_id}`}
+                        x={cx}
+                        y={cy}
+                        fill={st.is_new ? "#bef264" : "#fde047"}
+                        fillOpacity={0.95}
+                        fontSize={fs}
+                        fontFamily="monospace"
+                        fontWeight={st.is_new ? "700" : "500"}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        data-upright-mirrored={bottomMirrored ? "true" : undefined}
+                        transform={rot}
+                      >
+                        {st.text}
+                      </text>
+                    );
+                  })}
+                </g>
+              </g>
+            </svg>
+            <div
+              className={`pointer-events-none fixed bottom-3 z-20 rounded-lg border border-lime-400/35 bg-zinc-950/85 px-2.5 py-1 text-[11px] font-medium text-lime-200 backdrop-blur-xl transition-all duration-200 ${
+                drawerOpen ? "left-[392px]" : "left-[76px]"
+              }`}
+            >
+              洋葱皮对比 · 旧丝印 (红灰) → 新丝印 (黄绿) · 位移矢量箭头 ({onionVectors.length} 处)
+            </div>
+          </div>
+        ) : effectiveMode === "split" && compareBefore && compareAfter ? (
+          <div className="relative h-full w-full">
+            <svg className="absolute inset-0 h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+              <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                 <BoardSvgContent
                   geom={compareAfter}
                   viewBox={viewBox}
@@ -880,41 +1171,28 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                   onHoverInfo={setHoverInfo}
                   diffMeta={diffMeta}
                   showDiffHighlights
+                  mirrored={bottomMirrored}
                 />
-              </svg>
-            </div>
-          </div>
-        ) : effectiveMode === "split" && compareBefore && compareAfter ? (
-          <div className="relative h-full w-full">
-            <svg className="absolute inset-0 h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-              <BoardSvgContent
-                geom={compareAfter}
-                viewBox={viewBox}
-                unitsPerPx={unitsPerPx}
-                layers={layers}
-                activeModule={activeModule}
-                selectedOverlay={selectedOverlay}
-                onSelectOverlay={onSelectOverlay}
-                onHoverInfo={setHoverInfo}
-                diffMeta={diffMeta}
-                showDiffHighlights
-              />
+              </g>
             </svg>
             <div
               className="pointer-events-none absolute inset-0"
               style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
             >
               <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-                <BoardSvgContent
-                  geom={compareBefore}
-                  viewBox={viewBox}
-                  unitsPerPx={unitsPerPx}
-                  layers={layers}
-                  activeModule={activeModule}
-                  selectedOverlay={selectedOverlay}
-                  onSelectOverlay={onSelectOverlay}
-                  onHoverInfo={setHoverInfo}
-                />
+                <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
+                  <BoardSvgContent
+                    geom={compareBefore}
+                    viewBox={viewBox}
+                    unitsPerPx={unitsPerPx}
+                    layers={layers}
+                    activeModule={activeModule}
+                    selectedOverlay={selectedOverlay}
+                    onSelectOverlay={onSelectOverlay}
+                    onHoverInfo={setHoverInfo}
+                    mirrored={bottomMirrored}
+                  />
+                </g>
               </svg>
             </div>
             <div className="pointer-events-none absolute bottom-3 right-3 hidden rounded-md bg-zinc-950/85 px-2 py-0.5 text-[11px] font-medium text-emerald-300" />
@@ -935,16 +1213,19 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
           </div>
         ) : (
           <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
-            <BoardSvgContent
-              geom={primaryGeom}
-              viewBox={viewBox}
-              unitsPerPx={unitsPerPx}
-              layers={layers}
-              activeModule={activeModule}
-              selectedOverlay={selectedOverlay}
-              onSelectOverlay={onSelectOverlay}
-              onHoverInfo={setHoverInfo}
-            />
+            <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
+              <BoardSvgContent
+                geom={primaryGeom}
+                viewBox={viewBox}
+                unitsPerPx={unitsPerPx}
+                layers={layers}
+                activeModule={activeModule}
+                selectedOverlay={selectedOverlay}
+                onSelectOverlay={onSelectOverlay}
+                onHoverInfo={setHoverInfo}
+                mirrored={bottomMirrored}
+              />
+            </g>
           </svg>
         )}
       </div>

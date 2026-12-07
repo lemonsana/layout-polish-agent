@@ -1,7 +1,7 @@
 export type ThemeMode = "dark" | "light";
-export type ViewportMode = "inspect" | "split" | "side-by-side";
+export type ViewportMode = "inspect" | "split" | "side-by-side" | "onion";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
-export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "report";
+export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "t7" | "report";
 
 export interface ProjectEntry {
   name: string;
@@ -333,6 +333,7 @@ export interface PreviewResponse {
   project: string;
   pcb_index: number;
   summary: Record<string, unknown>;
+  canvas_ops?: Record<string, unknown>;
   before_geometry: StudioGeometry;
   after_geometry: StudioGeometry;
   diff_meta: DiffMeta;
@@ -391,4 +392,112 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   meta?: string;
+}
+
+export interface SmtBasicPart {
+  category: "R" | "C";
+  package: "0402" | "0603" | "0805";
+  value_label: string;
+  lcsc_part: string;
+  mpn: string;
+  spec: string;
+  tolerance_pct: number;
+  voltage_v?: number | null;
+  dielectric?: string;
+}
+
+export interface SmtReplacementGroup {
+  group_key: string;
+  category: "R" | "C";
+  package: string;
+  value_label: string;
+  current_lcsc: string;
+  current_mpn: string;
+  current_spec: string;
+  recommended_basic: SmtBasicPart;
+  match_kind: "EXACT" | "PRECISION_REVIEW" | "VOLTAGE_DOWNGRADE" | "NEAR_VALUE";
+  designators: string[];
+  quantity: number;
+  savings_cny: number;
+  warning?: string | null;
+}
+
+export interface SmtCostResponse {
+  ok: boolean;
+  project: string;
+  pcb_title: string;
+  total_components: number;
+  skipped_zero_pad_count: number;
+  ignored_marks: Array<{ designator: string; reason: string }>;
+  package_mismatch_skips: Array<{ designator: string; reason: string }>;
+  basic_passive_groups: number;
+  extended_passive_groups: number;
+  replaceable_group_count: number;
+  replaceable_component_count: number;
+  fee_per_group_cny: number;
+  estimated_savings_cny: number;
+  replaceable_groups: SmtReplacementGroup[];
+  conditional_groups: SmtReplacementGroup[];
+  unmatched_extended_passives: Array<{
+    category: string;
+    package: string;
+    value_label: string;
+    current_lcsc: string;
+    designators: string[];
+  }>;
+}
+
+export interface AssemblyExportResponse {
+  ok: boolean;
+  project: string;
+  pcb_title: string;
+  format: "html" | "svg";
+  side: "top" | "bottom" | "both";
+  output_path: string;
+  bytes: number;
+  group_count: number;
+  top_components: number;
+  bottom_components: number;
+  report_id: string;
+  report_url: string;
+  download_url: string;
+}
+
+export interface LiveSyncSession {
+  session_id: string;
+  document_uuid: string;
+  project_id: string;
+  title: string;
+  pcb_title: string;
+  client_version: string;
+  capabilities: Record<string, boolean>;
+  connected: boolean;
+  age_seconds: number;
+  connected_at: number;
+  last_seen_at: number;
+  last_push_at: number | null;
+  snapshot_count: number;
+  last_result: Record<string, unknown> | null;
+}
+
+export interface LiveSyncCommand {
+  command_id: string;
+  session_id: string;
+  kind: "navigate" | "apply_canvas_ops" | "capture_snapshot";
+  payload: Record<string, unknown>;
+  created_at: number;
+  status: "pending" | "dispatched" | "succeeded" | "failed" | "expired";
+  dispatched_at: number | null;
+  completed_at: number | null;
+  result: Record<string, unknown> | null;
+  error: string;
+}
+
+export interface LiveSyncStatusResponse {
+  ok: boolean;
+  connected: boolean;
+  active_session: LiveSyncSession | null;
+  sessions: LiveSyncSession[];
+  pending_commands: number;
+  recent_commands: LiveSyncCommand[];
 }
