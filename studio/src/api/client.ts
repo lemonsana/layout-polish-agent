@@ -2,6 +2,7 @@ import type {
   ApplyResponse,
   GeometryBundleResponse,
   ModelVendor,
+  OptCommand,
   PreviewResponse,
   ProjectEntry,
   SnapshotItem,
@@ -144,7 +145,7 @@ class StudioApiClient {
 
   async previewAction(payload: {
     project: string;
-    command: "silkscreen" | "pin-labels" | "chamfer";
+    command: OptCommand;
     options: Record<string, unknown>;
     model?: string;
     pcb_index?: number;
@@ -157,7 +158,7 @@ class StudioApiClient {
 
   async applyAction(payload: {
     project: string;
-    command: "silkscreen" | "pin-labels" | "chamfer";
+    command: OptCommand;
     options: Record<string, unknown>;
     model?: string;
     pcb_index?: number;
@@ -187,9 +188,18 @@ class StudioApiClient {
     });
   }
 
-  async runChat(payload: { project: string | null; message: string; model: string }): Promise<{
+  async runChat(payload: {
+    project: string | null;
+    message: string;
+    model: string;
+    include_studio_preview?: boolean;
+    pcb_index?: number;
+  }): Promise<{
     reply: string;
     command: string | null;
+    options?: Record<string, unknown>;
+    pending_write?: boolean;
+    studio_preview?: PreviewResponse;
     notices: string[];
   }> {
     return this.request("/api/chat", {

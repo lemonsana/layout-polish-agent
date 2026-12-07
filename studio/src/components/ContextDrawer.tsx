@@ -21,9 +21,11 @@ import type {
   ApplyResponse,
   BoardAudit,
   ChatMessage,
+  ChatPendingAction,
   LayerVisibility,
   ModelVendor,
   ModuleId,
+  OptCommand,
   OverlayItem,
   PreviewResponse,
   ProjectEntry,
@@ -58,14 +60,14 @@ interface ContextDrawerProps {
   selectedOverlay: OverlayItem | null;
   onSelectOverlay: (ov: OverlayItem) => void;
   // Optimize
-  optCommand: "silkscreen" | "pin-labels" | "chamfer";
-  onChangeOptCommand: (cmd: "silkscreen" | "pin-labels" | "chamfer") => void;
+  optCommand: OptCommand;
+  onChangeOptCommand: (cmd: OptCommand) => void;
   onRunPreview: (
-    command: "silkscreen" | "pin-labels" | "chamfer",
+    command: OptCommand,
     options: Record<string, unknown>
   ) => Promise<PreviewResponse | null>;
   onRunApply: (
-    command: "silkscreen" | "pin-labels" | "chamfer",
+    command: OptCommand,
     options: Record<string, unknown>
   ) => Promise<ApplyResponse | null>;
   lastPreview: PreviewResponse | null;
@@ -82,6 +84,8 @@ interface ContextDrawerProps {
   chatHistory: ChatMessage[];
   onAdviseInChat: (focus: "M2" | "M3" | "M4" | "M5") => Promise<void>;
   onChatPrompt: (msg: string) => Promise<void>;
+  onApplyChatAction: (messageId: string, action: ChatPendingAction) => Promise<void>;
+  onShowChatPreview: (preview: PreviewResponse) => void;
   onGenerateReport: () => void;
   onQuickRecommendation: (rec: RecommendationItem) => void;
   validateNotice?: string | null;
@@ -147,6 +151,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   chatHistory,
   onAdviseInChat,
   onChatPrompt,
+  onApplyChatAction,
+  onShowChatPreview,
   onGenerateReport,
   onQuickRecommendation,
   validateNotice,
@@ -173,6 +179,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [minClearanceMil, setMinClearanceMil] = useState(6.0);
   const [minChamferMil, setMinChamferMil] = useState(4.0);
   const [rightAngleOnly, setRightAngleOnly] = useState(false);
+
+  const [maxGndViaMm, setMaxGndViaMm] = useState(3.0);
+  const [maxViaOffsetMm, setMaxViaOffsetMm] = useState(1.6);
+  const [viaBoardMarginMil, setViaBoardMarginMil] = useState(15.0);
+  const [includePowerModules, setIncludePowerModules] = useState(true);
+
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
 
   const [chatInput, setChatInput] = useState("");
@@ -221,6 +233,15 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
         silk_margin_mil: silkMarginMil,
         board_margin_mil: boardMarginMil,
         ...(des.length > 0 ? { designators: des } : {}),
+      };
+    }
+    if (optCommand === "gnd-vias") {
+      return {
+        max_gnd_via_mm: maxGndViaMm,
+        max_offset_mm: maxViaOffsetMm,
+        min_clearance_mil: minClearanceMil,
+        board_margin_mil: viaBoardMarginMil,
+        include_power_modules: includePowerModules,
       };
     }
     return {
@@ -557,12 +578,13 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             参数调优与安全写回
           </div>
 
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]">
+          <div className="grid grid-cols-2 gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]">
             {(
               [
                 ["silkscreen", "丝印重排"],
                 ["pin-labels", "排针标脚"],
                 ["chamfer", "45° 倒角"],
+                ["gnd-vias", "补地过孔"],
               ] as const
             ).map(([cmd, label]) => (
               <button
@@ -633,6 +655,19 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 </label>
               </>
             )}
+
+            {optCommand === "gnd-vias" && (
+              <>
+                <SliderField label="远孔触发阈值 (mm)" value={maxGndViaMm} min={1.5} max={6.0} step={0.5} onChange={setMaxGndViaMm} />
+                <SliderField label="最大扇出距 (mm)" value={maxViaOffsetMm} min={1.0} max={3.0} step={0.1} onChange={setMaxViaOffsetMm} />
+                <SliderField label="多层安全距 (mil)" value={minClearanceMil} min={4} max={12} step={0.5} onChange={setMinClearanceMil} />
+                <SliderField label="板框内缩 (mil)" value={viaBoardMarginMil} min={8} max={25} step={1} onChange={setViaBoardMarginMil} />
+                <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+                  <span>同时补打 M5 电源芯片地过孔</span>
+                  <input type="checkbox" checked={includePowerModules} onChange={(e) => setIncludePowerModules(e.target.checked)} className="accent-zinc-900 dark:accent-zinc-100" />
+                </label>
+              </>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -696,8 +731,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               <div className="grid grid-cols-2 gap-1 text-[11px] text-zinc-600 dark:text-zinc-400">
                 <div>挪动位号：{lastPreview.diff_meta.summary.moved_count}</div>
                 <div>新增标脚：{lastPreview.diff_meta.summary.added_strings_count}</div>
-                <div>缩短走线：{lastPreview.diff_meta.summary.modified_tracks_count}</div>
-                <div>新增倒角：{lastPreview.diff_meta.summary.added_tracks_count}</div>
+                <div>新增走线：{lastPreview.diff_meta.summary.added_tracks_count}</div>
+                <div>新增地过孔：{lastPreview.diff_meta.summary.added_vias_count ?? 0}</div>
               </div>
               {lastPreview.summary && "before_conflicts" in lastPreview.summary && (
                 <div className="rounded-lg bg-black/[0.04] px-2.5 py-1.5 font-mono text-[11px] text-zinc-800 dark:bg-black/35 dark:text-zinc-200">
@@ -887,30 +922,103 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
           </div>
 
           <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
-            {chatHistory.map((m) => (
-              <div
-                key={m.id}
-                className={`rounded-xl p-2.5 text-xs leading-relaxed ${
-                  m.role === "user"
-                    ? "ml-6 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
-                    : "mr-2 border border-black/[0.07] bg-black/[0.035] text-zinc-800 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-200"
-                }`}
+            {chatHistory.map((m) => {
+              const pa = m.pendingAction;
+              const diffSummary = pa?.preview?.diff_meta?.summary;
+              return (
+                <div
+                  key={m.id}
+                  className={`rounded-xl p-2.5 text-xs leading-relaxed ${
+                    m.role === "user"
+                      ? "ml-6 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                      : "mr-2 border border-black/[0.07] bg-black/[0.035] text-zinc-800 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-200"
+                  }`}
+                >
+                  {m.meta && <div className="mb-1 text-[10px] opacity-60">{m.meta}</div>}
+                  <div className="whitespace-pre-wrap">{m.content}</div>
+                  {pa && (
+                    <div className="mt-2 space-y-1.5 rounded-lg border border-black/[0.08] bg-black/[0.03] p-2 dark:border-white/[0.1] dark:bg-black/25">
+                      {diffSummary && (
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-zinc-600 dark:text-zinc-400">
+                          {diffSummary.moved_count > 0 && <span>挪动位号 {diffSummary.moved_count}</span>}
+                          {diffSummary.added_strings_count > 0 && <span>新增标脚 {diffSummary.added_strings_count}</span>}
+                          {(diffSummary.added_vias_count ?? 0) > 0 && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              新增地过孔 {diffSummary.added_vias_count}
+                            </span>
+                          )}
+                          {diffSummary.added_tracks_count > 0 && (
+                            <span>
+                              {pa.command === "gnd-vias" ? "扇出短线" : "倒角"} {diffSummary.added_tracks_count}
+                            </span>
+                          )}
+                          {!pa.hasChanges && <span>无可变更项</span>}
+                        </div>
+                      )}
+                      {pa.applied ? (
+                        <div className="flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          <Check className="h-3.5 w-3.5" />
+                          已安全写回磁盘 (.epcb2)
+                        </div>
+                      ) : pa.hasChanges ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy || !projectLoaded}
+                            onClick={() => void onApplyChatAction(m.id, pa)}
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-emerald-500 disabled:opacity-45"
+                          >
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            确认安全写回
+                          </button>
+                          {pa.preview && (
+                            <button
+                              type="button"
+                              onClick={() => onShowChatPreview(pa.preview!)}
+                              className="rounded-lg border border-black/[0.12] px-2 py-1.5 text-[11px] text-zinc-700 hover:bg-black/[0.05] dark:border-white/[0.14] dark:text-zinc-300 dark:hover:bg-white/[0.08]"
+                            >
+                              看对比
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap gap-1 border-t border-black/[0.05] px-2.5 pt-2 dark:border-white/[0.06]">
+            {(
+              [
+                ["重排丝印", "帮我重排丝印"],
+                ["排针标脚", "帮我给排针标脚"],
+                ["45°倒角", "帮我做45度倒角"],
+                ["补地过孔", "帮我给电容补打地过孔"],
+              ] as const
+            ).map(([label, prompt]) => (
+              <button
+                key={label}
+                type="button"
+                disabled={busy || !projectLoaded}
+                onClick={() => void onChatPrompt(prompt)}
+                className="rounded-md border border-black/[0.08] bg-black/[0.03] px-2 py-0.5 text-[10px] font-medium text-zinc-700 transition hover:bg-black/[0.08] disabled:opacity-40 dark:border-white/[0.1] dark:bg-white/[0.05] dark:text-zinc-300 dark:hover:bg-white/[0.12]"
               >
-                {m.meta && <div className="mb-1 text-[10px] opacity-60">{m.meta}</div>}
-                <div className="whitespace-pre-wrap">{m.content}</div>
-              </div>
+                {label}
+              </button>
             ))}
           </div>
 
           <form
             onSubmit={handleChatSubmit}
-            className="flex items-center gap-1.5 border-t border-black/[0.06] p-2.5 dark:border-white/[0.07]"
+            className="flex items-center gap-1.5 p-2.5"
           >
             <input
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="输入问题或 /audit ..."
+              placeholder="说「补打地过孔」「重排丝印」或 /audit ..."
               className="min-w-0 flex-1 rounded-lg border border-black/[0.1] bg-black/[0.035] px-2.5 py-1.5 text-xs outline-none dark:border-white/[0.1] dark:bg-white/[0.05] dark:text-zinc-100"
             />
             <button

@@ -85,6 +85,7 @@ def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
         "create_strings": [],
         "modify_lines": [],
         "create_lines": [],
+        "create_vias": [],
         "rebuild_pours": False,
         "affected_pour_layers": [],
         "total_ops": len(modify_attributes),
@@ -126,6 +127,7 @@ def build_pin_labels_canvas_ops(placed: list[Any]) -> dict[str, Any]:
         "create_strings": create_strings,
         "modify_lines": [],
         "create_lines": [],
+        "create_vias": [],
         "rebuild_pours": False,
         "affected_pour_layers": [],
         "total_ops": len(create_strings),
@@ -150,7 +152,57 @@ def build_chamfer_canvas_ops(
         "create_strings": [],
         "modify_lines": list(modify_lines),
         "create_lines": list(create_lines),
+        "create_vias": [],
         "rebuild_pours": rebuild_pours,
         "affected_pour_layers": pour_layers,
         "total_ops": len(modify_lines) + len(create_lines),
+    }
+
+
+def build_gnd_vias_canvas_ops(
+    placed: list[Any],
+    pour_layers: list[int],
+) -> dict[str, Any]:
+    """Build deterministic `canvas_ops` for M3/M5 safe capacitor GND via placement."""
+    create_vias: list[dict[str, Any]] = []
+    create_lines: list[dict[str, Any]] = []
+    for item in placed:
+        create_vias.append(
+            {
+                "viaId": str(item.via_id),
+                "designator": str(item.designator),
+                "padNum": str(item.pad_num),
+                "net": str(item.net_name),
+                "x": round(float(item.via_x), 4),
+                "y": round(float(item.via_y), 4),
+                "viaDiameter": round(float(item.via_diameter_mil), 4),
+                "holeDiameter": round(float(item.hole_diameter_mil), 4),
+            }
+        )
+        if item.fanout_line_id:
+            create_lines.append(
+                {
+                    "lineId": str(item.fanout_line_id),
+                    "net": str(item.net_name),
+                    "layer": int(item.layer_id),
+                    "startX": round(float(item.pad_x), 4),
+                    "startY": round(float(item.pad_y), 4),
+                    "endX": round(float(item.via_x), 4),
+                    "endY": round(float(item.via_y), 4),
+                    "lineWidth": round(float(item.fanout_width_mil), 4),
+                }
+            )
+    return {
+        "schema_version": LIVE_CANVAS_OPS_SCHEMA,
+        "command": "gnd-vias",
+        "command_group_name": "LayoutPolish M3/M5 电容就近补打地过孔",
+        "coordinate_space": "data_origin_mil",
+        "modify_attributes": [],
+        "create_strings": [],
+        "modify_lines": [],
+        "create_lines": create_lines,
+        "create_vias": create_vias,
+        "rebuild_pours": bool(create_vias and pour_layers),
+        "affected_pour_layers": sorted(set(int(lid) for lid in pour_layers)),
+        "total_ops": len(create_vias) + len(create_lines),
     }

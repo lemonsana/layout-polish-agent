@@ -89,6 +89,25 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gnd_vias(args: argparse.Namespace) -> int:
+    payload = services.run_gnd_vias(
+        args.project,
+        lceda_bin=args.lceda_bin,
+        max_gnd_via_mm=args.max_gnd_via_mm,
+        max_offset_mm=args.max_offset_mm,
+        via_diameter_mil=args.via_diameter_mil,
+        hole_diameter_mil=args.hole_diameter_mil,
+        min_clearance_mil=args.min_clearance_mil,
+        board_margin_mil=args.board_margin_mil,
+        include_power_modules=not args.caps_only,
+        dry_run=args.dry_run,
+        validate=not args.no_validate,
+        backup_dir=args.backup_dir,
+    )
+    _emit(payload, args.out)
+    return 0
+
+
 def cmd_silkscreen(args: argparse.Namespace) -> int:
     pref_angle = None if args.preferred_angle == "auto" else float(args.preferred_angle)
     payload = services.run_silkscreen(
@@ -378,6 +397,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
+
+    p_gv = sub.add_parser("gnd-vias", help="对 .eprj3/.epcb2 执行 M3/M5 电容与电源模块就近安全补打地过孔并写回")
+    p_gv.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_gv.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="目标地过孔最大允许距离阈值（mm，默认 3.0）")
+    p_gv.add_argument("--max-offset-mm", type=float, default=1.6, help="新过孔距焊盘最大搜索半径（mm，默认 1.6）")
+    p_gv.add_argument("--via-diameter-mil", type=float, default=None, help="过孔外径（mil，默认自适应板卡中位数）")
+    p_gv.add_argument("--hole-diameter-mil", type=float, default=None, help="过孔孔径（mil，默认自适应板卡中位数）")
+    p_gv.add_argument("--min-clearance-mil", type=float, default=6.0, help="过孔与扇出短线最小安全间距（mil，默认 6.0）")
+    p_gv.add_argument("--board-margin-mil", type=float, default=15.0, help="过孔距板框/挖槽最小内缩间距（mil，默认 15.0）")
+    p_gv.add_argument("--caps-only", action="store_true", help="仅处理 M3 去耦电容，跳过 M5 电源模块芯片地脚")
+    p_gv.add_argument("--dry-run", action="store_true", help="仅预演计算并输出前后对比，不修改磁盘文件")
+    p_gv.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_gv.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    p_gv.add_argument("--out", default=None, help="将 JSON 补孔报告保存到文件")
+    p_gv.set_defaults(func=cmd_gnd_vias)
 
     p_sk = sub.add_parser("silkscreen", help="对 .eprj3/.epcb2 执行 M1 丝印全局无碰撞自动排版并安全写回")
     p_sk.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")

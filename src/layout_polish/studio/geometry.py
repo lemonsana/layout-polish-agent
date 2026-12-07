@@ -547,6 +547,7 @@ def apply_canvas_ops_to_geometry(
         "strings": copy.deepcopy(base_geom.get("silkscreen", {}).get("strings", [])),
     }
     after["tracks"] = copy.deepcopy(base_geom.get("tracks", []))
+    after["vias"] = copy.deepcopy(base_geom.get("vias", []))
     after["stats"] = dict(base_geom.get("stats", {}))
 
     ops = canvas_ops or {}
@@ -554,6 +555,7 @@ def apply_canvas_ops_to_geometry(
     added_strings: list[dict[str, Any]] = []
     modified_tracks: list[dict[str, Any]] = []
     added_tracks: list[dict[str, Any]] = []
+    added_vias: list[dict[str, Any]] = []
 
     designators = after["silkscreen"]["designators"]
     by_attr_id = {str(d.get("attr_id", "")): d for d in designators if d.get("attr_id")}
@@ -723,7 +725,35 @@ def apply_canvas_ops_to_geometry(
             }
         )
 
+    vias = after["vias"]
+    for idx, cv in enumerate(ops.get("create_vias") or []):
+        if not isinstance(cv, dict):
+            continue
+        via_item = {
+            "id": str(cv.get("viaId") or f"preview_via_{idx + 1}"),
+            "net": str(cv.get("net") or "GND"),
+            "x": round(float(cv.get("x", 0.0)), 2),
+            "y": round(float(cv.get("y", 0.0)), 2),
+            "d": round(max(6.0, float(cv.get("viaDiameter", 24.0))), 2),
+            "hole_d": round(max(3.0, float(cv.get("holeDiameter", 12.0))), 2),
+            "is_new": True,
+        }
+        vias.append(via_item)
+        added_vias.append(
+            {
+                "id": via_item["id"],
+                "designator": str(cv.get("designator") or ""),
+                "pad_num": str(cv.get("padNum") or ""),
+                "net": via_item["net"],
+                "x": via_item["x"],
+                "y": via_item["y"],
+                "d": via_item["d"],
+                "hole_d": via_item["hole_d"],
+            }
+        )
+
     after["stats"]["tracks"] = len(tracks)
+    after["stats"]["vias"] = len(vias)
     after["stats"]["silkscreen_strings"] = len(strings)
 
     diff_meta = {
@@ -731,11 +761,13 @@ def apply_canvas_ops_to_geometry(
         "added_strings": added_strings,
         "modified_tracks": modified_tracks,
         "added_tracks": added_tracks,
+        "added_vias": added_vias,
         "summary": {
             "moved_count": len(moved_designators),
             "added_strings_count": len(added_strings),
             "modified_tracks_count": len(modified_tracks),
             "added_tracks_count": len(added_tracks),
+            "added_vias_count": len(added_vias),
         },
     }
     return after, diff_meta

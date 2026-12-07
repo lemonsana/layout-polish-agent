@@ -586,7 +586,12 @@ class BridgeBackend:
             with self._write_lock:
                 return services.run_pin_labels(target_project, vendor=vendor, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
 
-        runner = services.run_silkscreen if command == "silkscreen" else services.run_chamfer
+        if command == "silkscreen":
+            runner = services.run_silkscreen
+        elif command == "gnd-vias":
+            runner = services.run_gnd_vias
+        else:
+            runner = services.run_chamfer
         if effective_disk_dry:
             return runner(target_project, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
         with self._write_lock:
@@ -650,6 +655,8 @@ class BridgeBackend:
         notices: list[str],
         *,
         model_id: str | None = None,
+        include_studio_preview: bool = False,
+        pcb_index: int | None = None,
     ) -> dict[str, Any]:
         command = intent.command
         assert command is not None
@@ -659,11 +666,14 @@ class BridgeBackend:
         writes = bool(COMMAND_SPECS[command]["writes"])
         effective_dry_run = bool((dry_run or is_live) and writes)
         exec_notices = list(notices)
+        exec_opts = dict(intent.options)
+        if pcb_index is not None and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
+            exec_opts.setdefault("pcb_index", pcb_index)
         t0 = time.perf_counter()
         result = self.execute(
             command,
             resolved,
-            intent.options,
+            exec_opts,
             dry_run=effective_dry_run,
             model_id=model_id,
             notices=exec_notices,
@@ -677,7 +687,7 @@ class BridgeBackend:
                 exec_notices=exec_notices,
             )
         has_canvas_ops = False
-        if is_live and writes and isinstance(result, dict):
+        if writes and isinstance(result, dict):
             for b in result.get("boards") or []:
                 ops = b.get("canvas_ops") if isinstance(b, dict) else None
                 if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
@@ -699,6 +709,37 @@ class BridgeBackend:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": exec_notices + intent.errors,
         }
+        if (
+            include_studio_preview
+            and writes
+            and effective_dry_run
+            and not is_live
+            and resolved
+            and isinstance(result, dict)
+        ):
+            boards = result.get("boards") or []
+            if boards and isinstance(boards[0], dict):
+                board_res = boards[0]
+                canvas_ops = board_res.get("canvas_ops") or {}
+                geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+                before_geom = geom_bundle["geometry"]
+                after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
+                resp["studio_preview"] = {
+                    "ok": True,
+                    "command": command,
+                    "project": resolved,
+                    "pcb_index": geom_bundle["pcb_index"],
+                    "options": dict(intent.options),
+                    "result": result,
+                    "summary": board_res.get("summary") or {},
+                    "canvas_ops": canvas_ops,
+                    "before_geometry": before_geom,
+                    "after_geometry": after_geom,
+                    "diff_meta": diff_meta,
+                    "has_changes": bool(has_canvas_ops),
+                    "elapsed_ms": resp["elapsed_ms"],
+                    "notices": list(resp["notices"]),
+                }
         if live_snap is not None:
             resp["live_snapshot_id"] = live_snap.snapshot_id
             resp["live_snapshot"] = live_snap.to_public_dict()
@@ -799,7 +840,17 @@ class BridgeBackend:
                 "；".join(intent.errors) if intent.errors else "我没太理解你的需求。\n" + help_text()
             )
             return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
-        return self._respond(intent, payload.get("project"), dry_run, notices, model_id=model_id)
+        pcb_idx_raw = payload.get("pcb_index")
+        pcb_idx = int(pcb_idx_raw) if pcb_idx_raw is not None else None
+        return self._respond(
+            intent,
+            payload.get("project"),
+            dry_run,
+            notices,
+            model_id=model_id,
+            include_studio_preview=bool(payload.get("include_studio_preview", False)),
+            pcb_index=pcb_idx,
+        )
 
     # ---- Studio Phase 1 endpoints --------------------------------------
     def _studio_board_audit_dict(self, snap: Any) -> dict[str, Any]:
@@ -930,8 +981,8 @@ class BridgeBackend:
 
     def studio_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command") or "").strip().lower()
-        if command not in ("silkscreen", "pin-labels", "chamfer"):
-            raise ValueError(f"Studio 预演仅支持 silkscreen / pin-labels / chamfer，收到：{command}")
+        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
+            raise ValueError(f"Studio 预演仅支持 silkscreen / pin-labels / chamfer / gnd-vias，收到：{command}")
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择或导入工程")
@@ -980,8 +1031,8 @@ class BridgeBackend:
 
     def studio_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command") or "").strip().lower()
-        if command not in ("silkscreen", "pin-labels", "chamfer"):
-            raise ValueError(f"Studio 写回仅支持 silkscreen / pin-labels / chamfer，收到：{command}")
+        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
+            raise ValueError(f"Studio 写回仅支持 silkscreen / pin-labels / chamfer / gnd-vias，收到：{command}")
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择或导入工程")

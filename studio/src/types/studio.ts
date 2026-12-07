@@ -2,6 +2,7 @@ export type ThemeMode = "dark" | "light";
 export type ViewportMode = "inspect" | "split" | "side-by-side";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
 export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "report";
+export type OptCommand = "silkscreen" | "pin-labels" | "chamfer" | "gnd-vias";
 
 export interface ProjectEntry {
   name: string;
@@ -100,6 +101,7 @@ export interface StudioVia {
   y: number;
   d: number;
   hole_d: number;
+  is_new?: boolean;
 }
 
 export interface StudioFootprintOutline {
@@ -319,30 +321,43 @@ export interface DiffMeta {
     layer_id: number;
     net: string;
   }>;
+  added_vias?: Array<{
+    id: string;
+    designator: string;
+    pad_num: string;
+    net: string;
+    x: number;
+    y: number;
+    d: number;
+    hole_d: number;
+  }>;
   summary: {
     moved_count: number;
     added_strings_count: number;
     modified_tracks_count: number;
     added_tracks_count: number;
+    added_vias_count?: number;
   };
 }
 
 export interface PreviewResponse {
   ok: boolean;
-  command: "silkscreen" | "pin-labels" | "chamfer";
+  command: OptCommand;
   project: string;
   pcb_index: number;
+  options?: Record<string, unknown>;
   summary: Record<string, unknown>;
   before_geometry: StudioGeometry;
   after_geometry: StudioGeometry;
   diff_meta: DiffMeta;
+  has_changes?: boolean;
   elapsed_ms: number;
   notices: string[];
 }
 
 export interface ApplyResponse {
   ok: boolean;
-  command: "silkscreen" | "pin-labels" | "chamfer";
+  command: OptCommand;
   project: string;
   pcb_index: number;
   summary: Record<string, unknown>;
@@ -386,9 +401,20 @@ export interface LayerVisibility {
   pourOpacity: number;
 }
 
+export interface ChatPendingAction {
+  command: OptCommand;
+  label: string;
+  options: Record<string, unknown>;
+  hasChanges: boolean;
+  applied?: boolean;
+  applyWarnings?: string[];
+  preview?: PreviewResponse;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   meta?: string;
+  pendingAction?: ChatPendingAction;
 }

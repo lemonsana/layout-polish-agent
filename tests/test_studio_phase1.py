@@ -23,6 +23,7 @@ if str(SRC) not in sys.path:
 
 from layout_polish import services  # noqa: E402
 from layout_polish.optimizers.chamfer import chamfer_pcb  # noqa: E402
+from layout_polish.optimizers.gnd_vias import place_gnd_vias  # noqa: E402
 from layout_polish.optimizers.pin_labels import generate_pin_labels  # noqa: E402
 from layout_polish.optimizers.silkscreen import optimize_silkscreen  # noqa: E402
 from layout_polish.parser.eprj3_loader import load_eprj3_project  # noqa: E402
@@ -502,6 +503,94 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
             raw = ico_out.read_bytes()
             self.assertEqual(raw[:6], b"\x00\x00\x01\x00\x01\x00")
             self.assertIn(b"\x89PNG\r\n\x1a\n", raw[22:32])
+
+    def test_gnd_vias_optimizer_and_chat_studio_preview_apply(self) -> None:
+        # 1. Dry-run across all 3 real boards reduces M3 far-via issues to 0
+        for board_name in ("stm32f405_board", "current_0_20ma_board", "usb_hub_board"):
+            proj = load_eprj3_project(SAMPLES_DIR / board_name)
+            rep = place_gnd_vias(proj.pcbs[0], schematic=proj.schematic, dry_run=True)
+            self.assertGreater(rep.before_far_vias, 0, board_name)
+            self.assertEqual(rep.after_far_vias, 0, board_name)
+            self.assertGreater(len(rep.placed), 0, board_name)
+            ops = rep.canvas_ops
+            self.assertEqual(ops.get("command"), "gnd-vias")
+            self.assertEqual(len(ops.get("create_vias") or []), len(rep.placed))
+            self.assertEqual(len(ops.get("create_lines") or []), len(rep.placed))
+
+        # 2. End-to-end Studio HTTP: /api/chat (with studio_preview) -> /api/studio/apply (format validate)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            board_copy = tmp_path / "stm32_copy"
+            shutil.copytree(SAMPLES_DIR / "stm32f405_board", board_copy)
+
+            backend = BridgeBackend(
+                report_dir=tmp_path / "reports",
+                studio_workspace_dir=tmp_path / "studio_ws",
+            )
+            token = "studio-gnd-vias-token"
+            server = create_server(
+                "127.0.0.1",
+                0,
+                backend=backend,
+                session_token=token,
+                state_dir=tmp_path / "state",
+            )
+            base_url = f"http://127.0.0.1:{server.server_address[1]}"
+            headers = {TOKEN_HEADER: token}
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # Natural language chat triggers dry-run preview with live canvas diff
+                status, _, body = _http_request(
+                    base_url,
+                    "/api/chat",
+                    method="POST",
+                    payload={
+                        "project": str(board_copy),
+                        "message": "帮我给电容补打地过孔",
+                        "model": "rules",
+                        "include_studio_preview": True,
+                        "pcb_index": 0,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status, 200)
+                chat_data = json.loads(body.decode("utf-8"))
+                self.assertEqual(chat_data["command"], "gnd-vias")
+                self.assertTrue(chat_data["pending_write"])
+                sp = chat_data.get("studio_preview") or {}
+                self.assertTrue(sp.get("has_changes"))
+                self.assertGreater(sp["diff_meta"]["summary"]["added_vias_count"], 0)
+                self.assertEqual(
+                    sp["after_geometry"]["stats"]["vias"],
+                    sp["before_geometry"]["stats"]["vias"] + sp["diff_meta"]["summary"]["added_vias_count"],
+                )
+
+                # Confirm apply writes VIA + fanout LINE safely with lceda-pro format validate
+                status_a, _, body_a = _http_request(
+                    base_url,
+                    "/api/studio/apply",
+                    method="POST",
+                    payload={
+                        "project": str(board_copy),
+                        "command": "gnd-vias",
+                        "options": {},
+                        "model": "rules",
+                        "pcb_index": 0,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status_a, 200)
+                apply_data = json.loads(body_a.decode("utf-8"))
+                self.assertTrue(apply_data["ok"])
+                self.assertGreaterEqual(len(apply_data["snapshots"]), 1)
+                self.assertEqual(
+                    apply_data["audit"]["M3_decoupling_audit"]["counts_by_type"].get("GND_VIA_TOO_FAR", 0),
+                    0,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

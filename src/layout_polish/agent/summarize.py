@@ -105,6 +105,27 @@ def _chamfer_summary(res: dict[str, Any]) -> str:
     return f"{head}：" + "；".join(parts) + "。"
 
 
+def _gnd_vias_summary(res: dict[str, Any]) -> str:
+    parts = []
+    for b in res.get("boards", []):
+        s = b.get("summary") or {}
+        bf = b.get("before") or {}
+        af = b.get("after") or {}
+        placed = int(s.get("placed_count", 0) or 0)
+        skipped = int(s.get("skipped_count", 0) or 0)
+        if placed == 0 and skipped == 0:
+            parts.append("所有去耦电容与电源模块地过孔均已达标，无需补孔")
+        else:
+            des_list = "、".join(p.get("designator", "") for p in (b.get("placed") or [])[:6] if p.get("designator"))
+            des_note = f"（{des_list}）" if des_list else ""
+            parts.append(
+                f"M3 远地过孔 {bf.get('m3_far_vias', 0)} → {af.get('m3_far_vias', 0)}，"
+                f"安全补打 {placed} 颗地过孔与扇出短线{des_note}，跳过 {skipped} 处"
+            )
+    head = "补打地过孔预览（未写盘）" if res.get("dry_run") else "补打地过孔已写回"
+    return f"{head}：" + "；".join(parts) + "。"
+
+
 def _report_summary(res: dict[str, Any]) -> str:
     mode = "前后对比红线报告" if res.get("compare_mode") else "红线诊断报告"
     bm = res.get("before_metrics") or {}
@@ -175,6 +196,7 @@ _SUMMARIZERS = {
     "silkscreen": _silk_summary,
     "pin-labels": _pin_labels_summary,
     "chamfer": _chamfer_summary,
+    "gnd-vias": _gnd_vias_summary,
     "report": _report_summary,
     "advise": _advise_summary,
     "eval-models": _eval_models_summary,

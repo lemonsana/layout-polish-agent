@@ -323,10 +323,18 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
             {geom.vias.map((v) => (
               <g
                 key={v.id}
-                onMouseEnter={() => onHoverInfo(`过孔 [${v.net || "NO_NET"}] Ø${v.d} mil`)}
+                onMouseEnter={() =>
+                  onHoverInfo(`${v.is_new ? "新增过孔" : "过孔"} [${v.net || "NO_NET"}] Ø${v.d} mil`)
+                }
                 onMouseLeave={() => onHoverInfo(null)}
               >
-                <circle cx={v.x} cy={-v.y} r={v.d * 0.5} fill="#34d399" fillOpacity={0.85} />
+                <circle
+                  cx={v.x}
+                  cy={-v.y}
+                  r={v.d * 0.5}
+                  fill={v.is_new ? "#4ade80" : "#34d399"}
+                  fillOpacity={v.is_new ? 1 : 0.85}
+                />
                 <circle cx={v.x} cy={-v.y} r={v.hole_d * 0.5} fill="#070b12" />
               </g>
             ))}
@@ -557,6 +565,28 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                 strokeWidth={Math.max(8, tr.w + 5)}
                 strokeLinecap="round"
               />
+            ))}
+            {(diffMeta.added_vias || []).map((v, idx) => (
+              <g key={`diff-via-${v.id || idx}`}>
+                <circle
+                  cx={v.x}
+                  cy={-v.y}
+                  r={v.d * 0.5 + 10 * unitsPerPx}
+                  fill="#4ade80"
+                  fillOpacity={0.18}
+                  stroke="#4ade80"
+                  strokeWidth={2.2 * unitsPerPx}
+                  strokeDasharray={`${4 * unitsPerPx},${3 * unitsPerPx}`}
+                />
+                <circle
+                  cx={v.x}
+                  cy={-v.y}
+                  r={v.d * 0.5 + 2.5 * unitsPerPx}
+                  fill="none"
+                  stroke="#bbf7d0"
+                  strokeWidth={1.6 * unitsPerPx}
+                />
+              </g>
             ))}
           </g>
         )}

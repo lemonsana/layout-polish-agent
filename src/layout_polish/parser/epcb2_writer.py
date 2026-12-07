@@ -26,10 +26,10 @@ ACTIVE_SESSION_WARNING = (
     "（以免内存旧状态覆盖磁盘写回结果），请关闭当前工程后重新打开以加载最新磁盘修改。"
 )
 REBUILD_POUR_WARNING = (
-    "本次写回修改了铜皮走线（如 M2 45° 倒角）：在嘉立创 EDA 重新打开工程后，"
+    "本次写回修改了铜皮走线或过孔（如 M2 45° 倒角 / M3 补打地过孔）：在嘉立创 EDA 重新打开工程后，"
     "请执行「重建铺铜」（Shift+B）以更新铺铜避让与间距。"
 )
-_COPPER_TRACK_TYPES = frozenset({"LINE", "ARC"})
+_COPPER_TRACK_TYPES = frozenset({"LINE", "ARC", "VIA"})
 
 
 class Epcb2ValidationError(RuntimeError):

@@ -123,10 +123,29 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             }
         )
 
-    # 3. M3 Decoupling topology manual routing advice
+    # 3. M3 Decoupling topology: auto GND via placement + manual routing advice
     dec_cnt = int(dec.get("issue_count") or 0)
     if dec_cnt > 0:
         counts = dec.get("counts_by_type") or {}
+        far_via_cnt = int(counts.get("GND_VIA_TOO_FAR") or 0) + int(counts.get("MISSING_GND_VIA") or 0)
+        if far_via_cnt > 0:
+            recs.append(
+                {
+                    "id": "fix_m3_gnd_vias",
+                    "module": "M3",
+                    "priority": "P1",
+                    "mode": "auto",
+                    "title": f"自动补打就近地过孔，消除 {far_via_cnt} 处电容远地过孔告警",
+                    "reason": "在多层铜皮/焊盘/过孔碰撞安全预检下，自动在电容 GND 焊盘旁补打过孔并连出短扇出线。",
+                    "action": {
+                        "kind": "run",
+                        "command": "gnd-vias",
+                        "options": {},
+                        "dry_run": True,
+                        "button_label": "一键预览补打地过孔",
+                    },
+                }
+            )
         top_tags = [f"{_DECOUPLE_CN.get(k, k)} {v}" for k, v in counts.items()]
         severe = int(counts.get("REVERSED_ORDER") or 0) + int(counts.get("MISSING_CAP") or 0)
         recs.append(

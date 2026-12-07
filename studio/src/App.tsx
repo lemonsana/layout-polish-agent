@@ -9,10 +9,12 @@ import type {
   ApplyResponse,
   BoardAudit,
   ChatMessage,
+  ChatPendingAction,
   DiffMeta,
   LayerVisibility,
   ModelVendor,
   ModuleId,
+  OptCommand,
   OverlayItem,
   PreviewResponse,
   ProjectEntry,
@@ -23,6 +25,26 @@ import type {
   ThemeMode,
   ViewportMode,
 } from "./types/studio";
+
+const OPT_COMMAND_LABELS: Record<OptCommand, string> = {
+  silkscreen: "丝印重排",
+  "pin-labels": "排针标脚",
+  chamfer: "45° 倒角",
+  "gnd-vias": "补打地过孔",
+};
+
+function formatPreviewBanner(command: OptCommand, diff: DiffMeta): string {
+  const s = diff.summary;
+  const parts: string[] = [];
+  if (s.moved_count) parts.push(`挪动 ${s.moved_count}`);
+  if (s.added_strings_count) parts.push(`标脚 ${s.added_strings_count}`);
+  if (s.added_vias_count) parts.push(`新增地过孔 ${s.added_vias_count}`);
+  if (s.added_tracks_count) {
+    parts.push(command === "gnd-vias" ? `扇出短线 ${s.added_tracks_count}` : `倒角 ${s.added_tracks_count}`);
+  }
+  const detail = parts.length > 0 ? parts.join(" · ") : "无改动";
+  return `Dry-Run 预演 (${OPT_COMMAND_LABELS[command]}) · ${detail}`;
+}
 
 const DEFAULT_LAYERS: LayerVisibility = {
   board: true,
@@ -78,7 +100,7 @@ export function App() {
   const [compareLabel, setCompareLabel] = useState<string>("");
   const [viewportMode, setViewportMode] = useState<ViewportMode>("inspect");
 
-  const [optCommand, setOptCommand] = useState<"silkscreen" | "pin-labels" | "chamfer">("silkscreen");
+  const [optCommand, setOptCommand] = useState<OptCommand>("silkscreen");
   const [lastPreview, setLastPreview] = useState<PreviewResponse | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResponse | null>(null);
 
@@ -95,7 +117,7 @@ export function App() {
       id: "welcome",
       role: "assistant",
       content:
-        "我是 LayoutPolish AI 副驾驶。可一键生成基于真实 PCB 体检数据的逐脚改板方案，或输入 `/audit`、`/silkscreen` 等命令。",
+        "我是 LayoutPolish AI 副驾驶。可直接说「帮我重排丝印」「排针标脚」「45°倒角」「补打地过孔」，我会自动在右侧画布弹出拉杆对比预演，并在消息内提供一键「确认安全写回」按钮。",
     },
   ]);
 
@@ -298,8 +320,17 @@ export function App() {
     inp.click();
   };
 
+  const applyPreviewToCanvas = (res: PreviewResponse) => {
+    setLastPreview(res);
+    setCompareBefore(res.before_geometry);
+    setCompareAfter(res.after_geometry);
+    setDiffMeta(res.diff_meta);
+    setCompareLabel(formatPreviewBanner(res.command, res.diff_meta));
+    setViewportMode("split");
+  };
+
   const handleRunPreview = async (
-    command: "silkscreen" | "pin-labels" | "chamfer",
+    command: OptCommand,
     options: Record<string, unknown>
   ): Promise<PreviewResponse | null> => {
     if (!selectedProject) return null;
@@ -313,14 +344,7 @@ export function App() {
         model: selectedModel,
         pcb_index: pcbIndex,
       });
-      setLastPreview(res);
-      setCompareBefore(res.before_geometry);
-      setCompareAfter(res.after_geometry);
-      setDiffMeta(res.diff_meta);
-      setCompareLabel(
-        `Dry-Run 预演 (${command}) · 挪动 ${res.diff_meta.summary.moved_count} · 标脚 ${res.diff_meta.summary.added_strings_count} · 倒角 ${res.diff_meta.summary.added_tracks_count}`
-      );
-      setViewportMode("split");
+      applyPreviewToCanvas(res);
       return res;
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -331,7 +355,7 @@ export function App() {
   };
 
   const handleRunApply = async (
-    command: "silkscreen" | "pin-labels" | "chamfer",
+    command: OptCommand,
     options: Record<string, unknown>
   ): Promise<ApplyResponse | null> => {
     if (!selectedProject) return null;
@@ -430,13 +454,35 @@ export function App() {
     setChatHistory((prev) => [...prev, { id: `${stamp}-u`, role: "user", content: msg }]);
     setBusy(true);
     let reply = "完成";
+    let pendingAction: ChatPendingAction | undefined;
     try {
       const res = await studioApi.runChat({
         project: selectedProject || null,
         message: msg,
         model: selectedModel,
+        include_studio_preview: Boolean(selectedProject),
+        pcb_index: pcbIndex,
       });
       reply = res.reply || "完成";
+      const sp = res.studio_preview;
+      if (
+        sp &&
+        (sp.command === "silkscreen" ||
+          sp.command === "pin-labels" ||
+          sp.command === "chamfer" ||
+          sp.command === "gnd-vias")
+      ) {
+        setOptCommand(sp.command);
+        applyPreviewToCanvas(sp);
+        pendingAction = {
+          command: sp.command,
+          label: OPT_COMMAND_LABELS[sp.command],
+          options: sp.options || res.options || {},
+          hasChanges: Boolean(sp.has_changes),
+          applied: false,
+          preview: sp,
+        };
+      }
     } catch (err) {
       reply = `执行失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
@@ -444,7 +490,41 @@ export function App() {
     }
     setChatHistory((prev) => [
       ...prev,
-      { id: `${Date.now()}-a`, role: "assistant", content: reply, meta: selectedModel },
+      {
+        id: `${Date.now()}-a`,
+        role: "assistant",
+        content: reply,
+        meta: selectedModel,
+        pendingAction,
+      },
+    ]);
+  };
+
+  const handleApplyFromChat = async (messageId: string, action: ChatPendingAction) => {
+    if (!selectedProject || busy) return;
+    const res = await handleRunApply(action.command, action.options);
+    if (!res) return;
+    setChatHistory((prev) => [
+      ...prev.map((m) =>
+        m.id === messageId && m.pendingAction
+          ? {
+              ...m,
+              pendingAction: {
+                ...m.pendingAction,
+                applied: true,
+                applyWarnings: res.warnings || [],
+              },
+            }
+          : m
+      ),
+      {
+        id: `${Date.now()}-apply`,
+        role: "assistant",
+        content:
+          `已完成「${action.label}」安全写回（已自动备份 .epcb2.bak 快照并刷新画布，耗时 ${res.elapsed_ms}ms）。` +
+          (res.warnings && res.warnings.length > 0 ? `\n提醒：${res.warnings.join("；")}` : ""),
+        meta: "安全写回",
+      },
     ]);
   };
 
@@ -453,7 +533,12 @@ export function App() {
     if (!act || typeof act !== "object" || busy || !selectedProject) return;
 
     if (act.kind === "run") {
-      if (act.command === "silkscreen" || act.command === "pin-labels" || act.command === "chamfer") {
+      if (
+        act.command === "silkscreen" ||
+        act.command === "pin-labels" ||
+        act.command === "chamfer" ||
+        act.command === "gnd-vias"
+      ) {
         setOptCommand(act.command);
         setActiveTab("optimize");
         setDrawerOpen(true);
@@ -618,6 +703,8 @@ export function App() {
             chatHistory={chatHistory}
             onAdviseInChat={handleAdviseInChat}
             onChatPrompt={handleChatPrompt}
+            onApplyChatAction={handleApplyFromChat}
+            onShowChatPreview={applyPreviewToCanvas}
             onGenerateReport={() => void handleGenerateReport()}
             onQuickRecommendation={(rec) => void handleQuickRecommendation(rec)}
             validateNotice={validateNotice}

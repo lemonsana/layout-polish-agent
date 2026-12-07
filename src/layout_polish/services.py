@@ -30,6 +30,7 @@ from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.chamfer import chamfer_pcb
+from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
 from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project, load_pcb_file
@@ -203,6 +204,26 @@ def run_chamfer(
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
+    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+
+
+def run_gnd_vias(
+    target: str | Path,
+    *,
+    lceda_bin: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    **opts: Any,
+) -> dict[str, Any]:
+    """M3/M5 collision-safe capacitor & power-module GND via placement (`dry_run=True` previews)."""
+    name, pcbs, schematic = resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    dry_run = bool(opts.pop("dry_run", False))
+    reports = [
+        place_gnd_vias(pcb, schematic=schematic, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict()
+        for pcb in pcbs
+    ]
     return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
 
 
