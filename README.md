@@ -1,37 +1,55 @@
 # LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
 
-> **参赛话题**：`#嘉立创EDA AI生态热身赛`  
-> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + Agent Skill + 多厂商大模型兼容）  
-> **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` v4.1.70+）
+> **参赛话题**：`#嘉立创EDA AI生态热身赛` & `#嘉立创EDA CLI API AI硬件开发工具生态热身赛`  
+> **技术底座**：Python 3.10+ 纯标准库零强制依赖 · 原生解析/写回 `.eprj3`（`.esch2` / `.epcb2`）· `.epro2` 规范解包 · `lceda-pro` CLI（V4.1.70+，实测 V4.1.123）
+
+[![CI](https://github.com/lemonsana/layout-polish-agent/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml)
+[![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Zero--Dep-3776AB?logo=python&logoColor=white)](./pyproject.toml)
+[![MCP 9 Tools](https://img.shields.io/badge/MCP-9%20Tools%20stdio-10b981)](./src/layout_polish/mcp_server.py)
+[![Tests](https://img.shields.io/badge/Tests-117%20unittest-22c55e)](./tests)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b)](./LICENSE)
+
+![M1 丝印全局无碰撞重排前后对比（samples/usb_hub_board）](./docs/images/m1_silkscreen_before_after.png)
 
 ---
 
-## 一、项目简介与解决的核心痛点
+## 30 秒看懂核心能力
 
-面向高校电子类学生与初中级硬件工程师在 **PCB 布局布线完成 → 打板前** 的中后期收尾痛点，**LayoutPolish Agent** 提供「**1 大自动美化 + 4 大隐性布局布线体检**」的确定性工程引擎 + AI Agent 闭环：
+面向电子工程师与高校团队在 **PCB 布局布线完成 → 打板前** 的中后期收尾痛点，**LayoutPolish Agent** 提供「**1 大自动美化写回 + 4 大隐性布局布线体检**」的确定性几何引擎 × AI 语义协同闭环（所有数值由确定性代码算出，LLM 仅做语义理解与方案建议，零数值幻觉）：
 
-1. **M1 · PCB 丝印全局无碰撞智能排版 + AI 语义标脚（美化主菜）**：
-   - 解决原生「属性位置」大面积压焊盘/压过孔/互叠、「自动裁剪丝印」切残文字的痛点；
-   - 自动消除压焊盘、压过孔、丝印互叠、出板框与不规范倒字（统一 0°/90°），结合原理图 `.esch2` 与 AI 自动为排针/电源/通信接口生成功能丝印（如 `5V/GND/TX/RX`）并安全写回 `.epcb2`。
-2. **M2 · 直角/锐角走线检测 + 安全 45° 自动倒角修复**：
-   - 精准定位 $\le 90^\circ$ 走线拐点（酸蚀陷阱与高频反射风险），在碰撞预检安全区域自动倒 45° 斜角并安全写回工程。
-3. **M3 · 芯片去耦电容布局与“防串接”拓扑体检**：
-   - 检出普通 DRC 无法发现的新手误区：去耦电容距 IC 电源脚过远、走线顺序反了（先过芯片再接电容）、多电容错误串联及电容 GND 过孔偏远。
-4. **M4 · AI 隐藏差分引脚识别 + 差分线等长/并行体检**：
-   - 规则 + 大模型双引擎识别 USB / CAN / RS485 / 以太网等差分对（即使网络名随意命名，也能结合芯片引脚定义识别），精确计算物理线长差（Skew）。
-5. **M5 · 多地系统（AGND/DGND/PGND）识别 + DCDC/LDO 电源模块地回流平面 2D 体检与红线报告**：
-   - 解析真实 `POURED` 实铺铜与禁布区，自动识别 `SY8089`/`MT3608`/`TLV75733`/`LP5907` 等电源模块及模拟/功率功能域，检查参考层 GND 覆盖率、输入→芯片→输出回流连续性、就近地过孔、多地漏单点汇接、2D 跨分割走线及统一地下的模拟/开关电源混排风险，并生成零依赖交互式 SVG/HTML 红线与前后对比报告。
-
-此外，工具内置 **`.epro2 → .eprj3` 规范解包器**（严格遵循嘉立创官方 `TYAxisDirection` Y 轴翻转规范），支持在线模式云端导出的 `.epro2` 一键转为标准本地 `.eprj3` 工程目录并自动脱敏。
+| 模块 | 能力定位 | 解决的真实痛点 |
+| :--- | :--- | :--- |
+| **M1 · 丝印无碰撞重排 + AI 语义标脚** | **自动美化写回** | 消除**压焊盘、丝印互叠、出板框与倒字**，强化**贴近所属器件**与 `0°`/`90°` 朝向统一（**小过孔不作为避让规则**，避免把位号推远）；结合 `.esch2` 原理图与可选大模型自动为排针/接口生成 `GND`/`3V3`/`SCL`/`SDA`/`SWDIO` 等功能丝印并安全落盘 |
+| **M2 · 直角/锐角检测 + 安全 45° 倒角** | **安全倒角写回** | 过滤焊盘/过孔中心假阳性，仅对自由空间 2 度拐点做异网铜皮（走线/焊盘/过孔/`POURED`/板框/禁布区）间距预检与自适应 45° 倒角；危险区与多分支 T 节点优雅跳过，同时提示受影响铺铜与 `Shift+B` 重建 |
+| **M3 · 去耦电容空间距离 & BFS 防串接** | **拓扑红线体检** | 精确切分铜线图与三级物理电源源头识别，抓出普通 DRC 看不到的「**先过芯片再接电容 (`REVERSED_ORDER`)**」「**多电容串联 (`DAISY_CHAIN`)**」与「**GND 过孔过远 (`GND_VIA_TOO_FAR`)**」 |
+| **M4 · `.esch2`/AI 隐式差分对与 Skew** | **协议分级体检** | 自动识别 `PA12`/`PA11` 等隐式命名 USB/CAN/RS485/ETH 差分对（含串联匹配电阻跨段追踪），精准剔除 `INA199` 等运放 `IN+`/`IN-` 模拟误报，核算物理线长差（Skew）、解耦分叉段与铜层圆弧 `ARC` |
+| **M5 · 电源模块地回流 & 跨分割 2D 精检** | **平面红线 + 报告** | 解析真实 `POURED` 实铺铜（`10 mil` 缩放挖空洞 + **十字花热风焊盘连接桥**）与 `REGION` 禁布区，核查 `SY8089`/`MT3608B`/`TLV75733`/`LP5907` 参考层 GND 覆盖率、跨分割交点及统一地模拟/开关电源混排风险，一键生成**零外部 CDN 的交互式 SVG/HTML 红线对比报告** |
 
 ---
 
-## 二、环境要求与快速安装
+## 全形态总览（一引擎四端协同）
 
-- **Python**：3.10+（核心解析、体检、写回优化与 CLI 桥接**零第三方强制依赖**，仅依赖 Python 标准库即可运行）
-- **嘉立创 EDA 专业版桌面客户端**：V4.1.70 及以上（本地实测版本：`V4.1.123`）
+![LayoutPolish Agent 系统架构与四端形态总览](./docs/images/architecture_overview.png)
 
-```bash
+| 形态 | 适用场景 | 核心入口与亮点 |
+| :--- | :--- | :--- |
+| **1. CLI Agent** | 本地脚本自动化、批量流水线、CI 离线门禁 | `layout-polish {doctor,unpack,validate,audit,silkscreen,pin-labels,chamfer,report,advise,eval-models,mcp-config}`，**纯 Python 3.10+ 标准库零依赖** |
+| **2. 9 工具零依赖 MCP Server + Skill** | Claude Code / Codex / Antigravity / DeepSeek Harness / OpenCode / Cursor | `layout-polish mcp` + 对外用户态 [`SKILL.md`](./SKILL.md) / [`skills/layout-polish/SKILL.md`](./skills/layout-polish/SKILL.md)；所有写回工具默认 `dry_run=true`；**订阅套餐用户零额外 API Key 挂载** |
+| **3. 嘉立创 `.eext` Live Canvas 扩展** | 嘉立创 EDA「全在线」云端工程与本地工程实时改板 | `dist/layout-polish-agent_v0.9.0.eext`（`Alt+Shift+L` 居中浮动弹窗）；置顶「**当前画布（实时直连）**」，单命令组原子修改 **支持 `Ctrl+Z` 一键撤销**、自动重建铺铜、告警坐标点击定位（Click-to-Jump） |
+| **4. 独立桌面工作台 LayoutPolish Studio** | 独立全屏 CAD 体检视图、Dry-Run 拉杆对比与 `.epcb2.bak` 快照时间线 | `layout-polish studio` 或双击零黑框 **`LayoutPolishStudio.exe`**（`scripts/build_studio_exe.py`）；Qoder 悬浮胶囊 + Obsidian/浅色双主题 + `.epro2` 拖放解包导入 |
+
+![LayoutPolish Studio 独立桌面工作台实拍](./docs/images/studio_workbench_real.png)
+
+![M5 电源模块地回流、POURED 热风焊盘与跨分割红线诊断](./docs/images/m5_power_split_redline.png)
+
+---
+
+## 一、环境要求与快速安装
+
+- **Python**：`3.10+`（核心解析、M1–M5 体检与写回、MCP Server、SVG/HTML 报告与 CLI **零第三方强制依赖**，仅依赖 Python 标准库）
+- **嘉立创 EDA 专业版**：`V4.1.70+`（本机实测 `V4.1.123`；离线只读体检、干跑预演与 HTML/SVG 报告可在无桌面 EDA 的 Linux/CI 环境独立运行）
+
+```powershell
 # 1. 克隆仓库
 git clone https://github.com/lemonsana/layout-polish-agent.git
 cd layout-polish-agent
@@ -39,14 +57,14 @@ cd layout-polish-agent
 # 2. （可选）以可编辑模式安装 CLI 命令
 pip install -e .
 
-# 或者无需安装，直接通过 PYTHONPATH 运行（Windows PowerShell）
+# 或无需安装，直接通过 PYTHONPATH 运行（Windows PowerShell）
 $env:PYTHONPATH = "src"
 python -m layout_polish.cli --help
 ```
 
-### 大模型配置（统一 OpenAI 兼容规范）
+### 统一三变量 OpenAI 兼容 LLM 配置（`.env`）
 
-复制仓库根目录的 [.env.example](./.env.example) 为本地 `.env`（已被 `.gitignore` 忽略，永不上传 Git），只需配置 3 个通用环境变量即可接入任意 OpenAI 兼容服务（包括各厂商官方接口、第三方中转站以及本地 Ollama / vLLM）：
+复制仓库根目录的 [`.env.example`](./.env.example) 为本地 `.env`（已被 `.gitignore` 忽略），仅需 **3 个通用环境变量**即可接入任意 OpenAI 兼容服务（各厂商官方端点、第三方中转站及本地 Ollama / vLLM）：
 
 ```dotenv
 LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
@@ -54,123 +72,137 @@ LLM_API_KEY=your_api_key_here
 LLM_MODEL=gemini-3.5-flash-lite
 ```
 
-> **本地模型说明**：当 `LLM_BASE_URL` 指向本机地址（如 `127.0.0.1` / `localhost`）时，`LLM_API_KEY` 可留空；若未配置 `LLM_API_KEY`，确定性体检、丝印排版、倒角与规则建议引擎仍可完全离线运行。
+> - **本地服务免 Key**：当 `LLM_BASE_URL` 指向 `127.0.0.1` / `localhost`（如 Ollama `http://127.0.0.1:11434/v1` 或 vLLM `http://127.0.0.1:8000/v1`）时，`LLM_API_KEY` 可留空。
+> - **无 Key 离线可用**：未配置 `LLM_API_KEY` 时，确定性物理/几何引擎、`.esch2` 规则引擎（`--vendor rules`）、M1 丝印排版、M2 倒角与 SVG/HTML 报告仍可 100% 离线运行。
 
-#### 常见厂商 `LLM_BASE_URL` 与示例 `LLM_MODEL` 参考
+<details>
+<summary>常见 OpenAI 兼容服务 <code>LLM_BASE_URL</code> 与示例 <code>LLM_MODEL</code> 参考</summary>
 
-| 服务 / 厂商 | `LLM_BASE_URL` | 示例 `LLM_MODEL` | 备注 |
-| :--- | :--- | :--- | :--- |
-| **Google Gemini（默认）** | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` | Google 官方 OpenAI 兼容端点 |
-| **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-chat` | 也可填 `deepseek-reasoner` |
-| **OpenAI** | `https://api.openai.com/v1` | `gpt-4o-mini` | 支持任意 Chat Completions 模型 |
-| **通义千问（百炼）** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | 阿里云 DashScope 兼容模式 |
-| **智谱（GLM）** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-plus` | 智谱开放平台 |
-| **Kimi（Moonshot）** | `https://api.moonshot.cn/v1` | `moonshot-v1-32k` | 月之暗面 |
-| **硅基流动（SiliconFlow）** | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-72B-Instruct` | 兼容大量开源模型 |
-| **OpenRouter** | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` | 多模型统一聚合网关 |
-| **Ollama（本地）** | `http://127.0.0.1:11434/v1` | `qwen2.5:14b` | `LLM_API_KEY` 可留空 |
-| **vLLM（本地）** | `http://127.0.0.1:8000/v1` | `Qwen/Qwen2.5-14B-Instruct` | `LLM_API_KEY` 可留空 |
+| 服务 / 厂商 | `LLM_BASE_URL` | 示例 `LLM_MODEL` |
+| :--- | :--- | :--- |
+| **Google Gemini（默认）** | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` |
+| **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-chat` |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| **通义千问（DashScope）** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
+| **智谱（GLM）** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-plus` |
+| **Kimi（Moonshot）** | `https://api.moonshot.cn/v1` | `moonshot-v1-32k` |
+| **硅基流动（SiliconFlow）** | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-72B-Instruct` |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
+| **Ollama（本地）** | `http://127.0.0.1:11434/v1` | `qwen2.5:14b` |
+| **vLLM（本地）** | `http://127.0.0.1:8000/v1` | `Qwen/Qwen2.5-14B-Instruct` |
+
+</details>
 
 ---
 
-## 三、快速上手与命令说明
+## 二、快速上手与四端使用方式
+
+### 1. CLI Agent 核心命令
 
 ```powershell
 # 1. 检测本机嘉立创 EDA 专业版 CLI 连接状态（需先打开客户端）
 python -m layout_polish.cli doctor
 
-# 2. 将嘉立创导出的 .epro2 工程解包为标准 .eprj3 目录（默认自动脱敏）
+# 2. 将云端导出的 .epro2 工程解包为标准 .eprj3 目录（遵循 TYAxisDirection 规范，默认脱敏）
 python -m layout_polish.cli unpack path/to/board.epro2 -o samples/my_board --name my_board
 
-# 3. 调用嘉立创官方 lceda-pro format validate 校验 .eprj3 工程完整性
-python -m layout_polish.cli validate samples/stm32f405_board
-
-# 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor llm 启用大模型语义增强）
+# 3. 执行 M1–M5 4+1 只读体检（自动加载 .esch2 原理图；可选 --vendor llm 启用大模型语义增强）
 python -m layout_polish.cli audit samples/stm32f405_board
 
-# 5. 执行 M1 丝印全局无碰撞重排 / M1 排针功能丝印自动标脚 / M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
-python -m layout_polish.cli silkscreen samples/stm32f405_board --dry-run
+# 4. 预演 / 执行 M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角（建议先加 --dry-run 预演）
+python -m layout_polish.cli silkscreen samples/usb_hub_board --dry-run
 python -m layout_polish.cli pin-labels samples/current_0_20ma_board --dry-run
 python -m layout_polish.cli chamfer samples/usb_hub_board --dry-run
 
-# 6. 生成独立可打开的可视化 SVG/HTML 红线诊断报告（支持 --compare-after 生成整改前后对比视图）
+# 5. 生成独立可打开的可视化 SVG/HTML 红线诊断与前后对比报告
 python -m layout_polish.cli report samples/current_0_20ma_board --out report.html
-python -m layout_polish.cli report path/to/before.eprj3 --compare-after path/to/after.eprj3 --out compare_report.html
+python -m layout_polish.cli report path/to/before.eprj3 --compare-after path/to/after.eprj3 --out compare.html
 
-# 7. 验证当前 .env 中 OpenAI 兼容大模型的 API 连通性
+# 6. 验证 .env 大模型连通性 & 基于真实数据生成改板建议
 python -m layout_polish.cli test-model
-
-# 8. 基于真实体检数据调用大模型生成逐脚中文改板方案（传 --vendor rules 走离线规则）
 python -m layout_polish.cli advise samples/stm32f405_board --focus M3
-
-# 9. 运行大模型评测矩阵（默认评测当前 .env 配置，固定 3 套真实 .eprj3 工程、自动零密钥脱敏日志与 Markdown 对比表）
-python scripts/eval_models.py
-# 或通过 CLI 子命令运行：
-python -m layout_polish.cli eval-models
-
-# 10. 打包 v0.9 嘉立创 EDA 扩展（.eext，画布直连 Live Canvas + 内联工作台 + 同款黄色 R1/C1 矢量丝印图标）
-python scripts/build_eext.py --no-refresh-logo
-# 或：python -m layout_polish.cli build-eext --sync-iframe
-
-# 11. 按需启停轻量本地桥接（无开机自启后台；在嘉立创 EDA 弹窗工作台内一键点击全部功能）
-python -m layout_polish.cli bridge start
-python -m layout_polish.cli bridge status
-python -m layout_polish.cli bridge stop
-# 或在前台直接启动（按 Ctrl+C 停止，加 --open 可同步在浏览器打开）：
-python -m layout_polish.cli serve --open
 ```
 
-### 嘉立创 EDA 画布直连实时修改模式 & 居中浮动工作台（`.eext` v0.9.0）
+### 2. MCP Server 与对外 Agent Skill（订阅套餐零 API Key 挂载）
 
-- **画布直连实时修改模式（Live Canvas Mode，v0.9.0 新增）**：在嘉立创 EDA 弹窗工程选择器置顶提供 **`当前画布（实时直连）`**（同时完整保留本地 `.eprj3` 磁盘写回模式），支持**「全在线」云端工程与本地工程通用、无需关闭重开工程**：
-  - 优先经 `eda.sys_FileManager.getProjectFile` 抓取当前工程（含 `.esch2` 原理图 + `.epcb2` PCB），无下载权限时自动降级为 `getDocumentSource` + `getDocumentFootprintSources`（及组件焊盘回退）保障 M1/M2/M3/M5 零门槛直连；
-  - M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角在单次原子命令组（`beginCommandGroup` / `commitCommandGroup` / `rollbackCommandGroup`）中实时修改当前画布，支持 **`Ctrl+Z` 一键撤销** 与异常自动回滚，M2 倒角影响铺铜时支持自动调用 `rebuildAllCopperRegions()` 重建铺铜；
-  - 应用成功后自动重新抓取画布快照，支持一键生成 **前后对比红线报告**；M1–M5 体检卡片与明细列表中的带坐标条目支持点击 **「⌖ 定位」** 调用 `navigateToCoordinates` 直接将画布视图居中跳转到问题点。
-- **居中浮动工作台与按需轻量桥接**：采用 `eda.sys_IFrame.openIFrame` 打开可调大小独立浮动弹窗（`Alt+Shift+L` 呼出，绝不关闭原生右侧面板），本地桥接采用按需轻量启停（无开机自启后台）并强制 `X-LayoutPolish-Token` 鉴权与 `Origin` 白名单；执行 `python scripts/build_eext.py --no-refresh-logo` 打包为 `dist/layout-polish-agent_v0.9.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」导入（勾选「允许外部交互」与「显示在顶部菜单」）即可使用。
+如果你使用 **Claude Code / OpenAI Codex / Antigravity / DeepSeek Harness / OpenCode / Cursor** 等 AI 宿主订阅套餐，无需填写任何 `LLM_API_KEY`——只需导出 MCP 配置并挂载用户态 [`SKILL.md`](./SKILL.md)（或 [`skills/layout-polish/SKILL.md`](./skills/layout-polish/SKILL.md)），确定性测量交给 LayoutPolish MCP（9 个工具，写回默认 `dry_run=true`），语义解读直接交给宿主自身大模型：
 
-### 多厂商大模型横向兼容评测（T6）
+```powershell
+# 一键导出可直接粘贴的 mcpServers JSON（默认注入 "PYTHONUTF8": "1" 防 Windows 中文乱码）
+python -m layout_polish.cli mcp-config --client claude --skill-path
+python -m layout_polish.cli mcp-config --client codex --skill-path
+python -m layout_polish.cli mcp-config --client cursor --skill-path
+python -m layout_polish.cli mcp-config --client generic --skill-path
+```
 
-仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，支持 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）：
+### 3. 嘉立创 `.eext` Live Canvas 扩展（v0.9.0，云端/本地通用）
 
-- 最新实测对比表：[docs/benchmarks/multi_model_eval.md](./docs/benchmarks/multi_model_eval.md)
-- 零密钥脱敏原始日志：[docs/benchmarks/multi_model_eval_log.json](./docs/benchmarks/multi_model_eval_log.json)
-- 本机已配置 Key 实测：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 10 家预设均已在对比表中标明待配环境变量，离线全量 12 家 mock 回归已通过。
+1. 打包或直接使用产物：
+   ```powershell
+   python -m layout_polish.cli build-eext --sync-iframe
+   # 生成 dist/layout-polish-agent_v0.9.0.eext
+   ```
+2. 在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (`.eext`)」导入（勾选允许外部交互与显示在顶部菜单），按需启动本地桥接：
+   ```powershell
+   python -m layout_polish.cli bridge start   # 或 bridge status / bridge stop（无开机自启后台）
+   ```
+3. 在编辑器内按 `Alt+Shift+L` 呼出居中浮动弹窗，选择置顶的 **「当前画布（实时直连）」** 即可免导出直接完成 M1–M5 体检、单命令组原子应用（支持 **`Ctrl+Z` 撤销**）、自动重建铺铜与问题点 Click-to-Jump 居中定位。
+
+### 4. LayoutPolish Studio 桌面工作台 & 零黑框 `.exe` 构建
+
+```powershell
+# 方式 A：源码/命令直接拉起独立桌面工作台（优先原生 WebView2，缺失时自动降级独立无框浏览器窗口）
+python -m layout_polish.cli studio
+# 若需使用原生桌面壳：pip install pywebview>=5.0
+
+# 方式 B：一键构建零黑框 Windows 桌面可执行文件（需安装 PyInstaller；可选跳过前端重编译）
+python scripts/build_studio_exe.py --skip-frontend-build
+# 默认输出绿色目录版：dist/LayoutPolishStudio/LayoutPolishStudio.exe（PE Subsystem=2 GUI 零黑框）
+# 可选参数：--onefile（单文件版）、--zip（生成 win64 便携 ZIP）
+```
 
 ---
 
-## 四、可运行的标准测试案例与预期结果（≥ 3 个真实工程）
+## 三、真实样本工程实测结果（3 套脱敏板卡 · 零虚构）
 
-仓库 `samples/` 目录内置 **3 个真实脱敏的嘉立创 `.eprj3` 硬件工程**，可一键运行全部自动化测试：
+仓库 [`samples/`](./samples) 内置 3 套脱敏真实嘉立创 `.eprj3` 工程，所有数据均可在当前分支实机复现：
 
 ```powershell
-# 一键运行全部自动化测试案例（含真实工程写回与异常边界）
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
-| 测试案例 | 工程目录 | 工程特点 | 实测能力验证（可直接复现） |
-| :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `33 → 0` 且 40 脚排针 `H1` 全部无碰撞标脚；M3 检出先芯片后电容/串联/远地过孔；M4 同时检出 `USB_D+/D-` 与隐式 USB `PA12/PA11`；M5 精准识别 `U3(SY8089AAAC)` BUCK 及电感 `L1` 下方 `+3V3` 穿入割裂（`82.7%`）与 `PA12`/`PA11` 跨参考缝隙 |
-| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | M1 丝印冲突 `34 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M3 识别 LDO `U2.5` 源头与 `VBUS` 串联链；M4 自动排除 `INA199` `IN+/IN-` 误报；M5 同时识别 `U1(MT3608B)` BOOST 与 `U2(TLV75733PDBVR)` LDO（下方 GND `66.7%` + 远地过孔），并检出模拟链路与 `MT3608B` 混排（给出保持统一地建议） |
-| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `28 → 0` 且 8/8 排针无碰撞标脚；M2 安全倒 45° 角通过校验；M4 检出 5 组 USB 差分对超差；M5 精准识别 `U2(LP5907MFX-3.3)` LDO 下方 GND 仅 `44.4%`（`+3V3`/`VIN` 穿入）及多处高速差分跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
-| **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间与断网/无 Key 边界 | 明确报错或优雅跳过，绝不造成新短路或破坏原工程；无 API Key 时确定性引擎与规则建议独立可用 |
+| 测试工程 | 基础规模 | 最新代码实测结果（`4ba3214` 基线 + 本分支验证） |
+| :--- | :--- | :--- |
+| **`samples/stm32f405_board`** | 62 器件 / 979 走线 / 139 过孔 / 5 铺铜 / 71 网络 | **M1**：空间冲突 `13 → 0`（压焊盘 `8→0`、互叠 `2→0`、出板框 `3→0`，无压过孔旧规则）、非标角 `2→0`、朝向统一 `91.9% → 100.0%`、均距器件 `1.40 mil`，40 脚排针 `H1` `40/40` 零碰撞标脚；**M2**：`7` 处多分支锐角保守跳过；**M3**：`16` 项去耦告警；**M4**：检出 `USB_D+/D-`（Skew `0.941 mm`）与 `.esch2` 隐式 `PA12/PA11`（Skew `0.556 mm`）；**M5**：`U3(SY8089AAAC)` IC 下方 GND `100.0%`、电感 `L1` 下方 GND `82.7%`（`+3V3` 穿入）、`50` 处跨缝 |
+| **`samples/current_0_20ma_board`** | 78 器件 / 710 走线 / 162 过孔 / 7 铺铜 / 47 网络 | **M1**：空间冲突 `19 → 0`（压焊盘 `10→0`、互叠 `6→0`、出板框 `3→0`）、非标角 `11→0`、朝向统一 `85.9% → 100.0%`、均距器件 `1.43 mil`，5 组接口 `14/14` 脚自动标脚；**M2**：`2` 处多分支锐角跳过；**M3**：识别 `U2.5` LDO 源头与 `15` 项去耦告警；**M4**：检出 `USB_D+/D-`（Skew `0.576 mm`）并排除 `INA199` `IN+/IN-` 模拟误报；**M5**：`U1(MT3608B)` GND `100.0%`、`U2(TLV75733PDBVR)` GND `66.7%`（`VBUS` 穿入、地过孔 `4.42 mm`）、`54` 处跨缝及 `4` 处模拟/功率混排（提示保持统一地） |
+| **`samples/usb_hub_board`** | 66 器件 / 1026 走线 / 150 过孔 / 6 铺铜 / 47 网络 | **M1**：空间冲突 `29 → 0`（压焊盘 `14→0`、互叠 `9→0`、出板框 `6→0`）、非标角 `1→0`、朝向统一 `93.9% → 100.0%`、均距器件 `1.62 mil`，2 组排针 `8/8` 自动标脚；**M2**：`5` 处角中安全倒 45° `1` 处（`VIN`）并跳过 `4` 处多分支，准确触发重建铺铜提醒；**M3**：`22` 项去耦告警；**M4**：5 组 USB 差分对中检出 `DP1/DM1` (`4.540 mm`) 与 `DP2/DM2` (`8.757 mm`) 超差及解耦分叉段；**M5**：`U2(LP5907MFX-3.3/NOPB)` GND `44.4%`（`+3V3, VIN` 穿入）与 `70` 处跨缝 |
+
+### 多厂商大模型横向兼容评测（T6）
+
+通过 `python -m layout_polish.cli eval-models`（或 `python scripts/eval_models.py`）在固定 3 套真实工程上运行 8 项结构化 JSON 评测：
+- **评测对比表**：[`docs/benchmarks/multi_model_eval.md`](./docs/benchmarks/multi_model_eval.md)（脱敏日志见 [`docs/benchmarks/multi_model_eval_log.json`](./docs/benchmarks/multi_model_eval_log.json)）
+- **当前已记录实测**：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、防幻觉 100%）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、防幻觉 88%）；其余预设均已在矩阵中标出待配配置与离线 mock 回归覆盖。
 
 ---
 
-## 五、目标验收表
+## 四、能力边界与明确不做（Non-Goals）
 
-完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)。
+为了保证工程可信度，**LayoutPolish Agent 明确划定以下能力边界，不虚夸、不越界写坏板子**：
 
----
-
-## 六、项目知识库与工程文档
-
-- 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
-- 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
-- AI 协作规则与按需工作流技能：[AGENTS.md](./AGENTS.md) 与 `.agents/`
+1. **不做全自动重布线或强行自动割裂/修补铜皮**：M3（去耦拓扑序/串联）、M4（差分等长与并行耦合）和 M5（DCDC/LDO 地回流、跨分割与混排）提供**坐标级精确定位、2D 红线视图与改板建议**，不擅自改写已有信号走线拓扑或破坏原有电源平面连通性。
+2. **M2 倒角严守“绝不断网、绝不短路”保守边界**：任何位于焊盘/过孔中心的直角、多分支 T 节点、锁定走线、短残桩或异网间距不足的安全危险区一律跳过并记录 `skip_reasons`，**不会为了刷倒角数字而强行斜切制造开路/短路**。
+3. **M1 不把小过孔视为丝印障碍物、不做任意角度斜字**：依据实战制板可读性，小过孔不再驱动丝印远离器件，位号优先紧贴器件本体并统一 `0°`/`90°`；面对全锁定或无物理空位的极限拥挤区域，宁可优雅跳过也不重叠压焊盘。
+4. **不替代嘉立创官方完整 DRC 与生产前工艺审核**：写回均经过写前快照（`.epcb2.bak`）+ 严格 LF + `lceda-pro format validate` 零新增 ERROR 门禁（直连画布模式走单命令组支持 `Ctrl+Z`），但最终板厂线宽/线距/阻焊桥 DRC 仍应以嘉立创 EDA 专业版规则检查为准。
+5. **不安装常驻系统后台或强行接管桌面布局**：本地 HTTP 桥接严格按需启停、仅监听 `127.0.0.1` 并受 `Origin` 白名单 + `X-LayoutPolish-Token` 保护，绝不篡改用户原生编辑器界面。
 
 ---
 
-## 七、开源协议
+## 五、工程文档与目录导航
 
-本项目基于 [MIT License](./LICENSE) 开源。
+- 对外用户态 Agent Skill：[`SKILL.md`](./SKILL.md) · [`skills/layout-polish/SKILL.md`](./skills/layout-polish/SKILL.md)
+- 系统架构与技术决策（ADR-001 ~ ADR-013）：[`docs/architecture.md`](./docs/architecture.md)
+- 动态开发进度与会话交接日志：[`docs/PROGRESS.md`](./docs/PROGRESS.md)
+- 量化目标验收表：[`ACCEPTANCE.md`](./ACCEPTANCE.md)
+- AI 开发者协作规范（仓库内部开发用）：[`AGENTS.md`](./AGENTS.md) 与 `.agents/`
+- 开源协议：[`LICENSE`](./LICENSE)（MIT）
