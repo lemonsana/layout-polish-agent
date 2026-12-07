@@ -736,10 +736,12 @@ def decode_poured_fill_regions(
     pour_fill: list[dict[str, Any]],
     scale: float = 10.0,
 ) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
-    """Decode EasyEDA `POURED.pourFill` entries (stored in 10 mil) into `(outer, holes)` in mil."""
+    """Decode EasyEDA `POURED.pourFill` solid entries (stored in 10 mil) into `(outer, holes)` in mil."""
     regions: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
     for item in pour_fill:
         if not isinstance(item, dict):
+            continue
+        if item.get("fill") is False:
             continue
         paths = item.get("path") or []
         if not isinstance(paths, list):
@@ -754,6 +756,41 @@ def decode_poured_fill_regions(
         if sub_polys:
             regions.append((sub_polys[0], sub_polys[1:]))
     return regions
+
+
+def decode_poured_thermal_spokes(
+    pour_fill: list[dict[str, Any]],
+    scale: float = 10.0,
+) -> list[tuple[list[tuple[float, float]], float]]:
+    """Decode EasyEDA `POURED.pourFill` thermal-relief spokes (`fill=False`, stored in 10 mil).
+
+    Returns a list of `(points_mil, stroke_width_mil)` polylines.
+    """
+    spokes: list[tuple[list[tuple[float, float]], float]] = []
+    for item in pour_fill:
+        if not isinstance(item, dict) or item.get("fill") is not False:
+            continue
+        paths = item.get("path") or []
+        if not isinstance(paths, list):
+            continue
+        raw_sw = item.get("strokeWidth", 1.0)
+        try:
+            sw_mil = max(1.0, float(raw_sw or 1.0) * scale)
+        except (TypeError, ValueError):
+            sw_mil = max(1.0, scale)
+        for sub in paths:
+            if not isinstance(sub, list) or not sub:
+                continue
+            pts = _extract_polygon_vertices(sub)
+            if len(pts) >= 2:
+                scaled = [(x * scale, y * scale) for x, y in pts]
+                # Skip degenerate zero-length spokes
+                if any(
+                    math.hypot(scaled[i + 1][0] - scaled[i][0], scaled[i + 1][1] - scaled[i][1]) > 1e-6
+                    for i in range(len(scaled) - 1)
+                ):
+                    spokes.append((scaled, sw_mil))
+    return spokes
 
 
 def segment_to_polygon_distance(

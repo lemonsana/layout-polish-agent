@@ -162,6 +162,34 @@ def deduplicate_layer_regions(
     return regions, exclusions
 
 
+def deduplicate_layer_thermal_spokes(
+    pcb: PcbModel,
+    layer_id: int,
+    allowed_nets: set[str] | None = None,
+) -> list[tuple[str, list[tuple[float, float]], float]]:
+    """Extract deduplicated thermal-relief spoke polylines `(net_name, points_mil, width_mil)` for `layer_id`."""
+    spokes: list[tuple[str, list[tuple[float, float]], float]] = []
+    seen_sigs: set[tuple[Any, ...]] = set()
+
+    for pour in pcb.pours:
+        if pour.layer_id != layer_id:
+            continue
+        if allowed_nets is not None and pour.net_name not in allowed_nets:
+            continue
+        for pts, width in getattr(pour, "thermal_spokes", ()):
+            if len(pts) < 2:
+                continue
+            fwd = tuple((round(x, 1), round(y, 1)) for x, y in pts)
+            rev = tuple(reversed(fwd))
+            canon = fwd if fwd <= rev else rev
+            sig = (pour.net_name, round(float(width), 1), canon)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            spokes.append((pour.net_name, pts, float(width)))
+    return spokes
+
+
 class CopperLayerIndex:
     """Spatial-hashed 2D copper polygon index on a single PCB layer."""
 

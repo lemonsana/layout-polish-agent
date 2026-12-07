@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
-from layout_polish.checkers.copper_index import deduplicate_layer_regions
+from layout_polish.checkers.copper_index import deduplicate_layer_regions, deduplicate_layer_thermal_spokes
 from layout_polish.optimizers.geometry2d import _iter_pour_polygons, decode_outline_polygons
 from layout_polish.parser.eprj3_loader import PcbModel, silkscreen_bbox_for_pose
 from layout_polish.report.svg_renderer import _compute_view_box
@@ -310,6 +310,7 @@ def serialize_pcb_geometry(
             )
 
     pours: list[dict[str, Any]] = []
+    pour_spokes: list[dict[str, Any]] = []
     pour_layers = sorted({p.layer_id for p in pcb.pours})
     for lid in pour_layers:
         regions, _ = deduplicate_layer_regions(pcb, lid, allowed_nets=None)
@@ -324,6 +325,17 @@ def serialize_pcb_geometry(
                     "net": reg.net_name,
                     "outer": outer,
                     "holes": holes,
+                }
+            )
+        for net_name, pts, width in deduplicate_layer_thermal_spokes(pcb, lid, allowed_nets=None):
+            if len(pts) < 2:
+                continue
+            pour_spokes.append(
+                {
+                    "layer_id": int(lid),
+                    "net": net_name,
+                    "w": round(max(2.0, width), 2),
+                    "points": _round_pts(pts),
                 }
             )
 
@@ -508,6 +520,7 @@ def serialize_pcb_geometry(
         "cutouts": cutouts,
         "keepouts": keepouts,
         "pours": pours,
+        "pour_spokes": pour_spokes,
         "tracks": tracks,
         "arcs": arcs,
         "pads": pads,

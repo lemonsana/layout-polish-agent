@@ -349,6 +349,7 @@ class CopperPour:
     name: str
     path: Any
     filled_regions: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = field(default_factory=list)
+    thermal_spokes: list[tuple[list[tuple[float, float]], float]] = field(default_factory=list)
 
 
 @dataclass
@@ -835,12 +836,13 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 comp.outline_bbox = (min(gfx_xs), min(gfx_ys), max(gfx_xs), max(gfx_ys))
 
     if poured_by_id:
-        from layout_polish.optimizers.geometry2d import decode_poured_fill_regions
+        from layout_polish.optimizers.geometry2d import decode_poured_fill_regions, decode_poured_thermal_spokes
 
         for pour in model.pours:
             raw_fills = poured_by_id.get(pour.pour_id)
             if raw_fills:
                 pour.filled_regions = decode_poured_fill_regions(raw_fills, scale=10.0)
+                pour.thermal_spokes = decode_poured_thermal_spokes(raw_fills, scale=10.0)
 
     copper_set: set[int] = set()
     for lid, ldata in model.layers.items():

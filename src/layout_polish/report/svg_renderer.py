@@ -9,7 +9,7 @@ import html
 import math
 from typing import TYPE_CHECKING, Any
 
-from layout_polish.checkers.copper_index import deduplicate_layer_regions
+from layout_polish.checkers.copper_index import deduplicate_layer_regions, deduplicate_layer_thermal_spokes
 from layout_polish.optimizers.geometry2d import (
     _iter_pour_polygons,
     arc_center_radius_two_point,
@@ -205,6 +205,19 @@ def render_board_svg(
                     f'<path d="{d_full}" fill="{fill_c}" fill-opacity="{fill_op}" '
                     f'fill-rule="evenodd" stroke="{fill_c}" stroke-opacity="0.45" stroke-width="{0.8 * stroke_scale:.1f}">'
                     f'<title>POUR L{lid}: {_esc(reg.net_name)}</title></path>'
+                )
+            for sp_net, sp_pts, sp_w in deduplicate_layer_thermal_spokes(pcb, lid, allowed_nets=None):
+                if len(sp_pts) < 2:
+                    continue
+                sp_d = " ".join(
+                    [f"M{sp_pts[0][0]:.1f},{-sp_pts[0][1]:.1f}"]
+                    + [f"L{x:.1f},{-y:.1f}" for x, y in sp_pts[1:]]
+                )
+                fill_c, _ = _pour_color(sp_net, lid)
+                out.append(
+                    f'<path d="{sp_d}" fill="none" stroke="{fill_c}" stroke-width="{max(2.0, sp_w):.1f}" '
+                    f'stroke-linecap="butt" stroke-opacity="0.72" data-primitive="pour-spoke">'
+                    f'<title>POUR SPOKE L{lid}: {_esc(sp_net)}</title></path>'
                 )
         out.append("</g>")
 

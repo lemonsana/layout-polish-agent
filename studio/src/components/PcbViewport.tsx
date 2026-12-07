@@ -198,6 +198,28 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
               />
             );
           })}
+          {(geom.pour_spokes || []).map((sp, idx) => {
+            const isL1 = sp.layer_id === 1;
+            const isL2 = sp.layer_id === 2;
+            const visible = isL1
+              ? layers.poursL1
+              : isL2
+                ? layers.poursL2
+                : layers.poursInner;
+            if (!visible || sp.points.length < 2) return null;
+            const c = pourColor(sp.net, sp.layer_id);
+            return (
+              <path
+                key={`pour-spoke-${idx}`}
+                d={ptsToD(sp.points, false)}
+                fill="none"
+                stroke={c}
+                strokeWidth={sp.w}
+                strokeLinecap="butt"
+                strokeOpacity={Math.min(0.9, Math.max(0.55, layers.pourOpacity * 2.4))}
+              />
+            );
+          })}
         </g>
 
         {[

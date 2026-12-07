@@ -37,6 +37,13 @@ export interface StudioPour {
   holes: [number, number][][];
 }
 
+export interface StudioPourSpoke {
+  layer_id: number;
+  net: string;
+  w: number;
+  points: [number, number][];
+}
+
 export interface StudioKeepout {
   layer_id: number;
   prohibit_types: string[];
@@ -173,6 +180,7 @@ export interface StudioGeometry {
   cutouts: [number, number][][];
   keepouts: StudioKeepout[];
   pours: StudioPour[];
+  pour_spokes?: StudioPourSpoke[];
   tracks: StudioTrack[];
   arcs: StudioArc[];
   pads: StudioPad[];

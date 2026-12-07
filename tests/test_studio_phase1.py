@@ -26,6 +26,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb  # noqa: E402
 from layout_polish.optimizers.pin_labels import generate_pin_labels  # noqa: E402
 from layout_polish.optimizers.silkscreen import optimize_silkscreen  # noqa: E402
 from layout_polish.parser.eprj3_loader import load_eprj3_project  # noqa: E402
+from layout_polish.report.svg_renderer import render_board_svg  # noqa: E402
 from layout_polish.server.app import BridgeBackend, create_server  # noqa: E402
 from layout_polish.server.lifecycle import TOKEN_HEADER  # noqa: E402
 from layout_polish.studio.geometry import (  # noqa: E402
@@ -138,6 +139,25 @@ class TestStudioGeometrySerialization(unittest.TestCase):
                 self.assertLessEqual(pad["x"], max(outline_xs) + tol, f"{board_name} {pad['id']} x")
                 self.assertGreaterEqual(pad["y"], min(outline_ys) - tol, f"{board_name} {pad['id']} y")
                 self.assertLessEqual(pad["y"], max(outline_ys) + tol, f"{board_name} {pad['id']} y")
+
+            # POURED thermal-relief spokes must be parsed, deduplicated, and inside board bounds.
+            spokes = geom.get("pour_spokes", [])
+            self.assertGreater(len(spokes), 50, f"{board_name} expected thermal-relief spokes")
+            raw_spoke_total = sum(len(p.thermal_spokes) for p in pcb.pours)
+            self.assertLessEqual(len(spokes), raw_spoke_total)
+            for sp in spokes:
+                self.assertGreaterEqual(len(sp["points"]), 2)
+                self.assertGreater(sp["w"], 0.0)
+                for sx, sy in sp["points"]:
+                    self.assertGreaterEqual(sx, min(outline_xs) - 5.0)
+                    self.assertLessEqual(sx, max(outline_xs) + 5.0)
+                    self.assertGreaterEqual(sy, min(outline_ys) - 5.0)
+                    self.assertLessEqual(sy, max(outline_ys) + 5.0)
+
+        # Verify SVG diagnostic renderer also emits thermal-relief spokes.
+        cur_proj = load_eprj3_project(SAMPLES_DIR / "current_0_20ma_board")
+        cur_svg = render_board_svg(cur_proj.pcbs[0])
+        self.assertIn('data-primitive="pour-spoke"', cur_svg)
 
         # Verify apply_canvas_ops_to_geometry for M1 silkscreen, M1 pin-labels, and M2 chamfer
         stm_proj = load_eprj3_project(SAMPLES_DIR / "stm32f405_board")
