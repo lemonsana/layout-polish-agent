@@ -22,6 +22,9 @@ from layout_polish.agent.eval_matrix import run_multi_model_eval  # noqa: E402
 from layout_polish.agent.eval_tasks import build_fixed_eval_suite  # noqa: E402
 from layout_polish.agent.llm_client import (  # noqa: E402
     DEFAULT_VENDOR_PRESETS,
+    ENV_LLM_API_KEY,
+    ENV_LLM_BASE_URL,
+    ENV_LLM_MODEL,
     ModelEndpoint,
     call_chat_completion,
     describe_endpoint_status,
@@ -147,56 +150,68 @@ def _mock_perfect_response(ep: ModelEndpoint, _sys: str, user_prompt: str, _temp
 
 
 class TestMultiVendorPresetsAndRedaction(unittest.TestCase):
-    def test_ten_plus_vendor_presets_aliases_and_env_overrides(self) -> None:
-        self.assertGreaterEqual(len(DEFAULT_VENDOR_PRESETS), 10)
+    def test_reference_presets_aliases_and_unified_env_overrides(self) -> None:
+        self.assertGreaterEqual(len(DEFAULT_VENDOR_PRESETS), 8)
         vendors = {p.vendor for p in DEFAULT_VENDOR_PRESETS}
         for required in (
             "Google-Gemini",
             "DeepSeek",
+            "OpenAI",
             "Alibaba-Qwen",
-            "Zhipu-GLM",
-            "Moonshot-Kimi",
-            "ByteDance-Doubao",
-            "MiniMax",
             "SiliconFlow",
             "OpenRouter",
-            "OpenAI",
-            "Groq",
             "Ollama-Local",
+            "vLLM-Local",
         ):
             self.assertIn(required, vendors)
-
-        # Case-insensitive & short aliases resolve cleanly
-        self.assertEqual(resolve_endpoint("siliconflow").vendor, "SiliconFlow")  # type: ignore[union-attr]
-        self.assertEqual(resolve_endpoint("openrouter").vendor, "OpenRouter")  # type: ignore[union-attr]
-        self.assertEqual(resolve_endpoint("qwen").vendor, "Alibaba-Qwen")  # type: ignore[union-attr]
-        self.assertEqual(resolve_endpoint("ollama").vendor, "Ollama-Local")  # type: ignore[union-attr]
 
         with mock.patch.dict(
             os.environ,
             {
-                "SILICONFLOW_API_KEY": "sk-dummy-sf-1234567890",
-                "SILICONFLOW_MODEL": "deepseek-ai/DeepSeek-V3",
-                "OPENROUTER_BASE_URL": "https://openrouter.example.com/api/v1",
+                ENV_LLM_BASE_URL: "",
+                ENV_LLM_MODEL: "",
+                ENV_LLM_API_KEY: "sk-dummy-unified-1234567890",
             },
             clear=False,
         ):
-            sf = resolve_endpoint("SiliconFlow")
-            or_ep = resolve_endpoint("OpenRouter")
-            assert sf is not None and or_ep is not None
-            self.assertEqual(sf.model, "deepseek-ai/DeepSeek-V3")
-            self.assertEqual(or_ep.base_url, "https://openrouter.example.com/api/v1")
+            # Case-insensitive & short aliases resolve cleanly
+            self.assertEqual(resolve_endpoint("siliconflow").vendor, "SiliconFlow")  # type: ignore[union-attr]
+            self.assertEqual(resolve_endpoint("openrouter").vendor, "OpenRouter")  # type: ignore[union-attr]
+            self.assertEqual(resolve_endpoint("qwen").vendor, "Alibaba-Qwen")  # type: ignore[union-attr]
+            self.assertEqual(resolve_endpoint("ollama").vendor, "Ollama-Local")  # type: ignore[union-attr]
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                ENV_LLM_API_KEY: "sk-dummy-sf-1234567890",
+                ENV_LLM_MODEL: "deepseek-ai/DeepSeek-V3",
+                ENV_LLM_BASE_URL: "https://openrouter.example.com/api/v1",
+            },
+            clear=False,
+        ):
+            ep = resolve_endpoint("llm")
+            assert ep is not None
+            self.assertEqual(ep.model, "deepseek-ai/DeepSeek-V3")
+            self.assertEqual(ep.base_url, "https://openrouter.example.com/api/v1")
 
     def test_secret_redaction_and_json_extraction_with_think_tags(self) -> None:
         fake_key = "sk-test-secret-9876543210abcdef"
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": fake_key}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {
+                ENV_LLM_API_KEY: fake_key,
+                ENV_LLM_BASE_URL: "https://api.deepseek.com/v1",
+                ENV_LLM_MODEL: "deepseek-chat",
+            },
+            clear=False,
+        ):
             scrubbed = redact_secrets(f"Authorization: Bearer {fake_key}; raw={fake_key}; url=https://x?key=mysecretval123")
             self.assertNotIn(fake_key, scrubbed)
             self.assertNotIn("mysecretval123", scrubbed)
             self.assertIn("[REDACTED]", scrubbed)
 
             # Error message from call_chat_completion also scrubs leaked key
-            ep = resolve_endpoint("DeepSeek")
+            ep = resolve_endpoint("llm")
             assert ep is not None
             with mock.patch("urllib.request.urlopen", side_effect=OSError(f"failed with {fake_key}")):
                 with self.assertRaises(RuntimeError) as ctx:
@@ -219,7 +234,7 @@ class TestEvalTasksAndValidators(unittest.TestCase):
         )
 
         # Positive path for all 8 tasks
-        dummy_ep = ModelEndpoint("Google-Gemini", "gemini-3.5-flash-lite", "https://example.invalid/v1", "GEMINI_API_KEY")
+        dummy_ep = ModelEndpoint("Google-Gemini", "gemini-3.5-flash-lite", "https://example.invalid/v1")
         for case in suite:
             resp = _mock_perfect_response(dummy_ep, case.system_prompt, case.user_prompt, 0.05, 30)
             parsed = extract_json_object(str(resp["content"]))
@@ -275,21 +290,11 @@ class TestEvalTasksAndValidators(unittest.TestCase):
 
 
 class TestMultiModelEvalEndToEndMock(unittest.TestCase):
-    def test_twelve_vendor_mock_matrix_and_cli_integration(self) -> None:
-        # Configure 10 cloud keys + reachable Ollama + leave MiniMax unconfigured to test mixed status reporting
+    def test_unified_llm_eval_and_cli_integration(self) -> None:
         env_patch = {
-            "GEMINI_API_KEY": "AIzaSyDummyKeyForUnitTest1234567890",
-            "GOOGLE_API_KEY": "",
-            "DEEPSEEK_API_KEY": "sk-dummy-deepseek-1234567890",
-            "DASHSCOPE_API_KEY": "sk-dummy-qwen-1234567890",
-            "ZHIPU_API_KEY": "zhipu-dummy-key-1234567890",
-            "MOONSHOT_API_KEY": "sk-dummy-kimi-1234567890",
-            "ARK_API_KEY": "ark-dummy-doubao-1234567890",
-            "MINIMAX_API_KEY": "",  # intentionally unconfigured
-            "SILICONFLOW_API_KEY": "sk-dummy-sf-1234567890",
-            "OPENROUTER_API_KEY": "sk-or-v1-dummy-1234567890",
-            "OPENAI_API_KEY": "sk-dummy-openai-1234567890",
-            "GROQ_API_KEY": "gsk_dummy_groq_1234567890",
+            ENV_LLM_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+            ENV_LLM_API_KEY: "AIzaSyDummyKeyForUnitTest1234567890",
+            ENV_LLM_MODEL: "gemini-3.5-flash-lite",
         }
 
         with tempfile.TemporaryDirectory() as td:
@@ -297,58 +302,64 @@ class TestMultiModelEvalEndToEndMock(unittest.TestCase):
             log_path = Path(td) / "eval_log.json"
 
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                with mock.patch("layout_polish.agent.llm_client.probe_local_service", return_value=(True, "reachable")):
-                    res = run_multi_model_eval(
-                        samples_dir=ROOT / "samples",
-                        md_out=md_path,
-                        log_out=log_path,
-                        probe_local=True,
-                        chat_fn=_mock_perfect_response,
-                        reproduce_command="python scripts/eval_models.py",
-                    )
+                res = run_multi_model_eval(
+                    samples_dir=ROOT / "samples",
+                    md_out=md_path,
+                    log_out=log_path,
+                    probe_local=True,
+                    chat_fn=_mock_perfect_response,
+                    reproduce_command="python scripts/eval_models.py",
+                )
 
             log = res["log"]
-            self.assertEqual(log["summary"]["total_vendors"], 12)
-            self.assertEqual(log["summary"]["tested_vendors"], 11)
-            self.assertEqual(log["summary"]["passed_vendors"], 11)
-            self.assertEqual(log["summary"]["skipped_vendors"], 1)
-
-            by_v = {v["vendor"]: v for v in log["vendors"]}
-            self.assertEqual(by_v["MiniMax"]["status"], "SKIPPED_UNCONFIGURED")
-            self.assertEqual(by_v["MiniMax"]["pending_env"], "MINIMAX_API_KEY")
-            self.assertEqual(by_v["Google-Gemini"]["status"], "PASS")
-            self.assertEqual(by_v["DeepSeek"]["tasks_passed"], 8)
-            self.assertEqual(by_v["Ollama-Local"]["status"], "PASS")
+            self.assertEqual(log["summary"]["total_vendors"], 1)
+            self.assertEqual(log["summary"]["tested_vendors"], 1)
+            self.assertEqual(log["summary"]["passed_vendors"], 1)
+            self.assertEqual(log["summary"]["skipped_vendors"], 0)
+            self.assertEqual(log["vendors"][0]["vendor"], "Google-Gemini")
+            self.assertEqual(log["vendors"][0]["status"], "PASS")
+            self.assertEqual(log["vendors"][0]["tasks_passed"], 8)
 
             # Verify zero secrets appear in saved Markdown & JSON log
             md_txt = md_path.read_text(encoding="utf-8")
             log_txt = log_path.read_text(encoding="utf-8")
-            for secret_val in env_patch.values():
-                if secret_val:
-                    self.assertNotIn(secret_val, md_txt)
-                    self.assertNotIn(secret_val, log_txt)
+            self.assertNotIn(env_patch[ENV_LLM_API_KEY], md_txt)
+            self.assertNotIn(env_patch[ENV_LLM_API_KEY], log_txt)
             self.assertIn("Google-Gemini", md_txt)
-            self.assertIn("SiliconFlow", md_txt)
-            self.assertIn("OpenRouter", md_txt)
-            self.assertIn("MINIMAX_API_KEY", md_txt)
+            self.assertIn(ENV_LLM_API_KEY, md_txt)
 
-            # Verify Ollama unreachable produces SKIPPED_LOCAL_UNAVAILABLE fast
-            with mock.patch("layout_polish.agent.llm_client.probe_local_service", return_value=(False, "conn refused")):
-                st = describe_endpoint_status(resolve_endpoint("Ollama-Local"), probe_local=True)  # type: ignore[arg-type]
-                self.assertFalse(st["ready"])
+            # Verify missing LLM_API_KEY produces SKIPPED_UNCONFIGURED
+            with mock.patch.dict(os.environ, {ENV_LLM_API_KEY: "", ENV_LLM_BASE_URL: "https://api.deepseek.com/v1"}, clear=False):
+                res_skip = run_multi_model_eval(
+                    samples_dir=ROOT / "samples",
+                    md_out=None,
+                    log_out=None,
+                    probe_local=False,
+                    chat_fn=_mock_perfect_response,
+                )
+                self.assertEqual(res_skip["log"]["vendors"][0]["status"], "SKIPPED_UNCONFIGURED")
+                self.assertEqual(res_skip["log"]["vendors"][0]["pending_env"], ENV_LLM_API_KEY)
+
+            # Verify local Ollama unreachable produces SKIPPED_LOCAL_UNAVAILABLE fast
+            with mock.patch.dict(os.environ, {ENV_LLM_BASE_URL: "http://127.0.0.1:11434/v1", ENV_LLM_API_KEY: ""}, clear=False):
+                with mock.patch("layout_polish.agent.llm_client.probe_local_service", return_value=(False, "conn refused")):
+                    st = describe_endpoint_status(resolve_endpoint("llm"), probe_local=True)  # type: ignore[arg-type]
+                    self.assertFalse(st["ready"])
+                    self.assertTrue(st["is_local"])
 
             # Verify CLI `layout-polish eval-models` works end-to-end with mocked completion
             buf = io.StringIO()
             cli_md = Path(td) / "cli_matrix.md"
             cli_log = Path(td) / "cli_log.json"
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                with mock.patch("layout_polish.agent.eval_matrix.call_chat_completion", side_effect=lambda ep, sp, up, temperature=0.05, timeout=45: _mock_perfect_response(ep, sp, up, temperature, timeout)):
+                with mock.patch(
+                    "layout_polish.agent.eval_matrix.call_chat_completion",
+                    side_effect=lambda ep, sp, up, temperature=0.05, timeout=45: _mock_perfect_response(ep, sp, up, temperature, timeout),
+                ):
                     with redirect_stdout(buf):
                         rc = cli_main(
                             [
                                 "eval-models",
-                                "--vendors",
-                                "Google-Gemini,SiliconFlow,MiniMax",
                                 "--tasks",
                                 "m4_implicit_diff_stm32,m1_pin_labels_usbhub",
                                 "--no-local-probe",
@@ -360,9 +371,8 @@ class TestMultiModelEvalEndToEndMock(unittest.TestCase):
                         )
             self.assertEqual(rc, 0)
             cli_out = json.loads(buf.getvalue())
-            self.assertEqual(cli_out["summary"]["total_vendors"], 3)
-            self.assertEqual(cli_out["summary"]["passed_vendors"], 2)
-            self.assertEqual(cli_out["summary"]["skipped_vendors"], 1)
+            self.assertEqual(cli_out["summary"]["total_vendors"], 1)
+            self.assertEqual(cli_out["summary"]["passed_vendors"], 1)
 
     def test_scripts_eval_models_cli_help(self) -> None:
         proc = subprocess.run(

@@ -1,4 +1,14 @@
-"""Provider-agnostic OpenAI-compatible LLM client for multi-vendor evaluation."""
+"""Unified OpenAI-compatible LLM client for LayoutPolish Agent.
+
+All model providers (Google Gemini, DeepSeek, OpenAI, Qwen, Zhipu, Kimi,
+SiliconFlow, OpenRouter, third-party relays, and local Ollama / vLLM) are
+configured through three standard environment variables:
+
+- ``LLM_BASE_URL``: OpenAI-compatible API base URL
+  (default: ``https://generativelanguage.googleapis.com/v1beta/openai/``)
+- ``LLM_API_KEY``: API key (optional for local endpoints such as Ollama / vLLM)
+- ``LLM_MODEL``: Target model identifier (default: ``gemini-3.5-flash-lite``)
+"""
 
 from __future__ import annotations
 
@@ -7,6 +17,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,7 +25,21 @@ from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-RECOMMENDED_VENDOR = "Google-Gemini"
+
+ENV_LLM_BASE_URL = "LLM_BASE_URL"
+ENV_LLM_API_KEY = "LLM_API_KEY"
+ENV_LLM_MODEL = "LLM_MODEL"
+
+DEFAULT_LLM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_PROVIDER_NAME = "OpenAI-Compatible"
+RECOMMENDED_VENDOR = "llm"
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+
+class LLMConfigError(ValueError):
+    """Raised when required LLM environment variables are missing or malformed."""
 
 
 def default_env_file() -> Path:
@@ -85,84 +110,95 @@ def save_env_key(env_var: str, value: str, env_path: Path | None = None) -> Path
     return target
 
 
+def is_local_base_url(base_url: str) -> bool:
+    """Return True when ``base_url`` points to a local service (e.g., Ollama / vLLM / LM Studio)."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in _LOCAL_HOSTS or host.endswith(".local")
+
+
+def infer_provider_label(base_url: str) -> str:
+    """Infer a concise human-readable provider label from ``base_url``."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return DEFAULT_PROVIDER_NAME
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return DEFAULT_PROVIDER_NAME
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if "generativelanguage.googleapis.com" in host:
+        return "Google-Gemini"
+    if "deepseek.com" in host:
+        return "DeepSeek"
+    if "api.openai.com" in host:
+        return "OpenAI"
+    if "dashscope.aliyuncs.com" in host:
+        return "Alibaba-Qwen"
+    if "bigmodel.cn" in host:
+        return "Zhipu-GLM"
+    if "moonshot.cn" in host:
+        return "Moonshot-Kimi"
+    if "volces.com" in host:
+        return "ByteDance-Doubao"
+    if "minimax" in host:
+        return "MiniMax"
+    if "siliconflow" in host:
+        return "SiliconFlow"
+    if "openrouter.ai" in host:
+        return "OpenRouter"
+    if "groq.com" in host:
+        return "Groq"
+    if is_local_base_url(raw):
+        if port == 11434:
+            return "Ollama-Local"
+        if port == 8000:
+            return "vLLM-Local"
+        return "Local-LLM"
+    return DEFAULT_PROVIDER_NAME
+
+
 @dataclass
 class ModelEndpoint:
-    vendor: str
-    model: str
-    base_url: str
-    api_key_env: str
-    fallback_key_envs: tuple[str, ...] = ()
+    """Normalized OpenAI-compatible model endpoint configuration."""
+
+    vendor: str = DEFAULT_PROVIDER_NAME
+    model: str = DEFAULT_LLM_MODEL
+    base_url: str = DEFAULT_LLM_BASE_URL
+    api_key_env: str = ENV_LLM_API_KEY
+    api_key: str = ""
 
     @property
-    def env_prefix(self) -> str:
-        if self.api_key_env.endswith("_API_KEY"):
-            return self.api_key_env[: -len("_API_KEY")]
-        return self.api_key_env
-
-    @property
-    def base_url_env(self) -> str:
-        return f"{self.env_prefix}_BASE_URL"
-
-    @property
-    def model_env(self) -> str:
-        return f"{self.env_prefix}_MODEL"
+    def is_local(self) -> bool:
+        return is_local_base_url(self.base_url)
 
 
-# Featured example model (Google-Gemini) is placed first.
+# Reference presets for UI quick-fill and documentation (all share LLM_BASE_URL / LLM_API_KEY / LLM_MODEL).
 DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
-    ModelEndpoint(
-        "Google-Gemini",
-        "gemini-3.5-flash-lite",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        "GEMINI_API_KEY",
-        fallback_key_envs=("GOOGLE_API_KEY",),
-    ),
-    ModelEndpoint("DeepSeek", "deepseek-chat", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
-    ModelEndpoint(
-        "Alibaba-Qwen",
-        "qwen-plus",
-        "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "DASHSCOPE_API_KEY",
-        fallback_key_envs=("QWEN_API_KEY",),
-    ),
-    ModelEndpoint(
-        "Zhipu-GLM",
-        "glm-4-plus",
-        "https://open.bigmodel.cn/api/paas/v4",
-        "ZHIPU_API_KEY",
-        fallback_key_envs=("GLM_API_KEY",),
-    ),
-    ModelEndpoint(
-        "Moonshot-Kimi",
-        "moonshot-v1-32k",
-        "https://api.moonshot.cn/v1",
-        "MOONSHOT_API_KEY",
-        fallback_key_envs=("KIMI_API_KEY",),
-    ),
-    ModelEndpoint(
-        "ByteDance-Doubao",
-        "doubao-pro-32k",
-        "https://ark.cn-beijing.volces.com/api/v3",
-        "ARK_API_KEY",
-        fallback_key_envs=("DOUBAO_API_KEY",),
-    ),
-    ModelEndpoint("MiniMax", "MiniMax-Text-01", "https://api.minimax.chat/v1", "MINIMAX_API_KEY"),
-    ModelEndpoint(
-        "SiliconFlow",
-        "Qwen/Qwen2.5-72B-Instruct",
-        "https://api.siliconflow.cn/v1",
-        "SILICONFLOW_API_KEY",
-    ),
-    ModelEndpoint("OpenRouter", "openai/gpt-4o-mini", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-    ModelEndpoint("OpenAI", "gpt-4o-mini", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ModelEndpoint("Groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-    ModelEndpoint("Ollama-Local", "qwen2.5:14b", "http://127.0.0.1:11434/v1", "OLLAMA_API_KEY"),
+    ModelEndpoint("Google-Gemini", DEFAULT_LLM_MODEL, DEFAULT_LLM_BASE_URL),
+    ModelEndpoint("DeepSeek", "deepseek-chat", "https://api.deepseek.com/v1"),
+    ModelEndpoint("OpenAI", "gpt-4o-mini", "https://api.openai.com/v1"),
+    ModelEndpoint("Alibaba-Qwen", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ModelEndpoint("Zhipu-GLM", "glm-4-plus", "https://open.bigmodel.cn/api/paas/v4"),
+    ModelEndpoint("Moonshot-Kimi", "moonshot-v1-32k", "https://api.moonshot.cn/v1"),
+    ModelEndpoint("SiliconFlow", "Qwen/Qwen2.5-72B-Instruct", "https://api.siliconflow.cn/v1"),
+    ModelEndpoint("OpenRouter", "openai/gpt-4o-mini", "https://openrouter.ai/api/v1"),
+    ModelEndpoint("Ollama-Local", "qwen2.5:14b", "http://127.0.0.1:11434/v1"),
+    ModelEndpoint("vLLM-Local", "Qwen/Qwen2.5-14B-Instruct", "http://127.0.0.1:8000/v1"),
 ]
 
 VENDOR_ALIASES: dict[str, str] = {
     "gemini": "Google-Gemini",
     "google": "Google-Gemini",
     "deepseek": "DeepSeek",
+    "openai": "OpenAI",
     "qwen": "Alibaba-Qwen",
     "alibaba": "Alibaba-Qwen",
     "dashscope": "Alibaba-Qwen",
@@ -170,16 +206,13 @@ VENDOR_ALIASES: dict[str, str] = {
     "zhipu": "Zhipu-GLM",
     "kimi": "Moonshot-Kimi",
     "moonshot": "Moonshot-Kimi",
-    "doubao": "ByteDance-Doubao",
-    "ark": "ByteDance-Doubao",
-    "bytedance": "ByteDance-Doubao",
-    "minimax": "MiniMax",
     "siliconflow": "SiliconFlow",
     "openrouter": "OpenRouter",
-    "openai": "OpenAI",
-    "groq": "Groq",
     "ollama": "Ollama-Local",
+    "vllm": "vLLM-Local",
 }
+
+_GENERIC_LLM_NAMES = frozenset({"llm", "default", "auto", "openai-compatible", "openai_compatible"})
 
 _SECRET_PATTERN_RES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{6,}", re.I), r"\1[REDACTED]"),
@@ -192,11 +225,9 @@ _SECRET_PATTERN_RES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _collect_known_secrets(extra_secrets: Sequence[str] = ()) -> list[str]:
     secrets: set[str] = set()
-    for ep in DEFAULT_VENDOR_PRESETS:
-        for env_name in (ep.api_key_env, *ep.fallback_key_envs):
-            val = (os.environ.get(env_name) or "").strip()
-            if len(val) >= 6:
-                secrets.add(val)
+    llm_key = (os.environ.get(ENV_LLM_API_KEY) or "").strip()
+    if len(llm_key) >= 6:
+        secrets.add(llm_key)
     for k, v in os.environ.items():
         ku = k.upper()
         if any(tok in ku for tok in ("API_KEY", "SECRET", "TOKEN")) and v and len(v.strip()) >= 8:
@@ -222,7 +253,7 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def get_preset_endpoint(vendor: str) -> ModelEndpoint | None:
-    """Return the static preset definition for ``vendor`` (case-insensitive & aliases supported)."""
+    """Return a reference preset definition for ``vendor`` (case-insensitive & aliases supported)."""
     target = vendor.strip()
     if not target:
         return None
@@ -233,33 +264,150 @@ def get_preset_endpoint(vendor: str) -> ModelEndpoint | None:
     return None
 
 
-def get_endpoint_api_key(endpoint: ModelEndpoint) -> str:
-    """Read the primary or fallback API key from ``os.environ``."""
-    for env_name in (endpoint.api_key_env, *endpoint.fallback_key_envs):
-        val = (os.environ.get(env_name) or "").strip()
-        if val:
-            return val
-    return ""
+def get_endpoint_api_key(endpoint: ModelEndpoint | None = None) -> str:
+    """Read the API key from ``endpoint.api_key`` or unified ``LLM_API_KEY``."""
+    if endpoint is not None and endpoint.api_key.strip():
+        return endpoint.api_key.strip()
+    return (os.environ.get(ENV_LLM_API_KEY) or "").strip()
+
+
+def validate_endpoint(endpoint: ModelEndpoint, *, require_api_key: bool = True) -> None:
+    """Validate an OpenAI-compatible endpoint configuration, raising ``LLMConfigError`` on issues."""
+    base_url = (endpoint.base_url or "").strip()
+    model = (endpoint.model or "").strip()
+    api_key = get_endpoint_api_key(endpoint)
+
+    if not base_url:
+        raise LLMConfigError(
+            f"未配置环境变量 {ENV_LLM_BASE_URL}（OpenAI 兼容接口地址），"
+            f"例如 {ENV_LLM_BASE_URL}={DEFAULT_LLM_BASE_URL}"
+        )
+    if any(c in base_url for c in " \t\r\n"):
+        raise LLMConfigError(
+            f"{ENV_LLM_BASE_URL} 格式异常（包含空白或换行字符）：{base_url!r}"
+        )
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LLMConfigError(
+            f"{ENV_LLM_BASE_URL} 格式异常（当前值：{base_url!r}），"
+            f"必须是以 http:// 或 https:// 开头的完整接口地址，例如 {DEFAULT_LLM_BASE_URL}"
+        )
+
+    if not model or any(c in model for c in "\r\n"):
+        raise LLMConfigError(
+            f"未配置环境变量 {ENV_LLM_MODEL}（或格式异常），"
+            f"请在 .env 中指定模型名称，例如 {ENV_LLM_MODEL}={DEFAULT_LLM_MODEL}"
+        )
+
+    if any(c in api_key for c in "\r\n"):
+        raise LLMConfigError(f"{ENV_LLM_API_KEY} 格式异常（不能包含换行符）")
+
+    if require_api_key and not is_local_base_url(base_url) and not api_key:
+        raise LLMConfigError(
+            f"未配置环境变量 {ENV_LLM_API_KEY}（当前接口：{base_url}，模型：{model}）。"
+            f"请在 .env 中填入有效密钥；若使用本地 Ollama/vLLM，请将 {ENV_LLM_BASE_URL} 设为本地地址（如 http://127.0.0.1:11434/v1）"
+        )
 
 
 def is_endpoint_configured(endpoint: ModelEndpoint) -> bool:
-    return endpoint.vendor == "Ollama-Local" or bool(get_endpoint_api_key(endpoint))
+    """Return True if ``endpoint`` passes configuration checks and is ready to call."""
+    try:
+        validate_endpoint(endpoint, require_api_key=True)
+        return True
+    except LLMConfigError:
+        return False
 
 
-def resolve_endpoint(vendor: str) -> ModelEndpoint | None:
-    """Resolve ``vendor`` applying optional ``<PREFIX>_BASE_URL`` / ``<PREFIX>_MODEL`` env overrides."""
-    preset = get_preset_endpoint(vendor)
+def resolve_llm_endpoint(
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    vendor: str | None = None,
+    strict: bool = False,
+) -> ModelEndpoint:
+    """Build a ``ModelEndpoint`` from unified ``LLM_BASE_URL`` / ``LLM_API_KEY`` / ``LLM_MODEL``."""
+    resolved_url = (
+        base_url.strip()
+        if base_url is not None and base_url.strip()
+        else (os.environ.get(ENV_LLM_BASE_URL) or "").strip() or DEFAULT_LLM_BASE_URL
+    )
+    resolved_model = (
+        model.strip()
+        if model is not None and model.strip()
+        else (os.environ.get(ENV_LLM_MODEL) or "").strip() or DEFAULT_LLM_MODEL
+    )
+    resolved_key = api_key.strip() if api_key is not None else (os.environ.get(ENV_LLM_API_KEY) or "").strip()
+    resolved_vendor = (vendor or "").strip() or infer_provider_label(resolved_url)
+    ep = ModelEndpoint(
+        vendor=resolved_vendor,
+        model=resolved_model,
+        base_url=resolved_url,
+        api_key_env=ENV_LLM_API_KEY,
+        api_key=resolved_key,
+    )
+    if strict:
+        validate_endpoint(ep, require_api_key=True)
+    return ep
+
+
+def resolve_endpoint(vendor: str | None = None) -> ModelEndpoint | None:
+    """Resolve an active OpenAI-compatible endpoint.
+
+    - ``None`` / ``""`` / ``"llm"`` / ``"default"`` / ``"openai-compatible"`` reads
+      ``LLM_BASE_URL``, ``LLM_MODEL``, and ``LLM_API_KEY`` directly.
+    - ``"rules"`` / ``"offline"`` returns ``None``.
+    - A known preset name (e.g. ``"Google-Gemini"``, ``"DeepSeek"``, ``"Ollama-Local"``)
+      uses ``LLM_BASE_URL`` / ``LLM_MODEL`` when configured in the environment, falling back
+      to that preset's reference URL/model while always reading ``LLM_API_KEY``.
+    """
+    target = (vendor or "").strip()
+    low = target.lower()
+    if low in ("rules", "offline"):
+        return None
+    if not target or low in _GENERIC_LLM_NAMES:
+        return resolve_llm_endpoint()
+
+    preset = get_preset_endpoint(target)
     if preset is None:
         return None
-    base_url = (os.environ.get(preset.base_url_env) or "").strip() or preset.base_url
-    model = (os.environ.get(preset.model_env) or "").strip() or preset.model
+
+    env_url = (os.environ.get(ENV_LLM_BASE_URL) or "").strip()
+    env_model = (os.environ.get(ENV_LLM_MODEL) or "").strip()
     return ModelEndpoint(
         vendor=preset.vendor,
-        model=model,
-        base_url=base_url,
-        api_key_env=preset.api_key_env,
-        fallback_key_envs=preset.fallback_key_envs,
+        model=env_model or preset.model,
+        base_url=env_url or preset.base_url,
+        api_key_env=ENV_LLM_API_KEY,
     )
+
+
+def save_llm_config(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    env_path: Path | None = None,
+) -> ModelEndpoint:
+    """Validate and persist unified ``LLM_BASE_URL`` / ``LLM_API_KEY`` / ``LLM_MODEL`` to `.env`."""
+    if base_url is not None:
+        clean_url = base_url.strip()
+        if clean_url:
+            parsed = urllib.parse.urlparse(clean_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(c in clean_url for c in " \t\r\n"):
+                raise LLMConfigError(
+                    f"{ENV_LLM_BASE_URL} 格式异常（当前值：{clean_url!r}），"
+                    f"必须是以 http:// 或 https:// 开头的完整接口地址"
+                )
+        save_env_key(ENV_LLM_BASE_URL, clean_url, env_path=env_path)
+    if model is not None:
+        clean_model = model.strip()
+        if any(c in clean_model for c in "\r\n"):
+            raise LLMConfigError(f"{ENV_LLM_MODEL} 格式异常（不能包含换行符）")
+        save_env_key(ENV_LLM_MODEL, clean_model, env_path=env_path)
+    if api_key is not None:
+        save_env_key(ENV_LLM_API_KEY, api_key.strip(), env_path=env_path)
+    return resolve_llm_endpoint()
 
 
 def _extract_http_error_detail(err: urllib.error.HTTPError) -> str:
@@ -286,7 +434,8 @@ def _extract_http_error_detail(err: urllib.error.HTTPError) -> str:
 
 
 def probe_local_service(endpoint: ModelEndpoint, timeout: float = 2.0) -> tuple[bool, str]:
-    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama) is reachable."""
+    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama / vLLM) is reachable."""
+    validate_endpoint(endpoint, require_api_key=False)
     url = endpoint.base_url.rstrip("/") + "/models"
     headers = {"Accept": "application/json", "User-Agent": "LayoutPolish-Agent/0.1"}
     api_key = get_endpoint_api_key(endpoint)
@@ -310,30 +459,40 @@ def probe_local_service(endpoint: ModelEndpoint, timeout: float = 2.0) -> tuple[
 
 def describe_endpoint_status(endpoint: ModelEndpoint, *, probe_local: bool = False) -> dict[str, Any]:
     """Return non-secret configuration & readiness metadata for ``endpoint``."""
-    is_local = endpoint.vendor == "Ollama-Local"
+    is_local = endpoint.is_local
+    config_error = ""
+    try:
+        validate_endpoint(endpoint, require_api_key=False)
+    except LLMConfigError as exc:
+        config_error = str(exc)
+
     has_key = bool(get_endpoint_api_key(endpoint))
-    if is_local:
+    if config_error:
+        ready = False
+        reason = config_error
+        pending = ENV_LLM_BASE_URL if ENV_LLM_BASE_URL in config_error else ENV_LLM_MODEL
+    elif is_local:
         if probe_local:
             ok, msg = probe_local_service(endpoint)
             ready = ok
             reason = msg if ok else f"本地服务不可达（{msg}）"
-            pending = "" if ok else f"启动本地 Ollama 服务并拉取模型 {endpoint.model}（可选配 {endpoint.base_url_env} / {endpoint.model_env}）"
+            pending = "" if ok else f"启动本地 OpenAI 兼容服务（{endpoint.base_url}）并确认模型 {endpoint.model} 可用"
         else:
             ready = True
-            reason = "local preset"
+            reason = "local OpenAI-compatible endpoint"
             pending = ""
     else:
         ready = has_key
-        reason = "API Key configured" if has_key else f"未配置环境变量 {endpoint.api_key_env}"
-        pending_envs = [endpoint.api_key_env, *endpoint.fallback_key_envs]
-        pending = "" if has_key else " / ".join(pending_envs)
+        reason = f"{ENV_LLM_API_KEY} configured" if has_key else f"未配置环境变量 {ENV_LLM_API_KEY}"
+        pending = "" if has_key else ENV_LLM_API_KEY
 
     return {
         "vendor": endpoint.vendor,
         "model": endpoint.model,
         "base_url": endpoint.base_url,
-        "api_key_env": endpoint.api_key_env,
-        "fallback_key_envs": list(endpoint.fallback_key_envs),
+        "api_key_env": ENV_LLM_API_KEY,
+        "base_url_env": ENV_LLM_BASE_URL,
+        "model_env": ENV_LLM_MODEL,
         "is_local": is_local,
         "configured": is_endpoint_configured(endpoint),
         "ready": ready,
@@ -365,10 +524,9 @@ def call_chat_completion(
     temperature: float = 0.1,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    """Send a chat completion request using only Python stdlib (`urllib`)."""
+    """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`)."""
+    validate_endpoint(endpoint, require_api_key=True)
     api_key = get_endpoint_api_key(endpoint)
-    if not api_key and endpoint.vendor != "Ollama-Local":
-        raise RuntimeError(f"未配置环境变量 {endpoint.api_key_env}（厂商：{endpoint.vendor}）")
 
     url = endpoint.base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(
@@ -400,17 +558,21 @@ def call_chat_completion(
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         hint = ""
         if "generativelanguage.googleapis.com" in endpoint.base_url:
-            hint = "（若使用官方 Gemini 接口，请确认代理节点可正常访问 Google，或在设置中改填兼容 OpenAI 的中转 Base URL）"
+            hint = f"（若使用官方 Gemini 兼容接口，请确认网络可访问 Google，或在 .env 中修改 {ENV_LLM_BASE_URL} 为兼容中转地址）"
         safe_err = redact_secrets(str(err), [api_key])
         raise RuntimeError(f"{endpoint.vendor} 网络连接失败：{safe_err}{hint}") from err
 
-    msg = data["choices"][0]["message"]
-    content = _normalize_message_content(msg.get("content"))
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"{endpoint.vendor} 返回格式异常：缺少 choices 字段")
+    msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+    content = _normalize_message_content(msg.get("content") if isinstance(msg, dict) else None)
     return {"vendor": endpoint.vendor, "model": endpoint.model, "content": content, "usage": data.get("usage")}
 
 
 def test_endpoint(endpoint: ModelEndpoint, timeout: int = 20) -> dict[str, Any]:
     """Run a lightweight connectivity ping against ``endpoint``."""
+    validate_endpoint(endpoint, require_api_key=True)
     t0 = time.perf_counter()
     res = call_chat_completion(
         endpoint,

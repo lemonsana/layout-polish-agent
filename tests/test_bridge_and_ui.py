@@ -462,15 +462,16 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         mdata = json.loads(raw)
         models = mdata["models"]
         self.assertEqual(models[0]["id"], "rules")
-        self.assertEqual(len(models), 13)  # rules + 12 OpenAI-compatible vendors
-        self.assertEqual(mdata["recommended_vendor"], "Google-Gemini")
+        self.assertEqual(len(models), 2)  # rules + unified OpenAI-compatible LLM
+        self.assertEqual(mdata["recommended_vendor"], "llm")
+        self.assertGreaterEqual(len(mdata.get("presets") or []), 8)
 
         # Cached T6 matrix GET
         code_ev, _, raw_ev = _http_request(self.base_url, "/api/eval-models", headers=self._auth_headers())
         self.assertEqual(code_ev, 200)
         ev_data = json.loads(raw_ev)
         self.assertTrue(ev_data["ok"])
-        self.assertEqual(len(ev_data["live_readiness"]), 12)
+        self.assertEqual(len(ev_data["live_readiness"]), 1)
 
         # Full 4+1 audit via /api/chat (M1-M5 + .esch2)
         code_au, _, raw_au = _http_request(
@@ -615,14 +616,15 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         self.assertEqual(code_html_qs, 200)
 
     def test_models_key_test_endpoint_and_redaction(self) -> None:
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": ""}, clear=False):
             code1, _, raw1 = _http_request(
                 self.base_url,
                 "/api/models/key",
                 method="POST",
                 payload={
-                    "vendor": "Google-Gemini",
+                    "vendor": "llm",
                     "api_key": "AIza-dummy-key-1234567890",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
                     "model": "gemini-3.5-flash-lite",
                 },
                 headers=self._auth_headers(),
@@ -637,7 +639,7 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                     self.base_url,
                     "/api/models/test",
                     method="POST",
-                    payload={"vendor": "Google-Gemini"},
+                    payload={"vendor": "llm"},
                     headers=self._auth_headers(),
                 )
             self.assertEqual(code2, 200)
@@ -645,7 +647,7 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
 
     def test_eval_models_post_mock_and_chat_llm_fallback(self) -> None:
         # Unconfigured LLM falls back cleanly to rule engine with a notice
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "", "LLM_BASE_URL": "https://api.deepseek.com/v1"}, clear=False):
             code, _, raw = _http_request(
                 self.base_url,
                 "/api/chat",
@@ -653,7 +655,7 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                 payload={
                     "message": "帮我倒 45 度角修复直角走线",
                     "project": str(SAMPLES_DIR / "usb_hub_board"),
-                    "model": "DeepSeek",
+                    "model": "llm",
                     "yolo": False,
                 },
                 headers=self._auth_headers(),
@@ -672,7 +674,15 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIza-dummy-eval-123456"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LLM_API_KEY": "AIza-dummy-eval-123456",
+                "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "LLM_MODEL": "gemini-3.5-flash-lite",
+            },
+            clear=False,
+        ):
             with mock.patch(
                 "layout_polish.agent.eval_matrix.call_chat_completion",
                 return_value={"vendor": "Google-Gemini", "model": "gemini-3.5-flash-lite", "content": fake_m4, "usage": None},
@@ -682,7 +692,6 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                     "/api/eval-models",
                     method="POST",
                     payload={
-                        "vendors": ["Google-Gemini"],
                         "tasks": ["m4_implicit_diff_stm32"],
                         "probe_local": False,
                         "save": False,

@@ -1055,7 +1055,7 @@
       const diskProjects = projRes.projects || [];
       const liveEntry = LiveCanvasBridge.isAvailable() ? makeLiveCanvasProject(liveCtx) : null;
       projectsCache = liveEntry ? [liveEntry, ...diskProjects] : diskProjects;
-      const recVendor = modRes.recommended_vendor || "Google-Gemini";
+      const recVendor = modRes.recommended_vendor || "llm";
       const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
       if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
         state.model = recModel.id;
@@ -1105,19 +1105,19 @@
     if (!cur) return;
     if (dom.modelNameInput) {
       dom.modelNameInput.placeholder = "默认 " + (cur.default_model || cur.model || "");
-      dom.modelNameInput.value = cur.model && cur.default_model && cur.model !== cur.default_model ? cur.model : "";
+      dom.modelNameInput.value = cur.model || "";
     }
     if (dom.baseUrlInput) {
-      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "接口地址 Base URL（可选）";
-      dom.baseUrlInput.value = cur.base_url && cur.default_base_url && cur.base_url !== cur.default_base_url ? cur.base_url : "";
+      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "OpenAI 兼容接口地址 (LLM_BASE_URL)";
+      dom.baseUrlInput.value = cur.base_url || "";
     }
     if (dom.apiKeyInput) {
       if (cur.is_local) {
-        dom.apiKeyInput.placeholder = "本地 Ollama 无需填写 Key（可直接点击「测试」）";
+        dom.apiKeyInput.placeholder = "本地 Ollama/vLLM 无需填写 Key（可直接点击「测试」）";
       } else {
         dom.apiKeyInput.placeholder = cur.configured
-          ? "已配置 Key（留空保存保留原 Key，或填新 Key 覆盖）"
-          : "粘贴 " + (cur.env || "API Key");
+          ? "已配置 LLM_API_KEY（留空保存保留原 Key，或填新 Key 覆盖）"
+          : "粘贴 " + (cur.env || "LLM_API_KEY");
       }
     }
   }
@@ -1140,8 +1140,8 @@
       dom.vendorSelect.value = prev;
     } else if (state.model !== "rules" && Array.from(dom.vendorSelect.options).some((o) => o.value === state.model)) {
       dom.vendorSelect.value = state.model;
-    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "Google-Gemini")) {
-      dom.vendorSelect.value = "Google-Gemini";
+    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "llm")) {
+      dom.vendorSelect.value = "llm";
     }
     syncVendorAdvancedInputs();
   }

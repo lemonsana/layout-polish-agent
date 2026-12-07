@@ -44,30 +44,32 @@ $env:PYTHONPATH = "src"
 python -m layout_polish.cli --help
 ```
 
-### 大模型配置（默认案例模型：Google-Gemini）
+### 大模型配置（统一 OpenAI 兼容规范）
 
-在仓库根目录创建本地 `.env`（已被 `.gitignore` 忽略，永不上传 Git）或配置对应环境变量即可：
+复制仓库根目录的 [.env.example](./.env.example) 为本地 `.env`（已被 `.gitignore` 忽略，永不上传 Git），只需配置 3 个通用环境变量即可接入任意 OpenAI 兼容服务（包括各厂商官方接口、第三方中转站以及本地 Ollama / vLLM）：
 
 ```dotenv
-# 案例默认推荐模型（Google AI Studio 免费 Key，默认使用 gemini-3.5-flash-lite）
-GEMINI_API_KEY=your_gemini_api_key
-# 可选：自定义模型名或国内兼容 OpenAI 的中转 Base URL
-# GEMINI_MODEL=gemini-3.5-flash
-# GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
-
-# 同样支持 DeepSeek / 通义千问 / 智谱 / Kimi / 豆包 / MiniMax / SiliconFlow / OpenRouter / OpenAI / Groq / 本地 Ollama
-# DEEPSEEK_API_KEY=your_deepseek_key
-# DASHSCOPE_API_KEY=your_qwen_key
-# ZHIPU_API_KEY=your_zhipu_key
-# MOONSHOT_API_KEY=your_kimi_key
-# ARK_API_KEY=your_doubao_key
-# MINIMAX_API_KEY=your_minimax_key
-# SILICONFLOW_API_KEY=your_siliconflow_key
-# OPENROUTER_API_KEY=your_openrouter_key
-# OPENAI_API_KEY=your_openai_key
-# GROQ_API_KEY=your_groq_key
-# OLLAMA_MODEL=qwen2.5:14b
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+LLM_API_KEY=your_api_key_here
+LLM_MODEL=gemini-3.5-flash-lite
 ```
+
+> **本地模型说明**：当 `LLM_BASE_URL` 指向本机地址（如 `127.0.0.1` / `localhost`）时，`LLM_API_KEY` 可留空；若未配置 `LLM_API_KEY`，确定性体检、丝印排版、倒角与规则建议引擎仍可完全离线运行。
+
+#### 常见厂商 `LLM_BASE_URL` 与示例 `LLM_MODEL` 参考
+
+| 服务 / 厂商 | `LLM_BASE_URL` | 示例 `LLM_MODEL` | 备注 |
+| :--- | :--- | :--- | :--- |
+| **Google Gemini（默认）** | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` | Google 官方 OpenAI 兼容端点 |
+| **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-chat` | 也可填 `deepseek-reasoner` |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-4o-mini` | 支持任意 Chat Completions 模型 |
+| **通义千问（百炼）** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | 阿里云 DashScope 兼容模式 |
+| **智谱（GLM）** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-plus` | 智谱开放平台 |
+| **Kimi（Moonshot）** | `https://api.moonshot.cn/v1` | `moonshot-v1-32k` | 月之暗面 |
+| **硅基流动（SiliconFlow）** | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-72B-Instruct` | 兼容大量开源模型 |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` | 多模型统一聚合网关 |
+| **Ollama（本地）** | `http://127.0.0.1:11434/v1` | `qwen2.5:14b` | `LLM_API_KEY` 可留空 |
+| **vLLM（本地）** | `http://127.0.0.1:8000/v1` | `Qwen/Qwen2.5-14B-Instruct` | `LLM_API_KEY` 可留空 |
 
 ---
 
@@ -83,28 +85,28 @@ python -m layout_polish.cli unpack path/to/board.epro2 -o samples/my_board --nam
 # 3. 调用嘉立创官方 lceda-pro format validate 校验 .eprj3 工程完整性
 python -m layout_polish.cli validate samples/stm32f405_board
 
-# 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor Google-Gemini）
+# 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor llm 启用大模型语义增强）
 python -m layout_polish.cli audit samples/stm32f405_board
 
 # 5. 执行 M1 丝印全局无碰撞重排 / M1 排针功能丝印自动标脚 / M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
 python -m layout_polish.cli silkscreen samples/stm32f405_board --dry-run
-python -m layout_polish.cli pin-labels samples/current_0_20ma_board --vendor Google-Gemini --dry-run
+python -m layout_polish.cli pin-labels samples/current_0_20ma_board --dry-run
 python -m layout_polish.cli chamfer samples/usb_hub_board --dry-run
 
 # 6. 生成独立可打开的可视化 SVG/HTML 红线诊断报告（支持 --compare-after 生成整改前后对比视图）
 python -m layout_polish.cli report samples/current_0_20ma_board --out report.html
 python -m layout_polish.cli report path/to/before.eprj3 --compare-after path/to/after.eprj3 --out compare_report.html
 
-# 7. 验证案例大模型（Google-Gemini）API 连通性
-python -m layout_polish.cli test-model --vendor Google-Gemini
+# 7. 验证当前 .env 中 OpenAI 兼容大模型的 API 连通性
+python -m layout_polish.cli test-model
 
-# 8. 基于真实体检数据调用 Google-Gemini 生成逐脚中文改板方案（传 --vendor rules 走离线规则）
-python -m layout_polish.cli advise samples/stm32f405_board --focus M3 --vendor Google-Gemini
+# 8. 基于真实体检数据调用大模型生成逐脚中文改板方案（传 --vendor rules 走离线规则）
+python -m layout_polish.cli advise samples/stm32f405_board --focus M3
 
-# 9. 运行多厂商大模型横向兼容评测矩阵（固定 3 套真实 .eprj3 工程、自动零密钥脱敏日志与 Markdown 对比表）
+# 9. 运行大模型评测矩阵（默认评测当前 .env 配置，固定 3 套真实 .eprj3 工程、自动零密钥脱敏日志与 Markdown 对比表）
 python scripts/eval_models.py
 # 或通过 CLI 子命令运行：
-python -m layout_polish.cli eval-models --vendors Google-Gemini,DeepSeek
+python -m layout_polish.cli eval-models
 
 # 10. 打包 v0.9 嘉立创 EDA 扩展（.eext，画布直连 Live Canvas + 内联工作台 + 同款黄色 R1/C1 矢量丝印图标）
 python scripts/build_eext.py --no-refresh-logo

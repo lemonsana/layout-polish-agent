@@ -349,7 +349,7 @@ class TestM5FaultMatrixAndBoundaries(unittest.TestCase):
                 }
             ),
         }
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "dummy"}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "dummy"}, clear=False):
             with mock.patch("layout_polish.agent.domain_semantics.call_chat_completion", return_value=fake_llm):
                 sem = infer_domain_semantics(pcb, endpoint=ep)
         self.assertEqual(sem.source, "Google-Gemini")
@@ -357,7 +357,7 @@ class TestM5FaultMatrixAndBoundaries(unittest.TestCase):
         self.assertNotIn("FAKE_NET_X", sem.analog_nets)
 
         # Missing API key falls back offline cleanly
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": ""}, clear=False):
             sem_off = infer_domain_semantics(pcb, endpoint=ep)
         self.assertEqual(sem_off.source, "rules")
         self.assertGreater(len(sem_off.notices), 0)

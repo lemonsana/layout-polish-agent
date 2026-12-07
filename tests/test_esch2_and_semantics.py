@@ -353,7 +353,7 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
     def test_llm_mock_and_offline_fallback_for_m4(self) -> None:
         """Mocked Gemini adds valid implicit pair while rejecting hallucinated nets; missing key falls back offline."""
         pcb, sch = _make_synthetic_pcb_and_sch_for_m4()
-        ep = ModelEndpoint("Google-Gemini", "gemini-3.5-flash-lite", "https://example.invalid/v1", "GEMINI_API_KEY")
+        ep = ModelEndpoint("Google-Gemini", "gemini-3.5-flash-lite", "https://example.invalid/v1")
 
         # 1. Mocked LLM returning 1 valid pair + 2 hallucinated/illegal pairs (guardrail check)
         fake_llm_resp = {
@@ -371,7 +371,7 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
                 ensure_ascii=False,
             ),
         }
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-dummy-key"}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "test-dummy-key"}, clear=False):
             with mock.patch("layout_polish.agent.semantic.call_chat_completion", return_value=fake_llm_resp):
                 res = audit_diff_pairs(pcb, schematic=sch, endpoint=ep)
         self.assertEqual(res.semantic_source, "Google-Gemini")
@@ -381,7 +381,7 @@ class TestM4SemanticDiffPairs(unittest.TestCase):
         self.assertNotIn(frozenset(("GND", "PA12")), pair_keys)
 
         # 2. Missing API key -> automatic offline deterministic fallback with notice
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": ""}, clear=False):
             res_off = infer_semantic_diff_pairs(pcb, sch, [], endpoint=ep)
         self.assertEqual(res_off.source, "sch_rules")
         self.assertTrue(len(res_off.notices) >= 1)
@@ -640,7 +640,7 @@ class TestM1PinLabelsAndWriteback(unittest.TestCase):
                 }
             ),
         }
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "dummy-key"}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "dummy-key"}, clear=False):
             with mock.patch("layout_polish.agent.pin_semantics.call_chat_completion", return_value=fake_resp):
                 sem = infer_header_pin_labels(proj.pcbs[0], proj.schematic, endpoint=ep)
         self.assertEqual(sem.source, "Google-Gemini")
@@ -652,7 +652,7 @@ class TestM1PinLabelsAndWriteback(unittest.TestCase):
         self.assertEqual(h1_map["3"].source, "Google-Gemini")
 
         # Network exception fallback
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "dummy-key"}, clear=False):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "dummy-key"}, clear=False):
             with mock.patch("layout_polish.agent.pin_semantics.call_chat_completion", side_effect=RuntimeError("network down")):
                 sem_fb = infer_header_pin_labels(proj.pcbs[0], proj.schematic, endpoint=ep)
         self.assertEqual(sem_fb.source, "rules")

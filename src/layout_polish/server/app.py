@@ -41,7 +41,12 @@ from layout_polish.agent.intent import (
     route_with_llm,
 )
 from layout_polish.agent.llm_client import (
+    DEFAULT_LLM_BASE_URL,
+    DEFAULT_LLM_MODEL,
     DEFAULT_VENDOR_PRESETS,
+    ENV_LLM_API_KEY,
+    ENV_LLM_BASE_URL,
+    ENV_LLM_MODEL,
     RECOMMENDED_VENDOR,
     ModelEndpoint,
     describe_endpoint_status,
@@ -51,7 +56,8 @@ from layout_polish.agent.llm_client import (
     probe_local_service,
     redact_secrets,
     resolve_endpoint,
-    save_env_key,
+    resolve_llm_endpoint,
+    save_llm_config,
     test_endpoint,
 )
 from layout_polish.agent.recommender import generate_focused_advice
@@ -175,6 +181,8 @@ class BridgeBackend:
 
     def models(self) -> dict[str, Any]:
         load_local_env(self.env_path)
+        active = resolve_llm_endpoint()
+        status = describe_endpoint_status(active, probe_local=False)
         items: list[dict[str, Any]] = [
             {
                 "id": RULES_MODEL_ID,
@@ -183,77 +191,81 @@ class BridgeBackend:
                 "configured": True,
                 "ready": True,
                 "is_local": True,
-            }
+            },
+            {
+                "id": RECOMMENDED_VENDOR,
+                "label": f"OpenAI 兼容 ({active.vendor})",
+                "vendor": active.vendor,
+                "model": active.model,
+                "default_model": DEFAULT_LLM_MODEL,
+                "base_url": active.base_url,
+                "default_base_url": DEFAULT_LLM_BASE_URL,
+                "configured": bool(status["configured"]),
+                "ready": bool(status["ready"]),
+                "is_local": bool(status["is_local"]),
+                "pending_env": status["pending_env"],
+                "reason": status["reason"],
+                "recommended": True,
+                "env": ENV_LLM_API_KEY,
+                "model_env": ENV_LLM_MODEL,
+                "base_url_env": ENV_LLM_BASE_URL,
+            },
         ]
-        for preset in DEFAULT_VENDOR_PRESETS:
-            ep = resolve_endpoint(preset.vendor) or preset
-            status = describe_endpoint_status(ep, probe_local=False)
-            items.append(
-                {
-                    "id": ep.vendor,
-                    "label": ep.vendor,
-                    "model": ep.model,
-                    "default_model": preset.model,
-                    "base_url": ep.base_url,
-                    "default_base_url": preset.base_url,
-                    "configured": bool(status["configured"]),
-                    "ready": bool(status["ready"]),
-                    "is_local": bool(status["is_local"]),
-                    "pending_env": status["pending_env"],
-                    "reason": status["reason"],
-                    "recommended": ep.vendor == RECOMMENDED_VENDOR,
-                    "env": ep.api_key_env,
-                    "fallback_envs": list(ep.fallback_key_envs),
-                    "model_env": ep.model_env,
-                    "base_url_env": ep.base_url_env,
-                }
-            )
-        return {"ok": True, "recommended_vendor": RECOMMENDED_VENDOR, "models": items}
+        presets = [
+            {
+                "id": p.vendor,
+                "label": p.vendor,
+                "model": p.model,
+                "base_url": p.base_url,
+                "is_local": p.is_local,
+            }
+            for p in DEFAULT_VENDOR_PRESETS
+        ]
+        return {
+            "ok": True,
+            "recommended_vendor": RECOMMENDED_VENDOR,
+            "models": items,
+            "presets": presets,
+        }
 
     def set_model_key(
         self,
-        vendor: str,
+        vendor: str = RECOMMENDED_VENDOR,
         api_key: str | None = None,
         *,
         base_url: str | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
-        """Save API key (and optional Base URL / Model overrides) into local gitignored `.env`."""
-        preset = get_preset_endpoint(vendor.strip())
-        if preset is None:
-            raise ValueError(f"未找到模型厂商：{vendor}")
-        if api_key is not None:
-            save_env_key(preset.api_key_env, api_key, env_path=self.env_path)
-        if base_url is not None:
-            clean_url = base_url.strip()
-            save_env_key(
-                preset.base_url_env,
-                "" if clean_url == preset.base_url else clean_url,
-                env_path=self.env_path,
-            )
-        if model is not None:
-            clean_model = model.strip()
-            save_env_key(
-                preset.model_env,
-                "" if clean_model == preset.model else clean_model,
-                env_path=self.env_path,
-            )
-        resolved = resolve_endpoint(preset.vendor) or preset
+        """Save unified ``LLM_API_KEY`` / ``LLM_BASE_URL`` / ``LLM_MODEL`` into local gitignored `.env`."""
+        preset = get_preset_endpoint(vendor.strip()) if vendor and vendor.strip() else None
+        eff_base_url = base_url
+        eff_model = model
+        if preset is not None:
+            if eff_base_url is None:
+                eff_base_url = preset.base_url
+            if eff_model is None:
+                eff_model = preset.model
+        resolved = save_llm_config(
+            base_url=eff_base_url,
+            api_key=api_key,
+            model=eff_model,
+            env_path=self.env_path,
+        )
         return {
             "ok": True,
             "vendor": resolved.vendor,
-            "env": resolved.api_key_env,
+            "env": ENV_LLM_API_KEY,
             "model": resolved.model,
             "base_url": resolved.base_url,
             "configured": is_endpoint_configured(resolved),
         }
 
-    def test_model(self, vendor: str) -> dict[str, Any]:
-        """Verify live connectivity to ``vendor`` using currently saved `.env` / environment config."""
+    def test_model(self, vendor: str = RECOMMENDED_VENDOR) -> dict[str, Any]:
+        """Verify live connectivity using currently saved `.env` / environment config."""
         load_local_env(self.env_path)
-        ep = _find_endpoint(vendor.strip())
+        ep = _find_endpoint((vendor or RECOMMENDED_VENDOR).strip())
         if ep is None:
-            raise ValueError(f"未找到模型厂商：{vendor}")
+            raise ValueError(f"未找到模型配置：{vendor}")
         return test_endpoint(ep)
 
     def projects(self, include_sessions: bool = True) -> dict[str, Any]:
@@ -322,22 +334,20 @@ class BridgeBackend:
 
     def _live_readiness(self, *, probe_local: bool = False) -> list[dict[str, Any]]:
         load_local_env(self.env_path)
-        out: list[dict[str, Any]] = []
-        for preset in DEFAULT_VENDOR_PRESETS:
-            ep = resolve_endpoint(preset.vendor) or preset
-            st = describe_endpoint_status(ep, probe_local=probe_local)
-            out.append(
-                {
-                    "vendor": st["vendor"],
-                    "model": st["model"],
-                    "configured": bool(st["configured"]),
-                    "ready": bool(st["ready"]),
-                    "is_local": bool(st["is_local"]),
-                    "pending_env": st["pending_env"],
-                    "reason": st["reason"],
-                }
-            )
-        return out
+        ep = resolve_llm_endpoint()
+        st = describe_endpoint_status(ep, probe_local=probe_local)
+        return [
+            {
+                "vendor": st["vendor"],
+                "model": st["model"],
+                "base_url": st["base_url"],
+                "configured": bool(st["configured"]),
+                "ready": bool(st["ready"]),
+                "is_local": bool(st["is_local"]),
+                "pending_env": st["pending_env"],
+                "reason": st["reason"],
+            }
+        ]
 
     def get_eval_models(self) -> dict[str, Any]:
         cached_log: dict[str, Any] | None = None
@@ -453,13 +463,13 @@ class BridgeBackend:
         ep = resolve_endpoint(model_id)
         if ep is None:
             return RULES_MODEL_ID, [f"未找到模型预设「{model_id}」，已回退离线规则引擎。"]
-        if ep.vendor == "Ollama-Local":
+        if ep.is_local:
             ok, msg = probe_local_service(ep, timeout=0.6)
             if not ok:
-                return RULES_MODEL_ID, [f"Ollama 本地服务未启动（{msg}），已使用离线规则引擎。"]
+                return RULES_MODEL_ID, [f"本地 OpenAI 兼容服务未启动（{msg}），已使用离线规则引擎。"]
             return ep.vendor, []
         if not is_endpoint_configured(ep):
-            return RULES_MODEL_ID, [f"未配置 {ep.api_key_env}，已使用离线确定性规则引擎。"]
+            return RULES_MODEL_ID, [f"未配置 {ENV_LLM_API_KEY}，已使用离线确定性规则引擎。"]
         return ep.vendor, []
 
     def execute(
@@ -773,10 +783,10 @@ class BridgeBackend:
             try:
                 if endpoint is None:
                     raise RuntimeError(f"未知模型 {model_id}")
-                if endpoint.vendor == "Ollama-Local":
+                if endpoint.is_local:
                     ok, msg = probe_local_service(endpoint, timeout=0.6)
                     if not ok:
-                        raise RuntimeError(f"Ollama 本地服务不可达：{msg}")
+                        raise RuntimeError(f"本地 OpenAI 兼容服务不可达：{msg}")
                 intent = route_with_llm(message, endpoint)
             except Exception as exc:  # network / key / JSON errors -> offline fallback
                 notices.append(f"大模型调用失败，已回退规则引擎：{redact_secrets(str(exc))}")
@@ -1438,7 +1448,7 @@ def make_handler(
                 "/api/studio/preview": lambda: backend.studio_preview(payload),
                 "/api/studio/apply": lambda: backend.studio_apply(payload),
                 "/api/models/key": lambda: backend.set_model_key(
-                    str(payload.get("vendor", "")),
+                    str(payload.get("vendor", RECOMMENDED_VENDOR)),
                     None
                     if "api_key" not in payload or payload.get("api_key") is None
                     else str(payload.get("api_key", "")),
@@ -1449,7 +1459,7 @@ def make_handler(
                     if "model" not in payload or payload.get("model") is None
                     else str(payload.get("model", "")),
                 ),
-                "/api/models/test": lambda: backend.test_model(str(payload.get("vendor", ""))),
+                "/api/models/test": lambda: backend.test_model(str(payload.get("vendor", RECOMMENDED_VENDOR))),
             }
             if path in routes:
                 self._dispatch(routes[path])

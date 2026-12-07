@@ -13,12 +13,14 @@ from typing import Any
 from layout_polish.agent.eval_tasks import FIXED_SAMPLE_BOARDS, EvalTaskCase, build_fixed_eval_suite
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
+    ENV_LLM_API_KEY,
     ModelEndpoint,
     call_chat_completion,
     describe_endpoint_status,
     load_local_env,
     redact_secrets,
     resolve_endpoint,
+    resolve_llm_endpoint,
 )
 from layout_polish.agent.semantic import extract_json_object
 from layout_polish.parser.eprj3_loader import load_eprj3_project
@@ -74,14 +76,9 @@ def collect_dataset_metadata(samples_dir: Path | None = None) -> list[dict[str, 
 
 
 def resolve_target_endpoints(vendors: Sequence[str] | None = None) -> list[ModelEndpoint]:
-    """Resolve all preset endpoints or a validated user-specified vendor subset."""
+    """Resolve the active unified OpenAI-compatible endpoint or explicit preset names."""
     if not vendors:
-        out: list[ModelEndpoint] = []
-        for p in DEFAULT_VENDOR_PRESETS:
-            ep = resolve_endpoint(p.vendor)
-            if ep is not None:
-                out.append(ep)
-        return out
+        return [resolve_llm_endpoint()]
 
     resolved: list[ModelEndpoint] = []
     seen: set[str] = set()
@@ -91,10 +88,11 @@ def resolve_target_endpoints(vendors: Sequence[str] | None = None) -> list[Model
             continue
         ep = resolve_endpoint(name)
         if ep is None:
-            known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-            raise ValueError(f"未知模型厂商：{name}（支持：{known}）")
-        if ep.vendor not in seen:
-            seen.add(ep.vendor)
+            known = ", ".join(["llm", *(p.vendor for p in DEFAULT_VENDOR_PRESETS)])
+            raise ValueError(f"未知模型配置：{name}（支持：{known}）")
+        key = f"{ep.vendor}:{ep.base_url}:{ep.model}"
+        if key not in seen:
+            seen.add(key)
             resolved.append(ep)
     return resolved
 
@@ -134,8 +132,8 @@ def _evaluate_single_vendor(
             "vendor": ep.vendor,
             "model": ep.model,
             "base_url": redact_secrets(ep.base_url),
-            "api_key_env": ep.api_key_env,
-            "fallback_key_envs": list(ep.fallback_key_envs),
+            "api_key_env": ENV_LLM_API_KEY,
+            "is_local": ep.is_local,
             "status": skip_status,
             "pending_env": status_info["pending_env"],
             "reason": redact_secrets(status_info["reason"]),
@@ -204,8 +202,8 @@ def _evaluate_single_vendor(
         "vendor": ep.vendor,
         "model": ep.model,
         "base_url": redact_secrets(ep.base_url),
-        "api_key_env": ep.api_key_env,
-        "fallback_key_envs": list(ep.fallback_key_envs),
+        "api_key_env": ENV_LLM_API_KEY,
+        "is_local": ep.is_local,
         "status": overall,
         "pending_env": "",
         "reason": "live evaluated",
@@ -276,7 +274,7 @@ def render_markdown_report(log: dict[str, Any]) -> str:
             pass_col = f"— / {vr['tasks_total']}"
             schema_col = hit_col = anti_col = lat_col = "—"
         else:
-            env_col = f"`{vr['api_key_env']}` 已就绪" if not vr["vendor"] == "Ollama-Local" else "本地服务已连通"
+            env_col = "本地服务已连通" if vr.get("is_local") else f"`{vr['api_key_env']}` 已就绪"
             pass_col = f"**{vr['tasks_passed']} / {vr['tasks_total']}**"
             schema_col = f"{vr['schema_pass_rate']:.0%}"
             hit_col = f"{vr['avg_key_hit_rate']:.1%}"
@@ -411,7 +409,7 @@ def add_eval_arguments(parser: Any) -> None:
         "--vendors",
         action="append",
         default=None,
-        help="可选：限定测评厂商（逗号分隔或多次传参，默认全量 12 家预设）",
+        help="可选：限定测评预设名称（默认使用当前 .env 中的 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY）",
     )
     parser.add_argument(
         "--tasks",
