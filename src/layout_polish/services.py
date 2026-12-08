@@ -29,6 +29,7 @@ from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
@@ -861,6 +862,47 @@ def run_validate(project: str | Path, *, lceda_bin: str | None = None) -> dict[s
             }
         )
     return {"project": proj.name, "all_ok": all_ok, "files": files}
+
+
+def run_tapeout_check(
+    target: str | Path,
+    *,
+    bom_path: str | Path | None = None,
+    cpl_path: str | Path | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    cpl_pos_tol_mm: float = 1.5,
+    rot_tol_deg: float = 5.0,
+) -> dict[str, Any]:
+    """Lightweight three-way tapeout signoff (`.esch2`/`.epcb2`/BOM/CPL) with tri-state output."""
+    target_path = Path(target)
+    name, pcbs, schematic = resolve_project_models(target_path)
+    if not pcbs:
+        raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
+
+    selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
+    _idx, pcb = selected[0]
+
+    if target_path.is_dir():
+        project_dir: Path | None = target_path
+    elif target_path.suffix.lower() == ".eprj3":
+        project_dir = target_path.parent
+    elif target_path.parent.name.lower() == "pcb":
+        project_dir = target_path.parent.parent
+    else:
+        project_dir = target_path.parent
+
+    report = audit_tapeout(
+        pcb,
+        schematic,
+        project_name=name,
+        project_dir=project_dir,
+        bom_path=bom_path,
+        cpl_path=cpl_path,
+        cpl_pos_tol_mm=cpl_pos_tol_mm,
+        rot_tol_deg=rot_tol_deg,
+    )
+    return report.to_dict()
 
 
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:

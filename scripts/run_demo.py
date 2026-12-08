@@ -353,13 +353,43 @@ def _run_board_demo(
         failures.append({"board": spec.name, "module": "report", "reason": f"{type(exc).__name__}: {exc}"})
     report_elapsed_s = round(time.perf_counter() - t_rep, 3)
 
+    # 5) tapeout-check (three-way signoff; UNMEASURED when no CPL is present, never FAIL)
+    t_to = time.perf_counter()
+    tapeout_metrics: dict[str, Any] = {}
+    tapeout_ok = False
+    try:
+        to_payload = services.run_tapeout_check(board_dir)
+        checks = to_payload.get("checks") or {}
+        sch_st = (checks.get("sch_pcb_designators") or {}).get("status")
+        bom_st = (checks.get("bom_consistency") or {}).get("status")
+        cpl_st = (checks.get("cpl_placement") or {}).get("status")
+        st = str(to_payload.get("status") or "")
+        if sch_st != "PASS" or bom_st != "PASS" or st not in ("PASS", "UNMEASURED"):
+            raise ValueError(
+                f"tapeout-check 异常：{st}（first_failure={to_payload.get('first_failure')}）"
+            )
+        tapeout_metrics = {
+            "ok": True,
+            "status": st,
+            "exit_code": to_payload.get("exit_code"),
+            "sch_pcb_designators": sch_st,
+            "bom_consistency": bom_st,
+            "cpl_placement": cpl_st,
+            "bom_count": to_payload.get("bom_count"),
+        }
+        tapeout_ok = True
+    except Exception as exc:
+        tapeout_metrics = {"ok": False, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}
+        failures.append({"board": spec.name, "module": "tapeout-check", "reason": f"{type(exc).__name__}: {exc}"})
+    tapeout_elapsed_s = round(time.perf_counter() - t_to, 3)
+
     # Guardrail: samples/ baseline must remain bit-for-bit untouched
     after_hashes = _sha256_tree_epcb2(board_dir)
     if after_hashes != before_hashes:
         failures.append({"board": spec.name, "module": "baseline_integrity", "reason": "样本目录 .epcb2 在只读/预演过程中被修改"})
 
     total_elapsed_s = round(time.perf_counter() - t_board, 3)
-    board_verified = bool(val_res.get("ok")) and audit_ok and silk_ok and report_ok and (after_hashes == before_hashes)
+    board_verified = bool(val_res.get("ok")) and audit_ok and silk_ok and report_ok and tapeout_ok and (after_hashes == before_hashes)
 
     record = {
         "board": spec.name,
@@ -369,15 +399,25 @@ def _run_board_demo(
         "audit": {"ok": audit_ok, "elapsed_s": audit_elapsed_s, **audit_metrics},
         "silkscreen": {"ok": silk_ok, "elapsed_s": silk_elapsed_s, **silk_metrics},
         "report": {"ok": report_ok, "elapsed_s": report_elapsed_s, **report_metrics},
+        "tapeout": {"elapsed_s": tapeout_elapsed_s, **tapeout_metrics},
         "timings_s": {
             "validate": val_res["elapsed_s"],
             "audit": audit_elapsed_s,
             "silkscreen": silk_elapsed_s,
             "report": report_elapsed_s,
+            "tapeout": tapeout_elapsed_s,
             "total": total_elapsed_s,
         },
     }
     return record, failures, lceda_avail
+
+
+def _format_tapeout_cell(tapeout: dict[str, Any]) -> str:
+    st = str(tapeout.get("status") or "ERR")
+    cpl_st = (tapeout.get("cpl_placement") or "")
+    if st == "UNMEASURED" and cpl_st == "UNMEASURED":
+        return "UNMEASURED(no-CPL)"
+    return st
 
 
 def format_summary_table(board_records: list[dict[str, Any]]) -> str:
@@ -389,6 +429,7 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
         "M3 去耦检出",
         "M4 差分 (对/超差)",
         "M5 地平面 (告警/跨缝)",
+        "tapeout-check",
         "各步耗时 s (val/aud/silk/rep)",
     ]
     rows: list[list[str]] = []
@@ -420,6 +461,7 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
             if aud.get("ok")
             else "ERR"
         )
+        to_str = _format_tapeout_cell(rec.get("tapeout") or {})
         t_str = (
             f"{timings.get('validate', 0):.2f}/"
             f"{timings.get('audit', 0):.2f}/"
@@ -435,6 +477,7 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
                 m3_str,
                 m4_str,
                 m5_str,
+                to_str,
                 t_str,
             ]
         )
@@ -531,6 +574,32 @@ def _run_contrast_suite(
                 if m4_implicit < 1:
                     role_failures.append({"board": "faulty-vs-fixed/fixed", "module": "M4", "reason": "fixed 板仍应识别隐式差分对 PA12/PA11"})
 
+            tapeout_info: dict[str, Any] = {"status": "N/A", "ok": True}
+            if role == "fixed":
+                to_payload = services.run_tapeout_check(bdir)
+                checks = to_payload.get("checks") or {}
+                sch_st = (checks.get("sch_pcb_designators") or {}).get("status")
+                bom_st = (checks.get("bom_consistency") or {}).get("status")
+                cpl_st = (checks.get("cpl_placement") or {}).get("status")
+                st = str(to_payload.get("status") or "")
+                to_ok = (sch_st == "PASS") and (bom_st == "PASS") and (st in ("PASS", "UNMEASURED"))
+                if not to_ok:
+                    role_failures.append(
+                        {
+                            "board": "faulty-vs-fixed/fixed",
+                            "module": "tapeout-check",
+                            "reason": f"fixed 板 tapeout-check 异常：{st} ({to_payload.get('first_failure')})",
+                        }
+                    )
+                tapeout_info = {
+                    "ok": to_ok,
+                    "status": st,
+                    "exit_code": to_payload.get("exit_code"),
+                    "sch_pcb_designators": sch_st,
+                    "bom_consistency": bom_st,
+                    "cpl_placement": cpl_st,
+                }
+
             failures.extend(role_failures)
             after_hashes = _sha256_tree_epcb2(bdir)
             if after_hashes != before_hashes:
@@ -558,6 +627,7 @@ def _run_contrast_suite(
                     "M5_issues": m5_issues,
                     "M5_split_crossings": m5_splits,
                     "M5_high_speed_crossings": len(hs_crossings),
+                    "tapeout": tapeout_info,
                 }
             )
         except Exception as exc:
@@ -577,12 +647,15 @@ def format_contrast_table(contrast: dict[str, Any]) -> str:
         "M3 去耦/反序",
         "M4 隐式差分超差",
         "M5 告警/高速跨缝",
+        "tapeout-check",
         "断言",
         "耗时 s",
     ]
     rows: list[list[str]] = []
     for e in contrast.get("boards") or []:
         val_st = (e.get("validate") or {}).get("status", "ERR")
+        to_dict = e.get("tapeout") or {}
+        to_str = _format_tapeout_cell(to_dict) if to_dict.get("status") != "N/A" else "N/A"
         rows.append(
             [
                 str(e.get("role")),
@@ -592,6 +665,7 @@ def format_contrast_table(contrast: dict[str, Any]) -> str:
                 f"{e.get('M3_issues', '?')}/{e.get('M3_reversed_order', '?')}",
                 f"{e.get('M4_warn_count', '?')}",
                 f"{e.get('M5_issues', '?')}/{e.get('M5_high_speed_crossings', '?')}",
+                to_str,
                 "PASS" if e.get("assertion_ok") else "FAIL",
                 f"{e.get('elapsed_s', 0):.2f}",
             ]
@@ -647,13 +721,18 @@ def run_demo(
     total_elapsed_s = round(time.perf_counter() - t_all, 3)
     boards_verified = sum(1 for r in records if r.get("verified"))
     reports_generated = sum(1 for r in records if (r.get("report") or {}).get("ok"))
-    all_verified = (len(all_failures) == 0) and (boards_verified == len(records)) and contrast_verified
+    fixed_entry = next((e for e in contrast_payload.get("boards") or [] if e.get("role") == "fixed"), {})
+    tapeout_verified = all(
+        (r.get("tapeout") or {}).get("ok") for r in records
+    ) and bool((fixed_entry.get("tapeout") or {}).get("ok"))
+    all_verified = (len(all_failures) == 0) and (boards_verified == len(records)) and contrast_verified and tapeout_verified
     lceda_available: bool | None = (any(lceda_flags) if lceda_flags else None)
 
     summary_json_path = target_out / "demo_summary.json"
     verdict = {
         "all_cases_verified": all_verified,
         "contrast_verified": contrast_verified,
+        "tapeout_verified": tapeout_verified,
         "version": __version__,
         "boards_verified": boards_verified,
         "boards_total": len(records),

@@ -312,6 +312,20 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
             read_only=True,
         ),
+        _tool(
+            "tapeout_check",
+            "Read-only lightweight three-way tapeout signoff (.esch2/.epcb2/BOM/CPL) with tri-state PASS/FAIL/UNMEASURED status (no Gerber parsing).",
+            {
+                "project": p_proj,
+                "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON file path."},
+                "cpl_path": {"type": "string", "description": "Optional CPL pick-and-place CSV/TSV/JSON file path."},
+                **board_sel,
+                "cpl_pos_tol_mm": {"type": "number", "default": 1.5, "description": "Max allowed CPL-to-pad offset in mm (default: 1.5)."},
+                "rot_tol_deg": {"type": "number", "default": 5.0, "description": "Max allowed CPL rotation mismatch in deg (default: 5.0)."},
+            },
+            required=("project",),
+            read_only=True,
+        ),
     ]
 
 
@@ -487,6 +501,8 @@ class McpServer:
                 "vendors": compact_vendors,
                 "markdown": res["markdown"],
             }
+        if name == "tapeout_check":
+            return services.run_tapeout_check(args.pop("project"), **args)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

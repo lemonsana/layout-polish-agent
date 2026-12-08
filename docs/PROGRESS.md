@@ -72,7 +72,19 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-08 · 阶段二：Faulty/Fixed 对照板 + MCP 9→13 对齐 + README 诚实化）
+## 5. 最新会话交接摘要（2026-12-08 · 阶段三：P1 轻量投板签核 `tapeout-check`）
+
+- **新增 `src/layout_polish/checkers/tapeout.py`（复用 `eprj3_loader.py` / `esch2_loader.py` / `geometry2d.py`，不做 Gerber 光绘解析）**：
+  - 实现三方对照：① `.esch2`/`.epcb2` 器件位号集合一致；② BOM（自动发现外部表或由 `.epcb2` 导出）数量/位号一致；③ CPL 要素（有贴片文件时核查位号/板框内/焊盘包络/旋转角，缺 CPL 判为 `UNMEASURED` 而非 `FAIL`）。
+  - 输出结构化 JSON 含 `summary.passed/failed/unmeasured` 与 `first_failure`，三态退出码 `PASS=0 / FAIL=1 / UNMEASURED=2`。
+- **CLI & MCP & 一键复现接入**：
+  - `cli.py` 新增 `tapeout-check` 子命令，`services.py` 新增 `run_tapeout_check`，`mcp_server.py` 新增只读工具 `tapeout_check`（MCP 工具总数 `13 → 14`）；
+  - `scripts/run_demo.py` 末尾接入 3 板 + `fixed` 对照板的 `tapeout-check` 并纳入总表与 `tapeout_verified`。
+- **测试与文档**：新增 `tests/test_tapeout_check.py`（覆盖 3 板 + `fixed` 缺 CPL 判 `UNMEASURED`、删 BOM 位号/删 PCB 器件变异板判 `FAIL`、合法 CPL 判 `PASS`、越界/偏位/错角 CPL 判 `FAIL` 及 CLI 三态退出码），更新 `tests/test_mcp_server.py`、`docs/architecture.md`（追加 ADR-014）与 `README.md`。
+
+---
+
+### 上一次会话交接摘要（2026-12-08 · 阶段二：Faulty/Fixed 对照板 + MCP 9→13 对齐 + README 诚实化）
 
 - **对照板 `examples/faulty-vs-fixed/`**：基于 `samples/stm32f405_board` 派生 `fixed/` 与 `faulty/`（不改 `samples/` 原板），两者均通过 `lceda-pro format validate` 0 ERROR；`faulty` 埋入 M1 丝印压焊盘（`1`）、M3 先芯片后电容（`REVERSED_ORDER=1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速线跨 L2 GND 缝（`2` 处），`audit` 判定 `passed=false`；`fixed` 全部归零（`passed=true`）；已接入 `scripts/run_demo.py` 自动断言。
 - **MCP 与 CLI 对齐（9 → 13 工具）**：在 `src/layout_polish/mcp_server.py` 复用现有函数新增 `unpack_project`（默认 `sanitize=True`）、`add_ground_vias`（默认 `dry_run=True`）、`test_model`（只读连通性探测，不回传 Key）与 `eval_models`（只读脱敏横评报告），并补充 `tests/test_mcp_server.py` 用例。

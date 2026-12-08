@@ -54,6 +54,20 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0 if out["all_ok"] else 1
 
 
+def cmd_tapeout_check(args: argparse.Namespace) -> int:
+    payload = services.run_tapeout_check(
+        args.project,
+        bom_path=args.bom,
+        cpl_path=args.cpl,
+        pcb_index=args.pcb_index,
+        pcb_title=args.pcb_title,
+        cpl_pos_tol_mm=args.cpl_pos_tol_mm,
+        rot_tol_deg=args.rot_tol_deg,
+    )
+    _emit(payload, args.out)
+    return int(payload["exit_code"])
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     try:
         report = services.build_audit_report(
@@ -374,6 +388,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_val = sub.add_parser("validate", help="调用 lceda-pro format validate 校验 .eprj3 工程完整性")
     p_val.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_val.set_defaults(func=cmd_validate)
+
+    p_to = sub.add_parser(
+        "tapeout-check",
+        help="轻量投板三方签核（.esch2/.epcb2/BOM/CPL 一致性，三态退出码 PASS=0/FAIL=1/UNMEASURED=2）",
+    )
+    p_to.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_to.add_argument("--bom", default=None, help="可选：外部 BOM 文件路径（CSV/TSV/JSON，默认按 .epcb2 器件表核对）")
+    p_to.add_argument("--cpl", default=None, help="可选：CPL 贴片坐标文件路径（CSV/TSV/JSON，缺失时判 UNMEASURED）")
+    p_to.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
+    p_to.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
+    p_to.add_argument("--cpl-pos-tol-mm", type=float, default=1.5, help="CPL 坐标距器件焊盘包络允许最大偏差（mm，默认 1.5）")
+    p_to.add_argument("--rot-tol-deg", type=float, default=5.0, help="CPL 旋转角度允许偏差（度，默认 5.0）")
+    p_to.add_argument("--out", default=None, help="将三态签核 JSON 保存到文件")
+    p_to.set_defaults(func=cmd_tapeout_check)
 
     p_aud = sub.add_parser("audit", help="对 .eprj3 工程执行 4+1 PCB 中后期体检与丝印冲突扫描（含 .esch2 原理图语义）")
     p_aud.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")

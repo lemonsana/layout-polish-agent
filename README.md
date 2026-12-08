@@ -1,7 +1,7 @@
 # LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛`  
-> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + 13 工具 MCP Server + 多厂商大模型兼容）  
+> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + 14 工具 MCP Server + 多厂商大模型兼容）  
 > **大模型评测**：12 家 OpenAI 兼容预设，**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 10 家待配 Key / 本地 Ollama，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）  
 > **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` v4.1.70+）
 
@@ -35,13 +35,13 @@
 python scripts/run_demo.py
 ```
 
-以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `15.41s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演与报告）：
+以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `15.97s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、签核与报告）：
 
-| 样本板 | validate | M1 冲突 (`before→after`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | 各步耗时 s (`val/aud/silk/rep`) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `1.09 / 1.60 / 0.90 / 1.70` |
-| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `1.04 / 0.86 / 1.10 / 0.86` |
-| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `1.02 / 0.91 / 0.94 / 0.90` |
+| 样本板 | validate | M1 冲突 (`before→after`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | `tapeout-check` | 各步耗时 s (`val/aud/silk/rep`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `UNMEASURED(no-CPL)` | `1.06 / 1.68 / 0.87 / 1.60` |
+| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `UNMEASURED(no-CPL)` | `1.00 / 0.85 / 1.11 / 0.96` |
+| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `UNMEASURED(no-CPL)` | `1.00 / 0.91 / 0.98 / 0.93` |
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
@@ -49,10 +49,10 @@ python scripts/run_demo.py
 
 基于 `samples/stm32f405_board` 派生的对照板由同一条 `python scripts/run_demo.py` 自动断言验证（`contrast_verified: true`）：
 
-| 对照板 | validate | `passed` | M1 冲突/压焊盘 | M3 去耦/反序 | M4 隐式差分超差 | M5 告警/高速跨缝 | 结论 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `examples/faulty-vs-fixed/faulty` | `PASS` | `false` | `1 / 1` | `1 / 1 (REVERSED_ORDER)` | `1`（`PA12/PA11` `3.935mm`） | `2 / 2`（`PA11/PA12` 跨 `3.05mm` 缝） | 4 类埋入故障全部检出 |
-| `examples/faulty-vs-fixed/fixed` | `PASS` | `true` | `0 / 0` | `0 / 0` | `0`（`PA12/PA11` `0.556mm`） | `0 / 0` | 整改后全量通过 |
+| 对照板 | validate | `passed` | M1 冲突/压焊盘 | M3 去耦/反序 | M4 隐式差分超差 | M5 告警/高速跨缝 | `tapeout-check` | 结论 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `examples/faulty-vs-fixed/faulty` | `PASS` | `false` | `1 / 1` | `1 / 1 (REVERSED_ORDER)` | `1`（`PA12/PA11` `3.935mm`） | `2 / 2`（`PA11/PA12` 跨 `3.05mm` 缝） | `N/A` | 4 类埋入故障全部检出 |
+| `examples/faulty-vs-fixed/fixed` | `PASS` | `true` | `0 / 0` | `0 / 0` | `0`（`PA12/PA11` `0.556mm`） | `0 / 0` | `UNMEASURED(no-CPL)` | 整改后全量通过 |
 
 ---
 
@@ -115,6 +115,11 @@ python -m layout_polish.cli unpack path/to/board.epro2 -o samples/my_board --nam
 # 3. 调用嘉立创官方 lceda-pro format validate 校验 .eprj3 工程完整性
 python -m layout_polish.cli validate samples/stm32f405_board
 
+# 3.1 轻量投板三方签核（.esch2/.epcb2/BOM/CPL 一致性，三态退出码 PASS=0 / FAIL=1 / UNMEASURED=2）
+python -m layout_polish.cli tapeout-check samples/stm32f405_board
+# 指定外部 BOM / CPL 核对坐标、板框与旋转角：
+# python -m layout_polish.cli tapeout-check path/to/proj --bom bom.csv --cpl cpl.csv
+
 # 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor llm 启用大模型语义增强）
 python -m layout_polish.cli audit samples/stm32f405_board
 
@@ -149,6 +154,12 @@ python -m layout_polish.cli bridge stop
 # 或在前台直接启动（按 Ctrl+C 停止，加 --open 可同步在浏览器打开）：
 python -m layout_polish.cli serve --open
 ```
+
+### 轻量投板签核（`tapeout-check`）与能力边界
+
+- **CLI & MCP 同名能力**：CLI `layout-polish tapeout-check <project> [--bom ...] [--cpl ...]` 与只读 MCP 工具 `tapeout_check`（共 14 个 MCP 工具）共同复用 `checkers/tapeout.py`，返回结构化 JSON（含 `summary.passed/failed/unmeasured` 与首条失败原因 `first_failure`）。
+- **三方对照范围（不解析 Gerber 光绘）**：① `.esch2` 与 `.epcb2` 器件位号集合一致性；② BOM（外部 BOM 或从 `.epcb2` 导出器件表）数量与位号一致性；③ CPL 贴片坐标（存在 CPL 文件时核查位号、坐标在板框内、匹配对应器件焊盘包络及旋转角/顶底层）。**不解析 Gerber / Excellon RS-274X 光绘文件**。
+- **三态退出码语义**：`PASS=0`（三项全通过）、`FAIL=1`（存在确定性位号/数量/坐标/旋转不一致）、`UNMEASURED=2`（无失败项但缺少 CPL 贴片文件或缺少 `.esch2`，缺 CPL 判 `UNMEASURED` 而非 `FAIL`）。
 
 ### 嘉立创 EDA 画布直连实时修改模式 & 居中浮动工作台（`.eext` v0.9.0）
 

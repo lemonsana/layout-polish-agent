@@ -57,6 +57,7 @@ REQUIRED_MCP_TOOLS = {
     "add_ground_vias",
     "test_model",
     "eval_models",
+    "tapeout_check",
 }
 
 
@@ -121,7 +122,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
         for write_tool in (
@@ -137,6 +138,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertIs(tool_by_name["unpack_project"]["inputSchema"]["properties"]["sanitize"]["default"], True)
         self.assertIs(tool_by_name["test_model"]["annotations"]["readOnlyHint"], True)
         self.assertIs(tool_by_name["eval_models"]["annotations"]["readOnlyHint"], True)
+        self.assertIs(tool_by_name["tapeout_check"]["annotations"]["readOnlyHint"], True)
 
     def test_content_length_framing_roundtrip_with_utf8(self) -> None:
         in_stream = io.BytesIO(
@@ -657,6 +659,23 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
             self.assertIn("markdown", ev_payload)
             self.assertIsNone(m_eval.call_args.kwargs["md_out"])
             self.assertIsNone(m_eval.call_args.kwargs["log_out"])
+
+            # 5. tapeout_check runs read-only and returns tri-state UNMEASURED (2) when CPL is absent
+            resp_to = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "tools/call",
+                    "params": {"name": "tapeout_check", "arguments": {"project": str(board_copy)}},
+                }
+            )
+            assert resp_to is not None and not resp_to["result"]["isError"]
+            to_payload = json.loads(resp_to["result"]["content"][0]["text"])
+            self.assertEqual(to_payload["status"], "UNMEASURED")
+            self.assertEqual(to_payload["exit_code"], 2)
+            self.assertEqual(to_payload["checks"]["sch_pcb_designators"]["status"], "PASS")
+            self.assertEqual(to_payload["checks"]["bom_consistency"]["status"], "PASS")
+            self.assertEqual(to_payload["checks"]["cpl_placement"]["status"], "UNMEASURED")
 
 
 if __name__ == "__main__":

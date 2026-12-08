@@ -158,3 +158,11 @@ flowchart TD
   2. **构建期静态嵌入 + 单进程托管**：`studio/`（React + TypeScript + Tailwind）构建产物直接输出到 `src/layout_polish/studio/web_dist/`，由 `server/app.py` 的 `/studio` 路由直接注入会话 `X-LayoutPolish-Token` 并零配置托管，终端用户运行 `python -m layout_polish.cli studio` 即可启动，无需 Node.js 环境。
   3. **结构化 `studio-geometry-v1` 与内存预演差分**：新增 `/api/studio/geometry`、`/api/studio/snapshots`、`/api/studio/import-epro2`、`/api/studio/preview`、`/api/studio/apply` 接口；所有 PCB 坐标在 Python 端保持数据原点 `mil`（Y 向上），仅在前端 SVG 视口映射 `(x, -y)`；`preview` 通过 `apply_canvas_ops_to_geometry` 复用确定性 `canvas_ops` 秒级生成拉杆前后对比而绝不改盘。
 - **收益**：Phase 1 交付开箱即用的高颜值三栏独立工作台 MVP，后续 Phase 2（Desktop Studio ↔ `.eext` Live Canvas 双向联动）与 Phase 3（T7 焊接装配图 / 立创 SMT 基础库建议 / Windows 一键安装包）可平滑演进而不破坏现有架构与测试。
+
+### ADR-014：轻量投板签核（`tapeout-check`）的三方对照边界与 `UNMEASURED` 语义
+- **背景**：在打板前除 M1–M5 版图规则外，工程师常因原理图改版未同步到 PCB、BOM 漏导或贴片坐标（CPL）错位/旋转错误造成废板；但全量光绘 Gerber / Excellon RS-274X 矢量/光栅解析复杂度高，且本项目的定位是 `.eprj3` 中后期收尾助手，不应重造完整 CAM 光绘浏览器。
+- **决策**：
+  1. **严格复用既有解析底座**：`checkers/tapeout.py` 直接复用 `parser/eprj3_loader.py`、`parser/esch2_loader.py` 与 `optimizers/geometry2d.py`，绝不新增独立解析器、绝不解析 Gerber/Excellon 光绘文件。
+  2. **仅做确定性三方对照**：① `.esch2` 与 `.epcb2` 器件位号集合一致性；② BOM（自动发现外部 BOM 或由 `.epcb2` 器件表导出）数量与位号一致性；③ CPL 贴片要素（若存在 CPL 文件，逐一核查位号存在性、坐标在板框内、坐标匹配对应器件焊盘包络及旋转角/顶底层一致性）。
+  3. **诚实的三态退出码语义（`PASS=0` / `FAIL=1` / `UNMEASURED=2`）**：缺少外部 CPL 文件或缺少 `.esch2` 时判为 `UNMEASURED`（退出码 `2`），既不误报 `FAIL` 阻塞离线工程，也不在未测情况下伪装为 `PASS`；仅当存在确定性不一致或坐标/旋转越界时才判 `FAIL`（退出码 `1`）并输出首条失败原因 `first_failure`。
+- **收益**：零第三方依赖下快速拦截投板前工程脱节风险，同时严格恪守“只报实测、不掩盖未测项”的工程边界。
