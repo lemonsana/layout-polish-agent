@@ -72,7 +72,26 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-08 · 阶段三：P1 轻量投板签核 `tapeout-check`）
+## 5. 最新会话交接摘要（2026-12-08 · 阶段四：P0/P1 快赢 + 正确性）
+
+- **4.1 口径同步与作废说明**：
+  - 明确作废旧 M1 冲突口径（`stm32 33`、`current 34`、`usb_hub 28`）：原因是在后来的规则更新中**移除了“丝印压小过孔”重叠判定**（详见 `optimizers/silkscreen.py`）；当前代码在 3 板上的实测基线为 `stm32f405_board 13→0`、`current_0_20ma_board 19→0`、`usb_hub_board 29→0`，已同步更新 `README.md` 并全部可在 `scripts/run_demo.py` 输出中找到对应项（含 `pin-labels --vendor rules`：`40/40`、`14/14`、`8/8`）。
+- **4.2 缺 `lceda-pro` 错误处理与回滚加固**：
+  - `services.py`（`run_doctor` / `run_validate`）、`cli.py`（`doctor` / `validate` / 写回命令）与 `mcp_server.py`（`validate_project`）在找不到 `lceda-pro` 时返回结构化 JSON（`{"ok": false, "code": "LCEDA_NOT_FOUND", "error": ..., "hint": ...}`）与非零退出码，不再抛未捕获 `FileNotFoundError` traceback；
+  - `Epcb2Writer.commit()` 与 `server/app.py`（Studio `/api/studio/apply`）在缺失 `lceda-pro` 时自动回滚到快照并输出 HTTP `422` 结构化 JSON（`rolled_back=true`、原因与安装提示），不再返回 `500` + traceback。
+- **4.3 测试分层与精确耗时**：
+  - 新增 `tests/_test_helpers.py`（`requires_lceda` / `slow_test`）及 `tests/test_phase4_resilience.py`；
+  - **快速离线层**（`LAYOUT_POLISH_OFFLINE_ONLY=1 LAYOUT_POLISH_FAST=1`）：`124 tests` 中 `101 passed, 23 skipped`（`100.53s`）；
+  - **全量离线层**（`LAYOUT_POLISH_OFFLINE_ONLY=1`）：`124 tests` 中 `122 passed, 2 skipped`（`173.47s`，无 `lceda-pro` 零失败零报错）；
+  - **全量实机层**（本机 `lceda-pro` 就绪）：`124/124 passed`（`215.49s`）。
+- **4.4 默认规则模式**：`cli.py` 与 `services.py` 中 `pin-labels` 与 `advise` 默认 `--vendor` 均改为 `rules`，传 `--vendor llm` 才调用大模型（超时 35s，失败回退 `rules`）。
+- **4.5 随机报告 Token**：`server/app.py` `_register_report` 改用 `secrets.token_urlsafe(16)` 随机 token，保留鉴权与路径穿越防御并补测试。
+- **4.6 误报抽查**：新增 [docs/benchmarks/false_positive_audit.md](./benchmarks/false_positive_audit.md)，M2/M3/M5 各抽查 10 条实测告警：M2 误报率 `20.0%`（`8` 真阳性 / `2` 铺铜十字重复误报）、M3 `0.0%`（`10/10`）、M5 `0.0%`（`10/10`），均 `<= 30%`，未改核心阈值。
+- **4.7 平台边界**：已在 `README.md` 明确 Studio / `.eext` 需 Windows + 嘉立创 EDA V4.1.70+，CLI 核心可 Linux 离线跑、`validate`/写回落盘需 `lceda-pro`。
+
+---
+
+### 上一次会话交接摘要（2026-12-08 · 阶段三：P1 轻量投板签核 `tapeout-check`）
 
 - **新增 `src/layout_polish/checkers/tapeout.py`（复用 `eprj3_loader.py` / `esch2_loader.py` / `geometry2d.py`，不做 Gerber 光绘解析）**：
   - 实现三方对照：① `.esch2`/`.epcb2` 器件位号集合一致；② BOM（自动发现外部表或由 `.epcb2` 导出）数量/位号一致；③ CPL 要素（有贴片文件时核查位号/板框内/焊盘包络/旋转角，缺 CPL 判为 `UNMEASURED` 而非 `FAIL`）。

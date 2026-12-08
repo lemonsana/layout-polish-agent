@@ -37,6 +37,7 @@ from layout_polish.parser.eprj3_loader import (
     load_pcb_file,
 )
 from layout_polish.report.svg_renderer import render_board_svg
+from tests._test_helpers import requires_lceda
 from layout_polish.parser.esch2_loader import (
     SchComponent,
     SchematicModel,
@@ -658,6 +659,7 @@ class TestM1PinLabelsAndWriteback(unittest.TestCase):
         self.assertEqual(sem_fb.source, "rules")
         self.assertTrue(any("回退" in n for n in sem_fb.notices))
 
+    @requires_lceda
     def test_real_boards_pin_labels_writeback_format_validate_and_headless_open(self) -> None:
         """Write real STRING pin labels to copies of all 3 boards, verify 0 collisions, format validate, & headless open."""
         cli = LcedaCli()

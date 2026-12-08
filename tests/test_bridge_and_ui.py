@@ -39,6 +39,7 @@ from layout_polish.server.app import (  # noqa: E402
     create_server,
     origin_allowed,
 )
+from tests._test_helpers import slow_test  # noqa: E402
 from layout_polish.server.lifecycle import (  # noqa: E402
     TOKEN_ENV_VAR,
     TOKEN_HEADER,
@@ -164,6 +165,7 @@ class TestIntentRoutingV08(unittest.TestCase):
         self.assertEqual(it.options, {"font_size_mil": 34.0})
 
 
+@slow_test
 class TestBridgeServerAndV08Capabilities(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()

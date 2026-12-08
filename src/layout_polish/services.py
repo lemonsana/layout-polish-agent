@@ -137,7 +137,7 @@ def build_audit_report(
 def run_pin_labels(
     target: str | Path,
     *,
-    vendor: str = RECOMMENDED_VENDOR,
+    vendor: str = "rules",
     designators: list[str] | None = None,
     lceda_bin: str | None = None,
     pcb_index: int | None = None,
@@ -843,25 +843,42 @@ def run_workflow_pipeline(
     }
 
 
+LCEDA_INSTALL_HINT = (
+    "请安装嘉立创 EDA 专业版 V4.1.70+ 并将其加入 PATH，或设置环境变量 LCEDA_PRO_BIN / 传入 --lceda-bin；"
+    "若仅做离线预览与体检，请使用 --dry-run 或 audit / report。"
+)
+
+
 def run_validate(project: str | Path, *, lceda_bin: str | None = None) -> dict[str, Any]:
     """Run official `lceda-pro format validate` on every `.epcb2` of the project."""
     proj = load_eprj3_project(project)
-    cli = LcedaCli(executable=lceda_bin)
-    files: list[dict[str, Any]] = []
-    all_ok = True
-    for pf in proj.pcb_files:
-        r = cli.validate_format(pf, lenient=True)
-        val_ok = bool(r.ok and isinstance(r.value, dict) and r.value.get("ok"))
-        all_ok = all_ok and val_ok
-        files.append(
-            {
-                "file": str(pf),
-                "cli_ok": r.ok,
-                "format_ok": val_ok,
-                "summary": (r.value or {}).get("summary") if isinstance(r.value, dict) else r.error,
-            }
-        )
-    return {"project": proj.name, "all_ok": all_ok, "files": files}
+    try:
+        cli = LcedaCli(executable=lceda_bin)
+        files: list[dict[str, Any]] = []
+        all_ok = True
+        for pf in proj.pcb_files:
+            r = cli.validate_format(pf, lenient=True)
+            val_ok = bool(r.ok and isinstance(r.value, dict) and r.value.get("ok"))
+            all_ok = all_ok and val_ok
+            files.append(
+                {
+                    "file": str(pf),
+                    "cli_ok": r.ok,
+                    "format_ok": val_ok,
+                    "summary": (r.value or {}).get("summary") if isinstance(r.value, dict) else r.error,
+                }
+            )
+        return {"ok": all_ok, "project": proj.name, "all_ok": all_ok, "files": files}
+    except FileNotFoundError as exc:
+        return {
+            "ok": False,
+            "all_ok": False,
+            "project": proj.name,
+            "code": "LCEDA_NOT_FOUND",
+            "error": f"未找到 lceda-pro 可执行文件：{exc}",
+            "hint": LCEDA_INSTALL_HINT,
+            "files": [],
+        }
 
 
 def run_tapeout_check(
@@ -907,17 +924,29 @@ def run_tapeout_check(
 
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
     """Probe the local JLCEDA Pro CLI bridge (connection, run mode, sessions)."""
-    cli = LcedaCli(executable=lceda_bin)
-    doc_res = cli.doctor()
-    mode_res = cli.mode_query()
-    sess_res = cli.session_list()
-    return {
-        "executable": cli.executable,
-        "ok": doc_res.ok,
-        "doctor": doc_res.value if doc_res.ok else doc_res.error,
-        "mode": mode_res.value if mode_res.ok else mode_res.error,
-        "sessions": sess_res.value if sess_res.ok else sess_res.error,
-    }
+    try:
+        cli = LcedaCli(executable=lceda_bin)
+        doc_res = cli.doctor()
+        mode_res = cli.mode_query()
+        sess_res = cli.session_list()
+        return {
+            "executable": cli.executable,
+            "ok": doc_res.ok,
+            "doctor": doc_res.value if doc_res.ok else doc_res.error,
+            "mode": mode_res.value if mode_res.ok else mode_res.error,
+            "sessions": sess_res.value if sess_res.ok else sess_res.error,
+        }
+    except FileNotFoundError as exc:
+        return {
+            "ok": False,
+            "executable": None,
+            "code": "LCEDA_NOT_FOUND",
+            "error": f"未找到 lceda-pro 可执行文件：{exc}",
+            "hint": LCEDA_INSTALL_HINT,
+            "doctor": None,
+            "mode": None,
+            "sessions": None,
+        }
 
 
 def _project_entry(manifest: Path, source: str, title: str | None = None) -> dict[str, Any]:

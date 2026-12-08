@@ -63,7 +63,11 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
-from layout_polish.parser.epcb2_writer import ACTIVE_SESSION_WARNING, REBUILD_POUR_WARNING
+from layout_polish.parser.epcb2_writer import (
+    ACTIVE_SESSION_WARNING,
+    REBUILD_POUR_WARNING,
+    Epcb2ValidationError,
+)
 from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.server.lifecycle import (
     TOKEN_ENV_VAR,
@@ -296,10 +300,13 @@ class BridgeBackend:
     # ---- reports & eval-models -----------------------------------------
     def _register_report(self, path: Path) -> str:
         resolved = path.resolve()
-        token = resolved.name
-        existing = self._report_registry.get(token)
-        if existing is not None and existing != resolved:
-            token = f"{resolved.stem}_{abs(hash(str(resolved))) % 10000:04d}{resolved.suffix}"
+        for existing_token, existing_path in self._report_registry.items():
+            if existing_path == resolved:
+                return existing_token
+        suffix = resolved.suffix or ".html"
+        token = f"{secrets.token_urlsafe(16)}{suffix}"
+        while token in self._report_registry:
+            token = f"{secrets.token_urlsafe(16)}{suffix}"
         self._report_registry[token] = resolved
         return token
 
@@ -1520,6 +1527,17 @@ def make_handler(
         def _dispatch(self, fn: Any) -> None:
             try:
                 self._json(HTTPStatus.OK, fn())
+            except Epcb2ValidationError as exc:
+                self._json(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    {
+                        "ok": False,
+                        "rolled_back": bool(exc.rolled_back),
+                        "code": exc.code,
+                        "error": redact_secrets(str(exc)),
+                        "hint": exc.hint,
+                    },
+                )
             except (FileNotFoundError, ValueError) as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
             except Exception as exc:

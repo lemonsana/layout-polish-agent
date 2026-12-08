@@ -35,6 +35,7 @@ from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file,
 from layout_polish.server.app import BridgeBackend, create_server  # noqa: E402
 from layout_polish.server.lifecycle import TOKEN_HEADER  # noqa: E402
 from layout_polish.server.live_snapshot import LiveSnapshotManager  # noqa: E402
+from tests._test_helpers import slow_test  # noqa: E402
 
 SAMPLES_DIR = ROOT / "samples"
 EXT_DIR = ROOT / "extensions" / "layout-polish-eext"
@@ -236,6 +237,7 @@ class TestCanvasOpsGeneration(unittest.TestCase):
                 self.assertIn(req_key, cl)
 
 
+@slow_test
 class TestLiveSnapshotAndHttpApi(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()

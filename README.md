@@ -35,13 +35,13 @@
 python scripts/run_demo.py
 ```
 
-以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `15.97s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、签核与报告）：
+以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `19.77s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、标脚、签核与报告）：
 
-| 样本板 | validate | M1 冲突 (`before→after`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | `tapeout-check` | 各步耗时 s (`val/aud/silk/rep`) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `UNMEASURED(no-CPL)` | `1.06 / 1.68 / 0.87 / 1.60` |
-| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `UNMEASURED(no-CPL)` | `1.00 / 0.85 / 1.11 / 0.96` |
-| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `UNMEASURED(no-CPL)` | `1.00 / 0.91 / 0.98 / 0.93` |
+| 样本板 | validate | M1 冲突 (`before→after`) | M1 标脚 (`rules`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | `tapeout-check` | 各步耗时 s (`val/aud/silk/rep`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `stm32f405_board` | `PASS` | `13→0` | `40/40` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `UNMEASURED(no-CPL)` | `1.06 / 1.62 / 1.04 / 1.91` |
+| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `14/14` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `UNMEASURED(no-CPL)` | `1.19 / 1.17 / 1.53 / 1.10` |
+| `usb_hub_board` | `PASS` | `29→0` | `8/8` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `UNMEASURED(no-CPL)` | `1.18 / 1.13 / 1.23 / 1.17` |
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
@@ -60,6 +60,7 @@ python scripts/run_demo.py
 
 - **Python**：3.10+（核心解析、体检、写回优化与 CLI 桥接**零第三方强制依赖**，仅依赖 Python 标准库即可运行）
 - **嘉立创 EDA 专业版桌面客户端**：V4.1.70 及以上（本地实测版本：`V4.1.123`）
+- **平台边界**：**LayoutPolish Studio / `.eext` 扩展需 Windows + 嘉立创 EDA V4.1.70+**；**CLI 核心（`audit` / `silkscreen --dry-run` / `report` / `pin-labels --vendor rules` / `tapeout-check`）可在 Linux 完全离线运行**，但 `validate` 与写回落盘校验需本机 `lceda-pro`（缺失时安全回滚并返回结构化 JSON + 安装提示）。
 
 ```bash
 # 1. 克隆仓库
@@ -123,7 +124,7 @@ python -m layout_polish.cli tapeout-check samples/stm32f405_board
 # 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor llm 启用大模型语义增强）
 python -m layout_polish.cli audit samples/stm32f405_board
 
-# 5. 执行 M1 丝印全局无碰撞重排 / M1 排针功能丝印自动标脚 / M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
+# 5. 执行 M1 丝印全局无碰撞重排 / M1 排针功能丝印自动标脚（默认 rules 离线；可选 --vendor llm）/ M2 安全 45° 自动倒角（加 --dry-run 仅预演不改盘）
 python -m layout_polish.cli silkscreen samples/stm32f405_board --dry-run
 python -m layout_polish.cli pin-labels samples/current_0_20ma_board --dry-run
 python -m layout_polish.cli chamfer samples/usb_hub_board --dry-run
@@ -135,8 +136,9 @@ python -m layout_polish.cli report path/to/before.eprj3 --compare-after path/to/
 # 7. 验证当前 .env 中 OpenAI 兼容大模型的 API 连通性
 python -m layout_polish.cli test-model
 
-# 8. 基于真实体检数据调用大模型生成逐脚中文改板方案（传 --vendor rules 走离线规则）
+# 8. 基于真实体检数据生成逐脚中文改板方案（默认 rules 纯离线规则；传 --vendor llm 走大模型，超时 35s 失败自动回退 rules）
 python -m layout_polish.cli advise samples/stm32f405_board --focus M3
+# python -m layout_polish.cli advise samples/stm32f405_board --focus M3 --vendor llm
 
 # 9. 运行大模型评测矩阵（默认评测当前 .env 配置，固定 3 套真实 .eprj3 工程、自动零密钥脱敏日志与 Markdown 对比表）
 python scripts/eval_models.py
@@ -181,24 +183,32 @@ python -m layout_polish.cli serve --open
 
 ## 五、可运行的标准测试案例与预期结果（≥ 3 个真实工程）
 
-仓库 `samples/` 目录内置 **3 个真实脱敏的嘉立创 `.eprj3` 硬件工程**，可分别运行一键复现脚本与全量自动化测试：
+仓库 `samples/` 目录内置 **3 个真实脱敏的嘉立创 `.eprj3` 硬件工程**，可按离线层 / 实机层运行一键复现脚本与自动化测试：
 
 ```powershell
-# 1. 一键复现 3 板 validate / 离线 audit / silkscreen dry-run / report（输出到 out/demo/）
+# 1. 一键复现 3 板 validate / 离线 audit / silkscreen dry-run / pin-labels rules dry-run / report / tapeout-check（输出到 out/demo/）
 python scripts/run_demo.py
 
-# 2. 运行自动化测试套件（含真实工程写回与异常边界）
-$env:PYTHONPATH = "src"
+# 2A. 快速离线层（无 lceda-pro 即可跑，跳过慢速 HTTP/Studio 服务测试；实测 101 passed, 23 skipped, ~100.5s）
+$env:LAYOUT_POLISH_OFFLINE_ONLY = "1"; $env:LAYOUT_POLISH_FAST = "1"; $env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+
+# 2B. 全量离线层（无 lceda-pro 含全部 HTTP/Studio 测试，实机 test 自动 skip；实测 122 passed, 2 skipped, ~173.5s）
+$env:LAYOUT_POLISH_OFFLINE_ONLY = "1"; Remove-Item Env:LAYOUT_POLISH_FAST -ErrorAction SilentlyContinue; $env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+
+# 2C. 全量实机层（本机已安装并开启 lceda-pro 时运行；实测 124/124 passed, ~215.5s）
+Remove-Item Env:LAYOUT_POLISH_OFFLINE_ONLY -ErrorAction SilentlyContinue; Remove-Item Env:LAYOUT_POLISH_FAST -ErrorAction SilentlyContinue; $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 40 脚排针 `H1` 无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（含隐式 USB `PA12/PA11`，`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨参考缝隙 |
-| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除 `INA199` `IN+/IN-` 误报；M5 识别 `2` 个电源模块（`MT3608B`/`TLV75733`），检出 `25` 条告警、`54` 处跨缝与 `4` 处模拟/功率混排 |
-| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 8/8 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 识别 `LP5907` LDO，检出 `17` 条告警与 `70` 处跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
+| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 `40/40` 排针无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 `14/14` 接口引脚标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除运放误报；M5 检出 `25` 条告警与 `54` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 `8/8` 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 检出 `17` 条告警与 `70` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，四项归零（`0/0/0/0`），`format validate` 均为 `0` 错误 |
-| **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间与断网/无 Key 边界 | 明确报错或优雅跳过，绝不造成新短路或破坏原工程；无 API Key 时确定性引擎与规则建议独立可用 |
+| **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间、缺 `lceda-pro` 与断网/无 Key 边界 | 缺 `lceda-pro` 时 `doctor`/`validate`/Studio 写回自动回滚并返回结构化 JSON + 安装提示；无 API Key 时确定性引擎与 `rules` 模式独立可用 |
 
 ---
 
@@ -212,6 +222,7 @@ python -m unittest discover -s tests -v
 
 - 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
 - 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
+- M2/M3/M5 误报抽查报告：[docs/benchmarks/false_positive_audit.md](./docs/benchmarks/false_positive_audit.md)
 - AI 协作规则与按需工作流技能：[AGENTS.md](./AGENTS.md) 与 `.agents/`
 
 ---

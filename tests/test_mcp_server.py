@@ -319,7 +319,10 @@ class TestMcpToolsOnRealBoards(unittest.TestCase):
 
         # 5. validate_project (mocked CLI gate for offline CI determinism)
         fake_val = CliResult(ok=True, value={"ok": True, "summary": {"errors": 0}})
-        with mock.patch("layout_polish.services.LcedaCli.validate_format", return_value=fake_val):
+        with (
+            mock.patch("layout_polish.services.LcedaCli.discover_executable", return_value="mock-lceda-pro"),
+            mock.patch("layout_polish.services.LcedaCli.validate_format", return_value=fake_val),
+        ):
             val = self._call_tool(server, "validate_project", {"project": str(SAMPLES_DIR / "stm32f405_board")})
         self.assertTrue(val["all_ok"])
         self.assertEqual(len(val["files"]), 1)

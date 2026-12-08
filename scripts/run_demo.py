@@ -353,7 +353,37 @@ def _run_board_demo(
         failures.append({"board": spec.name, "module": "report", "reason": f"{type(exc).__name__}: {exc}"})
     report_elapsed_s = round(time.perf_counter() - t_rep, 3)
 
-    # 5) tapeout-check (three-way signoff; UNMEASURED when no CPL is present, never FAIL)
+    # 5) pin-labels --vendor rules --dry-run
+    t_pl = time.perf_counter()
+    pin_metrics: dict[str, Any] = {}
+    pin_ok = False
+    try:
+        pl_payload = services.run_pin_labels(board_dir, vendor="rules", dry_run=True)
+        pl_boards = pl_payload.get("boards") or []
+        if not pl_boards:
+            raise ValueError("pin-labels --dry-run 未返回任何 PCB 结果")
+        pl_sum = pl_boards[0]["summary"]
+        pin_metrics = {
+            "ok": True,
+            "vendor": pl_payload.get("vendor"),
+            "dry_run": bool(pl_payload.get("dry_run")),
+            "placed_count": int(pl_sum.get("placed_count", 0)),
+            "total_target_pins": int(pl_sum.get("total_target_pins", 0)),
+            "skipped_count": int(pl_sum.get("skipped_count", 0)),
+        }
+        if not pin_metrics["dry_run"]:
+            raise ValueError("pin-labels 未处于 dry_run 模式")
+        if pin_metrics["placed_count"] != pin_metrics["total_target_pins"]:
+            raise ValueError(
+                f"pin-labels 标脚未全部放置：{pin_metrics['placed_count']}/{pin_metrics['total_target_pins']}"
+            )
+        pin_ok = True
+    except Exception as exc:
+        pin_metrics = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        failures.append({"board": spec.name, "module": "pin-labels", "reason": f"{type(exc).__name__}: {exc}"})
+    pin_elapsed_s = round(time.perf_counter() - t_pl, 3)
+
+    # 6) tapeout-check (three-way signoff; UNMEASURED when no CPL is present, never FAIL)
     t_to = time.perf_counter()
     tapeout_metrics: dict[str, Any] = {}
     tapeout_ok = False
@@ -389,7 +419,7 @@ def _run_board_demo(
         failures.append({"board": spec.name, "module": "baseline_integrity", "reason": "样本目录 .epcb2 在只读/预演过程中被修改"})
 
     total_elapsed_s = round(time.perf_counter() - t_board, 3)
-    board_verified = bool(val_res.get("ok")) and audit_ok and silk_ok and report_ok and tapeout_ok and (after_hashes == before_hashes)
+    board_verified = bool(val_res.get("ok")) and audit_ok and silk_ok and report_ok and pin_ok and tapeout_ok and (after_hashes == before_hashes)
 
     record = {
         "board": spec.name,
@@ -398,12 +428,14 @@ def _run_board_demo(
         "validate": val_res,
         "audit": {"ok": audit_ok, "elapsed_s": audit_elapsed_s, **audit_metrics},
         "silkscreen": {"ok": silk_ok, "elapsed_s": silk_elapsed_s, **silk_metrics},
+        "pin_labels": {"elapsed_s": pin_elapsed_s, **pin_metrics},
         "report": {"ok": report_ok, "elapsed_s": report_elapsed_s, **report_metrics},
         "tapeout": {"elapsed_s": tapeout_elapsed_s, **tapeout_metrics},
         "timings_s": {
             "validate": val_res["elapsed_s"],
             "audit": audit_elapsed_s,
             "silkscreen": silk_elapsed_s,
+            "pin_labels": pin_elapsed_s,
             "report": report_elapsed_s,
             "tapeout": tapeout_elapsed_s,
             "total": total_elapsed_s,
@@ -425,6 +457,7 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
         "样本板",
         "validate",
         "M1 冲突 (before→after)",
+        "M1 标脚 (rules)",
         "M2 拐点 (总/可倒角)",
         "M3 去耦检出",
         "M4 差分 (对/超差)",
@@ -437,11 +470,17 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
         val = rec.get("validate") or {}
         aud = rec.get("audit") or {}
         silk = rec.get("silkscreen") or {}
+        pin = rec.get("pin_labels") or {}
         timings = rec.get("timings_s") or {}
 
         m1_str = (
             f"{silk.get('before_conflicts', '?')}→{silk.get('after_conflicts', '?')}"
             if silk.get("ok")
+            else "ERR"
+        )
+        pin_str = (
+            f"{pin.get('placed_count', '?')}/{pin.get('total_target_pins', '?')}"
+            if pin.get("ok")
             else "ERR"
         )
         m2 = aud.get("M2") or {}
@@ -473,6 +512,7 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
                 str(rec["board"]),
                 str(val.get("status", "ERR")),
                 m1_str,
+                pin_str,
                 m2_str,
                 m3_str,
                 m4_str,

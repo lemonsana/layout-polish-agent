@@ -19,6 +19,7 @@ from layout_polish.agent.llm_client import (
 )
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
+from layout_polish.parser.epcb2_writer import Epcb2ValidationError
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
 
@@ -32,7 +33,7 @@ def _emit(payload: dict[str, Any], out: str | None = None) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     out = services.run_doctor(lceda_bin=args.lceda_bin)
-    ok = bool(out.pop("ok"))
+    ok = bool(out.get("ok"))
     _emit(out)
     return 0 if ok else 1
 
@@ -51,7 +52,7 @@ def cmd_unpack(args: argparse.Namespace) -> int:
 def cmd_validate(args: argparse.Namespace) -> int:
     out = services.run_validate(args.project, lceda_bin=args.lceda_bin)
     _emit(out)
-    return 0 if out["all_ok"] else 1
+    return 0 if out.get("all_ok") else 1
 
 
 def cmd_tapeout_check(args: argparse.Namespace) -> int:
@@ -87,61 +88,83 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_chamfer(args: argparse.Namespace) -> int:
-    payload = services.run_chamfer(
-        args.project,
-        lceda_bin=args.lceda_bin,
-        chamfer_mil=args.chamfer_mil,
-        min_chamfer_mil=args.min_chamfer_mil,
-        min_clearance_mil=args.min_clearance_mil,
-        include_acute=not args.right_angle_only,
-        dry_run=args.dry_run,
-        validate=not args.no_validate,
-        backup_dir=args.backup_dir,
+def _emit_validation_error(exc: Epcb2ValidationError) -> int:
+    _emit(
+        {
+            "ok": False,
+            "rolled_back": bool(exc.rolled_back),
+            "code": exc.code,
+            "error": str(exc),
+            "hint": exc.hint,
+        }
     )
+    return 1
+
+
+def cmd_chamfer(args: argparse.Namespace) -> int:
+    try:
+        payload = services.run_chamfer(
+            args.project,
+            lceda_bin=args.lceda_bin,
+            chamfer_mil=args.chamfer_mil,
+            min_chamfer_mil=args.min_chamfer_mil,
+            min_clearance_mil=args.min_clearance_mil,
+            include_acute=not args.right_angle_only,
+            dry_run=args.dry_run,
+            validate=not args.no_validate,
+            backup_dir=args.backup_dir,
+        )
+    except Epcb2ValidationError as exc:
+        return _emit_validation_error(exc)
     _emit(payload, args.out)
     return 0
 
 
 def cmd_gnd_vias(args: argparse.Namespace) -> int:
-    payload = services.run_gnd_vias(
-        args.project,
-        lceda_bin=args.lceda_bin,
-        max_gnd_via_mm=args.max_gnd_via_mm,
-        max_offset_mm=args.max_offset_mm,
-        via_diameter_mil=args.via_diameter_mil,
-        hole_diameter_mil=args.hole_diameter_mil,
-        min_clearance_mil=args.min_clearance_mil,
-        board_margin_mil=args.board_margin_mil,
-        include_power_modules=not args.caps_only,
-        dry_run=args.dry_run,
-        validate=not args.no_validate,
-        backup_dir=args.backup_dir,
-    )
+    try:
+        payload = services.run_gnd_vias(
+            args.project,
+            lceda_bin=args.lceda_bin,
+            max_gnd_via_mm=args.max_gnd_via_mm,
+            max_offset_mm=args.max_offset_mm,
+            via_diameter_mil=args.via_diameter_mil,
+            hole_diameter_mil=args.hole_diameter_mil,
+            min_clearance_mil=args.min_clearance_mil,
+            board_margin_mil=args.board_margin_mil,
+            include_power_modules=not args.caps_only,
+            dry_run=args.dry_run,
+            validate=not args.no_validate,
+            backup_dir=args.backup_dir,
+        )
+    except Epcb2ValidationError as exc:
+        return _emit_validation_error(exc)
     _emit(payload, args.out)
     return 0
 
 
 def cmd_silkscreen(args: argparse.Namespace) -> int:
     pref_angle = None if args.preferred_angle == "auto" else float(args.preferred_angle)
-    payload = services.run_silkscreen(
-        args.project,
-        lceda_bin=args.lceda_bin,
-        pad_margin_mil=args.pad_margin_mil,
-        silk_margin_mil=args.silk_margin_mil,
-        board_margin_mil=args.board_margin_mil,
-        min_font_size_mil=args.min_font_size_mil,
-        min_stroke_mil=args.min_stroke_mil,
-        target_font_size_mil=args.font_size_mil,
-        target_stroke_mil=args.stroke_width_mil,
-        allow_adaptive_font_shrink=not args.no_font_shrink,
-        preferred_angle_deg=pref_angle,
-        seed=args.seed,
-        repack_all=args.repack_all,
-        dry_run=args.dry_run,
-        validate=not args.no_validate,
-        backup_dir=args.backup_dir,
-    )
+    try:
+        payload = services.run_silkscreen(
+            args.project,
+            lceda_bin=args.lceda_bin,
+            pad_margin_mil=args.pad_margin_mil,
+            silk_margin_mil=args.silk_margin_mil,
+            board_margin_mil=args.board_margin_mil,
+            min_font_size_mil=args.min_font_size_mil,
+            min_stroke_mil=args.min_stroke_mil,
+            target_font_size_mil=args.font_size_mil,
+            target_stroke_mil=args.stroke_width_mil,
+            allow_adaptive_font_shrink=not args.no_font_shrink,
+            preferred_angle_deg=pref_angle,
+            seed=args.seed,
+            repack_all=args.repack_all,
+            dry_run=args.dry_run,
+            validate=not args.no_validate,
+            backup_dir=args.backup_dir,
+        )
+    except Epcb2ValidationError as exc:
+        return _emit_validation_error(exc)
     _emit(payload, args.out)
     return 0
 
@@ -172,6 +195,8 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
         _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
         return 1
+    except Epcb2ValidationError as exc:
+        return _emit_validation_error(exc)
     _emit(payload, args.out)
     return 0
 
@@ -460,9 +485,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
 
-    p_pl = sub.add_parser("pin-labels", help="读取 .esch2 原理图并结合 AI 语义自动生成排针/接口功能丝印（STRING）并安全写回")
+    p_pl = sub.add_parser("pin-labels", help="读取 .esch2 原理图自动生成排针/接口功能丝印（STRING）并安全写回（默认 rules 离线，可选 --vendor llm）")
     p_pl.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
-    p_pl.add_argument("--vendor", default=RECOMMENDED_VENDOR, help="语义标脚模型模式（默认 llm 读取 .env 中的 LLM_BASE_URL/LLM_API_KEY/LLM_MODEL，未配置时自动回退离线规则；传 rules 强制离线）")
+    p_pl.add_argument("--vendor", default="rules", help="语义标脚模式（默认 rules 离线规则；传 --vendor llm 启用大模型增强，超时 35s 失败自动回退 rules）")
     p_pl.add_argument("--designators", action="append", default=None, help="可选：限定排针/接口位号（支持逗号分隔或重复传参，如 --designators H1,H2）")
     p_pl.add_argument("--font-size-mil", type=float, default=35.0, help="目标标脚字高（mil，默认 35.0）")
     p_pl.add_argument("--min-font-size-mil", type=float, default=31.5, help="嘉立创最小可读字高（mil，默认 31.5）")
@@ -483,10 +508,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tm.add_argument("--timeout", type=int, default=20, help="请求超时时间（秒，默认 20）")
     p_tm.set_defaults(func=cmd_test_model)
 
-    p_adv = sub.add_parser("advise", help="基于真实体检数据生成针对性中文改板方案（默认读取 .env OpenAI 兼容配置，可选 rules 离线模式）")
+    p_adv = sub.add_parser("advise", help="基于真实体检数据生成针对性中文改板方案（默认 rules 离线，传 --vendor llm 启用大模型增强）")
     p_adv.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_adv.add_argument("--focus", default="M3", choices=["M2", "M3", "M4", "M5"], help="聚焦模块（默认 M3）")
-    p_adv.add_argument("--vendor", default=RECOMMENDED_VENDOR, help="推理模式（默认 llm 读取 .env 统一配置，传 rules 走纯离线规则）")
+    p_adv.add_argument("--vendor", default="rules", help="推理模式（默认 rules 纯离线规则；传 --vendor llm 读取 .env 统一配置，超时 35s 失败自动回退 rules）")
     p_adv.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_adv.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
     p_adv.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")

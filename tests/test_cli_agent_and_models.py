@@ -116,23 +116,32 @@ class TestCliAgentAndModels(unittest.TestCase):
         self.assertEqual(res1["vendor"], "Google-Gemini")
         self.assertEqual(res1["reply"], "OK")
 
-        # Offline rules advise on real board
+        # Offline rules advise on real board (default --vendor is now 'rules')
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
-            rc2 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3", "--vendor", "rules"])
+            rc2 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3"])
         self.assertEqual(rc2, 0)
         res2 = json.loads(buf2.getvalue())
         self.assertTrue(res2["ok"])
         self.assertEqual(res2["source"], "rules")
         self.assertGreater(len(res2["steps"]), 0)
 
-        # LLM-enriched advise with mocked OpenAI-compatible client
+        # pin-labels dry-run also defaults to 'rules' offline
+        buf_pl = io.StringIO()
+        with redirect_stdout(buf_pl):
+            rc_pl = cli_main(["pin-labels", str(SAMPLES_DIR / "usb_hub_board"), "--dry-run"])
+        self.assertEqual(rc_pl, 0)
+        res_pl = json.loads(buf_pl.getvalue())
+        self.assertEqual(res_pl["vendor"], "rules")
+        self.assertEqual(res_pl["boards"][0]["summary"]["placed_count"], 8)
+
+        # Explicit --vendor llm invokes OpenAI-compatible client
         fake_adv = {"vendor": "Google-Gemini", "model": DEFAULT_LLM_MODEL, "content": "1. 优先调整 U4.1 去耦电容顺序。"}
         buf3 = io.StringIO()
         with mock.patch.dict(os.environ, env_patch, clear=False):
             with mock.patch("layout_polish.agent.recommender.call_chat_completion", return_value=fake_adv):
                 with redirect_stdout(buf3):
-                    rc3 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3"])
+                    rc3 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3", "--vendor", "llm"])
         self.assertEqual(rc3, 0)
         res3 = json.loads(buf3.getvalue())
         self.assertTrue(res3["ok"])

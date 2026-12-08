@@ -48,6 +48,9 @@ from layout_polish.parser.eprj3_loader import (
 
 
 def _get_live_cli() -> LcedaCli | None:
+    import os
+    if os.environ.get("LAYOUT_POLISH_OFFLINE_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return None
     try:
         cli = LcedaCli()
         doc = cli.doctor()

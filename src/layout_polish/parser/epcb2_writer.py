@@ -43,12 +43,16 @@ class Epcb2ValidationError(RuntimeError):
         snapshot_path: Path | None = None,
         problems: list[dict[str, Any]] | None = None,
         rolled_back: bool = False,
+        code: str = "VALIDATION_FAILED",
+        hint: str = "",
     ) -> None:
         super().__init__(message)
         self.pcb_path = pcb_path
         self.snapshot_path = snapshot_path
         self.problems = problems or []
         self.rolled_back = rolled_back
+        self.code = code
+        self.hint = hint
 
 
 @dataclass
@@ -447,10 +451,24 @@ class Epcb2Writer:
             preexisting = 0
             lceda_client: Any = cli
             if validate:
-                lceda_client = cli or LcedaCli(executable=lceda_bin)
-                ok, summary, new_probs, preexisting = self._validate_written(
-                    lceda_client, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
-                )
+                try:
+                    lceda_client = cli or LcedaCli(executable=lceda_bin)
+                    ok, summary, new_probs, preexisting = self._validate_written(
+                        lceda_client, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
+                    )
+                except FileNotFoundError as exc:
+                    restore_snapshot(snapshot_path, self.pcb_path)
+                    raise Epcb2ValidationError(
+                        f"未改盘（已回滚至快照 {snapshot_path}）：未找到 lceda-pro 可执行文件，无法完成官方格式校验 ({exc})。",
+                        pcb_path=self.pcb_path,
+                        snapshot_path=snapshot_path,
+                        rolled_back=True,
+                        code="LCEDA_NOT_FOUND",
+                        hint=(
+                            "请安装嘉立创 EDA 专业版 V4.1.70+ 并将其加入 PATH，或设置环境变量 LCEDA_PRO_BIN / "
+                            "传入 --lceda-bin；若仅需离线预览，请使用 --dry-run。"
+                        ),
+                    ) from exc
                 if not ok:
                     restore_snapshot(snapshot_path, self.pcb_path)
                     raise Epcb2ValidationError(

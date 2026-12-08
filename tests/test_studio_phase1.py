@@ -41,6 +41,7 @@ from layout_polish.studio.workspace import (  # noqa: E402
     default_samples_dirs,
     get_bundle_root,
 )
+from tests._test_helpers import has_live_lceda, slow_test  # noqa: E402
 
 SAMPLES_DIR = ROOT / "samples"
 
@@ -263,6 +264,7 @@ class TestStudioWorkspaceManager(unittest.TestCase):
                 ws.resolve_snapshot(manifest_path, "../../etc/passwd")
 
 
+@slow_test
 class TestStudioHttpAndLauncher(unittest.TestCase):
     def test_studio_http_endpoints_auth_preview_and_spa(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -566,7 +568,8 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                     sp["before_geometry"]["stats"]["vias"] + sp["diff_meta"]["summary"]["added_vias_count"],
                 )
 
-                # Confirm apply writes VIA + fanout LINE safely with lceda-pro format validate
+                # Confirm apply writes VIA + fanout LINE safely with lceda-pro format validate (when available)
+                apply_opts = {} if has_live_lceda() else {"validate": False}
                 status_a, _, body_a = _http_request(
                     base_url,
                     "/api/studio/apply",
@@ -574,7 +577,7 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                     payload={
                         "project": str(board_copy),
                         "command": "gnd-vias",
-                        "options": {},
+                        "options": apply_opts,
                         "model": "rules",
                         "pcb_index": 0,
                     },
