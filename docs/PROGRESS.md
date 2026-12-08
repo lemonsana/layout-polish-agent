@@ -72,7 +72,15 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-08 · 阶段一：P0 仓库卫生核查 + 一键复现脚本 `scripts/run_demo.py`）
+## 5. 最新会话交接摘要（2026-12-08 · 阶段二：Faulty/Fixed 对照板 + MCP 9→13 对齐 + README 诚实化）
+
+- **对照板 `examples/faulty-vs-fixed/`**：基于 `samples/stm32f405_board` 派生 `fixed/` 与 `faulty/`（不改 `samples/` 原板），两者均通过 `lceda-pro format validate` 0 ERROR；`faulty` 埋入 M1 丝印压焊盘（`1`）、M3 先芯片后电容（`REVERSED_ORDER=1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速线跨 L2 GND 缝（`2` 处），`audit` 判定 `passed=false`；`fixed` 全部归零（`passed=true`）；已接入 `scripts/run_demo.py` 自动断言。
+- **MCP 与 CLI 对齐（9 → 13 工具）**：在 `src/layout_polish/mcp_server.py` 复用现有函数新增 `unpack_project`（默认 `sanitize=True`）、`add_ground_vias`（默认 `dry_run=True`）、`test_model`（只读连通性探测，不回传 Key）与 `eval_models`（只读脱敏横评报告），并补充 `tests/test_mcp_server.py` 用例。
+- **README 诚实化**：第一屏与评测章节统一明确「12 家预设，已实测 2 家：Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL」，`ACCEPTANCE.md` T6 保持 🟡 未完成状态。
+
+---
+
+### 上一次会话交接摘要（2026-12-08 · 阶段一：P0 仓库卫生核查 + 一键复现脚本 `scripts/run_demo.py`）
 
 ### 5.1 仓库卫生与打包产物核查记录
 

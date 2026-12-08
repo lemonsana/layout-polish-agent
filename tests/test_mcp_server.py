@@ -52,6 +52,11 @@ REQUIRED_MCP_TOOLS = {
     "advise_pcb",
     "validate_project",
     "discover_projects",
+    "run_workflow_pipeline",
+    "unpack_project",
+    "add_ground_vias",
+    "test_model",
+    "eval_models",
 }
 
 
@@ -116,12 +121,22 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
+        self.assertEqual(len(tools), 13)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
-        for write_tool in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks", "run_workflow_pipeline"):
+        for write_tool in (
+            "optimize_silkscreen",
+            "generate_pin_labels",
+            "chamfer_tracks",
+            "add_ground_vias",
+            "run_workflow_pipeline",
+        ):
             props = tool_by_name[write_tool]["inputSchema"]["properties"]
             self.assertIn("dry_run", props)
             self.assertIs(props["dry_run"]["default"], True)
+        self.assertIs(tool_by_name["unpack_project"]["inputSchema"]["properties"]["sanitize"]["default"], True)
+        self.assertIs(tool_by_name["test_model"]["annotations"]["readOnlyHint"], True)
+        self.assertIs(tool_by_name["eval_models"]["annotations"]["readOnlyHint"], True)
 
     def test_content_length_framing_roundtrip_with_utf8(self) -> None:
         in_stream = io.BytesIO(
@@ -515,6 +530,133 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
             self.assertEqual(res_cmp["boards"][0]["delta_metrics"]["silk_conflicts"], 0)
             self.assertLess(res_cmp["boards"][1]["delta_metrics"]["silk_conflicts"], 0)
             self.assertLess(res_cmp["delta_metrics"]["silk_conflicts"], 0)
+
+    def test_new_cli_aligned_mcp_tools_dry_run_and_read_only(self) -> None:
+        server = McpServer()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. add_ground_vias defaults to dry_run=True and never modifies .epcb2 on disk
+            board_copy = td_path / "stm32_copy"
+            shutil.copytree(SAMPLES_DIR / "stm32f405_board", board_copy)
+            pcb_file = board_copy / "pcb" / "PCB1.epcb2"
+            sha_before = hashlib.sha256(pcb_file.read_bytes()).hexdigest()
+
+            resp_gv = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {"name": "add_ground_vias", "arguments": {"project": str(board_copy)}},
+                }
+            )
+            assert resp_gv is not None and not resp_gv["result"]["isError"]
+            gv_payload = json.loads(resp_gv["result"]["content"][0]["text"])
+            self.assertTrue(gv_payload["dry_run"])
+            self.assertEqual(gv_payload["board_count"], 1)
+            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_before)
+
+            # 2. unpack_project delegates to unpack_epro2_to_eprj3 with sanitize=True by default
+            fake_manifest = td_path / "unpacked_proj" / "demo.eprj3"
+            with mock.patch("layout_polish.mcp_server.unpack_epro2_to_eprj3", return_value=fake_manifest) as m_unp:
+                resp_unp = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "unpack_project",
+                            "arguments": {"epro2": str(td_path / "board.epro2"), "output": str(td_path / "unpacked_proj")},
+                        },
+                    }
+                )
+            assert resp_unp is not None and not resp_unp["result"]["isError"]
+            unp_payload = json.loads(resp_unp["result"]["content"][0]["text"])
+            self.assertTrue(unp_payload["ok"])
+            self.assertTrue(unp_payload["sanitize"])
+            self.assertEqual(unp_payload["manifest"], str(fake_manifest))
+            m_unp.assert_called_once()
+            self.assertIs(m_unp.call_args.kwargs["sanitize"], True)
+
+            # 3. test_model probes connectivity and never leaks API keys
+            fake_ep = ModelEndpoint(
+                vendor="MockVendor",
+                base_url="https://api.example.com/v1",
+                model="mock-model",
+                api_key_env="LLM_API_KEY",
+                api_key="sk-supersecret1234567890abcdef",
+            )
+            fake_ping = {
+                "ok": True,
+                "vendor": "MockVendor",
+                "model": "mock-model",
+                "base_url": "https://api.example.com/v1",
+                "latency_ms": 42,
+                "reply": "OK",
+                "api_key": "sk-supersecret1234567890abcdef",
+            }
+            with (
+                mock.patch("layout_polish.mcp_server.resolve_endpoint", return_value=fake_ep),
+                mock.patch("layout_polish.mcp_server.test_endpoint", return_value=fake_ping),
+            ):
+                resp_tm = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 103,
+                        "method": "tools/call",
+                        "params": {"name": "test_model", "arguments": {"vendor": "MockVendor"}},
+                    }
+                )
+            assert resp_tm is not None and not resp_tm["result"]["isError"]
+            tm_text = resp_tm["result"]["content"][0]["text"]
+            self.assertNotIn("sk-supersecret", tm_text)
+            tm_payload = json.loads(tm_text)
+            self.assertTrue(tm_payload["ok"])
+            self.assertNotIn("api_key", tm_payload)
+            self.assertEqual(tm_payload["reply"], "OK")
+
+            # 4. eval_models runs read-only (md_out=None, log_out=None) and returns sanitized report
+            fake_eval = {
+                "ok": True,
+                "md_out": None,
+                "log_out": None,
+                "markdown": "# Eval Report (sanitized)\n",
+                "log": {
+                    "git": {"commit_short": "abc1234"},
+                    "summary": {"total_vendors": 1, "tested_vendors": 0, "passed_vendors": 0, "skipped_vendors": 1},
+                    "vendors": [
+                        {
+                            "vendor": "OpenAI",
+                            "model": "gpt-4o-mini",
+                            "status": "SKIPPED_UNCONFIGURED",
+                            "tasks_passed": 0,
+                            "tasks_total": 8,
+                            "schema_pass_rate": 0.0,
+                            "avg_key_hit_rate": 0.0,
+                            "anti_hallucination_rate": 0.0,
+                            "avg_latency_ms": 0,
+                            "pending_env": "OPENAI_API_KEY",
+                        }
+                    ],
+                },
+            }
+            with mock.patch("layout_polish.mcp_server.run_multi_model_eval", return_value=fake_eval) as m_eval:
+                resp_ev = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 104,
+                        "method": "tools/call",
+                        "params": {"name": "eval_models", "arguments": {"vendors": ["OpenAI"], "probe_local": False}},
+                    }
+                )
+            assert resp_ev is not None and not resp_ev["result"]["isError"]
+            ev_payload = json.loads(resp_ev["result"]["content"][0]["text"])
+            self.assertTrue(ev_payload["ok"])
+            self.assertTrue(ev_payload["read_only"])
+            self.assertEqual(ev_payload["vendors"][0]["vendor"], "OpenAI")
+            self.assertIn("markdown", ev_payload)
+            self.assertIsNone(m_eval.call_args.kwargs["md_out"])
+            self.assertIsNone(m_eval.call_args.kwargs["log_out"])
 
 
 if __name__ == "__main__":

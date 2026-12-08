@@ -1,7 +1,8 @@
 # LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛`  
-> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + Agent Skill + 多厂商大模型兼容）  
+> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + 13 工具 MCP Server + 多厂商大模型兼容）  
+> **大模型评测**：12 家 OpenAI 兼容预设，**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 10 家待配 Key / 本地 Ollama，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）  
 > **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` v4.1.70+）
 
 ---
@@ -34,15 +35,24 @@
 python scripts/run_demo.py
 ```
 
-以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `12.84s`，终端 verdict `{"all_cases_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演与报告）：
+以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `15.41s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演与报告）：
 
 | 样本板 | validate | M1 冲突 (`before→after`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | 各步耗时 s (`val/aud/silk/rep`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `1.02 / 1.57 / 0.89 / 1.65` |
-| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `1.04 / 0.85 / 1.13 / 0.87` |
-| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `1.01 / 0.94 / 0.94 / 0.90` |
+| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `1.09 / 1.60 / 0.90 / 1.70` |
+| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `1.04 / 0.86 / 1.10 / 0.86` |
+| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `1.02 / 0.91 / 0.94 / 0.90` |
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
+
+### Faulty vs Fixed 对照板验证（`examples/faulty-vs-fixed/`）
+
+基于 `samples/stm32f405_board` 派生的对照板由同一条 `python scripts/run_demo.py` 自动断言验证（`contrast_verified: true`）：
+
+| 对照板 | validate | `passed` | M1 冲突/压焊盘 | M3 去耦/反序 | M4 隐式差分超差 | M5 告警/高速跨缝 | 结论 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `examples/faulty-vs-fixed/faulty` | `PASS` | `false` | `1 / 1` | `1 / 1 (REVERSED_ORDER)` | `1`（`PA12/PA11` `3.935mm`） | `2 / 2`（`PA11/PA12` 跨 `3.05mm` 缝） | 4 类埋入故障全部检出 |
+| `examples/faulty-vs-fixed/fixed` | `PASS` | `true` | `0 / 0` | `0 / 0` | `0`（`PA12/PA11` `0.556mm`） | `0 / 0` | 整改后全量通过 |
 
 ---
 
@@ -148,13 +158,13 @@ python -m layout_polish.cli serve --open
   - 应用成功后自动重新抓取画布快照，支持一键生成 **前后对比红线报告**；M1–M5 体检卡片与明细列表中的带坐标条目支持点击 **「⌖ 定位」** 调用 `navigateToCoordinates` 直接将画布视图居中跳转到问题点。
 - **居中浮动工作台与按需轻量桥接**：采用 `eda.sys_IFrame.openIFrame` 打开可调大小独立浮动弹窗（`Alt+Shift+L` 呼出，绝不关闭原生右侧面板），本地桥接采用按需轻量启停（无开机自启后台）并强制 `X-LayoutPolish-Token` 鉴权与 `Origin` 白名单；执行 `python scripts/build_eext.py --no-refresh-logo` 打包为 `dist/layout-polish-agent_v0.9.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」导入（勾选「允许外部交互」与「显示在顶部菜单」）即可使用。
 
-### 多厂商大模型横向兼容评测（T6）
+### 多厂商大模型横向兼容评测（T6 · 12 家预设，已实测 2 家）
 
-仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，支持 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）：
+仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models` / MCP 只读工具 `eval_models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，内置 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）：
 
 - 最新实测对比表：[docs/benchmarks/multi_model_eval.md](./docs/benchmarks/multi_model_eval.md)
 - 零密钥脱敏原始日志：[docs/benchmarks/multi_model_eval_log.json](./docs/benchmarks/multi_model_eval_log.json)
-- 本机已配置 Key 实测：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 10 家预设均已在对比表中标明待配环境变量，离线全量 12 家 mock 回归已通过。
+- **已实测 2 家**（其余 10 家待配 Key / 本地 Ollama）：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 10 家预设均已在对比表中标明待配环境变量，离线 12 家 mock 回归已通过。
 
 ---
 
@@ -176,6 +186,7 @@ python -m unittest discover -s tests -v
 | **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 40 脚排针 `H1` 无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（含隐式 USB `PA12/PA11`，`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨参考缝隙 |
 | **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除 `INA199` `IN+/IN-` 误报；M5 识别 `2` 个电源模块（`MT3608B`/`TLV75733`），检出 `25` 条告警、`54` 处跨缝与 `4` 处模拟/功率混排 |
 | **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 8/8 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 识别 `LP5907` LDO，检出 `17` 条告警与 `70` 处跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
+| **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，四项归零（`0/0/0/0`），`format validate` 均为 `0` 错误 |
 | **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间与断网/无 Key 边界 | 明确报错或优雅跳过，绝不造成新短路或破坏原工程；无 API Key 时确定性引擎与规则建议独立可用 |
 
 ---

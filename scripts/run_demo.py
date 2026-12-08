@@ -448,6 +448,163 @@ def format_summary_table(board_records: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _run_contrast_suite(
+    repo_root: Path,
+    *,
+    lceda_bin: str | None,
+    skip_validate: bool,
+    require_lceda: bool,
+) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+    """Run Faulty vs Fixed contrast assertions under `examples/faulty-vs-fixed/`."""
+    contrast_root = repo_root / "examples" / "faulty-vs-fixed"
+    specs = (
+        ("faulty", SampleBoardSpec(name="faulty", rel_path="examples/faulty-vs-fixed/faulty", expected_preexisting_format_errors=0)),
+        ("fixed", SampleBoardSpec(name="fixed", rel_path="examples/faulty-vs-fixed/fixed", expected_preexisting_format_errors=0)),
+    )
+    failures: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
+
+    for role, spec in specs:
+        bdir = contrast_root / role
+        if not bdir.is_dir():
+            msg = f"对照工程目录不存在：{bdir}"
+            failures.append({"board": f"faulty-vs-fixed/{role}", "module": "setup", "reason": msg})
+            entries.append({"role": role, "path": spec.rel_path, "passed": False, "assertion_ok": False, "error": msg})
+            continue
+
+        before_hashes = _sha256_tree_epcb2(bdir)
+        val_res, _avail, val_err = _run_validate_step(
+            spec, bdir, lceda_bin=lceda_bin, skip_validate=skip_validate, require_lceda=require_lceda
+        )
+        if val_err:
+            failures.append({"board": f"faulty-vs-fixed/{role}", "module": "validate", "reason": val_err})
+
+        t0 = time.perf_counter()
+        try:
+            audit_payload = services.build_audit_report(bdir, vendor="rules")
+            bd = (audit_payload.get("boards") or [None])[0]
+            if bd is None:
+                raise ValueError("audit 未返回任何 PCB 结果")
+            m1 = bd["M1_silkscreen_audit"]
+            m3 = bd["M3_decoupling_audit"]
+            m4 = bd["M4_diff_pair_audit"]
+            m5 = bd["M5_ground_system"]
+            elapsed_s = round(time.perf_counter() - t0, 3)
+
+            m1_conflicts = int(m1["total_conflict_count"])
+            m1_pad_overlaps = int(m1["pad_overlap_count"])
+            m3_issues = int(m3["issue_count"])
+            m3_reversed = int((m3.get("counts_by_type") or {}).get("REVERSED_ORDER", 0))
+            m4_implicit = int(m4["implicit_pair_count"])
+            m4_warns = int(m4["warn_count"])
+            m5_issues = int(m5["issue_count"])
+            m5_splits = int(m5["split_crossing_count"])
+            hs_crossings = [
+                c
+                for c in (m5.get("split_crossings") or [])
+                if c.get("signal_class") == "HIGH_SPEED" and c.get("kind") == "REF_PLANE_SLOT_CROSSING"
+            ]
+
+            passed = (m1_conflicts == 0) and (m3_issues == 0) and (m4_warns == 0) and (m5_issues == 0) and (m5_splits == 0)
+
+            role_failures: list[dict[str, str]] = []
+            if role == "faulty":
+                if m1_pad_overlaps < 1:
+                    role_failures.append({"board": "faulty-vs-fixed/faulty", "module": "M1", "reason": f"预期检出丝印压焊盘 >=1，实际 {m1_pad_overlaps}"})
+                if m3_reversed < 1:
+                    role_failures.append({"board": "faulty-vs-fixed/faulty", "module": "M3", "reason": f"预期检出 REVERSED_ORDER >=1，实际 {m3_reversed}"})
+                if m4_implicit < 1 or m4_warns < 1:
+                    role_failures.append({"board": "faulty-vs-fixed/faulty", "module": "M4", "reason": f"预期检出隐式差分对超差 (implicit={m4_implicit}, warn={m4_warns})"})
+                if not hs_crossings:
+                    role_failures.append({"board": "faulty-vs-fixed/faulty", "module": "M5", "reason": "预期检出高速线跨参考面分割缝 (HIGH_SPEED + REF_PLANE_SLOT_CROSSING)"})
+                if passed:
+                    role_failures.append({"board": "faulty-vs-fixed/faulty", "module": "verdict", "reason": "faulty 板预期 passed=false，实际 passed=true"})
+            else:
+                if not passed:
+                    role_failures.append(
+                        {
+                            "board": "faulty-vs-fixed/fixed",
+                            "module": "verdict",
+                            "reason": f"fixed 板预期 passed=true，实际 passed=false (M1={m1_conflicts}, M3={m3_issues}, M4_warn={m4_warns}, M5={m5_issues}/{m5_splits})",
+                        }
+                    )
+                if m4_implicit < 1:
+                    role_failures.append({"board": "faulty-vs-fixed/fixed", "module": "M4", "reason": "fixed 板仍应识别隐式差分对 PA12/PA11"})
+
+            failures.extend(role_failures)
+            after_hashes = _sha256_tree_epcb2(bdir)
+            if after_hashes != before_hashes:
+                failures.append({"board": f"faulty-vs-fixed/{role}", "module": "baseline_integrity", "reason": "对照板 .epcb2 在只读审计期间被修改"})
+
+            assertion_ok = bool(val_res.get("ok")) and (not role_failures) and (after_hashes == before_hashes)
+            entries.append(
+                {
+                    "role": role,
+                    "path": spec.rel_path,
+                    "validate": val_res,
+                    "passed": passed,
+                    "assertion_ok": assertion_ok,
+                    "elapsed_s": elapsed_s,
+                    "M1_conflicts": m1_conflicts,
+                    "M1_pad_overlaps": m1_pad_overlaps,
+                    "M3_issues": m3_issues,
+                    "M3_reversed_order": m3_reversed,
+                    "M4_implicit_pairs": m4_implicit,
+                    "M4_warn_count": m4_warns,
+                    "M4_pairs": [
+                        {"pos_net": p["pos_net"], "neg_net": p["neg_net"], "skew_mm": p["skew_mm"], "status": p["status"]}
+                        for p in (m4.get("pairs") or [])
+                    ],
+                    "M5_issues": m5_issues,
+                    "M5_split_crossings": m5_splits,
+                    "M5_high_speed_crossings": len(hs_crossings),
+                }
+            )
+        except Exception as exc:
+            failures.append({"board": f"faulty-vs-fixed/{role}", "module": "audit", "reason": f"{type(exc).__name__}: {exc}"})
+            entries.append({"role": role, "path": spec.rel_path, "passed": False, "assertion_ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    contrast_verified = (len(failures) == 0) and (len(entries) == 2) and all(e.get("assertion_ok") for e in entries)
+    return {"verified": contrast_verified, "boards": entries}, failures, contrast_verified
+
+
+def format_contrast_table(contrast: dict[str, Any]) -> str:
+    headers = [
+        "对照板",
+        "validate",
+        "passed",
+        "M1 冲突/压焊盘",
+        "M3 去耦/反序",
+        "M4 隐式差分超差",
+        "M5 告警/高速跨缝",
+        "断言",
+        "耗时 s",
+    ]
+    rows: list[list[str]] = []
+    for e in contrast.get("boards") or []:
+        val_st = (e.get("validate") or {}).get("status", "ERR")
+        rows.append(
+            [
+                str(e.get("role")),
+                str(val_st),
+                str(bool(e.get("passed"))).lower(),
+                f"{e.get('M1_conflicts', '?')}/{e.get('M1_pad_overlaps', '?')}",
+                f"{e.get('M3_issues', '?')}/{e.get('M3_reversed_order', '?')}",
+                f"{e.get('M4_warn_count', '?')}",
+                f"{e.get('M5_issues', '?')}/{e.get('M5_high_speed_crossings', '?')}",
+                "PASS" if e.get("assertion_ok") else "FAIL",
+                f"{e.get('elapsed_s', 0):.2f}",
+            ]
+        )
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
 def run_demo(
     *,
     repo_root: Path = _REPO_ROOT,
@@ -479,15 +636,24 @@ def run_demo(
         if lceda_avail is not None:
             lceda_flags.append(lceda_avail)
 
+    contrast_payload, contrast_failures, contrast_verified = _run_contrast_suite(
+        repo_root,
+        lceda_bin=lceda_bin,
+        skip_validate=skip_validate,
+        require_lceda=require_lceda,
+    )
+    all_failures.extend(contrast_failures)
+
     total_elapsed_s = round(time.perf_counter() - t_all, 3)
     boards_verified = sum(1 for r in records if r.get("verified"))
     reports_generated = sum(1 for r in records if (r.get("report") or {}).get("ok"))
-    all_verified = (len(all_failures) == 0) and (boards_verified == len(records))
+    all_verified = (len(all_failures) == 0) and (boards_verified == len(records)) and contrast_verified
     lceda_available: bool | None = (any(lceda_flags) if lceda_flags else None)
 
     summary_json_path = target_out / "demo_summary.json"
     verdict = {
         "all_cases_verified": all_verified,
+        "contrast_verified": contrast_verified,
         "version": __version__,
         "boards_verified": boards_verified,
         "boards_total": len(records),
@@ -500,6 +666,7 @@ def run_demo(
     full_payload = {
         "verdict": verdict,
         "boards": records,
+        "contrast": contrast_payload,
     }
     summary_json_path.write_text(
         json.dumps(full_payload, ensure_ascii=False, indent=2) + "\n",
@@ -546,6 +713,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"=== LayoutPolish Agent v{__version__} 一键复现总表 ===")
     print(format_summary_table(boards))
+    print()
+    print("=== 对照板验证表（examples/faulty-vs-fixed）===")
+    print(format_contrast_table(payload["contrast"]))
     print()
     print(f"汇总 JSON: {verdict['summary_json']}")
     for rec in boards:

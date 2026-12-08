@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from layout_polish import __version__, services
-from layout_polish.agent.llm_client import load_local_env, redact_secrets
+from layout_polish.agent.eval_matrix import run_multi_model_eval
+from layout_polish.agent.llm_client import (
+    DEFAULT_VENDOR_PRESETS,
+    RECOMMENDED_VENDOR,
+    load_local_env,
+    redact_secrets,
+    resolve_endpoint,
+    test_endpoint,
+)
+from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
 
 JSONRPC_VERSION = "2.0"
 PARSE_ERROR = -32700
@@ -34,7 +43,7 @@ MAX_CONTENT_LENGTH = 32 * 1024 * 1024  # 32 MiB safety cap
 SERVER_INSTRUCTIONS = (
     "LayoutPolish Agent MCP Server for JLCEDA Pro (.eprj3 / .epcb2). "
     "Use audit_pcb for read-only M1-M5 checks; writeback tools "
-    "(optimize_silkscreen, generate_pin_labels, chamfer_tracks, run_workflow_pipeline) "
+    "(optimize_silkscreen, generate_pin_labels, chamfer_tracks, add_ground_vias, run_workflow_pipeline) "
     "default to dry_run=true for safety and only modify disk when dry_run=false is explicitly passed."
 )
 
@@ -256,6 +265,53 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
             required=("project",),
         ),
+        _tool(
+            "unpack_project",
+            "Unpack a JLCEDA Pro .epro2 cloud archive into a standard local .eprj3 directory (sanitized by default).",
+            {
+                "epro2": {"type": "string", "description": "Path to source .epro2 archive file."},
+                "output": {"type": "string", "description": "Destination .eprj3 project directory."},
+                "name": {"type": "string", "description": "Optional project name (defaults to output dir name)."},
+                "sanitize": {"type": "boolean", "default": True, "description": "Strip personal user/title metadata (default: true)."},
+            },
+            required=("epro2", "output"),
+        ),
+        _tool(
+            "add_ground_vias",
+            "M3/M5 collision-safe nearby GND via placement for decoupling caps and power modules (defaults to dry_run=true).",
+            {
+                "project": p_proj, **write_opts, **board_sel,
+                "max_gnd_via_mm": {"type": "number", "default": 3.0},
+                "max_offset_mm": {"type": "number", "default": 1.6},
+                "via_diameter_mil": {"type": "number"},
+                "hole_diameter_mil": {"type": "number"},
+                "min_clearance_mil": {"type": "number", "default": 6.0},
+                "board_margin_mil": {"type": "number", "default": 15.0},
+                "include_power_modules": {"type": "boolean", "default": True},
+            },
+            required=("project",),
+        ),
+        _tool(
+            "test_model",
+            "Probe OpenAI-compatible LLM endpoint connectivity without exposing any API key.",
+            {
+                "vendor": {"type": "string", "default": RECOMMENDED_VENDOR, "description": "Vendor preset name or 'llm' for .env config."},
+                "timeout": {"type": "integer", "default": 20, "description": "Request timeout in seconds (default: 20)."},
+            },
+            read_only=True,
+        ),
+        _tool(
+            "eval_models",
+            "Read-only multi-vendor LLM benchmark matrix returning a secret-redacted evaluation report.",
+            {
+                "vendors": {"type": "array", "items": {"type": "string"}, "description": "Optional list of vendor preset names to evaluate."},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Optional list of task IDs or categories."},
+                "samples_dir": {"type": "string", "description": "Optional samples directory (defaults to repo samples/)."},
+                "timeout": {"type": "integer", "default": 45, "description": "Per-request timeout in seconds (default: 45)."},
+                "probe_local": {"type": "boolean", "default": True, "description": "Probe local Ollama endpoint before running."},
+            },
+            read_only=True,
+        ),
     ]
 
 
@@ -364,6 +420,73 @@ class McpServer:
             return services.run_workflow_pipeline(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
+        if name == "unpack_project":
+            sanitize = bool(args.get("sanitize", True))
+            manifest = unpack_epro2_to_eprj3(
+                epro2_path=args["epro2"],
+                output_dir=args["output"],
+                project_name=args.get("name"),
+                sanitize=sanitize,
+            )
+            return {"ok": True, "manifest": str(manifest), "sanitize": sanitize}
+        if name == "add_ground_vias":
+            return services.run_gnd_vias(
+                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+            )
+        if name == "test_model":
+            vendor = str(args.get("vendor") or RECOMMENDED_VENDOR)
+            timeout = int(args.get("timeout", 20))
+            ep = resolve_endpoint(vendor)
+            if ep is None:
+                known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
+                raise ValueError(f"未知模型厂商：{vendor}（可选：{known}）")
+            res = test_endpoint(ep, timeout=timeout)
+            return {
+                "ok": bool(res.get("ok", True)),
+                "vendor": str(res.get("vendor") or ep.vendor),
+                "model": str(res.get("model") or ep.model),
+                "base_url": redact_secrets(str(res.get("base_url") or ep.base_url)),
+                "latency_ms": res.get("latency_ms"),
+                "reply": redact_secrets(str(res.get("reply") or "")),
+            }
+        if name == "eval_models":
+            vendors = args.get("vendors")
+            tasks = set(args["tasks"]) if args.get("tasks") else None
+            samples_dir = Path(args["samples_dir"]) if args.get("samples_dir") else None
+            res = run_multi_model_eval(
+                vendors=vendors,
+                task_filter=tasks,
+                samples_dir=samples_dir,
+                timeout=int(args.get("timeout", 45)),
+                md_out=None,
+                log_out=None,
+                probe_local=bool(args.get("probe_local", True)),
+                reproduce_command="python -m layout_polish.cli eval-models",
+            )
+            log = res["log"]
+            compact_vendors = [
+                {
+                    "vendor": v["vendor"],
+                    "model": v["model"],
+                    "status": v["status"],
+                    "tasks_passed": v["tasks_passed"],
+                    "tasks_total": v["tasks_total"],
+                    "schema_pass_rate": v["schema_pass_rate"],
+                    "avg_key_hit_rate": v["avg_key_hit_rate"],
+                    "anti_hallucination_rate": v["anti_hallucination_rate"],
+                    "avg_latency_ms": v["avg_latency_ms"],
+                    "pending_env": v["pending_env"],
+                }
+                for v in log["vendors"]
+            ]
+            return {
+                "ok": True,
+                "read_only": True,
+                "git": log["git"],
+                "summary": log["summary"],
+                "vendors": compact_vendors,
+                "markdown": res["markdown"],
+            }
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:
