@@ -15,6 +15,7 @@ samples/_raw_epro2/
 samples/eprj3_direct/
 samples/eprj3_test/
 output/
+out/
 .layout_polish_backups/
 *.bak
 studio/node_modules/

@@ -26,7 +26,27 @@
 
 ---
 
-## 二、环境要求与快速安装
+## 二、一键复现实测总表（3 套真实 `.eprj3` 工程）
+
+克隆仓库后无需配置 API Key、无需安装第三方依赖，执行一条命令即可依次对 3 套真实脱敏工程运行 `validate`、`audit --vendor rules`（离线）、`silkscreen --dry-run` 与交互式 HTML/SVG `report`（产物写入 `out/demo/`，终端最后一行输出单行 JSON 总 verdict）：
+
+```bash
+python scripts/run_demo.py
+```
+
+以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `12.84s`，终端 verdict `{"all_cases_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演与报告）：
+
+| 样本板 | validate | M1 冲突 (`before→after`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | 各步耗时 s (`val/aud/silk/rep`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `stm32f405_board` | `PASS` | `13→0` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `1.02 / 1.57 / 0.89 / 1.65` |
+| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `1.04 / 0.85 / 1.13 / 0.87` |
+| `usb_hub_board` | `PASS` | `29→0` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `1.01 / 0.94 / 0.94 / 0.90` |
+
+> \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
+
+---
+
+## 三、环境要求与快速安装
 
 - **Python**：3.10+（核心解析、体检、写回优化与 CLI 桥接**零第三方强制依赖**，仅依赖 Python 标准库即可运行）
 - **嘉立创 EDA 专业版桌面客户端**：V4.1.70 及以上（本地实测版本：`V4.1.123`）
@@ -73,7 +93,7 @@ LLM_MODEL=gemini-3.5-flash-lite
 
 ---
 
-## 三、快速上手与命令说明
+## 四、快速上手与命令说明
 
 ```powershell
 # 1. 检测本机嘉立创 EDA 专业版 CLI 连接状态（需先打开客户端）
@@ -138,32 +158,35 @@ python -m layout_polish.cli serve --open
 
 ---
 
-## 四、可运行的标准测试案例与预期结果（≥ 3 个真实工程）
+## 五、可运行的标准测试案例与预期结果（≥ 3 个真实工程）
 
-仓库 `samples/` 目录内置 **3 个真实脱敏的嘉立创 `.eprj3` 硬件工程**，可一键运行全部自动化测试：
+仓库 `samples/` 目录内置 **3 个真实脱敏的嘉立创 `.eprj3` 硬件工程**，可分别运行一键复现脚本与全量自动化测试：
 
 ```powershell
-# 一键运行全部自动化测试案例（含真实工程写回与异常边界）
+# 1. 一键复现 3 板 validate / 离线 audit / silkscreen dry-run / report（输出到 out/demo/）
+python scripts/run_demo.py
+
+# 2. 运行自动化测试套件（含真实工程写回与异常边界）
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
-| 测试案例 | 工程目录 | 工程特点 | 实测能力验证（可直接复现） |
+| 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `33 → 0` 且 40 脚排针 `H1` 全部无碰撞标脚；M3 检出先芯片后电容/串联/远地过孔；M4 同时检出 `USB_D+/D-` 与隐式 USB `PA12/PA11`；M5 精准识别 `U3(SY8089AAAC)` BUCK 及电感 `L1` 下方 `+3V3` 穿入割裂（`82.7%`）与 `PA12`/`PA11` 跨参考缝隙 |
-| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | M1 丝印冲突 `34 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M3 识别 LDO `U2.5` 源头与 `VBUS` 串联链；M4 自动排除 `INA199` `IN+/IN-` 误报；M5 同时识别 `U1(MT3608B)` BOOST 与 `U2(TLV75733PDBVR)` LDO（下方 GND `66.7%` + 远地过孔），并检出模拟链路与 `MT3608B` 混排（给出保持统一地建议） |
-| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `28 → 0` 且 8/8 排针无碰撞标脚；M2 安全倒 45° 角通过校验；M4 检出 5 组 USB 差分对超差；M5 精准识别 `U2(LP5907MFX-3.3)` LDO 下方 GND 仅 `44.4%`（`+3V3`/`VIN` 穿入）及多处高速差分跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
+| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 40 脚排针 `H1` 无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（含隐式 USB `PA12/PA11`，`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨参考缝隙 |
+| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 5 组接口共 14 脚自动标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除 `INA199` `IN+/IN-` 误报；M5 识别 `2` 个电源模块（`MT3608B`/`TLV75733`），检出 `25` 条告警、`54` 处跨缝与 `4` 处模拟/功率混排 |
+| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 8/8 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 识别 `LP5907` LDO，检出 `17` 条告警与 `70` 处跨缝，并支持生成交互式 SVG/HTML 红线对比报告 |
 | **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间与断网/无 Key 边界 | 明确报错或优雅跳过，绝不造成新短路或破坏原工程；无 API Key 时确定性引擎与规则建议独立可用 |
 
 ---
 
-## 五、目标验收表
+## 六、目标验收表
 
 完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)。
 
 ---
 
-## 六、项目知识库与工程文档
+## 七、项目知识库与工程文档
 
 - 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
 - 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
@@ -171,6 +194,6 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 七、开源协议
+## 八、开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源。

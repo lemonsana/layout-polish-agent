@@ -72,7 +72,28 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-06 · Studio 极简 UI 重构 & 零黑框双击 `.exe` 交付）
+## 5. 最新会话交接摘要（2026-12-08 · 阶段一：P0 仓库卫生核查 + 一键复现脚本 `scripts/run_demo.py`）
+
+### 5.1 仓库卫生与打包产物核查记录
+
+| 检查项 | 结果 | 处理 |
+| :--- | :--- | :--- |
+| `.env` 是否被 Git 追踪 | 未追踪（`git ls-files` 0 命中） | 保持由 `.gitignore` 忽略；本地检测到真实 Key 变量存在但未打印、未入库 |
+| `.env` 是否进过历史提交 | 未进过历史（`git log --all --name-only` 仅含 `.env.example`；`git log --all -S` 对两枚 Key 均 0 命中） | 无需重写历史，确认 Git 仓库无密钥泄露 |
+| 工作区 `dist/`、`build/`、`studio/node_modules/`、`samples/_raw_epro2/` | 仅存在于本地工作区，均未被 Git 追踪（合理入库的 `extensions/layout-polish-eext/dist/index.js` 与 `src/layout_polish/studio/web_dist/` 保留） | 已确认 `.gitignore` 覆盖 `/dist/`、`build/`、`studio/node_modules/`、`samples/_raw_epro2/`、`output/` |
+| 打包产物（`dist/*.eext`、`dist/LayoutPolishStudio/`、`dist/LayoutPolishStudio-win64-portable.zip`）敏感扫描 | 0 命中（不含 `.env`、`_raw_epro2`、`node_modules` 或密钥内容） | 通过，无泄露风险 |
+| `.gitignore` 覆盖 `out/` | 原未包含 `out/` | 已在 `.gitignore` 补充 `out/`，覆盖 `scripts/run_demo.py` 默认输出目录 `out/demo/` |
+| 干净归档与干净克隆验证（`git archive HEAD` + 临时目录 `git clone`） | 通过（0 违规项：克隆/归档后均不出现 `.env`、`dist/`、`build/`、`studio/node_modules/`、`samples/_raw_epro2/`、`output/`、`out/`） | 验证通过，无需额外清理 |
+
+### 5.2 本次新增与修改
+
+- 新增 `scripts/run_demo.py`：一键对 3 套真实脱敏样本板依次执行 `validate`、离线 `audit --vendor rules`、`silkscreen --dry-run`、交互式 HTML/SVG `report`（输出到 `out/demo/`），打印总表并写出 `out/demo/demo_summary.json`，终端最后一行固定输出单行 JSON 总 verdict，失败时返回非零退出码并列明失败板卡与模块（不修改 `samples/` 原始基线，带 SHA-256 只读守卫）。
+- 更新 `README.md`：在第二屏新增一键复现命令与 `run_demo.py` 实测总表，并将案例表中的 M1 冲突数字同步为当前口径（`13→0`、`19→0`、`29→0`，旧口径 `33/34/28` 为早先包含小过孔重叠规则的旧基线）。
+- 更新 `.gitignore`：新增 `out/`。
+
+---
+
+### 上一次会话交接摘要（2026-12-06 · Studio 极简 UI 重构 & 零黑框双击 `.exe` 交付）
 
 - **本次会话完成**：
   - **UI 极简重构（Qoder 悬浮胶囊侧边栏 + VS Code / Obsidian 风格）**：新增 `studio/src/components/FloatingRail.tsx`（左侧圆角悬浮胶囊导航 + 顶部 `+` 快速导入菜单 + 底部设置/主题/在线状态徽标）与单一可折叠 `ContextDrawer.tsx`（`工作区与快照`、`体检 M1–M5`、`调优与写回`、`图层`、`AI 副驾驶`、`诊断报告`），精简 `TopBar.tsx` 面包屑与居中视图切换，支持 Qoder 浅色（默认）与 Obsidian 深色一键切换，点击当前 Rail 图标即可折叠抽屉释放 ~95% 全屏画布；
