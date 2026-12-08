@@ -5,11 +5,11 @@ Maps EasyEDA PCB world coordinates (mil, Cartesian Y-up) to SVG (Y-down) via `(x
 
 from __future__ import annotations
 
-import html
 import math
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.checkers.copper_index import deduplicate_layer_regions, deduplicate_layer_thermal_spokes
+from layout_polish.common import escape_html as _esc
 from layout_polish.optimizers.geometry2d import (
     _iter_pour_polygons,
     arc_center_radius_two_point,
@@ -24,10 +24,6 @@ if TYPE_CHECKING:
     from layout_polish.checkers.ground_plane import GroundAuditSummary
     from layout_polish.checkers.right_angle import CornerIssue
     from layout_polish.optimizers.silkscreen import SilkscreenAuditReport
-
-
-def _esc(val: Any) -> str:
-    return html.escape(str(val), quote=True)
 
 
 def _poly_to_d(pts: list[tuple[float, float]]) -> str:
@@ -129,25 +125,7 @@ def _track_color(layer_id: int) -> str:
     return palette.get(layer_id, "#10b981")
 
 
-def render_board_svg(
-    pcb: PcbModel,
-    *,
-    silk_audit: SilkscreenAuditReport | None = None,
-    angles: list[CornerIssue] | None = None,
-    decouple_audit: DecouplingAuditSummary | None = None,
-    diff_audit: DiffPairAuditResult | None = None,
-    ground_audit: GroundAuditSummary | None = None,
-    diff_highlights: dict[str, Any] | None = None,
-    svg_id: str = "pcb-svg-main",
-) -> str:
-    """Render PCB geometry + M1-M5 diagnostic redlines into a self-contained `<svg>` string."""
-    vx, vy, vw, vh = _compute_view_box(pcb)
-    stroke_scale = max(1.0, min(8.0, max(vw, vh) / 500.0))
-    out: list[str] = [
-        f'<svg id="{_esc(svg_id)}" class="pcb-svg" viewBox="{vx:.1f} {vy:.1f} {vw:.1f} {vh:.1f}" '
-        f'xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet">'
-    ]
-
+def _render_svg_board_outline(out, pcb, stroke_scale, vx: float, vy: float, vw: float, vh: float) -> None:
     # 1. Board outline, cutouts, and copper keepout regions
     out.append('<g data-layer="board-outline">')
     outlines = decode_outline_polygons(pcb.board_outline)
@@ -180,6 +158,8 @@ def render_board_svg(
                 )
     out.append("</g>")
 
+
+def _render_svg_pours(out, pcb, stroke_scale) -> None:
     # 2. Copper pours grouped by Bottom (L2), Inner (15..46), Top (L1)
     pour_layers = sorted({p.layer_id for p in pcb.pours})
     layer_groups: list[tuple[str, list[int]]] = [
@@ -221,6 +201,8 @@ def render_board_svg(
                 )
         out.append("</g>")
 
+
+def _render_svg_tracks(out, pcb, stroke_scale) -> tuple[list, set]:
     # 3. Copper tracks & copper ARCs grouped by L2 / inner / L1
     pcb_arcs = list(getattr(pcb, "arcs", ()))
     rendered_arc_ids = {a.arc_id for a in pcb_arcs}
@@ -258,7 +240,10 @@ def render_board_svg(
                 f'<title>{_esc(arc.net_name)} ARC (L{arc.layer_id}, w={w:.1f}mil, len={arc.arc_length:.1f}mil)</title></path>'
             )
         out.append("</g>")
+    return pcb_arcs, rendered_arc_ids
 
+
+def _render_svg_pads(out, pcb) -> None:
     # 4. Pads
     out.append('<g data-layer="pads">')
     for comp in pcb.components.values():
@@ -283,6 +268,8 @@ def render_board_svg(
                 out.append(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{hr:.1f}" fill="#070b12"/>')
     out.append("</g>")
 
+
+def _render_svg_vias(out, pcb) -> None:
     # 5. Vias
     out.append('<g data-layer="vias">')
     for v in pcb.vias:
@@ -295,6 +282,8 @@ def render_board_svg(
         )
     out.append("</g>")
 
+
+def _render_svg_silkscreen(out, pcb) -> None:
     # 6. Silkscreen footprint outlines, designators & standalone STRING labels
     out.append('<g data-layer="silkscreen">')
     for comp in pcb.components.values():
@@ -341,6 +330,8 @@ def render_board_svg(
         )
     out.append("</g>")
 
+
+def _render_svg_overlay_m1(out, pcb, silk_audit, stroke_scale) -> None:
     # 7. Overlay M1: Silkscreen conflicts
     out.append('<g data-layer="overlay-M1">')
     if silk_audit is not None:
@@ -372,6 +363,8 @@ def render_board_svg(
             )
     out.append("</g>")
 
+
+def _render_svg_overlay_m2(out, angles, stroke_scale) -> None:
     # 8. Overlay M2: Right/Acute corners
     out.append('<g data-layer="overlay-M2">')
     if angles:
@@ -385,6 +378,8 @@ def render_board_svg(
             )
     out.append("</g>")
 
+
+def _render_svg_overlay_m3(out, decouple_audit, stroke_scale) -> None:
     # 9. Overlay M3: Decoupling issues
     out.append('<g data-layer="overlay-M3">')
     if decouple_audit is not None:
@@ -402,6 +397,8 @@ def render_board_svg(
             )
     out.append("</g>")
 
+
+def _render_svg_overlay_m4(out, pcb, diff_audit, stroke_scale, pcb_arcs, rendered_arc_ids) -> None:
     # 10. Overlay M4: Differential pairs & decoupled split risk segments
     out.append('<g data-layer="overlay-M4">')
     if diff_audit is not None:
@@ -466,6 +463,8 @@ def render_board_svg(
                 )
     out.append("</g>")
 
+
+def _render_svg_overlay_m5(out, ground_audit, stroke_scale) -> None:
     # 11. Overlay M5: Power modules, analog zones, split-plane crossings, and mixing redlines
     out.append('<g data-layer="overlay-M5">')
     if ground_audit is not None:
@@ -531,6 +530,8 @@ def render_board_svg(
             )
     out.append("</g>")
 
+
+def _render_svg_overlay_diff(out, diff_highlights, stroke_scale) -> None:
     # 12. Overlay Diff: Before/After changes (moved silkscreen, added pin labels, chamfered segments)
     out.append('<g data-layer="overlay-diff">')
     if diff_highlights:
@@ -562,4 +563,38 @@ def render_board_svg(
     out.append("</g>")
 
     out.append("</svg>")
+
+
+def render_board_svg(
+    pcb: PcbModel,
+    *,
+    silk_audit: SilkscreenAuditReport | None = None,
+    angles: list[CornerIssue] | None = None,
+    decouple_audit: DecouplingAuditSummary | None = None,
+    diff_audit: DiffPairAuditResult | None = None,
+    ground_audit: GroundAuditSummary | None = None,
+    diff_highlights: dict[str, Any] | None = None,
+    svg_id: str = "pcb-svg-main",
+) -> str:
+    """Render PCB geometry + M1-M5 diagnostic redlines into a self-contained `<svg>` string."""
+    vx, vy, vw, vh = _compute_view_box(pcb)
+    stroke_scale = max(1.0, min(8.0, max(vw, vh) / 500.0))
+    out: list[str] = [
+        f'<svg id="{_esc(svg_id)}" class="pcb-svg" viewBox="{vx:.1f} {vy:.1f} {vw:.1f} {vh:.1f}" '
+        f'xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet">'
+    ]
+
+    _render_svg_board_outline(out, pcb, stroke_scale, vx, vy, vw, vh)
+    _render_svg_pours(out, pcb, stroke_scale)
+    pcb_arcs, rendered_arc_ids = _render_svg_tracks(out, pcb, stroke_scale)
+    _render_svg_pads(out, pcb)
+    _render_svg_vias(out, pcb)
+    _render_svg_silkscreen(out, pcb)
+    _render_svg_overlay_m1(out, pcb, silk_audit, stroke_scale)
+    _render_svg_overlay_m2(out, angles, stroke_scale)
+    _render_svg_overlay_m3(out, decouple_audit, stroke_scale)
+    _render_svg_overlay_m4(out, pcb, diff_audit, stroke_scale, pcb_arcs, rendered_arc_ids)
+    _render_svg_overlay_m5(out, ground_audit, stroke_scale)
+    _render_svg_overlay_diff(out, diff_highlights, stroke_scale)
+
     return "\n".join(out)

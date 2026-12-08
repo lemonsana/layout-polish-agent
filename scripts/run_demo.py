@@ -123,6 +123,7 @@ def _run_validate_step(
             False,
             None,
         )
+
     except Exception as exc:
         elapsed_s = round(time.perf_counter() - t0, 3)
         return (
@@ -139,6 +140,38 @@ def _run_validate_step(
             f"validate 异常：{type(exc).__name__}: {exc}",
         )
 
+    # Phase 4 made run_validate() return a structured LCEDA_NOT_FOUND dict
+    # instead of raising; recognise it here so Linux/offline runs skip
+    # validate exactly like the FileNotFoundError path above.
+    if isinstance(raw, dict) and raw.get("code") == "LCEDA_NOT_FOUND":
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        if require_lceda:
+            return (
+                {
+                    "status": "FAIL",
+                    "ok": False,
+                    "format_ok": False,
+                    "error_count": None,
+                    "expected_preexisting_errors": spec.expected_preexisting_format_errors,
+                    "elapsed_s": elapsed_s,
+                    "error": str(raw.get("error") or "LCEDA_NOT_FOUND"),
+                },
+                False,
+                f"未找到 lceda-pro（--require-lceda 已启用）：{raw.get('error') or 'LCEDA_NOT_FOUND'}",
+            )
+        return (
+            {
+                "status": "SKIPPED_NO_LCEDA",
+                "ok": True,
+                "format_ok": None,
+                "error_count": None,
+                "expected_preexisting_errors": spec.expected_preexisting_format_errors,
+                "elapsed_s": elapsed_s,
+                "note": "当前环境未安装 lceda-pro，离线跳过 format validate",
+            },
+            False,
+            None,
+        )
     elapsed_s = round(time.perf_counter() - t0, 3)
     files = raw.get("files") or []
     all_cli_ok = bool(files) and all(bool(f.get("cli_ok")) for f in files)

@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from layout_polish.common import pt_key as _pt_key
 from layout_polish.optimizers.geometry2d import point_inside_pad
 from layout_polish.parser.eprj3_loader import PadWorld, PcbModel, TrackSegment
 
@@ -33,10 +34,6 @@ class CornerIssue:
             "is_branch": self.is_branch,
             "auto_chamferable": not self.is_branch,
         }
-
-
-def _pt_key(x: float, y: float, grid: float = 0.5) -> tuple[int, int]:
-    return (round(x / grid), round(y / grid))
 
 
 def _is_on_pad_or_via(

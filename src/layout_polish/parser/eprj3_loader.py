@@ -8,12 +8,38 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from layout_polish.parser.esch2_loader import SchematicModel
+
+# ---------------------------------------------------------------------------
+# Raw log-document cache (Task 3: shared read-only sample loading)
+# ---------------------------------------------------------------------------
+# `parse_log_documents` is pure text parsing and its result is consumed
+# read-only by every caller (load_pcb_file / load_schematic_file / live
+# snapshot verification). Re-parsing the same unchanged `.epcb2`/`.esch2`
+# file on every MCP tool call / eval case is a large redundant cost in the
+# offline test suite, so parsed documents are memoised in memory. The key
+# includes file size + mtime_ns, so any on-disk edit invalidates the entry.
+# Cached structures are SHARED and must never be mutated by callers.
+_PARSE_CACHE_MAX_ENTRIES = 64
+_PARSE_CACHE_LOCK = threading.Lock()
+_PARSE_CACHE: dict[tuple[str, int, int], list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]] = {}
+
+
+def _parse_cache_key(file_path: Path) -> tuple[str, int, int]:
+    stat = file_path.stat()
+    return (str(file_path.resolve()), stat.st_size, stat.st_mtime_ns)
+
+
+def clear_parse_cache() -> None:
+    """Drop all cached raw log documents (e.g. after an in-place file rewrite)."""
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE.clear()
 
 
 @dataclass
@@ -400,7 +426,16 @@ class Eprj3Project:
 
 
 def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
-    """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id)."""
+    """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id).
+
+    Results are memoised per (resolved path, size, mtime_ns); the returned
+    structure is shared read-only across callers and must not be mutated.
+    """
+    cache_key = _parse_cache_key(file_path)
+    with _PARSE_CACHE_LOCK:
+        cached = _PARSE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     raw = file_path.read_text(encoding="utf-8", errors="replace")
     docs_raw: list[tuple[str, str, list[tuple[str, str, int, Any]]]] = []
     cur_type = ""
@@ -447,6 +482,10 @@ def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str,
             if latest[k][1] is not None and isinstance(latest[k][1], dict)
         ]
         resolved_docs.append((dtype, duuid, active))
+    with _PARSE_CACHE_LOCK:
+        if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX_ENTRIES:
+            _PARSE_CACHE.pop(next(iter(_PARSE_CACHE)))
+        _PARSE_CACHE[cache_key] = resolved_docs
     return resolved_docs
 
 
@@ -478,8 +517,15 @@ def _safe_solder_expansion(raw: Any) -> float:
     return min(val, 20.0)
 
 
-def load_pcb_file(epcb2_path: Path) -> PcbModel:
-    docs = parse_log_documents(epcb2_path)
+def _partition_pcb_documents(
+    docs: list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]
+) -> tuple[
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, list[tuple[str, dict[str, Any]]]],
+    dict[str, str],
+    list[tuple[str, str, dict[str, Any]]],
+]:
+    """Split parsed log documents into footprints, device footprints and PCB records."""
     footprints: dict[str, dict[str, dict[str, Any]]] = {}
     footprint_graphics: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     device_footprints: dict[str, str] = {}
@@ -506,335 +552,458 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                         device_footprints[duuid] = fp_ref
         elif dtype == "PCB":
             pcb_records = records
+    return footprints, footprint_graphics, device_footprints, pcb_records
 
-    model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
-    comp_attrs: dict[str, dict[str, dict[str, Any]]] = {}
-    pad_nets: dict[tuple[str, str], str] = {}
-    layer11_segments: list[list[tuple[float, float]]] = []
-    board_record_outlines: list[Any] = []
-    board_record_cutouts: list[Any] = []
-    poured_by_id: dict[str, list[dict[str, Any]]] = {}
 
-    for rec_type, rec_id, data in pcb_records:
-        if rec_type == "META":
-            model.title = str(data.get("title") or epcb2_path.stem)
-        elif rec_type == "LAYER":
-            lid = data.get("layerId")
-            if isinstance(lid, int):
-                model.layers[lid] = data
-        elif rec_type == "NET":
-            try:
-                parsed_id = json.loads(rec_id)
-                if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
-                    model.nets.append(str(parsed_id[1]))
-            except Exception:
-                if rec_id:
-                    model.nets.append(rec_id)
-        elif rec_type == "COMPONENT":
-            model.components[rec_id] = ComponentItem(
-                comp_id=rec_id,
-                designator="",
-                footprint_uuid="",
-                layer_id=int(data.get("layerId", 1)),
-                x=float(data.get("x", 0.0) or 0.0),
-                y=float(data.get("y", 0.0) or 0.0),
-                angle=float(data.get("angle", 0.0) or 0.0),
-                attrs=dict(data.get("attrs") or {}),
-            )
-        elif rec_type == "ATTR":
-            parent_id = str(data.get("parentId", ""))
-            key = str(data.get("key", ""))
-            if parent_id and key:
-                comp_attrs.setdefault(parent_id, {})[key] = {"_id": rec_id, **data}
-        elif rec_type == "PAD_NET":
-            try:
-                parsed_id = json.loads(rec_id)
-                # ["PAD_NET", compId, padNum, padElemId]
-                if isinstance(parsed_id, list) and len(parsed_id) >= 4:
-                    pad_nets[(str(parsed_id[1]), str(parsed_id[3]))] = str(data.get("padNet", ""))
-            except Exception:
-                pass
-        elif rec_type == "LINE":
-            layer_id = int(data.get("layerId", 0) or 0)
-            net_name = str(data.get("netName", "") or "")
-            # Copper routing layers are typically 1 (Top), 2 (Bottom), 15..46 (Inner)
-            if net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
-                model.tracks.append(
-                    TrackSegment(
-                        line_id=rec_id,
-                        net_name=net_name,
-                        layer_id=layer_id,
-                        x1=float(data.get("startX", 0.0) or 0.0),
-                        y1=float(data.get("startY", 0.0) or 0.0),
-                        x2=float(data.get("endX", 0.0) or 0.0),
-                        y2=float(data.get("endY", 0.0) or 0.0),
-                        width=float(data.get("width", 0.0) or 0.0),
-                        locked=bool(data.get("locked", False)),
-                    )
-                )
-            elif layer_id == 11:
-                # BoardOutLine drawn with discrete LINE primitives
-                layer11_segments.append(
-                    [
-                        (float(data.get("startX", 0.0) or 0.0), float(data.get("startY", 0.0) or 0.0)),
-                        (float(data.get("endX", 0.0) or 0.0), float(data.get("endY", 0.0) or 0.0)),
-                    ]
-                )
-        elif rec_type == "ARC":
-            layer_id = int(data.get("layerId", 0) or 0)
-            net_name = str(data.get("netName", "") or "")
-            sx = float(data.get("startX", 0.0) or 0.0)
-            sy = float(data.get("startY", 0.0) or 0.0)
-            ex = float(data.get("endX", 0.0) or 0.0)
-            ey = float(data.get("endY", 0.0) or 0.0)
-            ang = float(data.get("angle", 0.0) or 0.0)
-            if layer_id == 11:
-                from layout_polish.optimizers.geometry2d import sample_two_point_arc
+@dataclass
+class _PcbLoadState:
+    """Mutable accumulation state while applying PCB records to a PcbModel."""
 
-                pts = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang)
-                layer11_segments.append(pts)
-            elif net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
-                arc = TrackArc(
-                    arc_id=rec_id,
-                    net_name=net_name,
-                    layer_id=layer_id,
-                    start_x=sx,
-                    start_y=sy,
-                    end_x=ex,
-                    end_y=ey,
-                    angle=ang,
-                    width=float(data.get("width", 0.0) or 0.0),
-                    arc_type=str(data.get("arcType", "DOT") or "DOT"),
-                    locked=bool(data.get("locked", False)),
-                )
-                model.arcs.append(arc)
-                model.tracks.extend(arc.to_segments())
-        elif rec_type == "VIA":
-            model.vias.append(
-                ViaItem(
-                    via_id=rec_id,
-                    net_name=str(data.get("netName", "") or ""),
-                    x=float(data.get("centerX", 0.0) or 0.0),
-                    y=float(data.get("centerY", 0.0) or 0.0),
-                    diameter=float(data.get("viaDiameter", 24.0) or 24.0),
-                    hole_diameter=float(data.get("holeDiameter", 12.0) or 12.0),
-                )
+    title_fallback: str = ""
+    comp_attrs: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    pad_nets: dict[tuple[str, str], str] = field(default_factory=dict)
+    layer11_segments: list[list[tuple[float, float]]] = field(default_factory=list)
+    board_record_outlines: list[Any] = field(default_factory=list)
+    board_record_cutouts: list[Any] = field(default_factory=list)
+    poured_by_id: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+
+def _on_pcb_meta(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB META record to the model under construction."""
+    model.title = str(data.get("title") or state.title_fallback)
+
+
+def _on_pcb_layer(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB LAYER record to the model under construction."""
+    lid = data.get("layerId")
+    if isinstance(lid, int):
+        model.layers[lid] = data
+
+
+def _on_pcb_net(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB NET record to the model under construction."""
+    try:
+        parsed_id = json.loads(rec_id)
+        if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
+            model.nets.append(str(parsed_id[1]))
+    except Exception:
+        if rec_id:
+            model.nets.append(rec_id)
+
+
+def _on_pcb_component(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB COMPONENT record to the model under construction."""
+    model.components[rec_id] = ComponentItem(
+        comp_id=rec_id,
+        designator="",
+        footprint_uuid="",
+        layer_id=int(data.get("layerId", 1)),
+        x=float(data.get("x", 0.0) or 0.0),
+        y=float(data.get("y", 0.0) or 0.0),
+        angle=float(data.get("angle", 0.0) or 0.0),
+        attrs=dict(data.get("attrs") or {}),
+    )
+
+
+def _on_pcb_attr(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB ATTR record to the model under construction."""
+    parent_id = str(data.get("parentId", ""))
+    key = str(data.get("key", ""))
+    if parent_id and key:
+        state.comp_attrs.setdefault(parent_id, {})[key] = {"_id": rec_id, **data}
+
+
+def _on_pcb_pad_net(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB PAD_NET record to the model under construction."""
+    try:
+        parsed_id = json.loads(rec_id)
+        # ["PAD_NET", compId, padNum, padElemId]
+        if isinstance(parsed_id, list) and len(parsed_id) >= 4:
+            state.pad_nets[(str(parsed_id[1]), str(parsed_id[3]))] = str(data.get("padNet", ""))
+    except Exception:
+        pass
+
+
+def _on_pcb_line(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB LINE record to the model under construction."""
+    layer_id = int(data.get("layerId", 0) or 0)
+    net_name = str(data.get("netName", "") or "")
+    # Copper routing layers are typically 1 (Top), 2 (Bottom), 15..46 (Inner)
+    if net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
+        model.tracks.append(
+            TrackSegment(
+                line_id=rec_id,
+                net_name=net_name,
+                layer_id=layer_id,
+                x1=float(data.get("startX", 0.0) or 0.0),
+                y1=float(data.get("startY", 0.0) or 0.0),
+                x2=float(data.get("endX", 0.0) or 0.0),
+                y2=float(data.get("endY", 0.0) or 0.0),
+                width=float(data.get("width", 0.0) or 0.0),
+                locked=bool(data.get("locked", False)),
             )
-        elif rec_type == "POUR":
-            model.pours.append(
-                CopperPour(
-                    pour_id=rec_id,
-                    net_name=str(data.get("netName", "") or ""),
-                    layer_id=int(data.get("layerId", 0) or 0),
-                    name=str(data.get("name", "") or ""),
-                    path=data.get("path"),
-                )
+        )
+    elif layer_id == 11:
+        # BoardOutLine drawn with discrete LINE primitives
+        state.layer11_segments.append(
+            [
+                (float(data.get("startX", 0.0) or 0.0), float(data.get("startY", 0.0) or 0.0)),
+                (float(data.get("endX", 0.0) or 0.0), float(data.get("endY", 0.0) or 0.0)),
+            ]
+        )
+
+
+def _on_pcb_arc(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB ARC record to the model under construction."""
+    layer_id = int(data.get("layerId", 0) or 0)
+    net_name = str(data.get("netName", "") or "")
+    sx = float(data.get("startX", 0.0) or 0.0)
+    sy = float(data.get("startY", 0.0) or 0.0)
+    ex = float(data.get("endX", 0.0) or 0.0)
+    ey = float(data.get("endY", 0.0) or 0.0)
+    ang = float(data.get("angle", 0.0) or 0.0)
+    if layer_id == 11:
+        from layout_polish.optimizers.geometry2d import sample_two_point_arc
+
+        pts = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang)
+        state.layer11_segments.append(pts)
+    elif net_name or layer_id in (1, 2) or (15 <= layer_id <= 46):
+        arc = TrackArc(
+            arc_id=rec_id,
+            net_name=net_name,
+            layer_id=layer_id,
+            start_x=sx,
+            start_y=sy,
+            end_x=ex,
+            end_y=ey,
+            angle=ang,
+            width=float(data.get("width", 0.0) or 0.0),
+            arc_type=str(data.get("arcType", "DOT") or "DOT"),
+            locked=bool(data.get("locked", False)),
+        )
+        model.arcs.append(arc)
+        model.tracks.extend(arc.to_segments())
+
+
+def _on_pcb_via(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB VIA record to the model under construction."""
+    model.vias.append(
+        ViaItem(
+            via_id=rec_id,
+            net_name=str(data.get("netName", "") or ""),
+            x=float(data.get("centerX", 0.0) or 0.0),
+            y=float(data.get("centerY", 0.0) or 0.0),
+            diameter=float(data.get("viaDiameter", 24.0) or 24.0),
+            hole_diameter=float(data.get("holeDiameter", 12.0) or 12.0),
+        )
+    )
+
+
+def _on_pcb_pour(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB POUR record to the model under construction."""
+    model.pours.append(
+        CopperPour(
+            pour_id=rec_id,
+            net_name=str(data.get("netName", "") or ""),
+            layer_id=int(data.get("layerId", 0) or 0),
+            name=str(data.get("name", "") or ""),
+            path=data.get("path"),
+        )
+    )
+
+
+def _on_pcb_poured(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB POURED record to the model under construction."""
+    try:
+        parsed_id = json.loads(rec_id)
+        if isinstance(parsed_id, list) and len(parsed_id) >= 2:
+            state.poured_by_id[str(parsed_id[1])] = list(data.get("pourFill") or [])
+    except Exception:
+        pass
+
+
+def _on_pcb_region(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB REGION record to the model under construction."""
+    prohibits = [str(x) for x in (data.get("prohibitType") or []) if x]
+    if data.get("regionType") == "PROHIBIT" or "COPPER" in prohibits:
+        model.keepout_regions.append(
+            CopperKeepout(
+                region_id=rec_id,
+                layer_id=int(data.get("layerId", 0) or 0),
+                prohibit_types=prohibits,
+                path=data.get("path"),
+                name=str(data.get("name", "") or ""),
             )
-        elif rec_type == "POURED":
-            try:
-                parsed_id = json.loads(rec_id)
-                if isinstance(parsed_id, list) and len(parsed_id) >= 2:
-                    poured_by_id[str(parsed_id[1])] = list(data.get("pourFill") or [])
-            except Exception:
-                pass
-        elif rec_type == "REGION":
-            prohibits = [str(x) for x in (data.get("prohibitType") or []) if x]
-            if data.get("regionType") == "PROHIBIT" or "COPPER" in prohibits:
-                model.keepout_regions.append(
-                    CopperKeepout(
-                        region_id=rec_id,
-                        layer_id=int(data.get("layerId", 0) or 0),
-                        prohibit_types=prohibits,
-                        path=data.get("path"),
-                        name=str(data.get("name", "") or ""),
-                    )
-                )
-        elif rec_type == "BOARD":
-            bpath = data.get("path")
-            if isinstance(bpath, list) and bpath:
-                if isinstance(bpath[0], list):
-                    board_record_outlines.append(bpath[0])
-                    board_record_cutouts.extend(sub for sub in bpath[1:] if isinstance(sub, list) and sub)
-                else:
-                    board_record_outlines.append(bpath)
-        elif rec_type == "POLY" and (data.get("polyType") == "BOARD_OUTLINE" or int(data.get("layerId", 0) or 0) == 11):
-            ppath = data.get("path")
-            if isinstance(ppath, list) and ppath:
-                if ppath[0] in ("R", "CIRCLE"):
+        )
+
+
+def _on_pcb_board(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB BOARD record to the model under construction."""
+    bpath = data.get("path")
+    if isinstance(bpath, list) and bpath:
+        if isinstance(bpath[0], list):
+            state.board_record_outlines.append(bpath[0])
+            state.board_record_cutouts.extend(sub for sub in bpath[1:] if isinstance(sub, list) and sub)
+        else:
+            state.board_record_outlines.append(bpath)
+
+
+def _on_pcb_poly(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB POLY record to the model under construction."""
+    ppath = data.get("path")
+    if isinstance(ppath, list) and ppath:
+        if ppath[0] in ("R", "CIRCLE"):
+            model.board_outline.append(ppath)
+        else:
+            from layout_polish.optimizers.geometry2d import _extract_polygon_vertices
+
+            verts = _extract_polygon_vertices(ppath)
+            if len(verts) >= 3 and math.hypot(verts[0][0] - verts[-1][0], verts[0][1] - verts[-1][1]) <= 2.0:
+                model.board_outline.append(ppath)
+            elif len(verts) >= 2:
+                state.layer11_segments.append(verts)
+                if data.get("polyType") == "BOARD_OUTLINE" and len(verts) >= 3:
                     model.board_outline.append(ppath)
-                else:
-                    from layout_polish.optimizers.geometry2d import _extract_polygon_vertices
 
-                    verts = _extract_polygon_vertices(ppath)
-                    if len(verts) >= 3 and math.hypot(verts[0][0] - verts[-1][0], verts[0][1] - verts[-1][1]) <= 2.0:
-                        model.board_outline.append(ppath)
-                    elif len(verts) >= 2:
-                        layer11_segments.append(verts)
-                        if data.get("polyType") == "BOARD_OUTLINE" and len(verts) >= 3:
-                            model.board_outline.append(ppath)
-        elif rec_type == "STRING":
-            layer_id = int(data.get("layerId", 0) or 0)
-            text_val = str(data.get("text", "") or "")
-            if layer_id in (3, 4) and text_val and data.get("x") is not None and data.get("y") is not None:
-                model.silkscreen_texts.append(
-                    SilkscreenText(
-                        string_id=rec_id,
-                        text=text_val,
-                        layer_id=layer_id,
-                        x=float(data["x"]),
-                        y=float(data["y"]),
-                        angle=float(data.get("angle", 0.0) or 0.0),
-                        font_size=float(data.get("fontSize", 45.0) or 45.0),
-                        stroke_width=float(data.get("strokeWidth", 6.0) or 6.0),
-                        origin=str(data.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
-                        mirror=bool(data.get("mirror", False)),
-                        locked=bool(data.get("locked", False)),
-                    )
-                )
 
+def _on_pcb_string(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Apply one PCB STRING record to the model under construction."""
+    layer_id = int(data.get("layerId", 0) or 0)
+    text_val = str(data.get("text", "") or "")
+    if layer_id in (3, 4) and text_val and data.get("x") is not None and data.get("y") is not None:
+        model.silkscreen_texts.append(
+            SilkscreenText(
+                string_id=rec_id,
+                text=text_val,
+                layer_id=layer_id,
+                x=float(data["x"]),
+                y=float(data["y"]),
+                angle=float(data.get("angle", 0.0) or 0.0),
+                font_size=float(data.get("fontSize", 45.0) or 45.0),
+                stroke_width=float(data.get("strokeWidth", 6.0) or 6.0),
+                origin=str(data.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
+                mirror=bool(data.get("mirror", False)),
+                locked=bool(data.get("locked", False)),
+            )
+        )
+
+
+def _apply_pcb_record(
+    model: PcbModel, state: _PcbLoadState, rec_type: str, rec_id: str, data: dict[str, Any]
+) -> None:
+    """Dispatch one PCB log record to its per-type handler."""
+    if rec_type == "META":
+        _on_pcb_meta(model, state, rec_id, data)
+    elif rec_type == "LAYER":
+        _on_pcb_layer(model, state, rec_id, data)
+    elif rec_type == "NET":
+        _on_pcb_net(model, state, rec_id, data)
+    elif rec_type == "COMPONENT":
+        _on_pcb_component(model, state, rec_id, data)
+    elif rec_type == "ATTR":
+        _on_pcb_attr(model, state, rec_id, data)
+    elif rec_type == "PAD_NET":
+        _on_pcb_pad_net(model, state, rec_id, data)
+    elif rec_type == "LINE":
+        _on_pcb_line(model, state, rec_id, data)
+    elif rec_type == "ARC":
+        _on_pcb_arc(model, state, rec_id, data)
+    elif rec_type == "VIA":
+        _on_pcb_via(model, state, rec_id, data)
+    elif rec_type == "POUR":
+        _on_pcb_pour(model, state, rec_id, data)
+    elif rec_type == "POURED":
+        _on_pcb_poured(model, state, rec_id, data)
+    elif rec_type == "REGION":
+        _on_pcb_region(model, state, rec_id, data)
+    elif rec_type == "BOARD":
+        _on_pcb_board(model, state, rec_id, data)
+    elif rec_type == "POLY" and (data.get("polyType") == "BOARD_OUTLINE" or int(data.get("layerId", 0) or 0) == 11):
+        _on_pcb_poly(model, state, rec_id, data)
+    elif rec_type == "STRING":
+        _on_pcb_string(model, state, rec_id, data)
+
+
+def _finalize_board_outlines(model: PcbModel, state: _PcbLoadState) -> None:
+    """Merge explicit BOARD/POLY outlines with stitched layer-11 LINE/ARC loops."""
     # Finalize board outlines: prefer explicit BOARD / POLY outlines, plus stitched layer-11 LINE/ARC loops
-    if board_record_outlines:
-        model.board_outline.extend(board_record_outlines)
-    if board_record_cutouts:
-        model.board_cutouts.extend(board_record_cutouts)
-    if layer11_segments:
+    if state.board_record_outlines:
+        model.board_outline.extend(state.board_record_outlines)
+    if state.board_record_cutouts:
+        model.board_cutouts.extend(state.board_record_cutouts)
+    if state.layer11_segments:
         from layout_polish.optimizers.geometry2d import stitch_segments_to_polygons
 
-        for loop in stitch_segments_to_polygons(layer11_segments):
+        for loop in stitch_segments_to_polygons(state.layer11_segments):
             model.board_outline.append(loop)
 
-    # Hydrate components with designator, footprint, silkscreen and world pads
-    for comp_id, comp in model.components.items():
-        attrs = comp_attrs.get(comp_id, {})
-        des_attr = attrs.get("Designator")
-        fp_attr = attrs.get("Footprint")
-        if des_attr:
-            comp.designator = str(des_attr.get("value", "") or "")
-            if des_attr.get("x") is not None and des_attr.get("y") is not None:
-                comp.silkscreen = SilkscreenItem(
-                    attr_id=str(des_attr["_id"]),
-                    component_id=comp_id,
-                    designator=comp.designator,
-                    layer_id=int(des_attr.get("layerId", 3) or 3),
-                    x=float(des_attr["x"]),
-                    y=float(des_attr["y"]),
-                    angle=float(des_attr.get("angle", 0.0) or 0.0),
-                    font_size=float(des_attr.get("fontSize", 45.0) or 45.0),
-                    stroke_width=float(des_attr.get("strokeWidth", 6.0) or 6.0),
-                    visible=bool(des_attr.get("valueVisible", True)),
-                    origin=str(des_attr.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
-                    locked=bool(des_attr.get("locked", False)),
-                    mirror=bool(des_attr.get("mirror", False)),
-                )
-        if fp_attr:
-            comp.footprint_uuid = str(fp_attr.get("value", "") or "")
-        for k, v in attrs.items():
-            if k not in ("Designator", "Footprint"):
-                comp.attrs[k] = v.get("value")
-        if not comp.footprint_uuid:
-            dev_uuid = str(comp.attrs.get("Device") or "")
-            if dev_uuid and dev_uuid in device_footprints:
-                comp.footprint_uuid = device_footprints[dev_uuid]
 
-        fp_pads = footprints.get(comp.footprint_uuid, {})
-        is_bottom = comp.layer_id == 2
-        for pad_elem_id, pdata in fp_pads.items():
-            lx = float(pdata.get("centerX", 0.0) or 0.0)
-            ly = float(pdata.get("centerY", 0.0) or 0.0)
-            wx, wy = _rotate_local_to_world(comp.x, comp.y, comp.angle, lx, ly, is_bottom)
-            dp = pdata.get("defaultPad") or {}
-            pw = float(dp.get("width", 20.0) or 20.0)
-            ph = float(dp.get("height", pw) or pw)
-            local_pad_layer = int(pdata.get("layerId", comp.layer_id) or comp.layer_id)
-            pad_layer = _BOTTOM_LAYER_MIRROR_MAP.get(local_pad_layer, local_pad_layer) if is_bottom else local_pad_layer
-            pad_local_angle = float(pdata.get("padAngle", 0.0) or 0.0)
-            world_pad_angle = (comp.angle - pad_local_angle) % 360.0 if is_bottom else (comp.angle + pad_local_angle) % 360.0
-            hole_data = pdata.get("hole")
-            hole_w = float(hole_data.get("width", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
-            hole_h = float(hole_data.get("height", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
-            has_real_hole = hole_w > 1e-6 or hole_h > 1e-6
-            is_th = has_real_hole or pad_layer == 12
-            top_se = _safe_solder_expansion(pdata.get("topSolderExpansion"))
-            bot_se = _safe_solder_expansion(pdata.get("bottomSolderExpansion"))
-            if is_th:
-                solder_exp = max(top_se, bot_se)
-            elif local_pad_layer == 2:
-                solder_exp = bot_se
-            else:
-                solder_exp = top_se
-            plated = bool(pdata.get("plated", True))
-            comp.pads.append(
-                PadWorld(
-                    component_id=comp_id,
-                    designator=comp.designator,
-                    pad_id=pad_elem_id,
-                    pad_num=str(pdata.get("num", "")),
-                    net_name=pad_nets.get((comp_id, pad_elem_id), ""),
-                    layer_id=pad_layer,
-                    x=wx,
-                    y=wy,
-                    width=pw,
-                    height=ph,
-                    is_through_hole=is_th,
-                    angle=world_pad_angle,
-                    hole_width=hole_w,
-                    hole_height=hole_h,
-                    solder_mask_expansion=solder_exp,
-                    plated=plated,
-                )
+def _hydrate_component_attrs(
+    comp: ComponentItem, attrs: dict[str, dict[str, Any]], device_footprints: dict[str, str]
+) -> None:
+    """Fill designator, silkscreen item, footprint and extra attributes for one component."""
+    des_attr = attrs.get("Designator")
+    fp_attr = attrs.get("Footprint")
+    if des_attr:
+        comp.designator = str(des_attr.get("value", "") or "")
+        if des_attr.get("x") is not None and des_attr.get("y") is not None:
+            comp.silkscreen = SilkscreenItem(
+                attr_id=str(des_attr["_id"]),
+                component_id=comp.comp_id,
+                designator=comp.designator,
+                layer_id=int(des_attr.get("layerId", 3) or 3),
+                x=float(des_attr["x"]),
+                y=float(des_attr["y"]),
+                angle=float(des_attr.get("angle", 0.0) or 0.0),
+                font_size=float(des_attr.get("fontSize", 45.0) or 45.0),
+                stroke_width=float(des_attr.get("strokeWidth", 6.0) or 6.0),
+                visible=bool(des_attr.get("valueVisible", True)),
+                origin=str(des_attr.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM"),
+                locked=bool(des_attr.get("locked", False)),
+                mirror=bool(des_attr.get("mirror", False)),
             )
+    if fp_attr:
+        comp.footprint_uuid = str(fp_attr.get("value", "") or "")
+    for k, v in attrs.items():
+        if k not in ("Designator", "Footprint"):
+            comp.attrs[k] = v.get("value")
+    if not comp.footprint_uuid:
+        dev_uuid = str(comp.attrs.get("Device") or "")
+        if dev_uuid and dev_uuid in device_footprints:
+            comp.footprint_uuid = device_footprints[dev_uuid]
 
-        fp_gfx = footprint_graphics.get(comp.footprint_uuid)
-        if fp_gfx:
-            from layout_polish.optimizers.geometry2d import extract_path_polylines, sample_two_point_arc
 
-            gfx_xs: list[float] = []
-            gfx_ys: list[float] = []
-            for gtype, gdata in fp_gfx:
-                local_lid = int(gdata.get("layerId", 0) or 0)
-                world_lid = _BOTTOM_LAYER_MIRROR_MAP.get(local_lid, local_lid) if is_bottom else local_lid
-                gwidth = float(gdata.get("width", 0.0) or 0.0)
-                half_gw = min(max(0.0, gwidth) * 0.5, 10.0)
-                local_polylines: list[tuple[list[tuple[float, float]], bool]] = []
-                if gtype == "LINE":
-                    sx = float(gdata.get("startX", 0.0) or 0.0)
-                    sy = float(gdata.get("startY", 0.0) or 0.0)
-                    ex = float(gdata.get("endX", 0.0) or 0.0)
-                    ey = float(gdata.get("endY", 0.0) or 0.0)
-                    local_polylines.append(([(sx, sy), (ex, ey)], False))
-                elif gtype == "ARC":
-                    sx = float(gdata.get("startX", 0.0) or 0.0)
-                    sy = float(gdata.get("startY", 0.0) or 0.0)
-                    ex = float(gdata.get("endX", 0.0) or 0.0)
-                    ey = float(gdata.get("endY", 0.0) or 0.0)
-                    ang = float(gdata.get("angle", 0.0) or 0.0)
-                    pts_l = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang, segments=16)
-                    local_polylines.append((pts_l, False))
-                elif gtype == "POLY":
-                    local_polylines.extend(extract_path_polylines(gdata.get("path"), circle_segments=24))
+def _hydrate_component_pads(
+    comp: ComponentItem,
+    footprints: dict[str, dict[str, dict[str, Any]]],
+    pad_nets: dict[tuple[str, str], str],
+    is_bottom: bool,
+) -> None:
+    """Resolve footprint pads to world-space PadWorld entries for one component."""
+    fp_pads = footprints.get(comp.footprint_uuid, {})
+    for pad_elem_id, pdata in fp_pads.items():
+        lx = float(pdata.get("centerX", 0.0) or 0.0)
+        ly = float(pdata.get("centerY", 0.0) or 0.0)
+        wx, wy = _rotate_local_to_world(comp.x, comp.y, comp.angle, lx, ly, is_bottom)
+        dp = pdata.get("defaultPad") or {}
+        pw = float(dp.get("width", 20.0) or 20.0)
+        ph = float(dp.get("height", pw) or pw)
+        local_pad_layer = int(pdata.get("layerId", comp.layer_id) or comp.layer_id)
+        pad_layer = _BOTTOM_LAYER_MIRROR_MAP.get(local_pad_layer, local_pad_layer) if is_bottom else local_pad_layer
+        pad_local_angle = float(pdata.get("padAngle", 0.0) or 0.0)
+        world_pad_angle = (comp.angle - pad_local_angle) % 360.0 if is_bottom else (comp.angle + pad_local_angle) % 360.0
+        hole_data = pdata.get("hole")
+        hole_w = float(hole_data.get("width", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
+        hole_h = float(hole_data.get("height", 0.0) or 0.0) if isinstance(hole_data, dict) else 0.0
+        has_real_hole = hole_w > 1e-6 or hole_h > 1e-6
+        is_th = has_real_hole or pad_layer == 12
+        top_se = _safe_solder_expansion(pdata.get("topSolderExpansion"))
+        bot_se = _safe_solder_expansion(pdata.get("bottomSolderExpansion"))
+        if is_th:
+            solder_exp = max(top_se, bot_se)
+        elif local_pad_layer == 2:
+            solder_exp = bot_se
+        else:
+            solder_exp = top_se
+        plated = bool(pdata.get("plated", True))
+        comp.pads.append(
+            PadWorld(
+                component_id=comp.comp_id,
+                designator=comp.designator,
+                pad_id=pad_elem_id,
+                pad_num=str(pdata.get("num", "")),
+                net_name=pad_nets.get((comp.comp_id, pad_elem_id), ""),
+                layer_id=pad_layer,
+                x=wx,
+                y=wy,
+                width=pw,
+                height=ph,
+                is_through_hole=is_th,
+                angle=world_pad_angle,
+                hole_width=hole_w,
+                hole_height=hole_h,
+                solder_mask_expansion=solder_exp,
+                plated=plated,
+            )
+        )
 
-                for lpts, is_closed in local_polylines:
-                    if len(lpts) < 2:
-                        continue
-                    wpts = [
-                        _rotate_local_to_world(comp.x, comp.y, comp.angle, px, py, is_bottom)
-                        for px, py in lpts
-                    ]
-                    comp.outline_graphics.append(
-                        FootprintGraphic(
-                            kind=gtype,
-                            layer_id=world_lid,
-                            points=wpts,
-                            width=gwidth,
-                            closed=is_closed,
-                        )
+
+def _hydrate_component_graphics(
+    comp: ComponentItem,
+    footprint_graphics: dict[str, list[tuple[str, dict[str, Any]]]],
+    is_bottom: bool,
+) -> None:
+    """Resolve footprint outline graphics to world-space polylines for one component."""
+    fp_gfx = footprint_graphics.get(comp.footprint_uuid)
+    if fp_gfx:
+        from layout_polish.optimizers.geometry2d import extract_path_polylines, sample_two_point_arc
+
+        gfx_xs: list[float] = []
+        gfx_ys: list[float] = []
+        for gtype, gdata in fp_gfx:
+            local_lid = int(gdata.get("layerId", 0) or 0)
+            world_lid = _BOTTOM_LAYER_MIRROR_MAP.get(local_lid, local_lid) if is_bottom else local_lid
+            gwidth = float(gdata.get("width", 0.0) or 0.0)
+            half_gw = min(max(0.0, gwidth) * 0.5, 10.0)
+            local_polylines: list[tuple[list[tuple[float, float]], bool]] = []
+            if gtype == "LINE":
+                sx = float(gdata.get("startX", 0.0) or 0.0)
+                sy = float(gdata.get("startY", 0.0) or 0.0)
+                ex = float(gdata.get("endX", 0.0) or 0.0)
+                ey = float(gdata.get("endY", 0.0) or 0.0)
+                local_polylines.append(([(sx, sy), (ex, ey)], False))
+            elif gtype == "ARC":
+                sx = float(gdata.get("startX", 0.0) or 0.0)
+                sy = float(gdata.get("startY", 0.0) or 0.0)
+                ex = float(gdata.get("endX", 0.0) or 0.0)
+                ey = float(gdata.get("endY", 0.0) or 0.0)
+                ang = float(gdata.get("angle", 0.0) or 0.0)
+                pts_l = [(sx, sy)] + sample_two_point_arc(sx, sy, ex, ey, ang, segments=16)
+                local_polylines.append((pts_l, False))
+            elif gtype == "POLY":
+                local_polylines.extend(extract_path_polylines(gdata.get("path"), circle_segments=24))
+
+            for lpts, is_closed in local_polylines:
+                if len(lpts) < 2:
+                    continue
+                wpts = [
+                    _rotate_local_to_world(comp.x, comp.y, comp.angle, px, py, is_bottom)
+                    for px, py in lpts
+                ]
+                comp.outline_graphics.append(
+                    FootprintGraphic(
+                        kind=gtype,
+                        layer_id=world_lid,
+                        points=wpts,
+                        width=gwidth,
+                        closed=is_closed,
                     )
-                    for wx, wy in wpts:
-                        gfx_xs.extend((wx - half_gw, wx + half_gw))
-                        gfx_ys.extend((wy - half_gw, wy + half_gw))
-            if gfx_xs and gfx_ys:
-                comp.outline_bbox = (min(gfx_xs), min(gfx_ys), max(gfx_xs), max(gfx_ys))
+                )
+                for wx, wy in wpts:
+                    gfx_xs.extend((wx - half_gw, wx + half_gw))
+                    gfx_ys.extend((wy - half_gw, wy + half_gw))
+        if gfx_xs and gfx_ys:
+            comp.outline_bbox = (min(gfx_xs), min(gfx_ys), max(gfx_xs), max(gfx_ys))
 
+
+def _hydrate_components(
+    model: PcbModel,
+    footprints: dict[str, dict[str, dict[str, Any]]],
+    footprint_graphics: dict[str, list[tuple[str, dict[str, Any]]]],
+    device_footprints: dict[str, str],
+    state: _PcbLoadState,
+) -> None:
+    """Hydrate every component with designator, footprint, world pads and outline graphics."""
+    for comp_id, comp in model.components.items():
+        attrs = state.comp_attrs.get(comp_id, {})
+        _hydrate_component_attrs(comp, attrs, device_footprints)
+        is_bottom = comp.layer_id == 2
+        _hydrate_component_pads(comp, footprints, state.pad_nets, is_bottom)
+        _hydrate_component_graphics(comp, footprint_graphics, is_bottom)
+
+
+def _decode_poured_fills(model: PcbModel, poured_by_id: dict[str, list[dict[str, Any]]]) -> None:
+    """Decode POURED fill regions and thermal spokes into the model pours."""
     if poured_by_id:
         from layout_polish.optimizers.geometry2d import decode_poured_fill_regions, decode_poured_thermal_spokes
 
@@ -844,6 +1013,9 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
                 pour.filled_regions = decode_poured_fill_regions(raw_fills, scale=10.0)
                 pour.thermal_spokes = decode_poured_thermal_spokes(raw_fills, scale=10.0)
 
+
+def _resolve_active_copper_layers(model: PcbModel) -> None:
+    """Derive the ordered active copper layer stack (Top, inner, Bottom)."""
     copper_set: set[int] = set()
     for lid, ldata in model.layers.items():
         if (lid in (1, 2) or 15 <= lid <= 46) and bool(ldata.get("use")):
@@ -868,7 +1040,21 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
         ordered_copper.append(2)
     model.active_copper_layers = ordered_copper
 
+
+def load_pcb_file(epcb2_path: Path) -> PcbModel:
+    docs = parse_log_documents(epcb2_path)
+    footprints, footprint_graphics, device_footprints, pcb_records = _partition_pcb_documents(docs)
+    model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
+    state = _PcbLoadState(title_fallback=epcb2_path.stem)
+    for rec_type, rec_id, data in pcb_records:
+        _apply_pcb_record(model, state, rec_type, rec_id, data)
+    _finalize_board_outlines(model, state)
+    _hydrate_components(model, footprints, footprint_graphics, device_footprints, state)
+    _decode_poured_fills(model, state.poured_by_id)
+    _resolve_active_copper_layers(model)
     return model
+
+
 
 
 def load_eprj3_project(project_path: str | Path) -> Eprj3Project:

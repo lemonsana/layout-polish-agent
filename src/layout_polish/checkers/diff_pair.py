@@ -15,6 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from layout_polish.common import is_power_or_gnd_net as _is_power_or_gnd_net, pt_key as _pt_key_2d, seg_param as _seg_param_coords
 from layout_polish.optimizers.geometry2d import (
     point_to_segment_distance,
     segment_intersection_point,
@@ -61,11 +62,6 @@ PROTOCOL_COUPLING_THRESHOLDS_MM: dict[str, float] = {
 }
 DEFAULT_COUPLING_THRESHOLD_MM = 1.5
 
-_POWER_OR_GND_NET_RE = re.compile(
-    r"^(?:\+?\d+(?:[._V]\d+)?V\d*|V(?:CC|DD|BUS|IN|OUT|BAT|SYS|REF|REG|ANA|DIG|IO)[A-Z0-9_]*|"
-    r"[ADP]?GND\d*|GND_[A-Z0-9]+|PGND|AGND|DGND|SGND|VSS\d*|PE|EARTH|3V3|5V0?|12V|24V|1V8|2V5)$",
-    re.I,
-)
 _HIGH_OHM_RE = re.compile(r"(?:^|[^A-Z0-9])(\d+(?:\.\d+)?)\s*([kKmM])(?:\s*Ω|OHM|R|$|[^A-Z])")
 _SHUNT_OR_TP_DES_RE = re.compile(r"^(?:TP|TVS|ESD|D|Z|C|FID|MH|SCREW)\d", re.I)
 _USB_HS_NET_RE = re.compile(r"(?:USB[_-]?HS|USBHS|OTG[_-]?HS|HS[_-]?USB|^HS[_-]?D[PM+-])", re.I)
@@ -322,16 +318,11 @@ def _collect_copper_segments_by_net(pcb: PcbModel) -> dict[str, list[TrackSegmen
 
 
 def _pt_key(layer_id: int, x: float, y: float, grid: float = 0.5) -> tuple[int, int, int]:
-    return (layer_id, round(x / grid), round(y / grid))
+    return (layer_id, *_pt_key_2d(x, y, grid))
 
 
 def _seg_param(px: float, py: float, seg: TrackSegment) -> float:
-    dx = seg.x2 - seg.x1
-    dy = seg.y2 - seg.y1
-    l2 = dx * dx + dy * dy
-    if l2 <= 1e-12:
-        return 0.0
-    return max(0.0, min(1.0, ((px - seg.x1) * dx + (py - seg.y1) * dy) / l2))
+    return _seg_param_coords(px, py, seg.x1, seg.y1, seg.x2, seg.y2)
 
 
 @dataclass
@@ -639,10 +630,6 @@ def _extract_net_main_path(
         main_segments=diam_segs,
         all_segments=segs,
     )
-
-
-def _is_power_or_gnd_net(net_name: str) -> bool:
-    return not net_name or bool(_POWER_OR_GND_NET_RE.match(net_name.strip()))
 
 
 def _is_low_ohm_series_resistor(comp: ComponentItem, schematic: SchematicModel | None) -> bool:

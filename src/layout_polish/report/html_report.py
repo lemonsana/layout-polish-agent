@@ -5,12 +5,12 @@ Zero external CDN or third-party package dependencies (pure Python standard libr
 
 from __future__ import annotations
 
-import html
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from layout_polish.common import escape_html as _esc
 from layout_polish.parser.eprj3_loader import PcbModel
 from layout_polish.report.svg_renderer import render_board_svg
 
@@ -20,10 +20,6 @@ if TYPE_CHECKING:
     from layout_polish.checkers.ground_plane import GroundAuditSummary
     from layout_polish.checkers.right_angle import CornerIssue
     from layout_polish.optimizers.silkscreen import SilkscreenAuditReport
-
-
-def _esc(val: Any) -> str:
-    return html.escape(str(val), quote=True)
 
 
 @dataclass
@@ -224,54 +220,7 @@ def _kpi_card(
     )
 
 
-def generate_html_report(
-    *,
-    project_name: str,
-    before: BoardAuditSnapshot,
-    out_path: str | Path,
-    after: BoardAuditSnapshot | None = None,
-) -> ReportGenerationResult:
-    """Generate a self-contained SVG/HTML redline diagnostic and optional before/after report."""
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    b_metrics = before.metrics()
-    a_metrics = after.metrics() if after is not None else None
-    delta = (
-        {k: (a_metrics[k] - b_metrics[k]) for k in b_metrics if isinstance(b_metrics[k], (int, float))}
-        if a_metrics is not None
-        else None
-    )
-
-    diff_hl = compute_before_after_diff(before.pcb, after.pcb) if after is not None else None
-
-    before_svg = render_board_svg(
-        before.pcb,
-        silk_audit=before.silk,
-        angles=before.angles,
-        decouple_audit=before.decouple,
-        diff_audit=before.diff_audit,
-        ground_audit=before.ground,
-        svg_id="pcb-svg-before",
-    )
-    after_svg = (
-        render_board_svg(
-            after.pcb,
-            silk_audit=after.silk,
-            angles=after.angles,
-            decouple_audit=after.decouple,
-            diff_audit=after.diff_audit,
-            ground_audit=after.ground,
-            diff_highlights=diff_hl,
-            svg_id="pcb-svg-after",
-        )
-        if after is not None
-        else ""
-    )
-
-    active_snap = after if after is not None else before
-    gnd_s = active_snap.ground
-
+def _build_kpi_cards_html(before, b_metrics, a_metrics, active_snap) -> str:
     # KPI cards
     cards_html = "".join(
         [
@@ -312,7 +261,10 @@ def generate_html_report(
             ),
         ]
     )
+    return cards_html
 
+
+def _build_power_module_rows(gnd_s) -> list[str]:
     # Power module rows
     pm_rows_html = []
     for pm in gnd_s.power_modules:
@@ -336,7 +288,10 @@ def generate_html_report(
         )
     if not pm_rows_html:
         pm_rows_html.append("<tr><td colspan='9' class='muted'>未识别到 DCDC / LDO 电源模块</td></tr>")
+    return pm_rows_html
 
+
+def _build_split_crossing_rows(gnd_s) -> list[str]:
     # Split crossing rows
     split_rows_html = []
     for sc in gnd_s.split_crossings[:25]:
@@ -354,7 +309,10 @@ def generate_html_report(
         )
     if not split_rows_html:
         split_rows_html.append("<tr><td colspan='8' class='muted'>未检测到跨分割走线违例</td></tr>")
+    return split_rows_html
 
+
+def _build_domain_mixing_rows(gnd_s) -> list[str]:
     # Domain mixing rows
     mix_rows_html = []
     for dm in gnd_s.domain_mixing[:20]:
@@ -370,7 +328,10 @@ def generate_html_report(
         )
     if not mix_rows_html:
         mix_rows_html.append("<tr><td colspan='6' class='muted'>未检测到模拟/功率空间混排风险</td></tr>")
+    return mix_rows_html
 
+
+def _build_checklist_rows_html(active_snap) -> list[str]:
     # Checklist rows
     chk_rows_html = []
     for row in _collect_checklist_rows(active_snap):
@@ -385,6 +346,31 @@ def generate_html_report(
         )
     if not chk_rows_html:
         chk_rows_html.append("<tr><td colspan='5' class='muted'>当前工程 M1–M5 体检无待整改告警！</td></tr>")
+    return chk_rows_html
+
+
+def _render_report_document(
+    project_name: str,
+    before: BoardAuditSnapshot,
+    after: BoardAuditSnapshot | None,
+    b_metrics: dict[str, object],
+    a_metrics: dict[str, object] | None,
+    before_svg: str,
+    after_svg: str,
+) -> str:
+    """Assemble the self-contained HTML document (header, KPI cards, tables, SVG panes, JS)."""
+    active_snap = after if after is not None else before
+    gnd_s = active_snap.ground
+
+    cards_html = _build_kpi_cards_html(before, b_metrics, a_metrics, active_snap)
+
+    pm_rows_html = _build_power_module_rows(gnd_s)
+
+    split_rows_html = _build_split_crossing_rows(gnd_s)
+
+    mix_rows_html = _build_domain_mixing_rows(gnd_s)
+
+    chk_rows_html = _build_checklist_rows_html(active_snap)
 
     compare_badge = (
         '<span class="top-badge badge-compare">前后对比模式 · Before vs After</span>'
@@ -631,6 +617,63 @@ function filterMod(mod, btn) {{
 </body>
 </html>
 """
+    return doc
+
+
+def generate_html_report(
+    *,
+    project_name: str,
+    before: BoardAuditSnapshot,
+    out_path: str | Path,
+    after: BoardAuditSnapshot | None = None,
+) -> ReportGenerationResult:
+    """Generate a self-contained SVG/HTML redline diagnostic and optional before/after report."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    b_metrics = before.metrics()
+    a_metrics = after.metrics() if after is not None else None
+    delta = (
+        {k: (a_metrics[k] - b_metrics[k]) for k in b_metrics if isinstance(b_metrics[k], (int, float))}
+        if a_metrics is not None
+        else None
+    )
+
+    diff_hl = compute_before_after_diff(before.pcb, after.pcb) if after is not None else None
+
+    before_svg = render_board_svg(
+        before.pcb,
+        silk_audit=before.silk,
+        angles=before.angles,
+        decouple_audit=before.decouple,
+        diff_audit=before.diff_audit,
+        ground_audit=before.ground,
+        svg_id="pcb-svg-before",
+    )
+    after_svg = (
+        render_board_svg(
+            after.pcb,
+            silk_audit=after.silk,
+            angles=after.angles,
+            decouple_audit=after.decouple,
+            diff_audit=after.diff_audit,
+            ground_audit=after.ground,
+            diff_highlights=diff_hl,
+            svg_id="pcb-svg-after",
+        )
+        if after is not None
+        else ""
+    )
+
+    doc = _render_report_document(
+        project_name,
+        before,
+        after,
+        b_metrics,
+        a_metrics,
+        before_svg,
+        after_svg,
+    )
     out.write_text(doc, encoding="utf-8", newline="\n")
     return ReportGenerationResult(
         out_path=out,

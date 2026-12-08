@@ -268,20 +268,33 @@ def point_in_polygon(
     polygon: list[tuple[float, float]],
     margin: float = 0.0,
 ) -> bool:
-    """Return True if `(px, py)` lies inside (or within `margin` of boundary of) `polygon`."""
+    """Return True if `(px, py)` lies inside (or within `margin` of boundary of) `polygon`.
+
+    The `margin == 0` fast path is the same ray-casting arithmetic as the
+    general loop, only with the per-edge margin branch hoisted out and the
+    previous vertex carried in locals instead of re-unpacked.
+    """
     n = len(polygon)
     if n < 3:
         return False
+    if margin > 0.0:
+        inside = False
+        j = n - 1
+        for i in range(n):
+            xi, yi = polygon[i]
+            xj, yj = polygon[j]
+            if point_to_segment_distance(px, py, xj, yj, xi, yi) <= margin:
+                return True
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+                inside = not inside
+            j = i
+        return inside
     inside = False
-    j = n - 1
-    for i in range(n):
-        xi, yi = polygon[i]
-        xj, yj = polygon[j]
-        if margin > 0.0 and point_to_segment_distance(px, py, xj, yj, xi, yi) <= margin:
-            return True
+    xj, yj = polygon[n - 1]
+    for xi, yi in polygon:
         if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
             inside = not inside
-        j = i
+        xj, yj = xi, yi
     return inside
 
 

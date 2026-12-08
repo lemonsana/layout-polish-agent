@@ -23,14 +23,9 @@ from layout_polish.agent.llm_client import (
     call_chat_completion,
     is_endpoint_configured,
 )
+from layout_polish.common import is_power_or_gnd_net as _is_power_or_gnd_net
 from layout_polish.parser.eprj3_loader import PcbModel
 from layout_polish.parser.esch2_loader import SchComponent, SchematicModel
-
-_POWER_OR_GND_RE = re.compile(
-    r"^(?:\+?\d+(?:[._V]\d+)?V\d*|V(?:CC|DD|BUS|IN|OUT|BAT|SYS|REF|REG|ANA|DIG|IO)[A-Z0-9_]*|"
-    r"[ADP]?GND\d*|GND_[A-Z0-9]+|PGND|AGND|DGND|SGND|VSS\d*|PE|EARTH|3V3|5V0?|12V|24V|1V8|2V5)$",
-    re.I,
-)
 
 # Analog amplifier / current-sense / comparator part-number patterns
 _ANALOG_AMP_PART_RE = re.compile(
@@ -187,10 +182,6 @@ class DiffPairSemanticResult:
             "excluded_analog_pairs": [e.to_dict() for e in self.excluded_analog_pairs],
             "notices": self.notices,
         }
-
-
-def _is_power_or_gnd_net(net_name: str) -> bool:
-    return not net_name or bool(_POWER_OR_GND_RE.match(net_name.strip()))
 
 
 def _comp_text(comp: SchComponent) -> str:

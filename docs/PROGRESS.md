@@ -72,7 +72,21 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-08 · 阶段四：P0/P1 快赢 + 正确性）
+## 5. 最新会话交接摘要（2026-12-08 · 阶段五：重复去重 + 大函数拆分 + 离线加速）
+
+本地 patch，未推送。工作环境为 Linux 云端 VM（无 `lceda-pro`、无 API Key），全部离线完成；live 层仍需 Windows + `lceda-pro` 复验。
+
+- **5.1 重复代码去重**：新增 `src/layout_polish/common.py`（`escape_html`、`is_power_or_gnd_net`、`pt_key`、`seg_param`），8 个文件改为复用（`report/svg_renderer.py`、`report/html_report.py` 的 `_esc`；`agent/semantic.py`、`checkers/diff_pair.py` 的 `_is_power_or_gnd_net`；`checkers/copper_index.py`、`checkers/right_angle.py` 的 `_pt_key`；`checkers/power_graph.py`、`checkers/diff_pair.py` 的 `_seg_param`）；静态扫描确认无其他 ≥120 字符完全重复体；对外接口与行为不变。
+- **5.2 大函数拆分（不改行为）**：`parser/eprj3_loader.py::load_pcb_file`（391 行 → 约 16 行，15 个 `_on_pcb_*` 处理器 + `_PcbLoadState`）；`report/svg_renderer.py::render_board_svg`（434 行 → 12 个 `_render_svg_*` helper）；`report/html_report.py::generate_html_report`（418 行 → 5 个 `_build_*` helper + `_render_report_document`）；`checkers/decoupling.py::audit_decoupling`（344 行 → `_collect_*` / `_prepare_net_context` / `_audit_single_load_pin`（再拆为 presence/distance 与 topology 两段）/ `_audit_cap_gnd_vias`）；`server/app.py::make_handler`（Handler 类提为模块级 `_BridgeRequestHandler`，`make_handler` 改为按会话生成绑定子类；另抽出 `_handle_studio_geometry` / `_handle_studio_snapshots` / `_post_routes` / `_parse_json_body`）。三板 SVG 逐字节一致、HTML（除生成时间戳外）逐字节一致；`point_in_polygon` 等价重构经 18 万次随机对照 0 差异。
+  - 拆分期发现并修复 3 处回归：`scripts/run_demo.py` 上轮插入的 `LCEDA_NOT_FOUND` 分支位置错误导致 `SyntaxError`（已移至 `try/except` 之后）；SVG 拆分漏传 `vx/vy/vw/vh` 致空板分支 `NameError`（已补参数）；loader 拆分漏改 `state.board_record_*` / `state.layer11_segments` 与 `comp.comp_id` 引用（已补）。
+- **5.3 快速离线加速（目标 <60s，未达成，如实记录）**：① `parse_log_documents` 增加按（路径、大小、mtime_ns）键控的只读内存缓存（上限 64 条，线程锁保护；调用方均已审计为只读消费；附 `clear_parse_cache()` 与回归测试 `test_parse_log_documents_cache_hit_and_invalidation`），单板解析 `0.110s → 0.0002s`、整板加载 `0.30s → 0.12s`；② `services.py` 抽出 `build_audit_report_for_project()`，`agent/eval_tasks.py` 的固定评测套件复用已加载工程，不再对同一板重复解析；③ `optimizers/geometry2d.py::point_in_polygon` 等价微优化（margin 分支外提 + 复用上一顶点），同规模基准 `1.176s → 0.762s`（-35%）。本 VM 实测：快速离线层 `161.667s → 117.082s`（125 tests，102 passed，23 skipped，-27.6%）；`<60s` 在本 VM（共享 1.5 核）上未达成——Windows 基线本身为 `100.53s`，剩余耗时主要为真实的重复审计/求解工作量（MCP 多板测试、评测套件、丝印求解），未放宽任何断言、未跳过任何离线校验。
+- **5.4 收尾验收（本 VM 实测）**：
+  - `python scripts/run_demo.py`：`total_elapsed_s 16.644`，`{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3, "lceda_available": false}`，5 处 validate 均为 `SKIPPED_NO_LCEDA`，M1 `13→0 / 19→0 / 29→0`、标脚 `40/40、14/14、8/8` 与 README 一致；
+  - 快速离线层：`125 tests in 117.082s`，`OK (skipped=23)`；
+  - 全量离线层：`124 tests in 179.448s`，`OK (skipped=2)`（本 VM 无阶段五前全量基线；文档中的 `173.47s` 为 Windows 数值，不可直接对比）。
+- **5.5 遗留与待 Windows 复验**：`validate`（`lceda-pro format validate`）、写回落盘校验门禁、124 测试全量实机层（文档值 `215.49s`）均需 Windows + `lceda-pro` V4.1.123 复验；`tests/test_writeback_and_chamfer.py` 单独跑时存在循环 import（`right_angle → optimizers/__init__ → chamfer → right_angle`），经 `git stash` 验证为 HEAD 预存问题、非阶段五引入，全量运行时不受影响。
+
+### 上一次会话交接摘要（2026-12-08 · 阶段四：P0/P1 快赢 + 正确性）
 
 - **4.1 口径同步与作废说明**：
   - 明确作废旧 M1 冲突口径（`stm32 33`、`current 34`、`usb_hub 28`）：原因是在后来的规则更新中**移除了“丝印压小过孔”重叠判定**（详见 `optimizers/silkscreen.py`）；当前代码在 3 板上的实测基线为 `stm32f405_board 13→0`、`current_0_20ma_board 19→0`、`usb_hub_board 29→0`，已同步更新 `README.md` 并全部可在 `scripts/run_demo.py` 输出中找到对应项（含 `pin-labels --vendor rules`：`40/40`、`14/14`、`8/8`）。

@@ -33,8 +33,10 @@ from layout_polish.parser.eprj3_loader import (
     SilkscreenItem,
     TrackArc,
     TrackSegment,
+    clear_parse_cache,
     load_eprj3_project,
     load_pcb_file,
+    parse_log_documents,
 )
 from layout_polish.report.svg_renderer import render_board_svg
 from tests._test_helpers import requires_lceda
@@ -268,6 +270,23 @@ class TestEsch2Parser(unittest.TestCase):
             self.assertEqual(len(merged.pages), 2)
             self.assertEqual({p.designator for p in merged.get_net_pins("SIG_TOP")}, {"R1", "R2"})
 
+
+    def test_parse_log_documents_cache_hit_and_invalidation(self) -> None:
+        """Phase 5: repeated parses of an unchanged file share one object; edits invalidate it."""
+        src = next((SAMPLES_DIR / "stm32f405_board").rglob("*.epcb2"))
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / src.name
+            shutil.copy2(src, copy)
+            clear_parse_cache()
+            first = parse_log_documents(copy)
+            self.assertIs(parse_log_documents(copy), first)
+            orig = copy.read_bytes()
+            copy.write_bytes(orig + b" ")
+            second = parse_log_documents(copy)
+            self.assertIsNot(second, first)
+            copy.write_bytes(orig)
+            self.assertEqual(parse_log_documents(copy), first)
+            clear_parse_cache()
 
 class TestM4SemanticDiffPairs(unittest.TestCase):
     def test_real_boards_implicit_usb_and_opamp_false_positive_removal(self) -> None:

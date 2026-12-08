@@ -23,7 +23,7 @@ from layout_polish.agent.semantic import _build_diff_llm_context, _build_pcb_pin
 from layout_polish.checkers.diff_pair import _find_diff_pairs_by_rules
 from layout_polish.checkers.power_graph import GND_NET_RE, POWER_NET_RE
 from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project
-from layout_polish.services import build_audit_report
+from layout_polish.services import build_audit_report_for_project
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXED_SAMPLE_BOARDS: tuple[str, ...] = (
@@ -657,7 +657,7 @@ def build_fixed_eval_suite(
     )
 
     # 7. M3 Remediation Summary JSON - stm32f405_board
-    rep_stm = build_audit_report(sdir / "stm32f405_board")["boards"][0]
+    rep_stm = build_audit_report_for_project(p_stm32)["boards"][0]
     m3_title, m3_steps, m3_ctx = _deterministic_advice_lines(rep_stm, "M3")
     m3_rem_sys = (
         "你是资深 PCB Layout 硬件工程师。严格依据真实 M3 去耦体检数据生成结构化 JSON 整改摘要：\n"
@@ -683,7 +683,7 @@ def build_fixed_eval_suite(
     )
 
     # 8. M5 Remediation Summary JSON - current_0_20ma_board
-    rep_cur = build_audit_report(sdir / "current_0_20ma_board")["boards"][0]
+    rep_cur = build_audit_report_for_project(p_cur)["boards"][0]
     m5_title, m5_steps, m5_rem_ctx = _deterministic_advice_lines(rep_cur, "M5")
     m5_rem_sys = (
         "你是资深 PCB Layout 硬件工程师。严格依据真实 M5 多地与电源回流平面体检数据生成结构化 JSON 整改摘要。\n"

@@ -19,6 +19,7 @@ from layout_polish.optimizers.geometry2d import (
     polygon_bbox,
     segment_intersection_point,
 )
+from layout_polish.common import pt_key as _pt_key
 from layout_polish.parser.eprj3_loader import PcbModel, TrackSegment
 
 EdgeTuple = tuple[float, float, float, float]
@@ -423,10 +424,6 @@ class CopperLayerIndex:
                         )
                     )
         return merged
-
-
-def _pt_key(x: float, y: float, grid: float = 0.5) -> tuple[int, int]:
-    return (round(x / grid), round(y / grid))
 
 
 def stitch_net_tracks_to_polylines(

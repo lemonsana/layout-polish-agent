@@ -34,7 +34,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
-from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project, load_pcb_file
+from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
 
@@ -71,6 +71,37 @@ def build_audit_report(
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
+    return build_audit_report_for_project(
+        proj,
+        max_decouple_mm=max_decouple_mm,
+        max_gnd_via_mm=max_gnd_via_mm,
+        max_skew_mm=max_skew_mm,
+        board_margin_mil=board_margin_mil,
+        vendor=vendor,
+        timeout=timeout,
+        pcb_index=pcb_index,
+        pcb_title=pcb_title,
+    )
+
+
+def build_audit_report_for_project(
+    proj: Eprj3Project,
+    *,
+    max_decouple_mm: float = 5.0,
+    max_gnd_via_mm: float = 3.0,
+    max_skew_mm: float = 2.0,
+    board_margin_mil: float = 8.0,
+    vendor: str = "rules",
+    timeout: int = 35,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
+
+    Lets callers that already parsed the project (e.g. the fixed eval suite,
+    which audits the same boards for several cases) skip the redundant
+    re-parse + re-load of the `.eprj3` directory.
+    """
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")

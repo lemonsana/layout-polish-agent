@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from layout_polish.common import seg_param as _seg_param
 from layout_polish.optimizers.geometry2d import (
     point_in_pour,
     point_to_segment_distance,
@@ -158,14 +159,6 @@ def _estimate_board_area(pcb: PcbModel) -> float:
     if len(xs) < 2:
         return 0.0
     return max(0.0, (max(xs) - min(xs)) * (max(ys) - min(ys)))
-
-
-def _seg_param(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
-    dx, dy = bx - ax, by - ay
-    l2 = dx * dx + dy * dy
-    if l2 <= 1e-12:
-        return 0.0
-    return max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
 
 
 def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:

@@ -45,6 +45,8 @@ python scripts/run_demo.py
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
+> Linux 离线复测（阶段五后，云端 VM、无 `lceda-pro`、`validate` 全为 `SKIPPED_NO_LCEDA`）：总耗时 `16.64s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致；与 Windows `19.77s` 的差值来自环境（是否跑 `lceda-pro validate`）与机器性能，并非口径变化。
+
 ### Faulty vs Fixed 对照板验证（`examples/faulty-vs-fixed/`）
 
 基于 `samples/stm32f405_board` 派生的对照板由同一条 `python scripts/run_demo.py` 自动断言验证（`contrast_verified: true`）：
@@ -189,11 +191,11 @@ python -m layout_polish.cli serve --open
 # 1. 一键复现 3 板 validate / 离线 audit / silkscreen dry-run / pin-labels rules dry-run / report / tapeout-check（输出到 out/demo/）
 python scripts/run_demo.py
 
-# 2A. 快速离线层（无 lceda-pro 即可跑，跳过慢速 HTTP/Studio 服务测试；实测 101 passed, 23 skipped, ~100.5s）
+# 2A. 快速离线层（无 lceda-pro 即可跑，跳过慢速 HTTP/Studio 服务测试；实测 Windows 101 passed, 23 skipped, ~100.5s；Linux 云端 VM（阶段五后）125 tests 中 102 passed, 23 skipped, 117.1s）
 $env:LAYOUT_POLISH_OFFLINE_ONLY = "1"; $env:LAYOUT_POLISH_FAST = "1"; $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 
-# 2B. 全量离线层（无 lceda-pro 含全部 HTTP/Studio 测试，实机 test 自动 skip；实测 122 passed, 2 skipped, ~173.5s）
+# 2B. 全量离线层（无 lceda-pro 含全部 HTTP/Studio 测试，实机 test 自动 skip；实测 Windows 122 passed, 2 skipped, ~173.5s；Linux 云端 VM（阶段五后）124 tests 中 122 passed, 2 skipped, 179.4s）
 $env:LAYOUT_POLISH_OFFLINE_ONLY = "1"; Remove-Item Env:LAYOUT_POLISH_FAST -ErrorAction SilentlyContinue; $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 

@@ -1115,104 +1115,182 @@ def origin_allowed(origin: str | None, extra: list[str]) -> bool:
     return host in LOCAL_HOSTS or any(host == s or host.endswith("." + s) for s in EDA_ORIGIN_SUFFIXES)
 
 
-def make_handler(
-    backend: BridgeBackend,
-    allow_origins: list[str],
-    bound_host: str,
-    *,
-    session_token: str | None = None,
-    allow_handshake: bool = True,
-) -> type[BaseHTTPRequestHandler]:
-    expected_token = (session_token or "").strip() or secrets.token_urlsafe(32)
+class _BridgeRequestHandler(BaseHTTPRequestHandler):
+    server_version = f"LayoutPolish/{__version__}"
+    # Bound per session by make_handler(); defaults keep the class importable on its own.
+    _backend: BridgeBackend | None = None
+    _allow_origins: list[str] = []
+    _bound_host: str = ""
+    _session_token: str = ""
+    _allow_handshake: bool = True
 
-    class Handler(BaseHTTPRequestHandler):
-        server_version = f"LayoutPolish/{__version__}"
+    def log_message(self, fmt: str, *args: Any) -> None:  # quieter console & redact query tokens
+        if not self.path.startswith("/static/") and sys.stderr is not None:
+            safe_args = tuple(
+                _LOG_TOKEN_RE.sub(r"\1***", a) if isinstance(a, str) else a
+                for a in args
+            )
+            super().log_message(fmt, *safe_args)
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # quieter console & redact query tokens
-            if not self.path.startswith("/static/") and sys.stderr is not None:
-                safe_args = tuple(
-                    _LOG_TOKEN_RE.sub(r"\1***", a) if isinstance(a, str) else a
-                    for a in args
-                )
-                super().log_message(fmt, *safe_args)
+    # ---- helpers ----
+    def _host_ok(self) -> bool:
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if raw.startswith("["):
+            end = raw.find("]")
+            host = raw[: end + 1] if end != -1 else raw
+        else:
+            host = raw.rsplit(":", 1)[0]
+        return host in LOCAL_HOSTS or host == self._bound_host.lower()
 
-        # ---- helpers ----
-        def _host_ok(self) -> bool:
-            raw = (self.headers.get("Host") or "").strip().lower()
-            if raw.startswith("["):
-                end = raw.find("]")
-                host = raw[: end + 1] if end != -1 else raw
+    def _cors(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and origin_allowed(origin, self._allow_origins):
+            self.send_header("Access-Control-Allow-Origin", origin.strip())
+            self.send_header("Vary", "Origin")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                f"Content-Type, {TOKEN_HEADER}, {CLIENT_HEADER}",
+            )
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _guard(self) -> bool:
+        if not self._host_ok():
+            if self.command == "POST":
+                self._drain_small_body()
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "非法 Host 头"})
+            return False
+        origin = self.headers.get("Origin")
+        if not origin_allowed(origin, self._allow_origins):
+            if self.command == "POST":
+                self._drain_small_body()
+            self.log_message("rejected origin %s (use --allow-origin to permit)", origin)
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"Origin 未授权：{origin}"})
+            return False
+        return True
+
+    def _token_ok(self, *, allow_query_token: bool = False) -> bool:
+        provided = (self.headers.get(TOKEN_HEADER) or "").strip()
+        if not provided and allow_query_token:
+            qs = parse_qs(urlparse(self.path).query)
+            vals = qs.get("token") or []
+            provided = str(vals[0]).strip() if vals else ""
+        if not provided or not secrets.compare_digest(provided, self._session_token):
+            if self.command == "POST":
+                self._drain_small_body()
+            self._json(
+                HTTPStatus.UNAUTHORIZED,
+                {
+                    "ok": False,
+                    "error": f"未授权：缺少或无效的 {TOKEN_HEADER} 会话令牌",
+                    "auth_required": True,
+                },
+            )
+            return False
+        return True
+
+    def _serve_index(self) -> None:
+        target = (STATIC_DIR / "index.html").resolve()
+        if STATIC_DIR not in target.parents or not target.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        html = target.read_text(encoding="utf-8")
+        inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(self._session_token)};</script>\n    "
+        anchor = '<script src="/static/renderers.js"></script>'
+        if anchor in html:
+            html = html.replace(anchor, inject + anchor, 1)
+        body = html.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_handshake(self) -> None:
+        if not self._allow_handshake:
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "桥接已禁用自动握手，请通过本地状态文件传递令牌"})
+            return
+        client_id = (self.headers.get(CLIENT_HEADER) or "").strip().lower()
+        if client_id not in ALLOWED_HANDSHAKE_CLIENTS:
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": f"握手拒绝：缺少有效的 {CLIENT_HEADER} 客户端标识"},
+            )
+            return
+        fetch_mode = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
+        fetch_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+        if fetch_mode == "navigate" or fetch_dest in ("document", "iframe"):
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "握手拒绝：不允许通过页面导航触发"})
+            return
+        self._json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "token": self._session_token,
+                "header": TOKEN_HEADER,
+                "version": __version__,
+                "pid": os.getpid(),
+            },
+        )
+
+    def _static(self, rel: str) -> None:
+        target = (STATIC_DIR / rel).resolve()
+        if STATIC_DIR not in target.parents or not target.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        body = target.read_bytes()
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_response(HTTPStatus.OK)
+        self.send_header(
+            "Content-Type",
+            f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_studio(self, rel_path: str) -> None:
+        studio_dir = find_studio_dist_dir()
+        if studio_dir is None:
+            self._json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error": "Studio 前端尚未构建，请先在 studio/ 执行 npm run build"},
+            )
+            return
+        rel = rel_path.lstrip("/")
+        if not rel:
+            rel = "index.html"
+        target = (studio_dir / rel).resolve()
+        if target != studio_dir and studio_dir not in target.parents:
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden"})
+            return
+        if not target.is_file():
+            # SPA fallback for client routes without extension
+            if "." not in Path(rel).name:
+                target = (studio_dir / "index.html").resolve()
             else:
-                host = raw.rsplit(":", 1)[0]
-            return host in LOCAL_HOSTS or host == bound_host.lower()
-
-        def _cors(self) -> None:
-            origin = self.headers.get("Origin")
-            if origin and origin_allowed(origin, allow_origins):
-                self.send_header("Access-Control-Allow-Origin", origin.strip())
-                self.send_header("Vary", "Origin")
-                self.send_header(
-                    "Access-Control-Allow-Headers",
-                    f"Content-Type, {TOKEN_HEADER}, {CLIENT_HEADER}",
-                )
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-
-        def _json(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self._cors()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _guard(self) -> bool:
-            if not self._host_ok():
-                if self.command == "POST":
-                    self._drain_small_body()
-                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "非法 Host 头"})
-                return False
-            origin = self.headers.get("Origin")
-            if not origin_allowed(origin, allow_origins):
-                if self.command == "POST":
-                    self._drain_small_body()
-                self.log_message("rejected origin %s (use --allow-origin to permit)", origin)
-                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"Origin 未授权：{origin}"})
-                return False
-            return True
-
-        def _token_ok(self, *, allow_query_token: bool = False) -> bool:
-            provided = (self.headers.get(TOKEN_HEADER) or "").strip()
-            if not provided and allow_query_token:
-                qs = parse_qs(urlparse(self.path).query)
-                vals = qs.get("token") or []
-                provided = str(vals[0]).strip() if vals else ""
-            if not provided or not secrets.compare_digest(provided, expected_token):
-                if self.command == "POST":
-                    self._drain_small_body()
-                self._json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {
-                        "ok": False,
-                        "error": f"未授权：缺少或无效的 {TOKEN_HEADER} 会话令牌",
-                        "auth_required": True,
-                    },
-                )
-                return False
-            return True
-
-        def _serve_index(self) -> None:
-            target = (STATIC_DIR / "index.html").resolve()
-            if STATIC_DIR not in target.parents or not target.is_file():
                 self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
+        if target.name == "index.html":
             html = target.read_text(encoding="utf-8")
-            inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(expected_token)};</script>\n    "
-            anchor = '<script src="/static/renderers.js"></script>'
-            if anchor in html:
-                html = html.replace(anchor, inject + anchor, 1)
+            inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(self._session_token)};</script>\n    "
+            if "</head>" in html:
+                html = html.replace("</head>", inject + "</head>", 1)
+            elif "<head>" in html:
+                html = html.replace("<head>", "<head>\n    " + inject, 1)
             body = html.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1221,192 +1299,148 @@ def make_handler(
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.end_headers()
             self.wfile.write(body)
+            return
+        body = target.read_bytes()
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_response(HTTPStatus.OK)
+        self.send_header(
+            "Content-Type",
+            f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
-        def _handle_handshake(self) -> None:
-            if not allow_handshake:
-                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "桥接已禁用自动握手，请通过本地状态文件传递令牌"})
-                return
-            client_id = (self.headers.get(CLIENT_HEADER) or "").strip().lower()
-            if client_id not in ALLOWED_HANDSHAKE_CLIENTS:
-                self._json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": f"握手拒绝：缺少有效的 {CLIENT_HEADER} 客户端标识"},
-                )
-                return
-            fetch_mode = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
-            fetch_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
-            if fetch_mode == "navigate" or fetch_dest in ("document", "iframe"):
-                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "握手拒绝：不允许通过页面导航触发"})
-                return
-            self._json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "token": expected_token,
-                    "header": TOKEN_HEADER,
-                    "version": __version__,
-                    "pid": os.getpid(),
-                },
+    def _serve_report(self, token: str) -> None:
+        target = self._backend.resolve_report_file(token)
+        if target is None or not target.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "report not found"})
+            return
+        body = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self._cors()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ---- verbs ----
+    def _handle_studio_geometry(self) -> None:
+        if not self._token_ok():
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        proj_arg = (qs.get("project") or [""])[0] or None
+        pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
+        pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
+        cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
+        vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
+        self._dispatch(
+            lambda: self._backend.studio_geometry(
+                proj_arg,
+                pcb_index=pcb_idx,
+                compare_snapshot=cmp_snap,
+                vendor=vendor_arg,
             )
+        )
 
-        def _static(self, rel: str) -> None:
-            target = (STATIC_DIR / rel).resolve()
-            if STATIC_DIR not in target.parents or not target.is_file():
-                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-                return
-            body = target.read_bytes()
-            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
-            self.send_header(
-                "Content-Type",
-                f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
-            )
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+    def _handle_studio_snapshots(self) -> None:
+        if not self._token_ok():
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        proj_arg = (qs.get("project") or [""])[0] or None
+        self._dispatch(lambda: self._backend.studio_snapshots(proj_arg))
 
-        def _serve_studio(self, rel_path: str) -> None:
-            studio_dir = find_studio_dist_dir()
-            if studio_dir is None:
-                self._json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "Studio 前端尚未构建，请先在 studio/ 执行 npm run build"},
-                )
-                return
-            rel = rel_path.lstrip("/")
-            if not rel:
-                rel = "index.html"
-            target = (studio_dir / rel).resolve()
-            if target != studio_dir and studio_dir not in target.parents:
-                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden"})
-                return
-            if not target.is_file():
-                # SPA fallback for client routes without extension
-                if "." not in Path(rel).name:
-                    target = (studio_dir / "index.html").resolve()
-                else:
-                    self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-                    return
-            if target.name == "index.html":
-                html = target.read_text(encoding="utf-8")
-                inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(expected_token)};</script>\n    "
-                if "</head>" in html:
-                    html = html.replace("</head>", inject + "</head>", 1)
-                elif "<head>" in html:
-                    html = html.replace("<head>", "<head>\n    " + inject, 1)
-                body = html.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Frame-Options", "SAMEORIGIN")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            body = target.read_bytes()
-            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
-            self.send_header(
-                "Content-Type",
-                f"{ctype}; charset=utf-8" if ctype.startswith("text") or "javascript" in ctype else ctype,
-            )
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._guard():
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
-        def _serve_report(self, token: str) -> None:
-            target = backend.resolve_report_file(token)
-            if target is None or not target.is_file():
-                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "report not found"})
-                return
-            body = target.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self._cors()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._guard():
+            return
+        path = urlparse(self.path).path
+        if path == "/api/health":
+            self._dispatch(self._backend.health)
+            return
+        if path in ("/", "/index.html"):
+            self._serve_index()
+            return
+        if path.startswith("/static/"):
+            self._static(path[len("/static/"):])
+            return
 
-        # ---- verbs ----
-        def do_OPTIONS(self) -> None:  # noqa: N802
-            if not self._guard():
-                return
-            self.send_response(HTTPStatus.NO_CONTENT)
-            self._cors()
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        if path == "/studio":
+            self._serve_studio("index.html")
+            return
+        if path.startswith("/studio/"):
+            self._serve_studio(path[len("/studio/"):])
+            return
 
-        def do_GET(self) -> None:  # noqa: N802
-            if not self._guard():
+        auth_routes = {
+            "/api/commands": self._backend.commands,
+            "/api/models": self._backend.models,
+            "/api/projects": self._backend.projects,
+            "/api/eval-models": self._backend.get_eval_models,
+            "/api/live/snapshots": self._backend.list_live_snapshots,
+        }
+        if path in auth_routes:
+            if not self._token_ok():
                 return
-            path = urlparse(self.path).path
-            if path == "/api/health":
-                self._dispatch(backend.health)
+            self._dispatch(auth_routes[path])
+        elif path == "/api/studio/geometry":
+            self._handle_studio_geometry()
+        elif path == "/api/studio/snapshots":
+            self._handle_studio_snapshots()
+        elif path.startswith("/reports/"):
+            if not self._token_ok(allow_query_token=True):
                 return
-            if path in ("/", "/index.html"):
-                self._serve_index()
-                return
-            if path.startswith("/static/"):
-                self._static(path[len("/static/"):])
-                return
+            self._serve_report(path[len("/reports/"):])
+        else:
+            self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
-            if path == "/studio":
-                self._serve_studio("index.html")
-                return
-            if path.startswith("/studio/"):
-                self._serve_studio(path[len("/studio/"):])
-                return
-
-            auth_routes = {
-                "/api/commands": backend.commands,
-                "/api/models": backend.models,
-                "/api/projects": backend.projects,
-                "/api/eval-models": backend.get_eval_models,
-                "/api/live/snapshots": backend.list_live_snapshots,
-            }
-            if path in auth_routes:
-                if not self._token_ok():
-                    return
-                self._dispatch(auth_routes[path])
-            elif path == "/api/studio/geometry":
-                if not self._token_ok():
-                    return
-                qs = parse_qs(urlparse(self.path).query)
-                proj_arg = (qs.get("project") or [""])[0] or None
-                pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
-                pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
-                cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
-                vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
-                self._dispatch(
-                    lambda: backend.studio_geometry(
-                        proj_arg,
-                        pcb_index=pcb_idx,
-                        compare_snapshot=cmp_snap,
-                        vendor=vendor_arg,
+    def _read_body(self, max_bytes: int = DEFAULT_MAX_POST_BYTES) -> bytes:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                size_line = self.rfile.readline().strip()
+                if not size_line:
+                    break
+                size = int(size_line.split(b";", 1)[0], 16)
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline()
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    break
+                total += size
+                if total > max_bytes:
+                    raise PayloadTooLargeError(
+                        f"上传请求体体积超出安全上限（>{max_bytes} 字节）"
                     )
-                )
-            elif path == "/api/studio/snapshots":
-                if not self._token_ok():
-                    return
-                qs = parse_qs(urlparse(self.path).query)
-                proj_arg = (qs.get("project") or [""])[0] or None
-                self._dispatch(lambda: backend.studio_snapshots(proj_arg))
-            elif path.startswith("/reports/"):
-                if not self._token_ok(allow_query_token=True):
-                    return
-                self._serve_report(path[len("/reports/"):])
-            else:
-                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline()
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > max_bytes:
+            raise PayloadTooLargeError(
+                f"上传请求体体积超出安全上限（{length} > {max_bytes} 字节）"
+            )
+        return self.rfile.read(length) if length > 0 else b""
 
-        def _read_body(self, max_bytes: int = DEFAULT_MAX_POST_BYTES) -> bytes:
+    def _drain_small_body(self, max_bytes: int = _MAX_DRAIN_BYTES) -> None:
+        """Drain small POST payloads before returning 401/403 to avoid TCP RST on Windows."""
+        try:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
-                chunks: list[bytes] = []
-                total = 0
-                while True:
+                remaining = max_bytes
+                while remaining > 0:
                     size_line = self.rfile.readline().strip()
                     if not size_line:
                         break
@@ -1417,138 +1451,134 @@ def make_handler(
                             if trailer in (b"\r\n", b"\n", b""):
                                 break
                         break
-                    total += size
-                    if total > max_bytes:
-                        raise PayloadTooLargeError(
-                            f"上传请求体体积超出安全上限（>{max_bytes} 字节）"
-                        )
-                    chunks.append(self.rfile.read(size))
+                    if size > remaining:
+                        break
+                    self.rfile.read(size)
                     self.rfile.readline()
-                return b"".join(chunks)
+                    remaining -= size
+                return
             length = int(self.headers.get("Content-Length") or 0)
-            if length > max_bytes:
-                raise PayloadTooLargeError(
-                    f"上传请求体体积超出安全上限（{length} > {max_bytes} 字节）"
-                )
-            return self.rfile.read(length) if length > 0 else b""
+            if 0 < length <= max_bytes:
+                self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
 
-        def _drain_small_body(self, max_bytes: int = _MAX_DRAIN_BYTES) -> None:
-            """Drain small POST payloads before returning 401/403 to avoid TCP RST on Windows."""
-            try:
-                te = (self.headers.get("Transfer-Encoding") or "").lower()
-                if "chunked" in te:
-                    remaining = max_bytes
-                    while remaining > 0:
-                        size_line = self.rfile.readline().strip()
-                        if not size_line:
-                            break
-                        size = int(size_line.split(b";", 1)[0], 16)
-                        if size == 0:
-                            while True:
-                                trailer = self.rfile.readline()
-                                if trailer in (b"\r\n", b"\n", b""):
-                                    break
-                            break
-                        if size > remaining:
-                            break
-                        self.rfile.read(size)
-                        self.rfile.readline()
-                        remaining -= size
-                    return
-                length = int(self.headers.get("Content-Length") or 0)
-                if 0 < length <= max_bytes:
-                    self.rfile.read(length)
-            except (OSError, ValueError):
-                pass
+    def _parse_json_body(self, max_body_bytes: int) -> dict[str, Any]:
+        raw = self._read_body(max_bytes=max_body_bytes)
+        return json.loads(raw.decode("utf-8") or "{}") if raw else {}
 
-        def do_POST(self) -> None:  # noqa: N802
-            if not self._guard():
-                return
-            path = urlparse(self.path).path
-            if path == "/api/auth/handshake":
-                self._drain_small_body()
-                self._handle_handshake()
-                return
+    def _post_routes(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "/api/chat": lambda: self._backend.chat(payload),
+            "/api/run": lambda: self._backend.run(payload),
+            "/api/advise": lambda: self._backend.advise(payload),
+            "/api/eval-models": lambda: self._backend.run_eval_models(payload),
+            "/api/reports/open": lambda: self._backend.open_report_in_browser(payload),
+            "/api/projects/add": lambda: self._backend.add_project(str(payload.get("path", ""))),
+            "/api/live/snapshot": lambda: self._backend.upload_live_snapshot(payload),
+            "/api/live/cleanup": lambda: self._backend.cleanup_live_snapshots(payload),
+            "/api/studio/import-epro2": lambda: self._backend.studio_import_epro2(payload),
+            "/api/studio/preview": lambda: self._backend.studio_preview(payload),
+            "/api/studio/apply": lambda: self._backend.studio_apply(payload),
+            "/api/models/key": lambda: self._backend.set_model_key(
+                str(payload.get("vendor", RECOMMENDED_VENDOR)),
+                None
+                if "api_key" not in payload or payload.get("api_key") is None
+                else str(payload.get("api_key", "")),
+                base_url=None
+                if "base_url" not in payload or payload.get("base_url") is None
+                else str(payload.get("base_url", "")),
+                model=None
+                if "model" not in payload or payload.get("model") is None
+                else str(payload.get("model", "")),
+            ),
+            "/api/models/test": lambda: self._backend.test_model(str(payload.get("vendor", RECOMMENDED_VENDOR))),
+        }
 
-            if not self._token_ok():
-                return
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._guard():
+            return
+        path = urlparse(self.path).path
+        if path == "/api/auth/handshake":
+            self._drain_small_body()
+            self._handle_handshake()
+            return
 
-            max_body_bytes = (
-                backend.live_snapshots.max_upload_bytes
-                if path in ("/api/live/snapshot", "/api/studio/import-epro2")
-                else DEFAULT_MAX_POST_BYTES
+        if not self._token_ok():
+            return
+
+        max_body_bytes = (
+            self._backend.live_snapshots.max_upload_bytes
+            if path in ("/api/live/snapshot", "/api/studio/import-epro2")
+            else DEFAULT_MAX_POST_BYTES
+        )
+        try:
+            payload = self._parse_json_body(max_body_bytes)
+        except PayloadTooLargeError as exc:
+            self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
+            return
+        except (ValueError, UnicodeDecodeError):
+            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体不是合法 JSON"})
+            return
+
+        if path == "/api/shutdown":
+            self._json(HTTPStatus.OK, {"ok": True, "stopping": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
+        routes = self._post_routes(payload)
+        if path in routes:
+            self._dispatch(routes[path])
+        else:
+            self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _dispatch(self, fn: Any) -> None:
+        try:
+            self._json(HTTPStatus.OK, fn())
+        except Epcb2ValidationError as exc:
+            self._json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {
+                    "ok": False,
+                    "rolled_back": bool(exc.rolled_back),
+                    "code": exc.code,
+                    "error": redact_secrets(str(exc)),
+                    "hint": exc.hint,
+                },
             )
-            try:
-                raw = self._read_body(max_bytes=max_body_bytes)
-                payload = json.loads(raw.decode("utf-8") or "{}") if raw else {}
-            except PayloadTooLargeError as exc:
-                self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
-                return
-            except (ValueError, UnicodeDecodeError):
-                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体不是合法 JSON"})
-                return
+        except (FileNotFoundError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+        except Exception as exc:
+            if sys.stderr is not None:
+                traceback.print_exc()
+            self._json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+            )
 
-            if path == "/api/shutdown":
-                self._json(HTTPStatus.OK, {"ok": True, "stopping": True})
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
-                return
 
-            routes = {
-                "/api/chat": lambda: backend.chat(payload),
-                "/api/run": lambda: backend.run(payload),
-                "/api/advise": lambda: backend.advise(payload),
-                "/api/eval-models": lambda: backend.run_eval_models(payload),
-                "/api/reports/open": lambda: backend.open_report_in_browser(payload),
-                "/api/projects/add": lambda: backend.add_project(str(payload.get("path", ""))),
-                "/api/live/snapshot": lambda: backend.upload_live_snapshot(payload),
-                "/api/live/cleanup": lambda: backend.cleanup_live_snapshots(payload),
-                "/api/studio/import-epro2": lambda: backend.studio_import_epro2(payload),
-                "/api/studio/preview": lambda: backend.studio_preview(payload),
-                "/api/studio/apply": lambda: backend.studio_apply(payload),
-                "/api/models/key": lambda: backend.set_model_key(
-                    str(payload.get("vendor", RECOMMENDED_VENDOR)),
-                    None
-                    if "api_key" not in payload or payload.get("api_key") is None
-                    else str(payload.get("api_key", "")),
-                    base_url=None
-                    if "base_url" not in payload or payload.get("base_url") is None
-                    else str(payload.get("base_url", "")),
-                    model=None
-                    if "model" not in payload or payload.get("model") is None
-                    else str(payload.get("model", "")),
-                ),
-                "/api/models/test": lambda: backend.test_model(str(payload.get("vendor", RECOMMENDED_VENDOR))),
-            }
-            if path in routes:
-                self._dispatch(routes[path])
-            else:
-                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+def make_handler(
+    backend: BridgeBackend,
+    allow_origins: list[str],
+    bound_host: str,
+    *,
+    session_token: str,
+    allow_handshake: bool = True,
+) -> type[BaseHTTPRequestHandler]:
+    """Build a per-session request handler class bound to one backend and token."""
+    return type(
+        "_BoundBridgeHandler",
+        (_BridgeRequestHandler,),
+        {
+            "_backend": backend,
+            "_allow_origins": list(allow_origins),
+            "_bound_host": bound_host,
+            "_session_token": session_token,
+            "_allow_handshake": allow_handshake,
+        },
+    )
 
-        def _dispatch(self, fn: Any) -> None:
-            try:
-                self._json(HTTPStatus.OK, fn())
-            except Epcb2ValidationError as exc:
-                self._json(
-                    HTTPStatus.UNPROCESSABLE_ENTITY,
-                    {
-                        "ok": False,
-                        "rolled_back": bool(exc.rolled_back),
-                        "code": exc.code,
-                        "error": redact_secrets(str(exc)),
-                        "hint": exc.hint,
-                    },
-                )
-            except (FileNotFoundError, ValueError) as exc:
-                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
-            except Exception as exc:
-                if sys.stderr is not None:
-                    traceback.print_exc()
-                self._json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"ok": False, "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
-                )
 
-    return Handler
 
 
 class BridgeHTTPServer(ThreadingHTTPServer):

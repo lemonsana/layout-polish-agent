@@ -335,13 +335,11 @@ def _detect_daisy_chains(
     return issues
 
 
-def audit_decoupling(
-    pcb: PcbModel,
-    max_dist_mm: float = 5.0,
-    max_gnd_via_dist_mm: float = 3.0,
-    power_source_hints: dict[str, list[str]] | None = None,
-) -> DecouplingAuditSummary:
-    """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via)."""
+def _collect_decoupling_caps(pcb: PcbModel) -> tuple[
+    dict[str, list[tuple[ComponentItem, PadWorld, PadWorld]]],
+    list[tuple[ComponentItem, str, PadWorld, PadWorld]],
+]:
+    """Collect decoupling capacitors grouped by power net."""
     # 1. Collect all decoupling capacitors grouped by power net
     caps_by_net: dict[str, list[tuple[ComponentItem, PadWorld, PadWorld]]] = defaultdict(list)
     all_caps: list[tuple[ComponentItem, str, PadWorld, PadWorld]] = []
@@ -350,30 +348,16 @@ def audit_decoupling(
         if ok and pnet and pwr_pad and gnd_pad:
             caps_by_net[pnet].append((comp, pwr_pad, gnd_pad))
             all_caps.append((comp, pnet, pwr_pad, gnd_pad))
+    return caps_by_net, all_caps
 
-    # 2. Identify all power nets touched by ICs or decoupling caps and build their copper graphs
-    relevant_pwr_nets: set[str] = set(caps_by_net.keys())
-    for comp in pcb.components.values():
-        if not is_ic_component(comp):
-            continue
-        for pad in comp.pads:
-            if POWER_NET_RE.match(pad.net_name):
-                relevant_pwr_nets.add(pad.net_name)
 
-    graphs: dict[str, PowerNetGraph] = {
-        net: build_power_net_graph(pcb, net) for net in sorted(relevant_pwr_nets)
-    }
-    identify_power_sources_for_pcb(pcb, graphs, power_source_hints=power_source_hints)
-
-    power_sources_by_net: dict[str, list[str]] = {
-        net: list(dict.fromkeys(graphs[net].root_reasons[r] for r in graphs[net].roots))
-        for net in sorted(graphs.keys())
-        if graphs[net].roots
-    }
-
-    issues: list[DecouplingIssue] = []
-    checked_ic_pins = 0
-
+def _collect_load_ic_pins(
+    pcb: PcbModel, graphs: dict[str, PowerNetGraph]
+) -> tuple[
+    dict[str, list[tuple[ComponentItem, PadWorld, str]]],
+    dict[tuple[str, str], set[str]],
+]:
+    """Collect load IC power pins per power net (excluding power-source output pads)."""
     # Collect load IC power pins per power net (excluding power-source output pads like LDO VOUT)
     load_ic_pins_by_net: dict[str, list[tuple[ComponentItem, PadWorld, str]]] = defaultdict(list)
     ic_all_pad_nids_by_net: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -391,214 +375,282 @@ def audit_decoupling(
             load_ic_pins_by_net[pad.net_name].append((comp, pad, ic_nid))
             if ic_nid:
                 ic_all_pad_nids_by_net[(pad.net_name, comp.comp_id)].add(ic_nid)
+    return load_ic_pins_by_net, ic_all_pad_nids_by_net
 
-    # 3. Per-power-net spatial, connectivity, BFS order, and daisy-chain checks
+
+@dataclass
+class _NetAuditContext:
+    """Per-power-net state shared by the single-pin M3 checks (3a-3d)."""
+
+    graph: PowerNetGraph
+    net: str
+    net_caps: list[tuple[ComponentItem, PadWorld, PadWorld]]
+    load_pins: list[tuple[ComponentItem, PadWorld, str]]
+    cap_nodes: dict[str, tuple[ComponentItem, PadWorld]]
+    cap_owner_ic: dict[str, str]
+    ic_all_pad_nids_by_net: dict[tuple[str, str], set[str]]
+    dist_from_root: dict[str, float]
+    prev: dict[str, str | None]
+    spt_children: dict[str, list[str]]
+    load_ic_nid_set: set[str]
+    root_set: set[str]
+    has_copper: bool
+    local_radius_mm: float
+    max_dist_mm: float
+
+
+def _prepare_net_context(
+    graph: PowerNetGraph,
+    net: str,
+    net_caps: list[tuple[ComponentItem, PadWorld, PadWorld]],
+    load_pins: list[tuple[ComponentItem, PadWorld, str]],
+    ic_all_pad_nids_by_net: dict[tuple[str, str], set[str]],
+    max_dist_mm: float,
+) -> _NetAuditContext:
+    """Build shortest-path state for one power net (cap nodes, roots, SPT children)."""
     local_radius_mm = max(max_dist_mm * 1.4, 7.0)
+    cap_nodes: dict[str, tuple[ComponentItem, PadWorld]] = {}
+    cap_owner_ic: dict[str, str] = {}
+    for c_comp, c_ppad, _c_gpad in net_caps:
+        cnid = graph.pad_node_by_key.get((c_comp.comp_id, c_ppad.pad_id))
+        if cnid:
+            cap_nodes[cnid] = (c_comp, c_ppad)
+            owner_ic, _owner_pad, _owner_d = _nearest_load_ic_pin(c_ppad.x, c_ppad.y, load_pins)
+            if owner_ic is not None:
+                cap_owner_ic[cnid] = owner_ic.comp_id
 
-    for net in sorted(relevant_pwr_nets):
-        graph = graphs[net]
-        net_caps = caps_by_net.get(net, [])
-        load_pins = load_ic_pins_by_net.get(net, [])
+    has_copper = graph.track_count > 0 or bool(graph.via_node_ids) or bool(graph.pour_node_ids)
+    dist_from_root: dict[str, float] = {}
+    prev: dict[str, str | None] = {}
+    if has_copper and graph.roots:
+        dist_from_root, prev = shortest_paths_from_roots(graph, graph.roots)
 
-        cap_nodes: dict[str, tuple[ComponentItem, PadWorld]] = {}
-        cap_owner_ic: dict[str, str] = {}
-        for c_comp, c_ppad, _c_gpad in net_caps:
-            cnid = graph.pad_node_by_key.get((c_comp.comp_id, c_ppad.pad_id))
-            if cnid:
-                cap_nodes[cnid] = (c_comp, c_ppad)
-                owner_ic, _owner_pad, _owner_d = _nearest_load_ic_pin(c_ppad.x, c_ppad.y, load_pins)
-                if owner_ic is not None:
-                    cap_owner_ic[cnid] = owner_ic.comp_id
+    # Build shortest-path tree children for dead-end stub detection
+    spt_children: dict[str, list[str]] = defaultdict(list)
+    for nid, p in prev.items():
+        if p is not None:
+            spt_children[p].append(nid)
 
-        has_copper = graph.track_count > 0 or bool(graph.via_node_ids) or bool(graph.pour_node_ids)
-        dist_from_root: dict[str, float] = {}
-        prev: dict[str, str | None] = {}
-        if has_copper and graph.roots:
-            dist_from_root, prev = shortest_paths_from_roots(graph, graph.roots)
+    load_ic_nid_set = {nid for _c, _p, nid in load_pins if nid}
+    root_set = set(graph.roots)
+    return _NetAuditContext(
+        graph=graph,
+        net=net,
+        net_caps=net_caps,
+        load_pins=load_pins,
+        cap_nodes=cap_nodes,
+        cap_owner_ic=cap_owner_ic,
+        ic_all_pad_nids_by_net=ic_all_pad_nids_by_net,
+        dist_from_root=dist_from_root,
+        prev=prev,
+        spt_children=spt_children,
+        load_ic_nid_set=load_ic_nid_set,
+        root_set=root_set,
+        has_copper=has_copper,
+        local_radius_mm=local_radius_mm,
+        max_dist_mm=max_dist_mm,
+    )
 
-        # Build shortest-path tree children for dead-end stub detection
-        spt_children: dict[str, list[str]] = defaultdict(list)
-        for nid, p in prev.items():
-            if p is not None:
-                spt_children[p].append(nid)
 
-        load_ic_nid_set = {nid for _c, _p, nid in load_pins if nid}
-        root_set = set(graph.roots)
-
-        for comp, pad, ic_nid in load_pins:
-            checked_ic_pins += 1
-
-            # 3a. Missing cap
-            if not net_caps:
-                issues.append(
-                    DecouplingIssue(
-                        ic_designator=comp.designator,
-                        ic_pad_num=pad.pad_num,
-                        power_net=net,
-                        nearest_cap=None,
-                        distance_mm=None,
-                        issue_type="MISSING_CAP",
-                        severity="ERROR",
-                        layer_id=pad.layer_id,
-                        x_mil=pad.x,
-                        y_mil=pad.y,
-                        detail=f"电源网络 {net} 未检测到任何去耦电容。",
-                    )
-                )
-                continue
-
-            # 3b. Spatial distance to nearest decoupling cap
-            best_cap_des: str | None = None
-            best_mm = float("inf")
-            for c_comp, c_ppad, _ in net_caps:
-                d_mm = math.hypot(pad.x - c_ppad.x, pad.y - c_ppad.y) * MIL_TO_MM
-                if d_mm < best_mm:
-                    best_mm = d_mm
-                    best_cap_des = c_comp.designator
-
-            if best_mm > max_dist_mm:
-                issues.append(
-                    DecouplingIssue(
-                        ic_designator=comp.designator,
-                        ic_pad_num=pad.pad_num,
-                        power_net=net,
-                        nearest_cap=best_cap_des,
-                        distance_mm=best_mm,
-                        issue_type="TOO_FAR",
-                        severity="WARN",
-                        layer_id=pad.layer_id,
-                        x_mil=pad.x,
-                        y_mil=pad.y,
-                        detail=f"最近去耦电容 {best_cap_des} 距 {comp.designator}.{pad.pad_num} 为 {best_mm:.2f}mm（超过 {max_dist_mm:.1f}mm）。",
-                    )
-                )
-
-            # 3c. Copper connectivity (UNROUTED)
-            if not has_copper or not ic_nid or ic_nid not in dist_from_root:
-                issues.append(
-                    DecouplingIssue(
-                        ic_designator=comp.designator,
-                        ic_pad_num=pad.pad_num,
-                        power_net=net,
-                        nearest_cap=best_cap_des,
-                        distance_mm=best_mm if math.isfinite(best_mm) else None,
-                        issue_type="UNROUTED",
-                        severity="ERROR",
-                        layer_id=pad.layer_id,
-                        x_mil=pad.x,
-                        y_mil=pad.y,
-                        detail=(
-                            f"电源网络 {net} 尚未布线。"
-                            if not has_copper
-                            else f"{comp.designator}.{pad.pad_num} 在 {net} 铜线图中未连通至电源主干入口。"
-                        ),
-                    )
-                )
-                continue
-
-            # 3d. BFS topology order check (Trunk -> Cap -> IC vs Trunk -> IC -> Cap)
-            local_caps: list[tuple[float, str, str]] = []
-            for cnid, (c_comp, c_ppad) in cap_nodes.items():
-                if cnid not in dist_from_root:
-                    continue
-                d_mm = math.hypot(pad.x - c_ppad.x, pad.y - c_ppad.y) * MIL_TO_MM
-                if d_mm <= max_dist_mm or (d_mm <= local_radius_mm and cap_owner_ic.get(cnid) == comp.comp_id):
-                    local_caps.append((d_mm, cnid, c_comp.designator))
-            if not local_caps:
-                continue
-
-            local_caps.sort(key=lambda item: (item[0], item[2]))
-            local_cap_nids = {cnid for _, cnid, _ in local_caps}
-            same_ic_nids = ic_all_pad_nids_by_net[(net, comp.comp_id)]
-            path_to_ic = reconstruct_path(prev, ic_nid)
-
-            if _is_pin_shielded_by_local_cap(graph, ic_nid, same_ic_nids, local_cap_nids, path_to_ic, root_set):
-                continue
-
-            reach_without_ic = bfs_reachable(graph, graph.roots, blocked={ic_nid})
-            reach_without_same_ic = (
-                bfs_reachable(graph, graph.roots, blocked=same_ic_nids)
-                if len(same_ic_nids) > 1
-                else reach_without_ic
+def _audit_pin_presence_and_distance(
+    ctx: _NetAuditContext,
+    comp: ComponentItem,
+    pad: PadWorld,
+    ic_nid: str,
+    issues: list[DecouplingIssue],
+) -> bool:
+    """Run M3 checks 3a-3c for one load IC power pin; return True if the 3d order check should run."""
+    # 3a. Missing cap
+    if not ctx.net_caps:
+        issues.append(
+            DecouplingIssue(
+                ic_designator=comp.designator,
+                ic_pad_num=pad.pad_num,
+                power_net=ctx.net,
+                nearest_cap=None,
+                distance_mm=None,
+                issue_type="MISSING_CAP",
+                severity="ERROR",
+                layer_id=pad.layer_id,
+                x_mil=pad.x,
+                y_mil=pad.y,
+                detail=f"电源网络 {ctx.net} 未检测到任何去耦电容。",
             )
+        )
+        return False
 
-            for cap_dist_mm, cap_nid, cap_des in local_caps:
-                path_to_cap = reconstruct_path(prev, cap_nid)
-                if not path_to_cap:
-                    continue
+    # 3b. Spatial distance to nearest decoupling cap
+    best_cap_des: str | None = None
+    best_mm = float("inf")
+    for c_comp, c_ppad, _ in ctx.net_caps:
+        d_mm = math.hypot(pad.x - c_ppad.x, pad.y - c_ppad.y) * MIL_TO_MM
+        if d_mm < best_mm:
+            best_mm = d_mm
+            best_cap_des = c_comp.designator
 
-                # R1: Direct pin-before-cap (blocking this IC pin disconnects cap, or IC pin is on shortest path to cap)
-                direct_reversed = (cap_nid not in reach_without_ic) or (ic_nid in path_to_cap)
-                # R2: Same-IC-before-cap (power enters same IC first, then reaches cap further downstream)
-                same_ic_reversed = (
-                    cap_nid not in reach_without_same_ic
-                    and dist_from_root[ic_nid] < dist_from_root[cap_nid]
-                )
-                # R3: Cap hangs off a long dead-end side stub farther from trunk than IC pin
-                dead_end_stub = False
-                if not direct_reversed and not same_ic_reversed and dist_from_root[ic_nid] + 0.5 < dist_from_root[cap_nid]:
-                    # Check if cap subtree contains zero load IC pins (pure dead-end stub)
-                    sub_stack = [cap_nid]
-                    has_downstream_ic = False
-                    while sub_stack:
-                        cur_n = sub_stack.pop()
-                        for ch in spt_children.get(cur_n, ()):
-                            if ch in load_ic_nid_set:
-                                has_downstream_ic = True
-                                break
-                            sub_stack.append(ch)
-                        if has_downstream_ic:
-                            break
-                    if not has_downstream_ic:
-                        # Compute lowest common ancestor (branch junction) between path_to_ic and path_to_cap
-                        lca = path_to_ic[0]
-                        for a, b in zip(path_to_ic, path_to_cap):
-                            if a == b:
-                                lca = a
-                            else:
-                                break
-                        d_lca = dist_from_root.get(lca, 0.0)
-                        if (dist_from_root[cap_nid] - d_lca) > (dist_from_root[ic_nid] - d_lca) + 1.0:
-                            dead_end_stub = True
+    if best_mm > ctx.max_dist_mm:
+        issues.append(
+            DecouplingIssue(
+                ic_designator=comp.designator,
+                ic_pad_num=pad.pad_num,
+                power_net=ctx.net,
+                nearest_cap=best_cap_des,
+                distance_mm=best_mm,
+                issue_type="TOO_FAR",
+                severity="WARN",
+                layer_id=pad.layer_id,
+                x_mil=pad.x,
+                y_mil=pad.y,
+                detail=f"最近去耦电容 {best_cap_des} 距 {comp.designator}.{pad.pad_num} 为 {best_mm:.2f}mm（超过 {ctx.max_dist_mm:.1f}mm）。",
+            )
+        )
 
-                if direct_reversed or same_ic_reversed or dead_end_stub:
-                    milestones = _format_path_milestones(graph, path_to_cap)
-                    reason_text = (
-                        f"电源走线顺序反了：主干先经过芯片引脚 {comp.designator}.{pad.pad_num} 再到达去耦电容 {cap_des}"
-                        if (direct_reversed or same_ic_reversed)
-                        else f"去耦电容 {cap_des} 挂在芯片引脚 {comp.designator}.{pad.pad_num} 旁的长分支末端，主干先到达芯片再到达电容"
-                    )
-                    issues.append(
-                        DecouplingIssue(
-                            ic_designator=comp.designator,
-                            ic_pad_num=pad.pad_num,
-                            power_net=net,
-                            nearest_cap=cap_des,
-                            distance_mm=cap_dist_mm,
-                            issue_type="REVERSED_ORDER",
-                            severity="ERROR",
-                            layer_id=pad.layer_id,
-                            x_mil=pad.x,
-                            y_mil=pad.y,
-                            routing_path=milestones,
-                            detail=f"{reason_text}（路径: {' -> '.join(milestones)}）。",
-                        )
-                    )
+    # 3c. Copper connectivity (UNROUTED)
+    if not ctx.has_copper or not ic_nid or ic_nid not in ctx.dist_from_root:
+        issues.append(
+            DecouplingIssue(
+                ic_designator=comp.designator,
+                ic_pad_num=pad.pad_num,
+                power_net=ctx.net,
+                nearest_cap=best_cap_des,
+                distance_mm=best_mm if math.isfinite(best_mm) else None,
+                issue_type="UNROUTED",
+                severity="ERROR",
+                layer_id=pad.layer_id,
+                x_mil=pad.x,
+                y_mil=pad.y,
+                detail=(
+                    f"电源网络 {ctx.net} 尚未布线。"
+                    if not ctx.has_copper
+                    else f"{comp.designator}.{pad.pad_num} 在 {ctx.net} 铜线图中未连通至电源主干入口。"
+                ),
+            )
+        )
+        return False
+
+    return True
+
+
+def _audit_pin_topology_order(
+    ctx: _NetAuditContext,
+    comp: ComponentItem,
+    pad: PadWorld,
+    ic_nid: str,
+    issues: list[DecouplingIssue],
+) -> None:
+    """Run M3 check 3d (BFS trunk -> cap -> IC order) for one load IC power pin."""
+    # 3d. BFS topology order check (Trunk -> Cap -> IC vs Trunk -> IC -> Cap)
+    local_caps: list[tuple[float, str, str]] = []
+    for cnid, (c_comp, c_ppad) in ctx.cap_nodes.items():
+        if cnid not in ctx.dist_from_root:
+            continue
+        d_mm = math.hypot(pad.x - c_ppad.x, pad.y - c_ppad.y) * MIL_TO_MM
+        if d_mm <= ctx.max_dist_mm or (d_mm <= ctx.local_radius_mm and ctx.cap_owner_ic.get(cnid) == comp.comp_id):
+            local_caps.append((d_mm, cnid, c_comp.designator))
+    if not local_caps:
+        return
+
+    local_caps.sort(key=lambda item: (item[0], item[2]))
+    local_cap_nids = {cnid for _, cnid, _ in local_caps}
+    same_ic_nids = ctx.ic_all_pad_nids_by_net[(ctx.net, comp.comp_id)]
+    path_to_ic = reconstruct_path(ctx.prev, ic_nid)
+
+    if _is_pin_shielded_by_local_cap(ctx.graph, ic_nid, same_ic_nids, local_cap_nids, path_to_ic, ctx.root_set):
+        return
+
+    reach_without_ic = bfs_reachable(ctx.graph, ctx.graph.roots, blocked={ic_nid})
+    reach_without_same_ic = (
+        bfs_reachable(ctx.graph, ctx.graph.roots, blocked=same_ic_nids)
+        if len(same_ic_nids) > 1
+        else reach_without_ic
+    )
+
+    for cap_dist_mm, cap_nid, cap_des in local_caps:
+        path_to_cap = reconstruct_path(ctx.prev, cap_nid)
+        if not path_to_cap:
+            continue
+
+        # R1: Direct pin-before-cap (blocking this IC pin disconnects cap, or IC pin is on shortest path to cap)
+        direct_reversed = (cap_nid not in reach_without_ic) or (ic_nid in path_to_cap)
+        # R2: Same-IC-before-cap (power enters same IC first, then reaches cap further downstream)
+        same_ic_reversed = (
+            cap_nid not in reach_without_same_ic
+            and ctx.dist_from_root[ic_nid] < ctx.dist_from_root[cap_nid]
+        )
+        # R3: Cap hangs off a long dead-end side stub farther from trunk than IC pin
+        dead_end_stub = False
+        if not direct_reversed and not same_ic_reversed and ctx.dist_from_root[ic_nid] + 0.5 < ctx.dist_from_root[cap_nid]:
+            # Check if cap subtree contains zero load IC pins (pure dead-end stub)
+            sub_stack = [cap_nid]
+            has_downstream_ic = False
+            while sub_stack:
+                cur_n = sub_stack.pop()
+                for ch in ctx.spt_children.get(cur_n, ()):
+                    if ch in ctx.load_ic_nid_set:
+                        has_downstream_ic = True
+                        break
+                    sub_stack.append(ch)
+                if has_downstream_ic:
                     break
+            if not has_downstream_ic:
+                # Compute lowest common ancestor (branch junction) between path_to_ic and path_to_cap
+                lca = path_to_ic[0]
+                for a, b in zip(path_to_ic, path_to_cap):
+                    if a == b:
+                        lca = a
+                    else:
+                        break
+                d_lca = ctx.dist_from_root.get(lca, 0.0)
+                if (ctx.dist_from_root[cap_nid] - d_lca) > (ctx.dist_from_root[ic_nid] - d_lca) + 1.0:
+                    dead_end_stub = True
 
-        # 3e. Multi-capacitor series daisy-chain detection
-        if has_copper and graph.roots:
-            issues.extend(
-                _detect_daisy_chains(
-                    graph=graph,
-                    dist_from_root=dist_from_root,
-                    prev=prev,
-                    cap_nodes=cap_nodes,
-                    load_ic_pins=load_pins,
-                    max_dist_mm=max_dist_mm,
+        if direct_reversed or same_ic_reversed or dead_end_stub:
+            milestones = _format_path_milestones(ctx.graph, path_to_cap)
+            reason_text = (
+                f"电源走线顺序反了：主干先经过芯片引脚 {comp.designator}.{pad.pad_num} 再到达去耦电容 {cap_des}"
+                if (direct_reversed or same_ic_reversed)
+                else f"去耦电容 {cap_des} 挂在芯片引脚 {comp.designator}.{pad.pad_num} 旁的长分支末端，主干先到达芯片再到达电容"
+            )
+            issues.append(
+                DecouplingIssue(
+                    ic_designator=comp.designator,
+                    ic_pad_num=pad.pad_num,
+                    power_net=ctx.net,
+                    nearest_cap=cap_des,
+                    distance_mm=cap_dist_mm,
+                    issue_type="REVERSED_ORDER",
+                    severity="ERROR",
+                    layer_id=pad.layer_id,
+                    x_mil=pad.x,
+                    y_mil=pad.y,
+                    routing_path=milestones,
+                    detail=f"{reason_text}（路径: {' -> '.join(milestones)}）。",
                 )
             )
+            break
 
+
+def _audit_single_load_pin(
+    ctx: _NetAuditContext,
+    comp: ComponentItem,
+    pad: PadWorld,
+    ic_nid: str,
+    issues: list[DecouplingIssue],
+) -> None:
+    """Run M3 checks 3a-3d for one load IC power pin (missing cap, distance, unrouted, order)."""
+    if _audit_pin_presence_and_distance(ctx, comp, pad, ic_nid, issues):
+        _audit_pin_topology_order(ctx, comp, pad, ic_nid, issues)
+
+
+def _audit_cap_gnd_vias(
+    pcb: PcbModel,
+    all_caps: list[tuple[ComponentItem, str, PadWorld, PadWorld]],
+    load_ic_pins_by_net: dict[str, list[tuple[ComponentItem, PadWorld, str]]],
+    max_dist_mm: float,
+    max_gnd_via_dist_mm: float,
+) -> tuple[list[DecouplingIssue], dict[str, float | None]]:
+    """Check each decoupling cap GND pad against the nearest same-net ground via (step 4)."""
+    issues: list[DecouplingIssue] = []
     # 4. Capacitor GND pad to nearest same-net ground via distance check
     vias_by_net: dict[str, list[ViaItem]] = defaultdict(list)
     for via in pcb.vias:
@@ -669,6 +721,73 @@ def audit_decoupling(
                     ),
                 )
             )
+    return issues, cap_gnd_via_distances_mm
+
+
+def audit_decoupling(
+    pcb: PcbModel,
+    max_dist_mm: float = 5.0,
+    max_gnd_via_dist_mm: float = 3.0,
+    power_source_hints: dict[str, list[str]] | None = None,
+) -> DecouplingAuditSummary:
+    """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via)."""
+    caps_by_net, all_caps = _collect_decoupling_caps(pcb)
+
+    # 2. Identify all power nets touched by ICs or decoupling caps and build their copper graphs
+    relevant_pwr_nets: set[str] = set(caps_by_net.keys())
+    for comp in pcb.components.values():
+        if not is_ic_component(comp):
+            continue
+        for pad in comp.pads:
+            if POWER_NET_RE.match(pad.net_name):
+                relevant_pwr_nets.add(pad.net_name)
+
+    graphs: dict[str, PowerNetGraph] = {
+        net: build_power_net_graph(pcb, net) for net in sorted(relevant_pwr_nets)
+    }
+    identify_power_sources_for_pcb(pcb, graphs, power_source_hints=power_source_hints)
+
+    power_sources_by_net: dict[str, list[str]] = {
+        net: list(dict.fromkeys(graphs[net].root_reasons[r] for r in graphs[net].roots))
+        for net in sorted(graphs.keys())
+        if graphs[net].roots
+    }
+
+    issues: list[DecouplingIssue] = []
+    checked_ic_pins = 0
+
+    load_ic_pins_by_net, ic_all_pad_nids_by_net = _collect_load_ic_pins(pcb, graphs)
+
+    # 3. Per-power-net spatial, connectivity, BFS order, and daisy-chain checks
+    for net in sorted(relevant_pwr_nets):
+        graph = graphs[net]
+        net_caps = caps_by_net.get(net, [])
+        load_pins = load_ic_pins_by_net.get(net, [])
+
+        ctx = _prepare_net_context(
+            graph, net, net_caps, load_pins, ic_all_pad_nids_by_net, max_dist_mm
+        )
+        for comp, pad, ic_nid in load_pins:
+            checked_ic_pins += 1
+            _audit_single_load_pin(ctx, comp, pad, ic_nid, issues)
+
+        # 3e. Multi-capacitor series daisy-chain detection
+        if ctx.has_copper and graph.roots:
+            issues.extend(
+                _detect_daisy_chains(
+                    graph=graph,
+                    dist_from_root=ctx.dist_from_root,
+                    prev=ctx.prev,
+                    cap_nodes=ctx.cap_nodes,
+                    load_ic_pins=load_pins,
+                    max_dist_mm=max_dist_mm,
+                )
+            )
+
+    gnd_issues, cap_gnd_via_distances_mm = _audit_cap_gnd_vias(
+        pcb, all_caps, load_ic_pins_by_net, max_dist_mm, max_gnd_via_dist_mm
+    )
+    issues.extend(gnd_issues)
 
     counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
     return DecouplingAuditSummary(
