@@ -11,6 +11,11 @@ Covers only what can be verified offline without real JLCEDA Pro:
 - Three-copy consistency: the apply body in ``static/app.js`` equals the
   one inlined into ``extensions/layout-polish-eext/iframe/index.html``
   (LC-13), and ``dist/index.js`` carries the same fixes.
+- Third-round (D-R3-01..D-R3-08) markers + the Node fault-injection
+  suite ``tests/test_live_canvas_fix3.js`` (split guard, full-state
+  rollback verification, server replay, RPC_UNAVAILABLE, lock checks,
+  unknown-field rejection, pour rebuild verification, full-field
+  post-commit verification).
 
 Mock passing here does NOT prove real-EDA reliability: R-01..R-10 and
 the ``pcb_PrimitiveVia.create`` existence question (LC-01) still need
@@ -21,6 +26,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -234,6 +241,80 @@ class TestLiveCanvasJsContracts(unittest.TestCase):
                 _norm(_extract_fn(self.iframe_html, marker)),
                 f"iframe drifted from app.js for {marker}",
             )
+
+    def test_round3_markers_in_both_copies(self) -> None:
+        # D-R3-01..D-R3-08: every fix must be present in both JS copies.
+        for src in (self.app_js, self.dist_js):
+            for marker in (
+                "SPLIT_RISK",
+                "segmentsCrossAtInterior",
+                "UNKNOWN_OP_FIELD",
+                "serverReported",
+                "lookupServerBatch",
+                "serverRegistryMissing",
+                "validateComplexPolygonInput",
+                "verifyPourRollback",
+                "poursVerified",
+                "geometry+pour-fills",
+                "degeneratePours",
+                "lineRollbackSnapshot",
+            ):
+                self.assertIn(marker, src, f"missing R3 marker {marker!r}")
+        # D-R3-03: the RPC failure is classified, not swallowed.
+        self.assertIn("RPC_UNAVAILABLE", self.app_js)
+        self.assertIn("注册 Live Canvas RPC 服务失败", self.dist_js)
+        # Stale claims from before the Windows verification must be gone:
+        # the pour read API exists (doc api 4.1.123) and the via create API
+        # is confirmed to exist (still deliberately unimplemented).
+        for src in (self.app_js, self.dist_js):
+            self.assertNotIn("no pour read API", src)
+            self.assertNotIn("There is no pour read API", src)
+            self.assertNotIn("NOT verified in lceda-pro", src)
+        # The iframe (generated from app.js) carries the same R3 markers.
+        for marker in ("SPLIT_RISK", "segmentsCrossAtInterior", "verifyPourRollback"):
+            self.assertIn(marker, self.iframe_html)
+
+    def test_round3_polygon_validator_consistent(self) -> None:
+        # R3-06: the complexPolygon gate is identical in app.js and the
+        # generated iframe (whitespace-normalized); dist carries the same
+        # validator in its own bundle shape.
+        self.assertEqual(
+            _norm(_extract_fn(self.app_js, "function validateComplexPolygonInput(")),
+            _norm(_extract_fn(self.iframe_html, "function validateComplexPolygonInput(")),
+            "iframe drifted from app.js for validateComplexPolygonInput",
+        )
+        self.assertIn("function validateComplexPolygonInput(", self.dist_js)
+
+
+class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
+    """D-R3-01..D-R3-08: Node fault-injection suite against the real
+    extracted apply functions (fake EDA models native line splitting).
+    The extractor regenerates the _under_test bundles from the shipped
+    files first, so the suite always tests current code."""
+
+    def test_node_fix3_suite_passes(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        extractor = ROOT / "tests" / "extract_live_apply_fix3.py"
+        ext = subprocess.run(
+            [sys.executable, str(extractor)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(ext.returncode, 0, ext.stdout + ext.stderr)
+        suite = ROOT / "tests" / "test_live_canvas_fix3.js"
+        res = subprocess.run(
+            [node, str(suite)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("60/60 passed", res.stdout)
 
 
 @slow_test

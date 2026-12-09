@@ -31,6 +31,10 @@ var edaEsbuildExportName = (function () {
 	var liveApplyInFlight = new Map();
 	// R2-01: pcb_uuid set frozen in STATE_UNKNOWN until reconciled.
 	var liveFrozenPcbs = new Set();
+	// R3-02: apply-report / freeze-report failures that were swallowed.
+	// Kept visible (capped) so a lost report is diagnosable instead of
+	// silently leaving the server registry empty after a real apply.
+	var liveReportFailures = [];
 	var isOpen = false;
 	var isVisible = false;
 	var warnedOffline = false;
@@ -49,6 +53,31 @@ var edaEsbuildExportName = (function () {
 		if (!err) return "未知错误";
 		if (typeof err === "string") return err;
 		return err.message || String(err);
+	}
+
+	// R3-06: complexPolygon gate for any future pour-border modify.
+	// Real EDA (2026-12-09) silently ignores a bare array (e.g. ["R", x, y,
+	// w, h, ...]) or a plain object passed as `complexPolygon` to
+	// pcb_PrimitivePour.modify: modify() returns ok and the polygon is
+	// unchanged. Only a real IPCB_Polygon instance (from
+	// pcb_MathPolygon.createComplexPolygon) takes effect. Live Canvas
+	// never modifies pour borders today, so there is no call site yet —
+	// this validator exists so the first future pour-modify path cannot
+	// reintroduce the silent no-op. It accepts an object produced by a
+	// polygon factory (duck-typed by its marker + polygon accessor) and
+	// rejects arrays, plain objects, strings and null/undefined.
+	function validateComplexPolygonInput(poly) {
+		if (!poly || typeof poly !== "object" || Array.isArray(poly)) {
+			throw new Error("complexPolygon 必须是 pcb_MathPolygon.createComplexPolygon 返回的 IPCB_Polygon 实例，裸数组/普通对象会被 EDA 静默忽略，已拒绝。");
+		}
+		var isReal = poly.__lpRealPolygon === true
+			|| typeof poly.getPolygon === "function"
+			|| typeof poly.getState_Polygon === "function"
+			|| (typeof poly.polygon === "function");
+		if (!isReal) {
+			throw new Error("complexPolygon 不是有效的 IPCB_Polygon 实例（缺少多边形访问器），裸对象会被 EDA 静默忽略，已拒绝。");
+		}
+		return poly;
 	}
 
 	// R2-24 / CONTRACT_R2 §2: deep copy for the batch registry. Results are
@@ -678,26 +707,6 @@ var edaEsbuildExportName = (function () {
 			throw frozenErr;
 		}
 
-		// CONTRACT_R2 §3 step 5: replay. Compares payloadHash + pcbUuid,
-		// not batch_id alone; a mismatch is BATCH_CONFLICT, never a silent
-		// return of the first result.
-		// R2-23: appliedLiveBatches is a Map, so "__proto__" / "constructor"
-		// batch_ids cannot fake-replay via the prototype chain.
-		if (appliedLiveBatches.has(batchId)) {
-			var storedEntry = appliedLiveBatches.get(batchId);
-			var storedResult = storedEntry && storedEntry.result !== undefined ? storedEntry.result : storedEntry;
-			var storedHash = storedEntry && storedEntry.payloadHash !== undefined ? storedEntry.payloadHash : (storedResult && storedResult.payloadHash);
-			var storedPcb = storedEntry && storedEntry.pcbUuid !== undefined ? storedEntry.pcbUuid : (storedResult && storedResult.pcbUuid);
-			if (storedHash === payloadHash && (storedPcb || "") === (pcbUuid || "")) {
-				var replayed = _deepCopy(storedResult);
-				if (replayed && typeof replayed === "object") replayed.replayedFromBatch = true;
-				return replayed;
-			}
-			var conflict = new Error("batch_id 已用于不同内容/不同板（batch_id " + batchId + " 已登记为另一份内容或另一块板），已拒绝应用。");
-			conflict.liveState = "BATCH_CONFLICT";
-			throw conflict;
-		}
-
 		// Registry write (CONTRACT_R2 §2): deep copy in, FIFO cap 512.
 		var storeLiveBatch = function (res) {
 			var entry = {
@@ -714,19 +723,144 @@ var edaEsbuildExportName = (function () {
 				appliedLiveBatches.delete(oldest);
 			}
 		};
-		// Best-effort apply-report to Bridge (CONTRACT_R2 §3 step 7 / §7).
-		// Failures never affect the returned result.
-		var reportLiveApplyResult = async function (res) {
+		// R3-02: server-side batch lookup. The in-memory registry is lost
+		// on Bridge restart / iframe reload, so a replay must also consult
+		// the persistent server registry (GET /api/live/batch, or an
+		// injected opts.liveState.getBatch). Returns the server entry, or
+		// null when absent, or { unavailable: true } when the lookup itself
+		// fails — a failed lookup never blocks the apply, it only means
+		// the replay falls back to the in-memory registry.
+		var lookupServerBatch = async function () {
 			try {
-				var snapshotId = (opts && opts.snapshotId) || (ops && ops.snapshot_id) || null;
-				var applyState = res && res.state ? res.state : "APPLIED_VERIFIED";
-				if (opts && opts.liveState && typeof opts.liveState.recordBatch === "function") {
-					await opts.liveState.recordBatch({ batchId: batchId, pcbUuid: pcbUuid, payloadHash: payloadHash, state: applyState, result: _deepCopy(res), snapshotId: snapshotId });
-				} else if (typeof liveBridgeRequest === "function") {
-					await liveBridgeRequest("/api/live/apply-report", "POST", { batch_id: batchId, pcb_uuid: pcbUuid, payload_hash: payloadHash, state: applyState, result: _deepCopy(res), snapshot_id: snapshotId });
+				if (opts && opts.liveState && typeof opts.liveState.getBatch === "function") {
+					var entry = await opts.liveState.getBatch(batchId);
+					return entry || null;
+				}
+				if (typeof liveBridgeRequest === "function") {
+					var res = await liveBridgeRequest("/api/live/batch?batch_id=" + encodeURIComponent(batchId), "GET");
+					if (res && res.batch) return res.batch;
+					return null;
+				}
+				return { unavailable: true };
+			} catch (_) {
+				return { unavailable: true };
+			}
+		};
+		// Best-effort apply-report to Bridge (CONTRACT_R2 §3 step 7 / §7).
+		// R3-02: failures are no longer swallowed. The report is retried
+		// once; a still-failing report is recorded in liveReportFailures
+		// and surfaced on the result as serverReported:false + reportError,
+		// so a real apply whose report never reached Bridge is visible
+		// instead of leaving the server registry silently empty (audit
+		// D-R3-02: the server registry was empty after a real successful
+		// live apply). A failed report never changes the apply outcome.
+		var reportLiveApplyResult = async function (res) {
+			var snapshotId = (opts && opts.snapshotId) || (ops && ops.snapshot_id) || null;
+			var applyState = res && res.state ? res.state : "APPLIED_VERIFIED";
+			var hasTransport = Boolean(
+				(opts && opts.liveState && typeof opts.liveState.recordBatch === "function")
+				|| (typeof liveBridgeRequest === "function")
+			);
+			if (!hasTransport) return { ok: true, via: "none" };
+			var lastErr = null;
+			for (var attempt = 0; attempt < 2; attempt++) {
+				try {
+					if (opts && opts.liveState && typeof opts.liveState.recordBatch === "function") {
+						await opts.liveState.recordBatch({ batchId: batchId, pcbUuid: pcbUuid, payloadHash: payloadHash, state: applyState, result: _deepCopy(res), snapshotId: snapshotId });
+					} else if (typeof liveBridgeRequest === "function") {
+						await liveBridgeRequest("/api/live/apply-report", "POST", { batch_id: batchId, pcb_uuid: pcbUuid, payload_hash: payloadHash, state: applyState, result: _deepCopy(res), snapshot_id: snapshotId });
+					}
+					return { ok: true, via: attempt === 0 ? "first" : "retry" };
+				} catch (err) {
+					lastErr = err;
+					if (attempt === 0) await new Promise(function (r) { setTimeout(r, 250); });
+				}
+			}
+			var failure = { batchId: batchId, pcbUuid: pcbUuid, state: applyState, at: Date.now() / 1000, error: errMsg(lastErr), kind: "apply-report" };
+			try {
+				liveReportFailures.push(failure);
+				while (liveReportFailures.length > 20) liveReportFailures.shift();
+			} catch (_) {}
+			try {
+				if (typeof console !== "undefined" && console && typeof console.warn === "function") {
+					console.warn("[LayoutPolish] Live Canvas 上报服务端失败（batch " + batchId + "）：" + failure.error + "；本次应用结果仍以本地为准，服务端批次注册表可能缺失该条记录。");
 				}
 			} catch (_) {}
+			return { ok: false, error: failure.error };
 		};
+
+		// CONTRACT_R2 §3 step 5: replay. Compares payloadHash + pcbUuid,
+		// not batch_id alone; a mismatch is BATCH_CONFLICT, never a silent
+		// return of the first result.
+		// R2-23: appliedLiveBatches is a Map, so "__proto__" / "constructor"
+		// batch_ids cannot fake-replay via the prototype chain.
+		// R3-02: the replay also consults the persistent server registry.
+		// A server entry with matching hash/pcb wins over the in-memory
+		// one (it survives Bridge restart / iframe reload); when the
+		// server is reachable but holds no entry for a batch the memory
+		// does hold, the replay is still served from memory but flagged
+		// serverRegistryMissing so the persistence gap is visible.
+		if (appliedLiveBatches.has(batchId)) {
+			var storedEntry = appliedLiveBatches.get(batchId);
+			var storedResult = storedEntry && storedEntry.result !== undefined ? storedEntry.result : storedEntry;
+			var storedHash = storedEntry && storedEntry.payloadHash !== undefined ? storedEntry.payloadHash : (storedResult && storedResult.payloadHash);
+			var storedPcb = storedEntry && storedEntry.pcbUuid !== undefined ? storedEntry.pcbUuid : (storedResult && storedResult.pcbUuid);
+			if (storedHash === payloadHash && (storedPcb || "") === (pcbUuid || "")) {
+				var replayed = _deepCopy(storedResult);
+				if (replayed && typeof replayed === "object") {
+					replayed.replayedFromBatch = true;
+					var serverEntry = await lookupServerBatch();
+					if (serverEntry && serverEntry.unavailable) {
+						// The server could not be consulted; replay from memory
+						// without claiming anything about the server registry.
+					} else if (serverEntry && serverEntry.result) {
+						var serverHash = serverEntry.payloadHash || (serverEntry.result && serverEntry.result.payloadHash);
+						var serverPcb = serverEntry.pcb_uuid || serverEntry.pcbUuid || (serverEntry.result && serverEntry.result.pcbUuid) || "";
+						if (serverHash === payloadHash && String(serverPcb || "") === String(pcbUuid || "")) {
+							var serverReplayed = _deepCopy(serverEntry.result);
+							serverReplayed.replayedFromBatch = true;
+							serverReplayed.registrySource = "server";
+							return serverReplayed;
+						}
+						// Memory and server disagree on what this batch_id means.
+						// Neither side may silently win: this is a conflict.
+						var conflict = new Error("batch_id 在本地与服务端登记的内容不一致（batch_id " + batchId + "），已拒绝应用。");
+						conflict.liveState = "BATCH_CONFLICT";
+						throw conflict;
+					} else {
+						// Reachable, but the server holds no result for this batch.
+						replayed.serverRegistryMissing = true;
+					}
+					replayed.registrySource = replayed.registrySource || "memory";
+				}
+				return replayed;
+			}
+			var conflict = new Error("batch_id 已用于不同内容/不同板（batch_id " + batchId + " 已登记为另一份内容或另一块板），已拒绝应用。");
+			conflict.liveState = "BATCH_CONFLICT";
+			throw conflict;
+		}
+		{
+			// Memory miss: the server registry may still hold this batch
+			// (e.g. after a Bridge restart / iframe reload dropped the
+			// in-memory registry). Replay from the server when it matches.
+			var serverEntry2 = await lookupServerBatch();
+			if (serverEntry2 && !serverEntry2.unavailable && serverEntry2.result) {
+				var serverHash2 = serverEntry2.payloadHash || (serverEntry2.result && serverEntry2.result.payloadHash);
+				var serverPcb2 = serverEntry2.pcb_uuid || serverEntry2.pcbUuid || (serverEntry2.result && serverEntry2.result.pcbUuid) || "";
+				if (serverHash2 === payloadHash && String(serverPcb2 || "") === String(pcbUuid || "")) {
+					var serverReplayed2 = _deepCopy(serverEntry2.result);
+					if (serverReplayed2 && typeof serverReplayed2 === "object") {
+						serverReplayed2.replayedFromBatch = true;
+						serverReplayed2.registrySource = "server";
+						storeLiveBatch(serverReplayed2);
+					}
+					return serverReplayed2;
+				}
+				var conflict2 = new Error("batch_id 已用于不同内容/不同板（服务端登记的 batch_id " + batchId + " 对应另一份内容或另一块板），已拒绝应用。");
+				conflict2.liveState = "BATCH_CONFLICT";
+				throw conflict2;
+			}
+		}
 
 		// CONTRACT_R2 §3 step 2 (re-check): the replay check above and this
 		// placeholder write are adjacent synchronous statements, so a second
@@ -756,13 +890,176 @@ var edaEsbuildExportName = (function () {
 		var modLines = Array.isArray(ops.modify_lines) ? ops.modify_lines : [];
 		var createLines = Array.isArray(ops.create_lines) ? ops.create_lines : [];
 		var createVias = Array.isArray(ops.create_vias) ? ops.create_vias : [];
-		// LC-01: pcb_PrimitiveVia.create is NOT verified in lceda-pro doc
-		// api (no reference exists anywhere in this repo). Refuse outright
-		// instead of silently dropping the vias and reporting ok:true.
-		// Do NOT implement via creation from a guessed signature: when doc
-		// api confirms the API, add the create loop and count created_vias.
+		// LC-01: pcb_PrimitiveVia.create 已在 Windows 真实 EDA doc api
+		// 中确认存在（2026-12-09，JLCEDA Pro 4.1.123），但实时创建过
+		// 孔的实现尚未接入 Live Canvas。仍明确拒绝而非静默丢弃过孔并
+		// 报告 ok:true；接入实现时须按已验证的签名走真实 EDA 验证，
+		// 不得凭记忆拼写调用。
 		if (createVias.length) {
 			throw new Error("当前 Live Canvas 不支持实时创建过孔（本次包含 " + createVias.length + " 个 create_vias），请改用磁盘写回；已拒绝应用，未修改画布。");
+		}
+
+		// R3-05: op 字段白名单校验。modify() 会静默忽略它不认识的
+		// 字段（实测：未知字段传入后 modify 返回 ok、画布无变化），
+		// 所以未知字段必须在命令组开启前就拒绝，而不是事后才发现
+		// “改了个寂寞”。白名单只覆盖四类 op 已知会产生的字段；任何
+		// 新字段都必须先在这里登记并确认 EDA 真实接受它。
+		// R3-11 (P2, 顺手)：创建类 op 的前置校验（空文本、非正字号/
+		// 线宽、零长度走线）同样在这里拒绝，EDA 对这些输入要么抛错
+		// 要么静默接受，提前拒绝比事后对账更便宜。
+		var OP_FIELDS = {
+			modify_attributes: ["primitiveId", "parentPrimitiveId", "designator", "oldX", "oldY", "oldRotation", "x", "y", "rotation", "fontSize", "lineWidth", "alignMode", "origin", "layer", "mirror", "value", "valueVisible", "keyVisible", "primitiveLock"],
+			create_strings: ["designator", "pinNumber", "net", "layer", "x", "y", "text", "fontFamily", "fontSize", "lineWidth", "rotation", "alignMode", "origin", "reverse", "expansion", "mirror", "primitiveLock"],
+			modify_lines: ["primitiveId", "net", "layer", "lineWidth", "oldStartX", "oldStartY", "oldEndX", "oldEndY", "startX", "startY", "endX", "endY", "primitiveLock"],
+			create_lines: ["lineId", "net", "layer", "startX", "startY", "endX", "endY", "lineWidth", "primitiveLock"]
+		};
+		function failUnknownField(kind, key) {
+			var err = new Error("op 包含未知字段 \"" + key + "\"（" + kind + "）：该字段不会被 EDA 执行且会被静默忽略，为避免“改了个寂寞”已拒绝应用。");
+			err.code = "UNKNOWN_OP_FIELD";
+			throw err;
+		}
+		function checkFinite(kind, op, keys) {
+			for (var i = 0; i < keys.length; i++) {
+				var k = keys[i];
+				if (op[k] !== undefined && !isFinite(Number(op[k]))) {
+					throw new Error("op 字段 \"" + k + "\" 必须为数值（" + kind + "），已拒绝应用。");
+				}
+			}
+		}
+		function validateCanvasOpsFields() {
+			var kinds = Object.keys(OP_FIELDS);
+			for (var ki = 0; ki < kinds.length; ki++) {
+				var kind = kinds[ki];
+				var list = Array.isArray(ops[kind]) ? ops[kind] : [];
+				for (var oi = 0; oi < list.length; oi++) {
+					var opKeys = Object.keys(list[oi]);
+					for (var ci = 0; ci < opKeys.length; ci++) {
+						if (OP_FIELDS[kind].indexOf(opKeys[ci]) < 0) failUnknownField(kind, opKeys[ci]);
+					}
+				}
+			}
+			for (var ai = 0; ai < modAttrs.length; ai++) {
+				var aOp = modAttrs[ai];
+				checkFinite("modify_attributes", aOp, ["x", "y", "rotation", "fontSize", "lineWidth"]);
+				if (aOp.fontSize !== undefined && !(Number(aOp.fontSize) > 0)) throw new Error("丝印字号必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
+				if (aOp.lineWidth !== undefined && !(Number(aOp.lineWidth) > 0)) throw new Error("丝印线宽必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
+			}
+			for (var si = 0; si < createStrs.length; si++) {
+				var so = createStrs[si];
+				checkFinite("create_strings", so, ["x", "y", "rotation", "fontSize", "lineWidth"]);
+				if (!so.text) throw new Error("新建标脚字符串文本为空，已拒绝应用。");
+				if (so.fontSize !== undefined && !(Number(so.fontSize) > 0)) throw new Error("新建标脚字符串字号必须为正数。");
+				if (so.lineWidth !== undefined && !(Number(so.lineWidth) > 0)) throw new Error("新建标脚字符串线宽必须为正数。");
+			}
+			var allLineOps = modLines.concat(createLines);
+			for (var li = 0; li < allLineOps.length; li++) {
+				var lOp = allLineOps[li];
+				checkFinite("modify_lines/create_lines", lOp, ["startX", "startY", "endX", "endY", "lineWidth"]);
+				if (ptDist(Number(lOp.startX), Number(lOp.startY), Number(lOp.endX), Number(lOp.endY)) <= 0.01) {
+					throw new Error("走线长度为零（" + (lOp.net || "") + " " + lOp.startX + ", " + lOp.startY + "），已拒绝应用。");
+				}
+				if (lOp.lineWidth !== undefined && !(Number(lOp.lineWidth) > 0)) throw new Error("走线线宽必须为正数（" + (lOp.net || "") + "）。");
+			}
+		}
+		validateCanvasOpsFields();
+
+		// R3-01: split-guard geometry. EDA natively splits a same-net
+		// line when a new/moved segment crosses it (crossing, T-junction
+		// or collinear overlap), and rollbackCommandGroup does NOT undo
+		// that split (audit D-R3-01, real EDA 2026-12-09). Two segments
+		// "cross at interior" when they intersect at a point that is
+		// not a shared endpoint of both: a shared endpoint (chamfer
+		// bridge meeting a shortened segment, consecutive segments) is
+		// safe and allowed; anything else is SPLIT_RISK.
+		var SEG_EPS = 0.01;
+		function orient(ax, ay, bx, by, cx, cy) { return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); }
+		function onSeg(ax, ay, bx, by, px, py) { return px >= Math.min(ax, bx) - SEG_EPS && px <= Math.max(ax, bx) + SEG_EPS && py >= Math.min(ay, by) - SEG_EPS && py <= Math.max(ay, by) + SEG_EPS; }
+		function isSharedEndpoint(px, py, a, b) {
+			var nearA = (ptDist(px, py, a.sx, a.sy) <= SEG_EPS || ptDist(px, py, a.ex, a.ey) <= SEG_EPS);
+			var nearB = (ptDist(px, py, b.sx, b.sy) <= SEG_EPS || ptDist(px, py, b.ex, b.ey) <= SEG_EPS);
+			return nearA && nearB;
+		}
+		function segmentsCrossAtInterior(a, b) {
+			var d1 = orient(b.sx, b.sy, b.ex, b.ey, a.sx, a.sy);
+			var d2 = orient(b.sx, b.sy, b.ex, b.ey, a.ex, a.ey);
+			var d3 = orient(a.sx, a.sy, a.ex, a.ey, b.sx, b.sy);
+			var d4 = orient(a.sx, a.sy, a.ex, a.ey, b.ex, b.ey);
+			if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+			var ends = [[a.sx, a.sy], [a.ex, a.ey], [b.sx, b.sy], [b.ex, b.ey]];
+			for (var i = 0; i < ends.length; i++) {
+				var px = ends[i][0];
+				var py = ends[i][1];
+				var onA = Math.abs(orient(a.sx, a.sy, a.ex, a.ey, px, py)) <= SEG_EPS * Math.max(1, ptDist(a.sx, a.sy, a.ex, a.ey)) && onSeg(a.sx, a.sy, a.ex, a.ey, px, py);
+				var onB = Math.abs(orient(b.sx, b.sy, b.ex, b.ey, px, py)) <= SEG_EPS * Math.max(1, ptDist(b.sx, b.sy, b.ex, b.ey)) && onSeg(b.sx, b.sy, b.ex, b.ey, px, py);
+				if (onA && onB && !isSharedEndpoint(px, py, a, b)) return true;
+			}
+			return false;
+		}
+		// R3-01: full-state rollback snapshot (line multiset per touched
+		// net+layer). Key-based checks cannot see an EDA-native split: a
+		// split original keeps its id/key while its geometry is gone.
+		// Taken before beginCommandGroup; verifyRollback compares the
+		// whole segment multiset, not just keys.
+		var lineRollbackSnapshot = null;
+		// R3-07: pour snapshot (defs + fill counts) before begin, so a
+		// rebuild result can be checked against reality and a rebuild
+		// rollback can be verified. Null when the pour read API is
+		// unavailable — then pours stay unverified, never "verified".
+		var pourSnapshot = null;
+		var pourRebuildCheck = null;
+		function isDegeneratePolygon(poly) {
+			if (!Array.isArray(poly) || poly[0] !== "R") return false;
+			var w = Number(poly[3]);
+			var h = Number(poly[4]);
+			return (isFinite(w) && isFinite(h)) && (w <= 0.05 || h <= 0.05);
+		}
+		async function snapshotPours() {
+			if (!eda.pcb_PrimitivePour || typeof eda.pcb_PrimitivePour.getAll !== "function") return null;
+			try {
+				var defs = (await eda.pcb_PrimitivePour.getAll()) || [];
+				var out = { defs: [], fillsById: {} };
+				for (var i = 0; i < defs.length; i++) {
+					var p = defs[i];
+					var id = String(readState(p, "getState_PrimitiveId", "primitiveId") || "");
+					var poly = readState(p, "getState_Polygon", "polygon");
+					out.defs.push({ id: id, net: String(readState(p, "getState_Net", "net") || ""), layer: Number(readState(p, "getState_Layer", "layer")), polygon: poly, degenerate: isDegeneratePolygon(poly) });
+				}
+				if (eda.pcb_PrimitivePoured && typeof eda.pcb_PrimitivePoured.getAll === "function") {
+					var poured = (await eda.pcb_PrimitivePoured.getAll()) || [];
+					for (var j = 0; j < poured.length; j++) {
+						var pe = poured[j];
+						var pid = String(readState(pe, "getState_PourPrimitiveId", "pourPrimitiveId") || "");
+						if (!pid) pid = String(readState(pe, "getState_PrimitiveId", "primitiveId") || "");
+						var fills = readState(pe, "getState_PourFills", "pourFills");
+						var n = Array.isArray(fills) ? fills.length : 1;
+						if (pid) out.fillsById[pid] = (out.fillsById[pid] || 0) + n;
+					}
+				}
+				return out;
+			} catch (_) {
+				return null;
+			}
+		}
+		// R3-07: pour rollback verification. Compares the post-rollback
+		// pour defs + fill counts against the pre-begin snapshot. Equal
+		// means the rebuild was inside the transaction and rolled back;
+		// anything else (or an unreadable snapshot) is STATE_UNKNOWN.
+		async function verifyPourRollback() {
+			if (!pourSnapshot) return { ok: false, reason: "铺铜重建已尝试且回滚前铺铜快照不可用（pcb_PrimitivePour/pcb_PrimitivePoured 读取失败），无法确认铺铜是否恢复。" };
+			var after = await snapshotPours();
+			if (!after) return { ok: false, reason: "铺铜回滚验证无法重读铺铜，铺铜状态未知。" };
+			if (after.defs.length !== pourSnapshot.defs.length) {
+				return { ok: false, reason: "铺铜回滚验证：铺铜定义数量与应用前不一致（" + pourSnapshot.defs.length + " → " + after.defs.length + "）。" };
+			}
+			for (var i = 0; i < pourSnapshot.defs.length; i++) {
+				var d = pourSnapshot.defs[i];
+				var before = pourSnapshot.fillsById[d.id] || 0;
+				var now = after.fillsById[d.id] || 0;
+				if (before !== now) {
+					return { ok: false, reason: "铺铜回滚验证：铺铜 " + (d.id || d.net) + " 填充数与应用前不一致（" + before + " → " + now + "），铺铜未完全恢复。" };
+				}
+			}
+			return { ok: true };
 		}
 
 		// Pre-resolve every attribute & line target BEFORE mutating canvas
@@ -851,6 +1148,106 @@ var edaEsbuildExportName = (function () {
 				dedupErrL2.code = "DEDUP_UNAVAILABLE";
 				throw dedupErrL2;
 			}
+		}
+
+		// R3-01: split guard + snapshots, BEFORE beginCommandGroup.
+		// The guard compares each new/moved segment against the
+		// POST-MODIFY geometry: modify_lines run before create_lines in
+		// the group, so a chamfer bridge whose endpoint lies on the
+		// ORIGINAL (pre-shorten) segment is safe — the segment is
+		// shortened first and the bridge then meets its endpoint. The
+		// guard therefore replaces each modified line by its new
+		// geometry before checking creates, and checks each modify
+		// against the other lines' post-modify geometry. Any remaining
+		// interior crossing (same net + same layer) is SPLIT_RISK: EDA
+		// would split the existing line and rollback could not restore
+		// it, so the whole batch is refused with the canvas untouched.
+		// Locked lines crossed by a create/modify are called out in the
+		// message (R3-04: a lock does not stop EDA from splitting).
+		{
+			var guardSegments = [];
+			for (var gi = 0; gi < createLines.length; gi++) {
+				var co = createLines[gi];
+				guardSegments.push({ kind: "create", op: co, id: null, net: String(co.net || ""), layer: Number(co.layer), sx: Number(co.startX), sy: Number(co.startY), ex: Number(co.endX), ey: Number(co.endY) });
+			}
+			for (var gj = 0; gj < resolvedLines.length; gj++) {
+				var gItem = resolvedLines[gj];
+				var glo = gItem.op;
+				guardSegments.push({ kind: "modify", op: glo, id: gItem.id, net: String(glo.net || ""), layer: Number(glo.layer), sx: Number(glo.startX), sy: Number(glo.startY), ex: Number(glo.endX), ey: Number(glo.endY) });
+			}
+			if (guardSegments.length) {
+				var preBeginLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+				var baseLines = [];
+				for (var bi = 0; bi < preBeginLines.length; bi++) {
+					var bl0 = preBeginLines[bi];
+					baseLines.push({
+						id: String(readState(bl0, "getState_PrimitiveId", "primitiveId") || ""),
+						net: String(readState(bl0, "getState_Net", "net") || ""),
+						layer: Number(readState(bl0, "getState_Layer", "layer")),
+						sx: Number(readState(bl0, "getState_StartX", "startX")),
+						sy: Number(readState(bl0, "getState_StartY", "startY")),
+						ex: Number(readState(bl0, "getState_EndX", "endX")),
+						ey: Number(readState(bl0, "getState_EndY", "endY")),
+						locked: readState(bl0, "getState_PrimitiveLock", "primitiveLock") === true
+					});
+				}
+				for (var ri = 0; ri < resolvedLines.length; ri++) {
+					var rItem = resolvedLines[ri];
+					var rlo = rItem.op;
+					for (var bi2 = 0; bi2 < baseLines.length; bi2++) {
+						if (baseLines[bi2].id && baseLines[bi2].id === rItem.id) {
+							baseLines[bi2].sx = Number(rlo.startX);
+							baseLines[bi2].sy = Number(rlo.startY);
+							baseLines[bi2].ex = Number(rlo.endX);
+							baseLines[bi2].ey = Number(rlo.endY);
+						}
+					}
+				}
+				var splitFail = function (gs, other) {
+					var err = new Error("本次" + (gs.kind === "create" ? "创建" : "移动") + "的走线会与同网络既有走线相交（网络 " + gs.net + "，层 " + gs.layer + "），嘉立创 EDA 会原生分割既有走线且回滚无法恢复，已拒绝应用，请改用不相交的走线或磁盘写回。" + (other && other.locked ? "被相交的走线已锁定，但锁定不会阻止 EDA 分割。" : ""));
+					err.code = "SPLIT_RISK";
+					throw err;
+				};
+				for (var si = 0; si < guardSegments.length; si++) {
+					var gs = guardSegments[si];
+					for (var sj = 0; sj < baseLines.length; sj++) {
+						var bl = baseLines[sj];
+						if (gs.kind === "modify" && bl.id && bl.id === gs.id) continue;
+						if (bl.net !== gs.net || bl.layer !== gs.layer) continue;
+						if (segmentsCrossAtInterior(gs, bl)) splitFail(gs, bl);
+					}
+				}
+				for (var pi = 0; pi < guardSegments.length; pi++) {
+					for (var pj = pi + 1; pj < guardSegments.length; pj++) {
+						var pa = guardSegments[pi];
+						var pb = guardSegments[pj];
+						if (pa.net !== pb.net || pa.layer !== pb.layer) continue;
+						if (segmentsCrossAtInterior(pa, pb)) splitFail(pa, null);
+					}
+				}
+				// R3-01: full-state rollback snapshot from the same read.
+				var touched = {};
+				var touchedList = [];
+				var touchKey = function (net, layer) { return String(net || "") + "|" + Number(layer); };
+				for (var ci = 0; ci < createLines.length; ci++) {
+					var tk = touchKey(createLines[ci].net, createLines[ci].layer);
+					if (!touched[tk]) { touched[tk] = true; touchedList.push(tk); }
+				}
+				for (var ti = 0; ti < resolvedLines.length; ti++) {
+					var tk2 = touchKey(resolvedLines[ti].op.net, resolvedLines[ti].op.layer);
+					if (!touched[tk2]) { touched[tk2] = true; touchedList.push(tk2); }
+				}
+				lineRollbackSnapshot = { touched: touchedList, segments: {} };
+				for (var li = 0; li < preBeginLines.length; li++) {
+					var sl = preBeginLines[li];
+					var sk = String(readState(sl, "getState_Net", "net") || "") + "|" + Number(readState(sl, "getState_Layer", "layer"));
+					if (!touched[sk]) continue;
+					if (!lineRollbackSnapshot.segments[sk]) lineRollbackSnapshot.segments[sk] = [];
+					lineRollbackSnapshot.segments[sk].push(lineKey(readState(sl, "getState_Net", "net"), readState(sl, "getState_Layer", "layer"), readState(sl, "getState_StartX", "startX"), readState(sl, "getState_StartY", "startY"), readState(sl, "getState_EndX", "endX"), readState(sl, "getState_EndY", "endY")));
+				}
+				for (var sk2 in lineRollbackSnapshot.segments) lineRollbackSnapshot.segments[sk2].sort();
+			}
+			if (autoRebuildPours) pourSnapshot = await snapshotPours();
 		}
 
 		throwIfAborted();
@@ -995,6 +1392,38 @@ var edaEsbuildExportName = (function () {
 						if (lineKeySet[createdLineKeys[e]]) return { ok: false, reason: "回滚验证：新建走线未被回滚删除。" };
 					}
 				}
+				// R3-01: full-state rollback verification. The key checks
+				// above cannot see an EDA-native split: a split original
+				// keeps its id/key while its geometry is gone, and the
+				// created line's fragments have different keys than the
+				// created line. Compare the whole segment multiset of every
+				// net+layer this batch touched against the pre-begin
+				// snapshot; any difference means the canvas was not
+				// restored (split fragments left behind / original segment
+				// lost) and the rollback must NOT be reported verified.
+				if (lineRollbackSnapshot) {
+					if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.getAll !== "function") {
+						return { ok: false, reason: "回滚验证无法读取走线（pcb_PrimitiveLine.getAll 不可用），回滚结果未知。" };
+					}
+					var freshLines3 = (await eda.pcb_PrimitiveLine.getAll()) || [];
+					var now = {};
+					for (var n = 0; n < freshLines3.length; n++) {
+						var fl = freshLines3[n];
+						var nk = String(readState(fl, "getState_Net", "net") || "") + "|" + Number(readState(fl, "getState_Layer", "layer"));
+						if (lineRollbackSnapshot.touched.indexOf(nk) < 0) continue;
+						if (!now[nk]) now[nk] = [];
+						now[nk].push(lineKey(readState(fl, "getState_Net", "net"), readState(fl, "getState_Layer", "layer"), readState(fl, "getState_StartX", "startX"), readState(fl, "getState_StartY", "startY"), readState(fl, "getState_EndX", "endX"), readState(fl, "getState_EndY", "endY")));
+					}
+					for (var nk2 in now) now[nk2].sort();
+					for (var t = 0; t < lineRollbackSnapshot.touched.length; t++) {
+						var tk = lineRollbackSnapshot.touched[t];
+						var before = JSON.stringify(lineRollbackSnapshot.segments[tk] || []);
+						var after = JSON.stringify(now[tk] || []);
+						if (before !== after) {
+							return { ok: false, reason: "回滚验证：网络/层 " + tk + " 的走线集合与应用前不一致（可能发生原生分割、碎片残留或原走线段丢失），回滚未完全恢复。" };
+						}
+					}
+				}
 				return { ok: true };
 			} catch (err) {
 				return { ok: false, reason: "回滚验证重读画布失败：" + errMsg(err) };
@@ -1003,7 +1432,19 @@ var edaEsbuildExportName = (function () {
 
 		// LC-09: post-commit verification. A commit that did not throw is
 		// APPLIED_UNVERIFIED until every target is re-read and compared.
+		// R3-08: compare EVERY field the op asked to change, not just
+		// coordinates/endpoints. A field the EDA silently dropped (real
+		// EDA: fontSize 45 -> 99 drift reported APPLIED_VERIFIED) must
+		// fail verification. A field that cannot be read back at all in
+		// this EDA version (getter missing and no plain property) is
+		// skipped, never failed — unreadable is not proof of drift.
 		async function verifyAppliedAfterCommit(createdStrKeys, createdLineKeys) {
+			function numClose(curVal, expected) {
+				if (curVal === undefined || curVal === null) return true;
+				var n = Number(curVal);
+				if (!isFinite(n)) return true;
+				return Math.abs(n - Number(expected)) <= 0.01;
+			}
 			try {
 				if (resolvedAttrs.length) {
 					var fresh = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
@@ -1023,6 +1464,41 @@ var edaEsbuildExportName = (function () {
 						}
 						if (ao.rotation !== undefined && Math.abs(Number(readState(cur, "getState_Rotation", "rotation")) - Number(ao.rotation)) > 0.01) {
 							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 朝向与期望不符。" };
+						}
+						if (ao.fontSize !== undefined && !numClose(readState(cur, "getState_FontSize", "fontSize"), ao.fontSize)) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 字号与期望不符（期望 " + ao.fontSize + "，实际 " + readState(cur, "getState_FontSize", "fontSize") + "）。" };
+						}
+						if (ao.lineWidth !== undefined && !numClose(readState(cur, "getState_LineWidth", "lineWidth"), ao.lineWidth)) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 线宽与期望不符。" };
+						}
+						if (ao.layer !== undefined && !numClose(readState(cur, "getState_Layer", "layer"), ao.layer)) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 层与期望不符。" };
+						}
+						if (ao.mirror !== undefined) {
+							var mv = readState(cur, "getState_Mirror", "mirror");
+							if (mv !== undefined && mv !== null && Boolean(mv) !== Boolean(ao.mirror)) {
+								return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 镜像与期望不符。" };
+							}
+						}
+						if (ao.value !== undefined) {
+							var vv = readState(cur, "getState_Value", "value");
+							if (vv !== undefined && vv !== null && String(vv) !== String(ao.value)) {
+								return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 值与期望不符。" };
+							}
+						}
+						// R3-04: EDA stores primitiveLock but does not enforce
+						// it. The resolve/recheck steps already refuse locked
+						// targets; this closes the remaining gap: if the op did
+						// not ask to lock the object but it IS locked after
+						// commit, the modify may have run against a lock the
+						// code could not see — do not report it verified. If
+						// the op did ask to lock it, the lock must be present.
+						var lockedNow = readState(cur, "getState_PrimitiveLock", "primitiveLock") === true;
+						if (ao.primitiveLock === true && !lockedNow) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 要求锁定但锁定未生效。" };
+						}
+						if (ao.primitiveLock !== true && lockedNow) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 在提交后处于锁定状态，无法确认修改是否在锁定下执行。" };
 						}
 					}
 				}
@@ -1056,9 +1532,50 @@ var edaEsbuildExportName = (function () {
 						if (ptDist(csx, csy, expSx, expSy) > 0.01 || ptDist(cex, cey, expEx, expEy) > 0.01) {
 							return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 端点与期望不符。" };
 						}
+						// R3-08: line width and net are part of the op; verify
+						// them too. Unreadable fields are skipped, not failed.
+						if (lo.lineWidth !== undefined && !numClose(readState(curL, "getState_LineWidth", "lineWidth"), lo.lineWidth)) {
+							return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 线宽与期望不符。" };
+						}
+						if (lo.net !== undefined) {
+							var nv = readState(curL, "getState_Net", "net");
+							if (nv !== undefined && nv !== null && String(nv) !== String(lo.net)) {
+								return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 网络与期望不符。" };
+							}
+						}
+						// R3-04: same lock-drift check as for attributes.
+						var lockedNowL = readState(curL, "getState_PrimitiveLock", "primitiveLock") === true;
+						if (lo.primitiveLock === true && !lockedNowL) {
+							return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 要求锁定但锁定未生效。" };
+						}
+						if (lo.primitiveLock !== true && lockedNowL) {
+							return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 在提交后处于锁定状态，无法确认修改是否在锁定下执行。" };
+						}
 					}
-					for (var c = 0; c < createdLineKeys.length; c++) {
-						if (!keySet[createdLineKeys[c]]) return { ok: false, reason: "提交后验证：新建走线在画布上找不到了。" };
+					// R3-08: created lines are verified by full fields, not
+					// just by the geometry key: a created line whose width
+					// drifted must not pass.
+					if (createdLineKeys.length) {
+						var createdKeySet = {};
+						for (var ck = 0; ck < createdLineKeys.length; ck++) createdKeySet[createdLineKeys[ck]] = true;
+						var lineByKey = {};
+						for (var lk = 0; lk < freshLines.length; lk++) {
+							var ll = freshLines[lk];
+							lineByKey[lineKey(readState(ll, "getState_Net", "net"), readState(ll, "getState_Layer", "layer"), readState(ll, "getState_StartX", "startX"), readState(ll, "getState_StartY", "startY"), readState(ll, "getState_EndX", "endX"), readState(ll, "getState_EndY", "endY"))] = ll;
+						}
+						for (var c = 0; c < createdLineKeys.length; c++) {
+							if (!keySet[createdLineKeys[c]]) return { ok: false, reason: "提交后验证：新建走线在画布上找不到了。" };
+						}
+						for (var co2 = 0; co2 < createLines.length; co2++) {
+							var co = createLines[co2];
+							var ckey = lineKey(co.net || "", co.layer, co.startX, co.startY, co.endX, co.endY);
+							if (!createdKeySet[ckey]) continue;
+							var curC = lineByKey[ckey];
+							if (!curC) continue;
+							if (co.lineWidth !== undefined && !numClose(readState(curC, "getState_LineWidth", "lineWidth"), co.lineWidth)) {
+								return { ok: false, reason: "提交后验证：新建走线线宽与期望不符（网络 " + (co.net || "") + "）。" };
+							}
+						}
 					}
 				}
 				if (createdStrKeys.length) {
@@ -1076,6 +1593,39 @@ var edaEsbuildExportName = (function () {
 					for (var d = 0; d < createdStrKeys.length; d++) {
 						if (!strKeySet[createdStrKeys[d]]) return { ok: false, reason: "提交后验证：新建标脚字符串在画布上找不到了。" };
 					}
+					// R3-08: created strings are verified by full fields, not
+					// just by the text/position key: a string whose fontSize
+					// or lineWidth drifted must not pass.
+					var createdStrKeySet = {};
+					for (var csk = 0; csk < createdStrKeys.length; csk++) createdStrKeySet[createdStrKeys[csk]] = true;
+					var strByKey = {};
+					for (var sb = 0; sb < freshStrs.length; sb++) {
+						var sb0 = freshStrs[sb];
+						strByKey[stringKey(readState(sb0, "getState_Text", "text"), readState(sb0, "getState_X", "x"), readState(sb0, "getState_Y", "y"), readState(sb0, "getState_Layer", "layer"))] = sb0;
+					}
+					for (var so2 = 0; so2 < createStrs.length; so2++) {
+						var so = createStrs[so2];
+						var skey = stringKey(so.text || "", so.x, so.y, so.layer !== undefined ? so.layer : 3);
+						if (!createdStrKeySet[skey]) continue;
+						var curS = strByKey[skey];
+						if (!curS) continue;
+						if (so.fontSize !== undefined && !numClose(readState(curS, "getState_FontSize", "fontSize"), so.fontSize)) {
+							return { ok: false, reason: "提交后验证：新建标脚字符串字号与期望不符（\"" + (so.text || "") + "\"，期望 " + so.fontSize + "，实际 " + readState(curS, "getState_FontSize", "fontSize") + "）。" };
+						}
+						if (so.lineWidth !== undefined && !numClose(readState(curS, "getState_LineWidth", "lineWidth"), so.lineWidth)) {
+							return { ok: false, reason: "提交后验证：新建标脚字符串线宽与期望不符（\"" + (so.text || "") + "\"）。" };
+						}
+						if (so.rotation !== undefined && !numClose(readState(curS, "getState_Rotation", "rotation"), so.rotation)) {
+							return { ok: false, reason: "提交后验证：新建标脚字符串朝向与期望不符（\"" + (so.text || "") + "\"）。" };
+						}
+					}
+				}
+				// R3-07: pour rebuild verification. A rebuild whose return
+				// value looked fine but left a pour that used to have fills
+				// with none (or changed the pour defs) is a partial rebuild
+				// and must not report APPLIED_VERIFIED.
+				if (autoRebuildPours && pourRebuildCheck && !pourRebuildCheck.ok) {
+					return { ok: false, reason: "提交后验证：铺铜重建未完全完成。" + pourRebuildCheck.reason };
 				}
 				return { ok: true };
 			} catch (err) {
@@ -1129,6 +1679,16 @@ var edaEsbuildExportName = (function () {
 				if (ao.alignMode !== undefined) prop.alignMode = Number(ao.alignMode);
 				if (ao.layer !== undefined) prop.layer = Number(ao.layer);
 				if (ao.mirror !== undefined) prop.mirror = Boolean(ao.mirror);
+				// R3-05: pass through every field the op carries. The prop
+				// builder used to drop value/valueVisible/keyVisible/
+				// primitiveLock, so an op asking for them was a silent no-op
+				// while reporting success. R3-04: primitiveLock is passed
+				// through (EDA stores it; enforcement is done by the
+				// resolve/recheck/verify steps, not by trusting EDA).
+				if (ao.value !== undefined) prop.value = String(ao.value);
+				if (ao.valueVisible !== undefined) prop.valueVisible = Boolean(ao.valueVisible);
+				if (ao.keyVisible !== undefined) prop.keyVisible = Boolean(ao.keyVisible);
+				if (ao.primitiveLock !== undefined) prop.primitiveLock = Boolean(ao.primitiveLock);
 				await eda.pcb_PrimitiveAttribute.modify(item.id, prop);
 				modifiedAttrs.push(item);
 				counts.modified_attributes += 1;
@@ -1202,6 +1762,9 @@ var edaEsbuildExportName = (function () {
 						endY: Number(lo.endY)
 					};
 				if (lo.lineWidth !== undefined) lProp.lineWidth = Number(lo.lineWidth);
+				// R3-05/R3-04: pass primitiveLock through instead of dropping
+				// it (see the attribute prop builder above).
+				if (lo.primitiveLock !== undefined) lProp.primitiveLock = Boolean(lo.primitiveLock);
 				await eda.pcb_PrimitiveLine.modify(lItem.id, lProp);
 				modifiedLines.push(lItem);
 				counts.modified_lines += 1;
@@ -1255,6 +1818,50 @@ var edaEsbuildExportName = (function () {
 				rebuildAttempted = true;
 				var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 				counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+				// R3-07: the rebuild return value is not the truth. Real
+				// EDA returns one entry per pour that HAS fills and omits
+				// no-fill pours (5 pours -> return length 5 while one pour
+				// has no fills), and silently clamps a degenerate 0x0 pour
+				// to 0.0394x0.0394. Compare the post-rebuild snapshot with
+				// the pre-begin snapshot instead: a pour that had fills and
+				// now has none is a partial rebuild; a pour whose defs
+				// changed is unexpected. A pour with no fills before AND
+				// after is expected, not a failure. When the pour read API
+				// is unavailable the check stays unverified (never failed).
+				var afterPours = await snapshotPours();
+				if (pourSnapshot && afterPours) {
+					counts.pours_with_fills = 0;
+					counts.pours_without_fills = 0;
+					counts.degenerate_pours = 0;
+					for (var di = 0; di < afterPours.defs.length; di++) {
+						if ((afterPours.fillsById[afterPours.defs[di].id] || 0) > 0) counts.pours_with_fills += 1;
+						else counts.pours_without_fills += 1;
+						if (afterPours.defs[di].degenerate) counts.degenerate_pours += 1;
+					}
+					if (afterPours.defs.length !== pourSnapshot.defs.length) {
+						pourRebuildCheck = { ok: false, reason: "铺铜定义数量在重建前后变化（" + pourSnapshot.defs.length + " → " + afterPours.defs.length + "）。" };
+					} else {
+						pourRebuildCheck = { ok: true };
+						for (var pi2 = 0; pi2 < pourSnapshot.defs.length; pi2++) {
+							var pd = pourSnapshot.defs[pi2];
+							var pBefore = pourSnapshot.fillsById[pd.id] || 0;
+							var pNow = afterPours.fillsById[pd.id] || 0;
+							if (pBefore > 0 && pNow === 0) {
+								pourRebuildCheck = { ok: false, reason: "铺铜 " + (pd.id || pd.net) + " 重建前有 " + pBefore + " 处填充，重建后为 0（部分完成）。" };
+								break;
+							}
+						}
+					}
+					if (pourRebuildCheck.ok) {
+						var degenerate = [];
+						for (var dg = 0; dg < afterPours.defs.length; dg++) {
+							if (afterPours.defs[dg].degenerate) degenerate.push(afterPours.defs[dg].id || afterPours.defs[dg].net);
+						}
+						if (degenerate.length) pourRebuildCheck.degeneratePours = degenerate;
+					}
+				} else {
+					pourRebuildCheck = { ok: true, unverified: true };
+				}
 			}
 
 			throwIfAborted();
@@ -1284,12 +1891,21 @@ var edaEsbuildExportName = (function () {
 				throw unknown2;
 			}
 			if (rebuildAttempted) {
-				// R2-07/R2-08: a rebuild was attempted, so a verified geometry
-				// rollback is not a verified full rollback — pour side effects
-				// cannot be disproven (no pour read API exists). STATE_UNKNOWN.
-				var unknown3 = new Error("画布应用失败，几何修改已回滚并验证恢复；但本次已尝试铺铜重建，其回滚状态无法确认（STATE_UNKNOWN）：请人工核对铺铜后再继续。原始错误：" + errMsg(applyErr));
-				unknown3.liveState = "STATE_UNKNOWN";
-				throw unknown3;
+				// R3-07 (was R2-07/R2-08): a rebuild was attempted, so a
+				// verified geometry rollback is not automatically a verified
+				// full rollback — but it is no longer unverifiable either.
+				// pcb_PrimitivePour / pcb_PrimitivePoured read APIs exist
+				// (doc api 4.1.123, confirmed 2026-12-09), so the pour
+				// state after rollback is compared against the pre-begin
+				// snapshot: equal means the rebuild was inside the
+				// transaction and rolled back; anything else (or an
+				// unreadable snapshot) stays STATE_UNKNOWN.
+				var pr = await verifyPourRollback();
+				if (!pr.ok) {
+					var unknown3 = new Error("画布应用失败，几何修改已回滚并验证恢复；但铺铜重建的回滚状态未通过验证（STATE_UNKNOWN）：请人工核对铺铜后再继续。" + pr.reason + "原始错误：" + errMsg(applyErr));
+					unknown3.liveState = "STATE_UNKNOWN";
+					throw unknown3;
+				}
 			}
 			if (applyErr && applyErr.liveState === "CANCELLED") throw applyErr;
 			// R2-19: a verified rollback is machine-readable now.
@@ -1306,8 +1922,12 @@ var edaEsbuildExportName = (function () {
 			unknownV.liveState = "STATE_UNKNOWN";
 			throw unknownV;
 		}
-		// R2-09/R2-10: APPLIED_VERIFIED means geometry verified only.
-		// There is no pour read API, so pours are never verified here.
+		// R2-09/R2-10: APPLIED_VERIFIED means the post-commit
+		// verification passed. R3-07: pours are verified when the pour
+		// read API was available and the rebuild check passed
+		// (geometry+pour-fills); otherwise the scope stays
+		// geometry-only and poursVerified stays false.
+		var poursVerified = Boolean(autoRebuildPours && pourRebuildCheck && pourRebuildCheck.ok && !pourRebuildCheck.unverified);
 		var result = {
 			ok: true,
 			state: "APPLIED_VERIFIED",
@@ -1316,16 +1936,23 @@ var edaEsbuildExportName = (function () {
 			groupName: groupName,
 			counts: counts,
 			poursRebuilt: counts.rebuilt_pours > 0,
-			poursVerified: false,
-			verificationScope: "geometry-only",
+			poursVerified: poursVerified,
+			verificationScope: poursVerified ? "geometry+pour-fills" : "geometry-only",
 			skipped: skippedOps,
 			batchId: batchId,
 			pcbUuid: pcbUuid,
 			payloadHash: payloadHash
 		};
 		if (batchIdDerived) result.batchIdDerived = true;
+		if (pourRebuildCheck && pourRebuildCheck.degeneratePours && pourRebuildCheck.degeneratePours.length) {
+			result.degeneratePours = pourRebuildCheck.degeneratePours;
+		}
+		// R3-02: report first, then store, so the registry copy also
+		// carries the report outcome (serverReported / reportError).
+		var reportOutcome = await reportLiveApplyResult(result);
+		result.serverReported = reportOutcome.ok;
+		if (!reportOutcome.ok) result.reportError = reportOutcome.error;
 		storeLiveBatch(result);
-		await reportLiveApplyResult(result);
 		return result;
 		})();
 		inFlightMap.set(batchId, execPromise);
@@ -1344,7 +1971,15 @@ var edaEsbuildExportName = (function () {
 					} else if (typeof liveBridgeRequest === "function") {
 						report = liveBridgeRequest("/api/live/freeze", "POST", { pcb_uuid: pcbUuid, batch_id: batchId, reason: err.message || String(err) });
 					}
-					if (report && typeof report.catch === "function") report.catch(function () {});
+					// R3-02: a failed freeze report is recorded, not swallowed:
+					// otherwise the board is frozen locally while the server
+					// never learns about it.
+					if (report && typeof report.catch === "function") report.catch(function (freezeErr) {
+						try {
+							liveReportFailures.push({ batchId: batchId, pcbUuid: pcbUuid, state: "STATE_UNKNOWN", at: Date.now() / 1000, error: errMsg(freezeErr), kind: "freeze-report" });
+							while (liveReportFailures.length > 20) liveReportFailures.shift();
+						} catch (_) {}
+					});
 				} catch (_) {}
 			}
 			throw err;
@@ -1425,8 +2060,28 @@ var edaEsbuildExportName = (function () {
 					var cx = Number(readState(cur, "getState_X", "x"));
 					var cy = Number(readState(cur, "getState_Y", "y"));
 					var rot = Number(readState(cur, "getState_Rotation", "rotation"));
+					// R3-08: reconcile compares the same full fields as the
+					// post-commit verification. Unreadable fields are skipped;
+					// a readable field that matches neither new nor old makes
+					// the whole batch STATE_UNKNOWN (it is neither applied nor
+					// rolled back).
+					var closeOrUnreadable = function (getter, prop, expected) {
+						var v = readState(cur, getter, prop);
+						if (v === undefined || v === null || !isFinite(Number(v))) return true;
+						return Math.abs(Number(v) - Number(expected)) <= 0.01;
+					};
+					var sameOrUnreadable = function (getter, prop, expected) {
+						var v = readState(cur, getter, prop);
+						if (v === undefined || v === null) return true;
+						return String(v) === String(expected);
+					};
 					var isNew = Math.abs(cx - Number(aOp.x)) <= 0.01 && Math.abs(cy - Number(aOp.y)) <= 0.01
-						&& (aOp.rotation === undefined || Math.abs(rot - Number(aOp.rotation)) <= 0.01);
+						&& (aOp.rotation === undefined || Math.abs(rot - Number(aOp.rotation)) <= 0.01)
+						&& (aOp.fontSize === undefined || closeOrUnreadable("getState_FontSize", "fontSize", aOp.fontSize))
+						&& (aOp.lineWidth === undefined || closeOrUnreadable("getState_LineWidth", "lineWidth", aOp.lineWidth))
+						&& (aOp.layer === undefined || closeOrUnreadable("getState_Layer", "layer", aOp.layer))
+						&& (aOp.mirror === undefined || sameOrUnreadable("getState_Mirror", "mirror", Boolean(aOp.mirror)))
+						&& (aOp.value === undefined || sameOrUnreadable("getState_Value", "value", aOp.value));
 					var isOld = aOp.oldX !== undefined && aOp.oldY !== undefined && ptDist(cx, cy, aOp.oldX, aOp.oldY) <= 0.01
 						&& (aOp.oldRotation === undefined || Math.abs(rot - Number(aOp.oldRotation)) <= 0.01);
 					if (isNew) verdicts.push("new");
@@ -1456,6 +2111,15 @@ var edaEsbuildExportName = (function () {
 					var lOp = modLines[mi];
 					var curL = lOp.primitiveId ? byId[String(lOp.primitiveId)] : null;
 					var ends = curL ? lineEnds(curL) : null;
+					// R3-08: matchNew also requires the line width to match
+					// (when the op sets one); a readable width that drifted is
+					// neither new nor old.
+					var widthMatchesNew = function (l) {
+						if (lOp.lineWidth === undefined) return true;
+						var w = readState(l, "getState_LineWidth", "lineWidth");
+						if (w === undefined || w === null || !isFinite(Number(w))) return true;
+						return Math.abs(Number(w) - Number(lOp.lineWidth)) <= 0.01;
+					};
 					var matchNew = function (e) {
 						return (ptDist(e.sx, e.sy, lOp.startX, lOp.startY) <= 0.01 && ptDist(e.ex, e.ey, lOp.endX, lOp.endY) <= 0.01)
 							|| (ptDist(e.sx, e.sy, lOp.endX, lOp.endY) <= 0.01 && ptDist(e.ex, e.ey, lOp.startX, lOp.startY) <= 0.01);
@@ -1474,20 +2138,31 @@ var edaEsbuildExportName = (function () {
 					if (!curL) {
 						return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 在画布上找不到了。" };
 					}
-					if (matchNew(ends)) verdicts.push("new");
+					if (matchNew(ends) && widthMatchesNew(curL)) verdicts.push("new");
 					else if (matchOld(ends)) verdicts.push("old");
-					else return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 端点既非期望新值也非旧值。" };
+					else return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 端点/线宽既非期望新值也非旧值。" };
 				}
 				if (createLines.length) {
-					var lineKeySet = {};
+					var lineByKey = {};
 					for (var ki = 0; ki < allLines.length; ki++) {
 						var kl = allLines[ki];
-						lineKeySet[lineKey(readState(kl, "getState_Net", "net"), readState(kl, "getState_Layer", "layer"), readState(kl, "getState_StartX", "startX"), readState(kl, "getState_StartY", "startY"), readState(kl, "getState_EndX", "endX"), readState(kl, "getState_EndY", "endY"))] = true;
+						lineByKey[lineKey(readState(kl, "getState_Net", "net"), readState(kl, "getState_Layer", "layer"), readState(kl, "getState_StartX", "startX"), readState(kl, "getState_StartY", "startY"), readState(kl, "getState_EndX", "endX"), readState(kl, "getState_EndY", "endY"))] = kl;
 					}
+					var lineKeySet = {};
+					for (var kk in lineByKey) lineKeySet[kk] = true;
 					for (var cl2 = 0; cl2 < createLines.length; cl2++) {
 						var co = createLines[cl2];
 						var ckey = lineKey(co.net || "", co.layer, co.startX, co.startY, co.endX, co.endY);
-						verdicts.push(lineKeySet[ckey] ? "new" : "old");
+						if (!lineKeySet[ckey]) { verdicts.push("old"); continue; }
+						// R3-08: present by geometry but with a drifted width is
+						// neither applied nor rolled back.
+						if (co.lineWidth !== undefined) {
+							var w = readState(lineByKey[ckey], "getState_LineWidth", "lineWidth");
+							if (w !== undefined && w !== null && isFinite(Number(w)) && Math.abs(Number(w) - Number(co.lineWidth)) > 0.01) {
+								return { state: "STATE_UNKNOWN", reason: "对账失败：新建走线线宽与期望不符（网络 " + (co.net || "") + "）。" };
+							}
+						}
+						verdicts.push("new");
 					}
 				}
 			}
@@ -1496,15 +2171,30 @@ var edaEsbuildExportName = (function () {
 					return { state: "STATE_UNKNOWN", reason: "对账重读失败：pcb_PrimitiveString.getAll 不可用。" };
 				}
 				var allStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
-				var strKeySet = {};
+				var strByKey = {};
 				for (var si2 = 0; si2 < allStrs.length; si2++) {
 					var ss = allStrs[si2];
-					strKeySet[stringKey(readState(ss, "getState_Text", "text"), readState(ss, "getState_X", "x"), readState(ss, "getState_Y", "y"), readState(ss, "getState_Layer", "layer"))] = true;
+					strByKey[stringKey(readState(ss, "getState_Text", "text"), readState(ss, "getState_X", "x"), readState(ss, "getState_Y", "y"), readState(ss, "getState_Layer", "layer"))] = ss;
 				}
+				var strKeySet = {};
+				for (var sk in strByKey) strKeySet[sk] = true;
 				for (var cs2 = 0; cs2 < createStrs.length; cs2++) {
 					var so = createStrs[cs2];
 					var skey = stringKey(so.text || "", so.x, so.y, so.layer !== undefined ? so.layer : 3);
-					verdicts.push(strKeySet[skey] ? "new" : "old");
+					if (!strKeySet[skey]) { verdicts.push("old"); continue; }
+					// R3-08: present by key but with drifted fields is neither
+					// applied nor rolled back.
+					var curS = strByKey[skey];
+					var drifted = function (getter, prop, expected) {
+						if (expected === undefined) return false;
+						var v = readState(curS, getter, prop);
+						if (v === undefined || v === null || !isFinite(Number(v))) return false;
+						return Math.abs(Number(v) - Number(expected)) > 0.01;
+					};
+					if (drifted("getState_FontSize", "fontSize", so.fontSize) || drifted("getState_LineWidth", "lineWidth", so.lineWidth) || drifted("getState_Rotation", "rotation", so.rotation)) {
+						return { state: "STATE_UNKNOWN", reason: "对账失败：新建标脚字符串字段与期望不符（\"" + (so.text || "") + "\"）。" };
+					}
+					verdicts.push("new");
 				}
 			}
 			if (!verdicts.length) return { state: "APPLIED_VERIFIED", reason: "无可比对的修改项" };
@@ -1544,6 +2234,17 @@ var edaEsbuildExportName = (function () {
 
 	function registerLiveRpcServices() {
 		if (rpcRegistered) return;
+		// R3-03: registration failures used to be swallowed by an empty
+		// catch, so lp_live_apply could be silently unregistered while
+		// the workbench believed it was live. Warn loudly instead: an
+		// unregistered RPC is unreachable from outside the iframe.
+		var warnRpc = function (msg) {
+			try {
+				if (typeof console !== "undefined" && console && typeof console.warn === "function") {
+					console.warn("[LayoutPolish] " + msg);
+				}
+			} catch (_) {}
+		};
 		try {
 			if (eda.sys_MessageBus && typeof eda.sys_MessageBus.rpcService === "function") {
 				eda.sys_MessageBus.rpcService(RPC_LIVE_CONTEXT, function () {
@@ -1563,8 +2264,12 @@ var edaEsbuildExportName = (function () {
 					return liveNavigate(payload);
 				});
 				rpcRegistered = true;
+			} else {
+				warnRpc("当前环境未提供 sys_MessageBus.rpcService，lp_live_apply 等 Live Canvas RPC 服务无法注册（从扩展 iframe 之外调用将不可达）。");
 			}
-		} catch (_) {}
+		} catch (e) {
+			warnRpc("注册 Live Canvas RPC 服务失败：" + errMsg(e) + "；lp_live_apply 可能不可达，请检查扩展是否已激活。");
+		}
 	}
 
 	async function handshakeBridgeToken() {
