@@ -320,6 +320,25 @@ class TestLiveCanvasJsContracts(unittest.TestCase):
         for marker in ("oldFontSize", "R4-01"):
             self.assertIn(marker, self.iframe_html)
 
+    def test_round4_rollback_full_fields_in_both_copies(self) -> None:
+        # R4-02 (follow-up to D-R4-01): verifyRollback compares all fields
+        # the op sets in both JS copies, using the recheck snapshot
+        # (item.preBegin) as primary evidence and the op's old* values
+        # as fallback; the old "未恢复到原坐标" / "未恢复到原端点"
+        # reasons (which blamed only coordinates) are gone.
+        for src in (self.app_js, self.dist_js):
+            for marker in (
+                "R4-02",
+                "_rbFieldProblem",
+                "preBegin",
+                "旧值未记录，无法确认是否恢复",
+            ):
+                self.assertIn(marker, src, f"missing R4-02 marker {marker!r}")
+            self.assertNotIn("未恢复到原坐标。", src)
+            self.assertNotIn("未恢复到原端点。", src)
+        for marker in ("R4-02", "_rbFieldProblem"):
+            self.assertIn(marker, self.iframe_html)
+
     def test_round3_polygon_validator_consistent(self) -> None:
         # R3-06: the complexPolygon gate is identical in app.js and the
         # generated iframe (whitespace-normalized); dist carries the same
@@ -360,8 +379,8 @@ class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
             timeout=180,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        # 60 third-round cases + 6 fourth-round (D-R4-01) cases.
-        self.assertIn("66/66 passed", res.stdout)
+        # 60 third-round cases + 6 fourth-round (D-R4-01) cases + 6 R4-02 cases.
+        self.assertIn("72/72 passed", res.stdout)
 
 
 @slow_test

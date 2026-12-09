@@ -1351,6 +1351,22 @@
               throw new Error("目标丝印在应用过程中已被移动（" + (item.op.designator || item.id) + "），已中止并回滚。");
             }
           }
+          // R4-02: snapshot the observed pre-modify field values. The
+          // recheck already re-reads the whole target right before the
+          // modify; recording it here gives verifyRollback a ground
+          // truth that does not depend on the op carrying old values
+          // (legacy/hand-built ops carry only oldX/oldY).
+          item.preBegin = {
+            x: readEdaState(cur, "getState_X", "x"),
+            y: readEdaState(cur, "getState_Y", "y"),
+            rotation: readEdaState(cur, "getState_Rotation", "rotation"),
+            fontSize: readEdaState(cur, "getState_FontSize", "fontSize"),
+            lineWidth: readEdaState(cur, "getState_LineWidth", "lineWidth"),
+            layer: readEdaState(cur, "getState_Layer", "layer"),
+            mirror: readEdaState(cur, "getState_Mirror", "mirror"),
+            value: readEdaState(cur, "getState_Value", "value"),
+            primitiveLock: readEdaState(cur, "getState_PrimitiveLock", "primitiveLock"),
+          };
         };
         const recheckLineBeforeModify = async (item) => {
           const fresh = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
@@ -1369,6 +1385,15 @@
             const rev = ptDist2d(csx, csy, lo.oldEndX, lo.oldEndY) <= 2.5 && ptDist2d(cex, cey, lo.oldStartX, lo.oldStartY) <= 2.5;
             if (!fwd && !rev) throw new Error("目标走线在应用过程中已被移动（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
           }
+          // R4-02: same pre-modify snapshot as for attributes (see above).
+          item.preBegin = {
+            startX: readEdaState(cur, "getState_StartX", "startX"),
+            startY: readEdaState(cur, "getState_StartY", "startY"),
+            endX: readEdaState(cur, "getState_EndX", "endX"),
+            endY: readEdaState(cur, "getState_EndY", "endY"),
+            lineWidth: readEdaState(cur, "getState_LineWidth", "lineWidth"),
+            primitiveLock: readEdaState(cur, "getState_PrimitiveLock", "primitiveLock"),
+          };
         };
 
         // LC-02: a rollback is only claimed after it is verified by
@@ -1381,6 +1406,66 @@
         // user simply moved an object mid-apply).
         // Unverifiable rollback => STATE_UNKNOWN, never "已回滚".
         const verifyRollback = async () => {
+          // R4-02: verifyRollback must compare ALL fields the op sets,
+          // symmetric with verifyAppliedAfterCommit and reconcile's isOld
+          // (D-R4-01). The old code only compared oldX/oldY (attributes)
+          // and old endpoints (lines), so a rollback that restored the
+          // coordinates but left a drifted fontSize / lineWidth was
+          // falsely reported as verified.
+          //
+          // The primary evidence is the pre-modify snapshot recorded by
+          // recheckAttrBeforeModify / recheckLineBeforeModify
+          // (item.preBegin): the field values this code itself observed
+          // on the live canvas milliseconds before the modify. That
+          // makes rollback verification independent of the op carrying
+          // old values — legacy/hand-built ops (oldX/oldY only) are
+          // provable too, so a genuinely restored canvas is not
+          // misreported as STATE_UNKNOWN (round-2 I7: a failed batch
+          // must stay retryable after a verified rollback). The op's
+          // recorded old values are only a fallback, used when the
+          // snapshot has no value for a field (e.g. unreadable at
+          // recheck). When neither a snapshot nor an old value exists
+          // for a field the op sets, that field's rollback is
+          // unprovable and the rollback is STATE_UNKNOWN, never
+          // verified. Unreadable fields are skipped, never failed —
+          // unreadable is not proof of drift.
+          const _rbNum = (cur, getter, prop, snapVal, oldVal, newVal) => {
+            if (newVal === undefined) return { skip: true };
+            const v = readEdaState(cur, getter, prop);
+            if (v === undefined || v === null || !Number.isFinite(Number(v))) return { skip: true };
+            const n = Number(v);
+            if (snapVal !== undefined && Number.isFinite(Number(snapVal))) {
+              return Math.abs(n - Number(snapVal)) <= 0.01
+                ? { ok: true }
+                : { ok: false, problem: "未恢复到修改前的值（修改前 " + snapVal + "，实际 " + v + "）" };
+            }
+            if (oldVal !== undefined) {
+              return Math.abs(n - Number(oldVal)) <= 0.01
+                ? { ok: true }
+                : { ok: false, problem: "未恢复到原值（原值 " + oldVal + "，实际 " + v + "）" };
+            }
+            return { ok: false, problem: "旧值未记录，无法确认是否恢复（实际 " + v + "）" };
+          };
+          const _rbSame = (cur, getter, prop, snapVal, oldVal, newVal) => {
+            if (newVal === undefined) return { skip: true };
+            const v = readEdaState(cur, getter, prop);
+            if (v === undefined || v === null) return { skip: true };
+            if (snapVal !== undefined) {
+              return String(v) === String(snapVal)
+                ? { ok: true }
+                : { ok: false, problem: "未恢复到修改前的值（修改前 " + snapVal + "，实际 " + v + "）" };
+            }
+            if (oldVal !== undefined) {
+              return String(v) === String(oldVal)
+                ? { ok: true }
+                : { ok: false, problem: "未恢复到原值（原值 " + oldVal + "，实际 " + v + "）" };
+            }
+            return { ok: false, problem: "旧值未记录，无法确认是否恢复（实际 " + v + "）" };
+          };
+          const _rbFieldProblem = (fieldLabel, r) => {
+            if (r.skip || r.ok) return null;
+            return fieldLabel + r.problem;
+          };
           try {
             if (modifiedAttrs.length) {
               const fresh = (await edaApi.pcb_PrimitiveAttribute.getAll()) || [];
@@ -1393,13 +1478,46 @@
                 const cur = byId[item.id];
                 if (!cur) return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 在画布上找不到了。" };
                 const ao = item.op;
-                if (ao.oldX !== undefined && ao.oldY !== undefined) {
+                const label = item.op.designator || item.id;
+                const snap = item.preBegin || {};
+                // All mismatched fields are named in one reason (like
+                // reconcile's drift report), not just the first one.
+                const problems = [];
+                if (snap.x !== undefined && snap.y !== undefined) {
+                  const cx = Number(readEdaState(cur, "getState_X", "x"));
+                  const cy = Number(readEdaState(cur, "getState_Y", "y"));
+                  if (ptDist2d(cx, cy, snap.x, snap.y) > 0.01) {
+                    problems.push("坐标未恢复到修改前的值（修改前 (" + snap.x + "," + snap.y + ")，实际 (" + cx + "," + cy + ")）");
+                  }
+                } else if (ao.oldX !== undefined && ao.oldY !== undefined) {
                   const cx = Number(readEdaState(cur, "getState_X", "x"));
                   const cy = Number(readEdaState(cur, "getState_Y", "y"));
                   if (ptDist2d(cx, cy, ao.oldX, ao.oldY) > 0.01) {
-                    return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 未恢复到原坐标。" };
+                    problems.push("坐标未恢复到原值（原值 (" + ao.oldX + "," + ao.oldY + ")，实际 (" + cx + "," + cy + ")）");
                   }
+                } else {
+                  problems.push("坐标旧值未记录，无法确认坐标是否恢复");
                 }
+                const fieldChecks = [
+                  ["角度", _rbNum(cur, "getState_Rotation", "rotation", snap.rotation, ao.oldRotation, ao.rotation)],
+                  ["字号", _rbNum(cur, "getState_FontSize", "fontSize", snap.fontSize, ao.oldFontSize, ao.fontSize)],
+                  ["线宽", _rbNum(cur, "getState_LineWidth", "lineWidth", snap.lineWidth, ao.oldLineWidth, ao.lineWidth)],
+                  ["层", _rbNum(cur, "getState_Layer", "layer", snap.layer, ao.oldLayer, ao.layer)],
+                  ["镜像", _rbSame(cur, "getState_Mirror", "mirror", snap.mirror, ao.oldMirror === undefined ? undefined : Boolean(ao.oldMirror), ao.mirror === undefined ? undefined : Boolean(ao.mirror))],
+                  ["值", _rbSame(cur, "getState_Value", "value", snap.value, ao.oldValue, ao.value)],
+                ];
+                for (const [fieldLabel, r] of fieldChecks) {
+                  const p = _rbFieldProblem(fieldLabel, r);
+                  if (p) problems.push(p);
+                }
+                // R3-04: the recheck refused locked targets, so the
+                // snapshot lock is false; a lock present after rollback
+                // means the canvas was not restored to its pre-begin state.
+                const curLock = readEdaState(cur, "getState_PrimitiveLock", "primitiveLock") === true;
+                if (curLock !== (snap.primitiveLock === true)) {
+                  problems.push("锁定状态未恢复到修改前（修改前 " + (snap.primitiveLock === true ? "已锁定" : "未锁定") + "，实际 " + (curLock ? "已锁定" : "未锁定") + "）");
+                }
+                if (problems.length) return { ok: false, reason: "回滚验证：丝印 " + label + " " + problems.join("；") + "。" };
               }
             }
             if (modifiedLines.length) {
@@ -1413,14 +1531,28 @@
                 const cur = byId[item.id];
                 if (!cur) return { ok: false, reason: "回滚验证：走线 " + (item.op.primitiveId || item.op.net) + " 在画布上找不到了。" };
                 const lo = item.op;
-                if (lo.oldStartX === undefined || lo.oldEndX === undefined) continue;
+                const label = item.op.primitiveId || item.op.net;
+                const snap = item.preBegin || {};
+                const problems = [];
                 const csx = Number(readEdaState(cur, "getState_StartX", "startX"));
                 const csy = Number(readEdaState(cur, "getState_StartY", "startY"));
                 const cex = Number(readEdaState(cur, "getState_EndX", "endX"));
                 const cey = Number(readEdaState(cur, "getState_EndY", "endY"));
-                const fwd = ptDist2d(csx, csy, lo.oldStartX, lo.oldStartY) <= 0.01 && ptDist2d(cex, cey, lo.oldEndX, lo.oldEndY) <= 0.01;
-                const rev = ptDist2d(csx, csy, lo.oldEndX, lo.oldEndY) <= 0.01 && ptDist2d(cex, cey, lo.oldStartX, lo.oldStartY) <= 0.01;
-                if (!fwd && !rev) return { ok: false, reason: "回滚验证：走线 " + (item.op.primitiveId || item.op.net) + " 未恢复到原端点。" };
+                const matchEnds = (sx, sy, ex, ey) => (ptDist2d(csx, csy, sx, sy) <= 0.01 && ptDist2d(cex, cey, ex, ey) <= 0.01) || (ptDist2d(csx, csy, ex, ey) <= 0.01 && ptDist2d(cex, cey, sx, sy) <= 0.01);
+                if (snap.startX !== undefined && snap.endX !== undefined) {
+                  if (!matchEnds(snap.startX, snap.startY, snap.endX, snap.endY)) problems.push("端点未恢复到修改前的值（修改前 (" + snap.startX + "," + snap.startY + ")->(" + snap.endX + "," + snap.endY + ")，实际 (" + csx + "," + csy + ")->(" + cex + "," + cey + ")）");
+                } else if (lo.oldStartX !== undefined && lo.oldEndX !== undefined) {
+                  if (!matchEnds(lo.oldStartX, lo.oldStartY, lo.oldEndX, lo.oldEndY)) problems.push("端点未恢复到原值（原值 (" + lo.oldStartX + "," + lo.oldStartY + ")->(" + lo.oldEndX + "," + lo.oldEndY + ")，实际 (" + csx + "," + csy + ")->(" + cex + "," + cey + ")）");
+                } else {
+                  problems.push("端点旧值未记录，无法确认端点是否恢复");
+                }
+                const wp = _rbFieldProblem("线宽", _rbNum(cur, "getState_LineWidth", "lineWidth", snap.lineWidth, lo.oldLineWidth, lo.lineWidth));
+                if (wp) problems.push(wp);
+                const curLock = readEdaState(cur, "getState_PrimitiveLock", "primitiveLock") === true;
+                if (curLock !== (snap.primitiveLock === true)) {
+                  problems.push("锁定状态未恢复到修改前（修改前 " + (snap.primitiveLock === true ? "已锁定" : "未锁定") + "，实际 " + (curLock ? "已锁定" : "未锁定") + "）");
+                }
+                if (problems.length) return { ok: false, reason: "回滚验证：走线 " + label + " " + problems.join("；") + "。" };
               }
             }
             if (createdStringKeys.length) {

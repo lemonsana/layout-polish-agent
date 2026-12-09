@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /* Third-round Live Canvas regression suite (D-R3-01..D-R3-08) plus
- * fourth-round D-R4-01 (reconcile isOld full-field comparison).
+ * fourth-round D-R4-01 (reconcile isOld full-field comparison) and R4-02
+ * (verifyRollback full-field comparison against the recheck snapshot).
  *
  * Code under test: byte-identical excerpts of the FIXED shipped code
  * (extract_live_apply_fix3.py) from ~/workspace/live-canvas-fix3:
@@ -193,7 +194,10 @@ class FakeEda {
     const t = this.canvas.attrs.find((a) => a.primitiveId === id);
     if (!t) throw new Error('attribute not found: ' + id);
     const prev = deepClone(t);
-    this._inverse(() => { const i = this.canvas.attrs.findIndex((a) => a.primitiveId === id); if (i >= 0) this.canvas.attrs[i] = prev; });
+    // R4-02: a partial rollback model — the inverse restores everything
+    // except the fontSize, i.e. EDA rolled the coordinates back but left
+    // a drifted fontSize behind. verifyRollback must catch it.
+    this._inverse(() => { const i = this.canvas.attrs.findIndex((a) => a.primitiveId === id); if (i >= 0) { const kept = this.opts.rollbackLeavesAttrFontSize ? this.canvas.attrs[i].fontSize : undefined; this.canvas.attrs[i] = prev; if (kept !== undefined) this.canvas.attrs[i].fontSize = kept; } });
     Object.assign(t, { x: prop.x, y: prop.y, rotation: prop.rotation });
     if (prop.fontSize !== undefined) t.fontSize = this.opts.driftFontSizeTo !== undefined ? this.opts.driftFontSizeTo : prop.fontSize;
     if (prop.lineWidth !== undefined) t.lineWidth = prop.lineWidth;
@@ -217,7 +221,9 @@ class FakeEda {
     const t = this.canvas.lines.find((l) => l.primitiveId === id);
     if (!t) throw new Error('line not found: ' + id);
     const prev = deepClone(t);
-    this._inverse(() => { const i = this.canvas.lines.findIndex((l) => l.primitiveId === id); if (i >= 0) this.canvas.lines[i] = prev; });
+    // R4-02: partial rollback model for lines — the inverse restores the
+    // endpoints but leaves a drifted lineWidth behind.
+    this._inverse(() => { const i = this.canvas.lines.findIndex((l) => l.primitiveId === id); if (i >= 0) { const kept = this.opts.rollbackLeavesLineWidth ? this.canvas.lines[i].lineWidth : undefined; this.canvas.lines[i] = prev; if (kept !== undefined) this.canvas.lines[i].lineWidth = kept; } });
     Object.assign(t, { startX: prop.startX, startY: prop.startY, endX: prop.endX, endY: prop.endY });
     if (prop.lineWidth !== undefined) t.lineWidth = prop.lineWidth;
     if (prop.primitiveLock !== undefined) t.primitiveLock = prop.primitiveLock;
@@ -315,7 +321,10 @@ function baseOps(batchId, pcbUuid) {
     batch_id: batchId,
     pcb_uuid: pcbUuid,
     modify_attributes: [
-      { primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, x: 110, y: 110, rotation: 0, fontSize: 45, lineWidth: 6, alignMode: 3, layer: 3, mirror: false },
+      // R4-02: the fixture carries the old field values exactly as the
+      // production builders do (canvas_ops.py / chamfer.py), so a genuine
+      // rollback is provable; a legacy op without them is covered by R4-02c.
+      { primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, oldRotation: 0, oldFontSize: 35, oldLineWidth: 6, oldLayer: 3, oldMirror: false, x: 110, y: 110, rotation: 0, fontSize: 45, lineWidth: 6, alignMode: 3, layer: 3, mirror: false },
     ],
     create_strings: [],
     modify_lines: [],
@@ -342,8 +351,8 @@ function chamferOps(batchId, pcbUuid) {
   o.modify_attributes = [];
   o.command = 'chamfer';
   o.modify_lines = [
-    { primitiveId: 'line-h', net: 'NET1', layer: 1, lineWidth: 10, oldStartX: 0, oldStartY: 0, oldEndX: 100, oldEndY: 0, startX: 0, startY: 0, endX: 90, endY: 0 },
-    { primitiveId: 'line-v', net: 'NET1', layer: 1, lineWidth: 10, oldStartX: 100, oldStartY: 0, oldEndX: 100, oldEndY: 100, startX: 100, startY: 10, endX: 100, endY: 100 },
+    { primitiveId: 'line-h', net: 'NET1', layer: 1, lineWidth: 10, oldLineWidth: 10, oldStartX: 0, oldStartY: 0, oldEndX: 100, oldEndY: 0, startX: 0, startY: 0, endX: 90, endY: 0 },
+    { primitiveId: 'line-v', net: 'NET1', layer: 1, lineWidth: 10, oldLineWidth: 10, oldStartX: 100, oldStartY: 0, oldEndX: 100, oldEndY: 100, startX: 100, startY: 10, endX: 100, endY: 100 },
   ];
   o.create_lines = [{ net: 'NET1', layer: 1, startX: 90, startY: 0, endX: 100, endY: 10, lineWidth: 10, primitiveLock: false }];
   o.rebuild_pours = true;
@@ -815,6 +824,66 @@ async function main() {
       record('R4-01c', copy, 'reconcile: width-only line drift -> STATE_UNKNOWN (reason names line width); rolled back -> ROLLBACK_VERIFIED',
         applied.ok && rApplied.state === 'APPLIED_VERIFIED' && rDrift.state === 'STATE_UNKNOWN' && /线宽/.test(rDrift.reason || '') && rOld.state === 'ROLLBACK_VERIFIED',
         `applied=${applied.ok} appliedState=${rApplied.state} drifted=${rDrift.state} rolledBack=${rOld.state} reason=${rDrift.reason}`);
+    }
+    // ---- R4-02: verifyRollback must compare ALL fields the op sets, not
+    // just coordinates/endpoints (same defect class as D-R4-01, but in the
+    // apply path's rollback verification). A rollback that restores the
+    // coordinates but leaves a drifted fontSize/lineWidth was falsely
+    // reported ROLLBACK_VERIFIED. The rollback is forced by an injected
+    // commit failure; the fake EDA's partial-rollback options model EDA
+    // restoring everything except one field.
+    {
+      const s = makeSession();
+      const op = { primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, oldRotation: 0, oldFontSize: 45, oldLineWidth: 6, oldLayer: 3, oldMirror: false, x: 100, y: 100, rotation: 0, fontSize: 60, lineWidth: 6, alignMode: 3, layer: 3, mirror: false };
+      const ops = baseOps('b-r402a', 'pcb-uuid-1');
+      ops.modify_attributes = [op];
+      const fakePartial = new FakeEda({ commitThrows: true, rollbackLeavesAttrFontSize: true });
+      fakePartial.canvas.attrs[0].fontSize = 45; // pre-apply canvas state
+      const outPartial = await callApply(s, fakePartial, ops);
+      const fakeFull = new FakeEda({ commitThrows: true });
+      fakeFull.canvas.attrs[0].fontSize = 45;
+      const outFull = await callApply(makeSession(), fakeFull, ops);
+      record('R4-02a', copy, 'verifyRollback: rollback restoring coords but not fontSize -> STATE_UNKNOWN (reason names fontSize); genuine full rollback -> ROLLBACK_VERIFIED',
+        !outPartial.ok && outPartial.liveState === 'STATE_UNKNOWN' && /字号/.test(outPartial.error || '') && !outFull.ok && outFull.liveState === 'ROLLBACK_VERIFIED',
+        `partial=${outPartial.liveState} err=${outPartial.error} full=${outFull.liveState}`);
+    }
+    {
+      const s = makeSession();
+      const lineOp = { primitiveId: 'line-1', net: 'NET1', layer: 1, lineWidth: 12, oldStartX: 0, oldStartY: 0, oldEndX: 100, oldEndY: 0, oldLineWidth: 10, startX: 0, startY: 0, endX: 100, endY: 0 };
+      const ops = baseOps('b-r402b', 'pcb-uuid-1');
+      ops.modify_attributes = [];
+      ops.modify_lines = [lineOp];
+      const fakePartial = new FakeEda({ commitThrows: true, rollbackLeavesLineWidth: true });
+      const outPartial = await callApply(s, fakePartial, ops);
+      const fakeFull = new FakeEda({ commitThrows: true });
+      const outFull = await callApply(makeSession(), fakeFull, ops);
+      record('R4-02b', copy, 'verifyRollback: rollback restoring endpoints but not lineWidth -> STATE_UNKNOWN (reason names line width); genuine full rollback -> ROLLBACK_VERIFIED',
+        !outPartial.ok && outPartial.liveState === 'STATE_UNKNOWN' && /线宽/.test(outPartial.error || '') && !outFull.ok && outFull.liveState === 'ROLLBACK_VERIFIED',
+        `partial=${outPartial.liveState} err=${outPartial.error} full=${outFull.liveState}`);
+    }
+    {
+      // Legacy op shape (round-4 drivers): no old field values, only
+      // oldX/oldY. The op.old*-only rule would have made even a genuine
+      // rollback unprovable (STATE_UNKNOWN) and frozen the board — the
+      // round-2 I7 regression. With the recheck snapshot as primary
+      // evidence, the genuine rollback IS provable (snapshot fontSize 45
+      // == restored 45) and stays retryable, while a partial rollback
+      // that leaves the fontSize drifted is still caught.
+      const s = makeSession();
+      const legacyOp = { primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, x: 100, y: 100, rotation: 0, fontSize: 60, lineWidth: 6, alignMode: 3, layer: 3, mirror: false };
+      const opsFull = baseOps('b-r402c', 'pcb-uuid-1');
+      opsFull.modify_attributes = [Object.assign({}, legacyOp)];
+      const fakeFull = new FakeEda({ commitThrows: true });
+      fakeFull.canvas.attrs[0].fontSize = 45;
+      const outFull = await callApply(s, fakeFull, opsFull);
+      const opsPartial = baseOps('b-r402c2', 'pcb-uuid-1');
+      opsPartial.modify_attributes = [Object.assign({}, legacyOp)];
+      const fakePartial = new FakeEda({ commitThrows: true, rollbackLeavesAttrFontSize: true });
+      fakePartial.canvas.attrs[0].fontSize = 45;
+      const outPartial = await callApply(makeSession(), fakePartial, opsPartial);
+      record('R4-02c', copy, 'verifyRollback: legacy op without recorded old values is provable via the recheck snapshot (genuine rollback -> ROLLBACK_VERIFIED); partial rollback still -> STATE_UNKNOWN naming fontSize',
+        !outFull.ok && outFull.liveState === 'ROLLBACK_VERIFIED' && !outPartial.ok && outPartial.liveState === 'STATE_UNKNOWN' && /字号/.test(outPartial.error || ''),
+        `full=${outFull.liveState} partial=${outPartial.liveState} err=${outPartial.error}`);
     }
   }
 
