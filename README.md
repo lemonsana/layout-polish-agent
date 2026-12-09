@@ -169,8 +169,9 @@ python -m layout_polish.cli serve --open
 
 - **画布直连实时修改模式（Live Canvas Mode，v0.9.0 新增）**：在嘉立创 EDA 弹窗工程选择器置顶提供 **`当前画布（实时直连）`**（同时完整保留本地 `.eprj3` 磁盘写回模式），支持**「全在线」云端工程与本地工程通用、无需关闭重开工程**：
   - 优先经 `eda.sys_FileManager.getProjectFile` 抓取当前工程（含 `.esch2` 原理图 + `.epcb2` PCB），无下载权限时自动降级为 `getDocumentSource` + `getDocumentFootprintSources`（及组件焊盘回退）保障 M1/M2/M3/M5 零门槛直连；
-  - M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角在单次原子命令组（`beginCommandGroup` / `commitCommandGroup` / `rollbackCommandGroup`）中实时修改当前画布，支持 **`Ctrl+Z` 一键撤销** 与异常自动回滚，M2 倒角影响铺铜时支持自动调用 `rebuildAllCopperRegions()` 重建铺铜；
-  - 应用成功后自动重新抓取画布快照，支持一键生成 **前后对比红线报告**；M1–M5 体检卡片与明细列表中的带坐标条目支持点击 **「⌖ 定位」** 调用 `navigateToCoordinates` 直接将画布视图居中跳转到问题点。
+  - M1 丝印重排、M1 排针标脚、M2 安全 45° 倒角在单次原子命令组（`beginCommandGroup` / `commitCommandGroup` / `rollbackCommandGroup`）中实时修改当前画布，支持 **`Ctrl+Z` 一键撤销**；异常时回滚并重读验证恢复，回滚失败或提交后验证失败时标记 `STATE_UNKNOWN` 并冻结后续应用（需人工核对画布，绝不谎称“已自动回滚”），M2 倒角影响铺铜时支持自动调用 `rebuildAllCopperRegions()` 重建铺铜（仅实际重建成功才报告 `poursRebuilt: true`）；
+  - 应用成功后自动重新抓取画布快照，支持一键生成 **前后对比红线报告**（快照抓取失败时标记 `APPLIED_UNVERIFIED` 并明确提示“已提交但未验证”，不冒充已验证）；M1–M5 体检卡片与明细列表中的带坐标条目支持点击 **「⌖ 定位」** 调用 `navigateToCoordinates` 直接将画布视图居中跳转到问题点。
+  - 暂不支持实时创建过孔：含 `create_vias` 的 Live 应用会在解析阶段被明确拒绝（请改用磁盘写回），绝不静默丢弃；`pcb_PrimitiveVia.create` 是否存在、签名如何尚未经 `lceda-pro doc api` 核实，待 Windows 端核实后再补实现。每份 `canvas_ops` 带 `batch_id`（UUID）与 `pcb_uuid`，重试同一批次直接返回首次结果而不重放，跨板应用会被拒绝。
 - **居中浮动工作台与按需轻量桥接**：采用 `eda.sys_IFrame.openIFrame` 打开可调大小独立浮动弹窗（`Alt+Shift+L` 呼出，绝不关闭原生右侧面板），本地桥接采用按需轻量启停（无开机自启后台）并强制 `X-LayoutPolish-Token` 鉴权与 `Origin` 白名单；执行 `python scripts/build_eext.py --no-refresh-logo` 打包为 `dist/layout-polish-agent_v0.9.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」导入（勾选「允许外部交互」与「显示在顶部菜单」）即可使用。
 
 ### 多厂商大模型横向兼容评测（T6 · 12 家预设，已实测 2 家）

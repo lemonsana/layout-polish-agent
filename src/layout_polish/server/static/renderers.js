@@ -91,6 +91,21 @@
     return el("span", "badge" + (tone ? " " + tone : ""), text);
   }
 
+  // LC-11: "unverified" is a distinct state — the group was applied but
+  // the after-snapshot could not be captured, so the apply is unverified.
+  // It must not render as a plain green "已应用到画布" badge.
+  function liveStateBadgeText(meta, res) {
+    if (!meta.live_mode) return res.dry_run ? "预览" : "已写回";
+    if (meta.live_applied === "unverified") return "已提交但未验证";
+    return meta.live_applied ? "已应用到画布" : "画布直连预览";
+  }
+
+  function liveStateBadgeTone(meta, res) {
+    if (!meta.live_mode) return res.dry_run ? "warn" : "ok";
+    if (meta.live_applied === "unverified") return "warn";
+    return meta.live_applied ? "ok" : "warn";
+  }
+
   function metricRow(label, sub, pillText, tone) {
     const row = el("div", "metric-row");
     const left = el("div", "metric-name");
@@ -725,8 +740,9 @@
   function renderLiveAppliedBanner(liveRes, meta, actions) {
     const wrap = el("div", "live-applied-banner");
     const head = el("div", "live-applied-head");
-    head.appendChild(el("span", "", "✓ 已实时应用到当前画布"));
-    head.appendChild(badge("支持 Ctrl+Z 撤销", "ok"));
+    const unverified = meta && meta.live_apply_state === "APPLIED_UNVERIFIED";
+    head.appendChild(el("span", "", unverified ? "⚠ 已提交但未验证" : "✓ 已实时应用到当前画布"));
+    head.appendChild(badge(unverified ? "未能抓取应用后快照" : "支持 Ctrl+Z 撤销", unverified ? "warn" : "ok"));
     wrap.appendChild(head);
 
     const c = (liveRes && liveRes.counts) || {};
@@ -789,12 +805,8 @@
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "丝印全局自动排版 (M1)"));
-      const stateBadgeText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const stateBadgeTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const stateBadgeText = liveStateBadgeText(meta, res);
+      const stateBadgeTone = liveStateBadgeTone(meta, res);
       head.appendChild(badge(stateBadgeText, stateBadgeTone));
       card.appendChild(head);
 
@@ -895,12 +907,8 @@
       head.appendChild(el("span", "", "排针/接口功能丝印标脚 (M1)"));
       const hr = el("div", "card-head-right");
       hr.appendChild(badge("语义: " + (b.semantic_source || res.vendor || "rules"), "accent"));
-      const pinStateText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const pinStateTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const pinStateText = liveStateBadgeText(meta, res);
+      const pinStateTone = liveStateBadgeTone(meta, res);
       hr.appendChild(badge(pinStateText, pinStateTone));
       head.appendChild(hr);
       card.appendChild(head);
@@ -978,12 +986,8 @@
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "安全 45° 自动倒角 (M2)"));
-      const chStateText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const chStateTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const chStateText = liveStateBadgeText(meta, res);
+      const chStateTone = liveStateBadgeTone(meta, res);
       head.appendChild(badge(chStateText, chStateTone));
       card.appendChild(head);
 

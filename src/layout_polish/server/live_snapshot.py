@@ -173,8 +173,12 @@ def _match_active_pcb(
                 return idx, pcb_doc_uuids[idx] or want_uuid, warnings
 
     if len(pcbs) > 1 and (want_uuid or want_name):
-        warnings.append(
-            f"未能按当前激活板卡（name={pcb_name!r}, uuid={pcb_uuid!r}）精确匹配多板工程，已默认选中第一块 PCB：{pcbs[0].title}"
+        # LC-07: never silently default to the first PCB in a multi-PCB
+        # project when the caller asked for a specific board. The old
+        # fallback applied one board's edits to another board's canvas.
+        raise ValueError(
+            f"未能按当前激活板卡（name={pcb_name!r}, uuid={pcb_uuid!r}）精确匹配多板工程，"
+            "已拒绝默认选中第一块 PCB，请确认当前激活的 PCB 后重新抓取快照"
         )
     return 0, pcb_doc_uuids[0] or want_uuid, warnings
 
@@ -362,6 +366,9 @@ class LiveSnapshotManager:
         self._lock = threading.Lock()
         self._snapshots: dict[str, LiveSnapshot] = {}
         self._order: list[str] = []
+        # LC-12: snapshots referenced by a not-yet-applied Live Canvas op
+        # are pinned so FIFO eviction cannot drop their before-baseline.
+        self._pinned: set[str] = set()
         atexit.register(self.cleanup_all)
 
     def _new_snapshot_id(self) -> str:
@@ -382,12 +389,46 @@ class LiveSnapshotManager:
             self._snapshots[snap.snapshot_id] = snap
             self._order.append(snap.snapshot_id)
             while len(self._order) > self.max_retained:
-                old_id = self._order.pop(0)
-                old_snap = self._snapshots.pop(old_id, None)
+                # LC-12: skip pinned snapshots; if every retained snapshot
+                # is pinned, retention is allowed to exceed max_retained
+                # rather than evicting a pending op's before-baseline.
+                victim = next((sid for sid in self._order if sid not in self._pinned), None)
+                if victim is None:
+                    break
+                self._order.remove(victim)
+                old_snap = self._snapshots.pop(victim, None)
                 if old_snap is not None:
                     evict_dirs.append(old_snap.root_dir)
         for d in evict_dirs:
             self._safe_rmtree(d)
+
+    def pin_snapshot(self, snapshot_id: str) -> bool:
+        """Pin a snapshot so eviction skips it (LC-12). Returns False if unknown."""
+        clean = snapshot_id.strip()
+        if clean.startswith(LIVE_PROJECT_PREFIX):
+            clean = clean[len(LIVE_PROJECT_PREFIX):]
+        if not _SNAPSHOT_ID_RE.match(clean):
+            return False
+        with self._lock:
+            if clean not in self._snapshots:
+                return False
+            self._pinned.add(clean)
+            return True
+
+    def unpin_snapshot(self, snapshot_id: str) -> bool:
+        """Release a pin set by :meth:`pin_snapshot`. Returns False if it was not pinned."""
+        clean = snapshot_id.strip()
+        if clean.startswith(LIVE_PROJECT_PREFIX):
+            clean = clean[len(LIVE_PROJECT_PREFIX):]
+        with self._lock:
+            if clean in self._pinned:
+                self._pinned.discard(clean)
+                return True
+            return False
+
+    def pinned_snapshot_ids(self) -> list[str]:
+        with self._lock:
+            return [sid for sid in self._order if sid in self._pinned]
 
     def get(self, snapshot_id: str) -> LiveSnapshot | None:
         clean = snapshot_id.strip()
@@ -414,6 +455,7 @@ class LiveSnapshotManager:
             return False
         with self._lock:
             snap = self._snapshots.pop(clean, None)
+            self._pinned.discard(clean)
             if clean in self._order:
                 self._order.remove(clean)
         if snap is not None:
@@ -426,6 +468,7 @@ class LiveSnapshotManager:
             snaps = list(self._snapshots.values())
             self._snapshots.clear()
             self._order.clear()
+            self._pinned.clear()
         for snap in snaps:
             self._safe_rmtree(snap.root_dir)
         return len(snaps)

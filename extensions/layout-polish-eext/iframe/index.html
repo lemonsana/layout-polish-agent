@@ -2685,6 +2685,21 @@ body.win-gesture {
     return el("span", "badge" + (tone ? " " + tone : ""), text);
   }
 
+  // LC-11: "unverified" is a distinct state — the group was applied but
+  // the after-snapshot could not be captured, so the apply is unverified.
+  // It must not render as a plain green "已应用到画布" badge.
+  function liveStateBadgeText(meta, res) {
+    if (!meta.live_mode) return res.dry_run ? "预览" : "已写回";
+    if (meta.live_applied === "unverified") return "已提交但未验证";
+    return meta.live_applied ? "已应用到画布" : "画布直连预览";
+  }
+
+  function liveStateBadgeTone(meta, res) {
+    if (!meta.live_mode) return res.dry_run ? "warn" : "ok";
+    if (meta.live_applied === "unverified") return "warn";
+    return meta.live_applied ? "ok" : "warn";
+  }
+
   function metricRow(label, sub, pillText, tone) {
     const row = el("div", "metric-row");
     const left = el("div", "metric-name");
@@ -3319,8 +3334,9 @@ body.win-gesture {
   function renderLiveAppliedBanner(liveRes, meta, actions) {
     const wrap = el("div", "live-applied-banner");
     const head = el("div", "live-applied-head");
-    head.appendChild(el("span", "", "✓ 已实时应用到当前画布"));
-    head.appendChild(badge("支持 Ctrl+Z 撤销", "ok"));
+    const unverified = meta && meta.live_apply_state === "APPLIED_UNVERIFIED";
+    head.appendChild(el("span", "", unverified ? "⚠ 已提交但未验证" : "✓ 已实时应用到当前画布"));
+    head.appendChild(badge(unverified ? "未能抓取应用后快照" : "支持 Ctrl+Z 撤销", unverified ? "warn" : "ok"));
     wrap.appendChild(head);
 
     const c = (liveRes && liveRes.counts) || {};
@@ -3383,12 +3399,8 @@ body.win-gesture {
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "丝印全局自动排版 (M1)"));
-      const stateBadgeText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const stateBadgeTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const stateBadgeText = liveStateBadgeText(meta, res);
+      const stateBadgeTone = liveStateBadgeTone(meta, res);
       head.appendChild(badge(stateBadgeText, stateBadgeTone));
       card.appendChild(head);
 
@@ -3489,12 +3501,8 @@ body.win-gesture {
       head.appendChild(el("span", "", "排针/接口功能丝印标脚 (M1)"));
       const hr = el("div", "card-head-right");
       hr.appendChild(badge("语义: " + (b.semantic_source || res.vendor || "rules"), "accent"));
-      const pinStateText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const pinStateTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const pinStateText = liveStateBadgeText(meta, res);
+      const pinStateTone = liveStateBadgeTone(meta, res);
       hr.appendChild(badge(pinStateText, pinStateTone));
       head.appendChild(hr);
       card.appendChild(head);
@@ -3572,12 +3580,8 @@ body.win-gesture {
       const card = el("div", "card");
       const head = el("div", "card-head");
       head.appendChild(el("span", "", "安全 45° 自动倒角 (M2)"));
-      const chStateText = meta.live_mode
-        ? (meta.live_applied ? "已应用到画布" : "画布直连预览")
-        : (res.dry_run ? "预览" : "已写回");
-      const chStateTone = meta.live_mode
-        ? (meta.live_applied ? "ok" : "warn")
-        : (res.dry_run ? "warn" : "ok");
+      const chStateText = liveStateBadgeText(meta, res);
+      const chStateTone = liveStateBadgeTone(meta, res);
       head.appendChild(badge(chStateText, chStateTone));
       card.appendChild(head);
 
@@ -3998,6 +4002,9 @@ body.win-gesture {
   let bridgeLiveSupported = true;
   let startingBridge = false;
   let busy = false;
+  let liveApplyAbortController = null;
+  // LC-08: batch_id -> first apply result, for exact-retry replay.
+  const appliedLiveBatches = new Map();
   let sessionToken = typeof window.__LP_SESSION_TOKEN__ === "string" ? window.__LP_SESSION_TOKEN__.trim() : "";
   let manualToken = "";
   let handshakePromise = null;
@@ -4222,6 +4229,17 @@ body.win-gesture {
     if (direct) {
       const dVal = String(readEdaState(direct, "getState_Value", "value") || "");
       if (!op.designator || dVal === String(op.designator)) {
+        // LC-05: a direct ID hit must also verify the old coordinates,
+        // exactly like lines do. An ID reused by a rebuilt object (same
+        // designator, different position) must not be modified blindly.
+        if (op.oldX !== undefined && op.oldY !== undefined) {
+          const cx = Number(readEdaState(direct, "getState_X", "x"));
+          const cy = Number(readEdaState(direct, "getState_Y", "y"));
+          if (ptDist2d(cx, cy, op.oldX, op.oldY) <= 2.5) {
+            return { target: direct, matchedBy: "id" };
+          }
+          return { target: null, reason: "ID 命中的丝印坐标已变化（原坐标 " + op.oldX + ", " + op.oldY + "，当前 " + cx + ", " + cy + "），可能为重建对象，已拒绝误改" };
+        }
         return { target: direct, matchedBy: "id" };
       }
     }
@@ -4236,13 +4254,31 @@ body.win-gesture {
       if (op.layer !== undefined && Number(readEdaState(a, "getState_Layer", "layer")) !== Number(op.layer)) return false;
       return true;
     });
-    if (cands.length === 1) return { target: cands[0], matchedBy: "designator" };
+    // LC-05: a designator fallback may only hit a candidate whose old
+    // coordinates are within tolerance of the op's old coordinates. A
+    // same-designator object created after the original was deleted must
+    // never be silently modified ("同名不同物").
+    const coordOk = (c) => {
+      if (op.oldX === undefined || op.oldY === undefined) return true;
+      return ptDist2d(readEdaState(c, "getState_X", "x"), readEdaState(c, "getState_Y", "y"), op.oldX, op.oldY) <= 5.0;
+    };
+    if (cands.length === 1) {
+      if (!coordOk(cands[0])) {
+        return { target: null, reason: "位号 " + wantDes + " 的唯一候选坐标与原坐标不符，可能为同名不同物，已拒绝误改" };
+      }
+      return { target: cands[0], matchedBy: "designator" };
+    }
     if (cands.length > 1) {
       if (op.parentPrimitiveId) {
         const byParent = cands.filter(
           (c) => String(readEdaState(c, "getState_ParentPrimitiveId", "parentPrimitiveId") || "") === String(op.parentPrimitiveId)
         );
-        if (byParent.length === 1) return { target: byParent[0], matchedBy: "parent" };
+        if (byParent.length === 1) {
+          if (!coordOk(byParent[0])) {
+            return { target: null, reason: "位号 " + wantDes + " 的父对象候选坐标与原坐标不符，已拒绝误改" };
+          }
+          return { target: byParent[0], matchedBy: "parent" };
+        }
       }
       if (op.oldX !== undefined && op.oldY !== undefined) {
         const near = cands.filter(
@@ -4404,19 +4440,56 @@ body.win-gesture {
       if (!edaApi) {
         throw new Error("当前不在嘉立创 EDA 扩展环境中，无法直接修改画布。");
       }
+      // LC-14: cooperative cancellation. The Studio caller supplies an
+      // AbortSignal via opts.signal; when absent, cancellation is simply
+      // unavailable (RPC payloads cannot carry a signal).
+      const signal = opts && opts.signal ? opts.signal : null;
+      const throwIfAborted = () => {
+        if (signal && signal.aborted) {
+          const abortErr = new Error("已取消画布应用");
+          abortErr.liveState = "CANCELLED";
+          throw abortErr;
+        }
+      };
+      const msgOf = (e) => (e && e.message ? e.message : String(e));
       const rebuildPours = opts && opts.rebuildPours !== undefined
         ? Boolean(opts.rebuildPours)
         : Boolean(canvasOps && canvasOps.rebuild_pours);
+
+      // LC-08: exact-retry replay. A retry of the same batch (same
+      // batch_id) returns the first result without touching the canvas.
+      // This MUST run before any resolution or context check: after a
+      // lost response the canvas already holds the applied values, so
+      // re-resolving against the old coordinates would reject the retry
+      // instead of replaying it.
+      const batchId = canvasOps && canvasOps.batch_id ? String(canvasOps.batch_id) : "";
+      if (batchId && appliedLiveBatches.has(batchId)) {
+        return Object.assign({}, appliedLiveBatches.get(batchId), { replayedFromBatch: true });
+      }
 
       if (edaApi.pcb_Document && typeof edaApi.pcb_Document.beginCommandGroup === "function") {
         const ctx = await directGetLiveContext(edaApi);
         if (!ctx.isPcbActive) {
           throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
         }
+        // LC-07: refuse to apply one board's ops to another board. Ops
+        // without a pcb_uuid (older payloads) skip the check.
+        if (canvasOps && canvasOps.pcb_uuid && ctx.pcbUuid && String(canvasOps.pcb_uuid) !== String(ctx.pcbUuid)) {
+          throw new Error("当前激活 PCB 与快照生成的 PCB 不一致（快照板 " + canvasOps.pcb_uuid + "，当前板 " + ctx.pcbUuid + "），已拒绝应用。");
+        }
         const modAttrs = Array.isArray(canvasOps.modify_attributes) ? canvasOps.modify_attributes : [];
         const createStrs = Array.isArray(canvasOps.create_strings) ? canvasOps.create_strings : [];
         const modLines = Array.isArray(canvasOps.modify_lines) ? canvasOps.modify_lines : [];
         const createLines = Array.isArray(canvasOps.create_lines) ? canvasOps.create_lines : [];
+        const createVias = Array.isArray(canvasOps.create_vias) ? canvasOps.create_vias : [];
+        // LC-01: pcb_PrimitiveVia.create is NOT verified in lceda-pro doc
+        // api (no reference exists anywhere in this repo). Refuse outright
+        // instead of silently dropping the vias and reporting ok:true.
+        // Do NOT implement via creation from a guessed signature: when doc
+        // api confirms the API, add the create loop and count created_vias.
+        if (createVias.length) {
+          throw new Error("当前 Live Canvas 不支持实时创建过孔（本次包含 " + createVias.length + " 个 create_vias），请改用磁盘写回；已拒绝应用，未修改画布。");
+        }
 
         const resolvedAttrs = [];
         const skippedOps = [];
@@ -4430,9 +4503,11 @@ body.win-gesture {
           for (const aOp of modAttrs) {
             const aRes = resolveLiveAttrTarget(aOp, attrsById, allAttrs);
             if (!aRes.target) throw new Error("丝印属性匹配失败：" + aRes.reason);
+            // LC-04: locked attributes abort the whole batch, exactly like
+            // locked lines below. Silently skipping them while reporting
+            // success was a partial apply reported as a full success.
             if (readEdaState(aRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
-              skippedOps.push("已跳过画布锁定丝印：" + (aOp.designator || aOp.primitiveId));
-              continue;
+              throw new Error("目标丝印在画布上已锁定，无法安全重排：" + (aOp.designator || aOp.primitiveId));
             }
             resolvedAttrs.push({
               id: String(readEdaState(aRes.target, "getState_PrimitiveId", "primitiveId")),
@@ -4465,11 +4540,201 @@ body.win-gesture {
           }
         }
 
+        throwIfAborted();
         const groupName = String(canvasOps.command_group_name || "LayoutPolish 实时画布修改");
-        const grpRes = await edaApi.pcb_Document.beginCommandGroup(groupName);
-        const groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
-        if (!groupId) throw new Error("开启画布命令组失败，已中止修改。");
 
+        const stringKey = (text, x, y, layer) => [String(text), Number(x).toFixed(4), Number(y).toFixed(4), Number(layer)].join("|");
+        const lineKey = (net, layer, sx, sy, ex, ey) => {
+          const a = [Number(sx).toFixed(4), Number(sy).toFixed(4)].join(",");
+          const b = [Number(ex).toFixed(4), Number(ey).toFixed(4)].join(",");
+          const ends = a <= b ? a + "->" + b : b + "->" + a;
+          return [String(net || ""), Number(layer), ends].join("|");
+        };
+
+        // LC-06: re-read the target right before each modify. Resolution
+        // happened before beginCommandGroup; the user may have edited the
+        // canvas in between (TOCTOU). Any drift aborts the whole batch.
+        const recheckAttrBeforeModify = async (item) => {
+          const fresh = (await edaApi.pcb_PrimitiveAttribute.getAll()) || [];
+          const cur = fresh.find((a) => String(readEdaState(a, "getState_PrimitiveId", "primitiveId") || "") === item.id);
+          if (!cur) throw new Error("目标丝印在应用过程中已失效（" + (item.op.designator || item.id) + "），已中止并回滚。");
+          if (readEdaState(cur, "getState_PrimitiveLock", "primitiveLock") === true) {
+            throw new Error("目标丝印在应用过程中被锁定（" + (item.op.designator || item.id) + "），已中止并回滚。");
+          }
+          const ao = item.op;
+          if (ao.oldX !== undefined && ao.oldY !== undefined) {
+            const cx = Number(readEdaState(cur, "getState_X", "x"));
+            const cy = Number(readEdaState(cur, "getState_Y", "y"));
+            if (ptDist2d(cx, cy, ao.oldX, ao.oldY) > 2.5) {
+              throw new Error("目标丝印在应用过程中已被移动（" + (item.op.designator || item.id) + "），已中止并回滚。");
+            }
+          }
+        };
+        const recheckLineBeforeModify = async (item) => {
+          const fresh = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+          const cur = fresh.find((l) => String(readEdaState(l, "getState_PrimitiveId", "primitiveId") || "") === item.id);
+          if (!cur) throw new Error("目标走线在应用过程中已失效（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+          if (readEdaState(cur, "getState_PrimitiveLock", "primitiveLock") === true) {
+            throw new Error("目标走线在应用过程中被锁定（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+          }
+          const lo = item.op;
+          if (lo.oldStartX !== undefined && lo.oldEndX !== undefined) {
+            const csx = Number(readEdaState(cur, "getState_StartX", "startX"));
+            const csy = Number(readEdaState(cur, "getState_StartY", "startY"));
+            const cex = Number(readEdaState(cur, "getState_EndX", "endX"));
+            const cey = Number(readEdaState(cur, "getState_EndY", "endY"));
+            const fwd = ptDist2d(csx, csy, lo.oldStartX, lo.oldStartY) <= 2.5 && ptDist2d(cex, cey, lo.oldEndX, lo.oldEndY) <= 2.5;
+            const rev = ptDist2d(csx, csy, lo.oldEndX, lo.oldEndY) <= 2.5 && ptDist2d(cex, cey, lo.oldStartX, lo.oldStartY) <= 2.5;
+            if (!fwd && !rev) throw new Error("目标走线在应用过程中已被移动（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+          }
+        };
+
+        // LC-02: a rollback is only claimed after it is verified by
+        // re-reading every target THIS batch actually modified and
+        // comparing with its old value, and by confirming every object
+        // this batch created is gone again. Targets the batch never
+        // touched are NOT verified: a user edit to them between resolve
+        // and modify is the user's own state, not a rollback failure
+        // (verifying them would wrongly report STATE_UNKNOWN when the
+        // user simply moved an object mid-apply).
+        // Unverifiable rollback => STATE_UNKNOWN, never "已回滚".
+        const verifyRollback = async () => {
+          try {
+            if (modifiedAttrs.length) {
+              const fresh = (await edaApi.pcb_PrimitiveAttribute.getAll()) || [];
+              const byId = {};
+              fresh.forEach((a) => {
+                const id = String(readEdaState(a, "getState_PrimitiveId", "primitiveId") || "");
+                if (id) byId[id] = a;
+              });
+              for (const item of modifiedAttrs) {
+                const cur = byId[item.id];
+                if (!cur) return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 在画布上找不到了。" };
+                const ao = item.op;
+                if (ao.oldX !== undefined && ao.oldY !== undefined) {
+                  const cx = Number(readEdaState(cur, "getState_X", "x"));
+                  const cy = Number(readEdaState(cur, "getState_Y", "y"));
+                  if (ptDist2d(cx, cy, ao.oldX, ao.oldY) > 0.01) {
+                    return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 未恢复到原坐标。" };
+                  }
+                }
+              }
+            }
+            if (modifiedLines.length) {
+              const freshLines = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+              const byId = {};
+              freshLines.forEach((l) => {
+                const id = String(readEdaState(l, "getState_PrimitiveId", "primitiveId") || "");
+                if (id) byId[id] = l;
+              });
+              for (const item of modifiedLines) {
+                const cur = byId[item.id];
+                if (!cur) return { ok: false, reason: "回滚验证：走线 " + (item.op.primitiveId || item.op.net) + " 在画布上找不到了。" };
+                const lo = item.op;
+                if (lo.oldStartX === undefined || lo.oldEndX === undefined) continue;
+                const csx = Number(readEdaState(cur, "getState_StartX", "startX"));
+                const csy = Number(readEdaState(cur, "getState_StartY", "startY"));
+                const cex = Number(readEdaState(cur, "getState_EndX", "endX"));
+                const cey = Number(readEdaState(cur, "getState_EndY", "endY"));
+                const fwd = ptDist2d(csx, csy, lo.oldStartX, lo.oldStartY) <= 0.01 && ptDist2d(cex, cey, lo.oldEndX, lo.oldEndY) <= 0.01;
+                const rev = ptDist2d(csx, csy, lo.oldEndX, lo.oldEndY) <= 0.01 && ptDist2d(cex, cey, lo.oldStartX, lo.oldStartY) <= 0.01;
+                if (!fwd && !rev) return { ok: false, reason: "回滚验证：走线 " + (item.op.primitiveId || item.op.net) + " 未恢复到原端点。" };
+              }
+            }
+            if (createdStringKeys.length && edaApi.pcb_PrimitiveString && typeof edaApi.pcb_PrimitiveString.getAll === "function") {
+              const freshStrs = (await edaApi.pcb_PrimitiveString.getAll()) || [];
+              const keySet = {};
+              freshStrs.forEach((s) => {
+                keySet[stringKey(readEdaState(s, "getState_Text", "text"), readEdaState(s, "getState_X", "x"), readEdaState(s, "getState_Y", "y"), readEdaState(s, "getState_Layer", "layer"))] = true;
+              });
+              for (const k of createdStringKeys) {
+                if (keySet[k]) return { ok: false, reason: "回滚验证：新建标脚字符串未被回滚删除。" };
+              }
+            }
+            if (createdLineKeys.length) {
+              const freshLines = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+              const keySet = {};
+              freshLines.forEach((l) => {
+                keySet[lineKey(readEdaState(l, "getState_Net", "net"), readEdaState(l, "getState_Layer", "layer"), readEdaState(l, "getState_StartX", "startX"), readEdaState(l, "getState_StartY", "startY"), readEdaState(l, "getState_EndX", "endX"), readEdaState(l, "getState_EndY", "endY"))] = true;
+              });
+              for (const k of createdLineKeys) {
+                if (keySet[k]) return { ok: false, reason: "回滚验证：新建走线未被回滚删除。" };
+              }
+            }
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "回滚验证重读画布失败：" + msgOf(err) };
+          }
+        };
+
+        // LC-09: post-commit verification. A commit that did not throw is
+        // APPLIED_UNVERIFIED until every target is re-read and compared.
+        const verifyAppliedAfterCommit = async (createdStrKeys, createdLineKeys) => {
+          try {
+            if (resolvedAttrs.length) {
+              const fresh = (await edaApi.pcb_PrimitiveAttribute.getAll()) || [];
+              const byId = {};
+              fresh.forEach((a) => {
+                const id = String(readEdaState(a, "getState_PrimitiveId", "primitiveId") || "");
+                if (id) byId[id] = a;
+              });
+              for (const item of resolvedAttrs) {
+                const cur = byId[item.id];
+                if (!cur) return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 在画布上找不到了。" };
+                const ao = item.op;
+                if (Math.abs(Number(readEdaState(cur, "getState_X", "x")) - Number(ao.x)) > 0.01
+                  || Math.abs(Number(readEdaState(cur, "getState_Y", "y")) - Number(ao.y)) > 0.01) {
+                  return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 坐标与期望不符。" };
+                }
+                if (ao.rotation !== undefined && Math.abs(Number(readEdaState(cur, "getState_Rotation", "rotation")) - Number(ao.rotation)) > 0.01) {
+                  return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 朝向与期望不符。" };
+                }
+              }
+            }
+            if (resolvedLines.length || createdLineKeys.length) {
+              const freshLines = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+              const byId = {};
+              const keySet = new Set();
+              freshLines.forEach((l) => {
+                const id = String(readEdaState(l, "getState_PrimitiveId", "primitiveId") || "");
+                if (id) byId[id] = l;
+                keySet.add(lineKey(readEdaState(l, "getState_Net", "net"), readEdaState(l, "getState_Layer", "layer"), readEdaState(l, "getState_StartX", "startX"), readEdaState(l, "getState_StartY", "startY"), readEdaState(l, "getState_EndX", "endX"), readEdaState(l, "getState_EndY", "endY")));
+              });
+              for (const item of resolvedLines) {
+                const cur = byId[item.id];
+                if (!cur) return { ok: false, reason: "提交后验证：走线 " + (item.op.primitiveId || item.op.net) + " 在画布上找不到了。" };
+                const lo = item.op;
+                const csx = Number(readEdaState(cur, "getState_StartX", "startX"));
+                const csy = Number(readEdaState(cur, "getState_StartY", "startY"));
+                const cex = Number(readEdaState(cur, "getState_EndX", "endX"));
+                const cey = Number(readEdaState(cur, "getState_EndY", "endY"));
+                const expSx = item.reversed ? Number(lo.endX) : Number(lo.startX);
+                const expSy = item.reversed ? Number(lo.endY) : Number(lo.startY);
+                const expEx = item.reversed ? Number(lo.startX) : Number(lo.endX);
+                const expEy = item.reversed ? Number(lo.startY) : Number(lo.endY);
+                if (ptDist2d(csx, csy, expSx, expSy) > 0.01 || ptDist2d(cex, cey, expEx, expEy) > 0.01) {
+                  return { ok: false, reason: "提交后验证：走线 " + (item.op.primitiveId || item.op.net) + " 端点与期望不符。" };
+                }
+              }
+              for (const key of createdLineKeys) {
+                if (!keySet.has(key)) return { ok: false, reason: "提交后验证：新建走线在画布上找不到了。" };
+              }
+            }
+            if (createdStrKeys.length && edaApi.pcb_PrimitiveString && typeof edaApi.pcb_PrimitiveString.getAll === "function") {
+              const freshStrs = (await edaApi.pcb_PrimitiveString.getAll()) || [];
+              const keySet = new Set(freshStrs.map((s) => stringKey(readEdaState(s, "getState_Text", "text"), readEdaState(s, "getState_X", "x"), readEdaState(s, "getState_Y", "y"), readEdaState(s, "getState_Layer", "layer"))));
+              for (const key of createdStrKeys) {
+                if (!keySet.has(key)) return { ok: false, reason: "提交后验证：新建标脚字符串在画布上找不到了。" };
+              }
+            }
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "提交后验证重读画布失败：" + msgOf(err) };
+          }
+        };
+
+        let groupId = null;
+        let rebuildSucceeded = false;
         const counts = {
           modified_attributes: 0,
           created_strings: 0,
@@ -4478,8 +4743,25 @@ body.win-gesture {
           rebuilt_pours: 0,
           fallback_matched: 0,
         };
+        const createdStringKeys = [];
+        const createdLineKeys = [];
+        // LC-02: only targets this batch actually modified are rollback-
+        // verified (see verifyRollback). Populated after each successful
+        // modify; created keys above serve the same role for creations.
+        const modifiedAttrs = [];
+        const modifiedLines = [];
         try {
+          const grpRes = await edaApi.pcb_Document.beginCommandGroup(groupName);
+          groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
+          if (!groupId) throw new Error("开启画布命令组失败，已中止修改。");
+          // LC-07: the board may have switched between resolve and begin.
+          const ctxAfterBegin = await directGetLiveContext(edaApi);
+          if (canvasOps && canvasOps.pcb_uuid && ctxAfterBegin.pcbUuid && String(canvasOps.pcb_uuid) !== String(ctxAfterBegin.pcbUuid)) {
+            throw new Error("应用开始后激活 PCB 已切换，已中止并回滚。");
+          }
           for (const item of resolvedAttrs) {
+            throwIfAborted();
+            await recheckAttrBeforeModify(item);
             const ao = item.op;
             const prop = { x: Number(ao.x), y: Number(ao.y), rotation: Number(ao.rotation) };
             if (ao.fontSize !== undefined) prop.fontSize = Number(ao.fontSize);
@@ -4488,10 +4770,30 @@ body.win-gesture {
             if (ao.layer !== undefined) prop.layer = Number(ao.layer);
             if (ao.mirror !== undefined) prop.mirror = Boolean(ao.mirror);
             await edaApi.pcb_PrimitiveAttribute.modify(item.id, prop);
+            modifiedAttrs.push(item);
             counts.modified_attributes += 1;
             if (item.matchedBy !== "id") counts.fallback_matched += 1;
           }
+          // LC-08: skip strings that already exist on the canvas (the
+          // in-memory batch registry below covers exact retries; this scan
+          // covers retries after a workbench reload). getAll may be
+          // unavailable in some sandboxes — then dedup is skipped safely.
+          let existingStringKeys = null;
+          if (createStrs.length && edaApi.pcb_PrimitiveString && typeof edaApi.pcb_PrimitiveString.getAll === "function") {
+            try {
+              const allStrs = (await edaApi.pcb_PrimitiveString.getAll()) || [];
+              existingStringKeys = new Set(allStrs.map((s) => stringKey(readEdaState(s, "getState_Text", "text"), readEdaState(s, "getState_X", "x"), readEdaState(s, "getState_Y", "y"), readEdaState(s, "getState_Layer", "layer"))));
+            } catch (_) {
+              existingStringKeys = null;
+            }
+          }
           for (const so of createStrs) {
+            throwIfAborted();
+            const key = stringKey(so.text || "", so.x, so.y, so.layer !== undefined ? so.layer : 3);
+            if (existingStringKeys && existingStringKeys.has(key)) {
+              skippedOps.push("已跳过已存在的标脚字符串：" + (so.text || "") + "（" + so.x + ", " + so.y + "）");
+              continue;
+            }
             await edaApi.pcb_PrimitiveString.create(
               Number(so.layer !== undefined ? so.layer : 3),
               Number(so.x),
@@ -4508,18 +4810,38 @@ body.win-gesture {
               Boolean(so.primitiveLock)
             );
             counts.created_strings += 1;
+            createdStringKeys.push(key);
+            if (existingStringKeys) existingStringKeys.add(key);
           }
           for (const lItem of resolvedLines) {
+            throwIfAborted();
+            await recheckLineBeforeModify(lItem);
             const lo = lItem.op;
             const lProp = lItem.reversed
               ? { startX: Number(lo.endX), startY: Number(lo.endY), endX: Number(lo.startX), endY: Number(lo.startY) }
               : { startX: Number(lo.startX), startY: Number(lo.startY), endX: Number(lo.endX), endY: Number(lo.endY) };
             if (lo.lineWidth !== undefined) lProp.lineWidth = Number(lo.lineWidth);
             await edaApi.pcb_PrimitiveLine.modify(lItem.id, lProp);
+            modifiedLines.push(lItem);
             counts.modified_lines += 1;
             if (lItem.matchedBy !== "id") counts.fallback_matched += 1;
           }
+          let existingLineKeys = null;
+          if (createLines.length) {
+            try {
+              const allLines = (await edaApi.pcb_PrimitiveLine.getAll()) || [];
+              existingLineKeys = new Set(allLines.map((l) => lineKey(readEdaState(l, "getState_Net", "net"), readEdaState(l, "getState_Layer", "layer"), readEdaState(l, "getState_StartX", "startX"), readEdaState(l, "getState_StartY", "startY"), readEdaState(l, "getState_EndX", "endX"), readEdaState(l, "getState_EndY", "endY"))));
+            } catch (_) {
+              existingLineKeys = null;
+            }
+          }
           for (const co of createLines) {
+            throwIfAborted();
+            const key = lineKey(co.net || "", co.layer, co.startX, co.startY, co.endX, co.endY);
+            if (existingLineKeys && existingLineKeys.has(key)) {
+              skippedOps.push("已跳过已存在的走线：" + (co.net || "") + "（" + co.startX + ", " + co.startY + " → " + co.endX + ", " + co.endY + "）");
+              continue;
+            }
             await edaApi.pcb_PrimitiveLine.create(
               String(co.net || ""),
               Number(co.layer),
@@ -4531,20 +4853,77 @@ body.win-gesture {
               Boolean(co.primitiveLock)
             );
             counts.created_lines += 1;
+            createdLineKeys.push(key);
+            if (existingLineKeys) existingLineKeys.add(key);
           }
-          if (rebuildPours && edaApi.pcb_PrimitivePour && typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
+          if (rebuildPours) {
+            // LC-03: a requested rebuild that never ran must not be
+            // reported as rebuilt. Refuse to commit instead.
+            if (!edaApi.pcb_PrimitivePour || typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions !== "function") {
+              throw new Error("本次要求重建铺铜，但当前 EDA 未提供 rebuildAllCopperRegions，已拒绝提交。");
+            }
             const poured = await edaApi.pcb_PrimitivePour.rebuildAllCopperRegions();
             counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+            rebuildSucceeded = true;
           }
+          throwIfAborted();
           await edaApi.pcb_Document.commitCommandGroup(groupId);
-          return { ok: true, groupId, groupName, counts, poursRebuilt: Boolean(rebuildPours), skipped: skippedOps };
         } catch (err) {
-          try { await edaApi.pcb_Document.rollbackCommandGroup(groupId); } catch (_) {}
-          throw new Error("画布应用失败，已自动回滚全部修改（" + (err && err.message ? err.message : String(err)) + "）");
+          if (err && err.liveState === "CANCELLED" && !groupId) throw err;
+          if (!groupId) {
+            throw new Error("画布应用失败（命令组未开启，无需回滚）：" + msgOf(err));
+          }
+          let rollbackError = null;
+          try {
+            await edaApi.pcb_Document.rollbackCommandGroup(groupId);
+          } catch (rbErr) {
+            rollbackError = rbErr;
+          }
+          if (rollbackError) {
+            const unknown = new Error("画布应用失败，且回滚失败，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。原始错误：" + msgOf(err) + "；回滚错误：" + msgOf(rollbackError));
+            unknown.liveState = "STATE_UNKNOWN";
+            throw unknown;
+          }
+          const rb = await verifyRollback();
+          if (!rb.ok) {
+            const unknown = new Error("画布应用失败，回滚后验证未通过，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。" + rb.reason);
+            unknown.liveState = "STATE_UNKNOWN";
+            throw unknown;
+          }
+          if (rebuildSucceeded) {
+            // R-01: whether a pour rebuild is undone by rollback is
+            // unverified in real EDA, so a verified geometry rollback is
+            // not a verified full rollback once a rebuild already ran.
+            const unknown = new Error("画布应用失败，几何修改已回滚并验证恢复；但本次已执行铺铜重建，其回滚状态无法确认（STATE_UNKNOWN）：请人工核对铺铜后再继续。原始错误：" + msgOf(err));
+            unknown.liveState = "STATE_UNKNOWN";
+            throw unknown;
+          }
+          if (err && err.liveState === "CANCELLED") throw err;
+          throw new Error("画布应用失败，修改已回滚并验证恢复（" + msgOf(err) + "）");
         }
+        // LC-09: post-commit verification. Deliberately outside the try
+        // above: a committed group must never be rolled back blindly.
+        const verification = await verifyAppliedAfterCommit(createdStringKeys, createdLineKeys);
+        if (!verification.ok) {
+          const unknown = new Error("画布应用已提交，但提交后验证失败，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。" + verification.reason);
+          unknown.liveState = "STATE_UNKNOWN";
+          throw unknown;
+        }
+        const result = { ok: true, state: "APPLIED_VERIFIED", verified: true, groupId, groupName, counts, poursRebuilt: counts.rebuilt_pours > 0, skipped: skippedOps };
+        if (batchId) appliedLiveBatches.set(batchId, result);
+        return result;
       }
 
-      const rpc = await tryRpcCall(edaApi, RPC_LIVE_APPLY, { canvas_ops: canvasOps, rebuild_pours: rebuildPours }, 45000);
+      // LC-10: RPC fallback. A timeout / lost response is STATE_UNKNOWN,
+      // never "already rolled back": the extension side may have committed.
+      let rpc;
+      try {
+        rpc = await tryRpcCall(edaApi, RPC_LIVE_APPLY, { canvas_ops: canvasOps, rebuild_pours: rebuildPours }, 45000);
+      } catch (rpcErr) {
+        const unknown = new Error("画布应用请求已发送但未收到响应，提交结果未知（STATE_UNKNOWN）：无法确认是否已提交，禁止自动重试，请先重新抓取快照对账。原始错误：" + msgOf(rpcErr));
+        unknown.liveState = "STATE_UNKNOWN";
+        throw unknown;
+      }
       if (rpc.used && rpc.result) return rpc.result;
       throw new Error("当前嘉立创 EDA 环境不支持 beginCommandGroup 或实时修改接口（需 V4.1.93+）");
     },
@@ -4927,7 +5306,7 @@ body.win-gesture {
       const diskProjects = projRes.projects || [];
       const liveEntry = LiveCanvasBridge.isAvailable() ? makeLiveCanvasProject(liveCtx) : null;
       projectsCache = liveEntry ? [liveEntry, ...diskProjects] : diskProjects;
-      const recVendor = modRes.recommended_vendor || "Google-Gemini";
+      const recVendor = modRes.recommended_vendor || "llm";
       const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
       if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
         state.model = recModel.id;
@@ -4977,19 +5356,19 @@ body.win-gesture {
     if (!cur) return;
     if (dom.modelNameInput) {
       dom.modelNameInput.placeholder = "默认 " + (cur.default_model || cur.model || "");
-      dom.modelNameInput.value = cur.model && cur.default_model && cur.model !== cur.default_model ? cur.model : "";
+      dom.modelNameInput.value = cur.model || "";
     }
     if (dom.baseUrlInput) {
-      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "接口地址 Base URL（可选）";
-      dom.baseUrlInput.value = cur.base_url && cur.default_base_url && cur.base_url !== cur.default_base_url ? cur.base_url : "";
+      dom.baseUrlInput.placeholder = cur.default_base_url || cur.base_url || "OpenAI 兼容接口地址 (LLM_BASE_URL)";
+      dom.baseUrlInput.value = cur.base_url || "";
     }
     if (dom.apiKeyInput) {
       if (cur.is_local) {
-        dom.apiKeyInput.placeholder = "本地 Ollama 无需填写 Key（可直接点击「测试」）";
+        dom.apiKeyInput.placeholder = "本地 Ollama/vLLM 无需填写 Key（可直接点击「测试」）";
       } else {
         dom.apiKeyInput.placeholder = cur.configured
-          ? "已配置 Key（留空保存保留原 Key，或填新 Key 覆盖）"
-          : "粘贴 " + (cur.env || "API Key");
+          ? "已配置 LLM_API_KEY（留空保存保留原 Key，或填新 Key 覆盖）"
+          : "粘贴 " + (cur.env || "LLM_API_KEY");
       }
     }
   }
@@ -5012,8 +5391,8 @@ body.win-gesture {
       dom.vendorSelect.value = prev;
     } else if (state.model !== "rules" && Array.from(dom.vendorSelect.options).some((o) => o.value === state.model)) {
       dom.vendorSelect.value = state.model;
-    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "Google-Gemini")) {
-      dom.vendorSelect.value = "Google-Gemini";
+    } else if (Array.from(dom.vendorSelect.options).some((o) => o.value === "llm")) {
+      dom.vendorSelect.value = "llm";
     }
     syncVendorAdvancedInputs();
   }
@@ -5338,32 +5717,74 @@ body.win-gesture {
     if (!targetBoard || !targetBoard.canvas_ops || !targetBoard.canvas_ops.total_ops) {
       throw new Error("当前结果中没有可应用到画布的变更指令");
     }
-    const applyRes = await LiveCanvasBridge.applyCanvasOps(targetBoard.canvas_ops, opts || {});
-    let afterSnap = null;
+    // LC-14: give yolo/auto-apply paths a cancellation controller too.
+    if (!liveApplyAbortController && typeof AbortController !== "undefined") {
+      liveApplyAbortController = new AbortController();
+    }
+    const callOpts = Object.assign({}, opts || {});
+    if (!callOpts.signal && liveApplyAbortController) {
+      callOpts.signal = liveApplyAbortController.signal;
+    }
     try {
-      afterSnap = await captureAndUploadLiveSnapshot();
-    } catch (_) {}
-    meta.pending_live_apply = false;
-    meta.live_applied = true;
-    meta.live_apply_result = applyRes;
-    meta.live_before_snapshot_id = meta.live_snapshot_id || null;
-    meta.live_after_snapshot_id = afterSnap ? afterSnap.snapshot_id : null;
-    return applyRes;
+      const applyRes = await LiveCanvasBridge.applyCanvasOps(targetBoard.canvas_ops, callOpts);
+      let afterSnap = null;
+      let afterSnapError = null;
+      try {
+        afterSnap = await captureAndUploadLiveSnapshot();
+      } catch (err) {
+        afterSnapError = err && err.message ? err.message : String(err);
+      }
+      meta.pending_live_apply = false;
+      meta.live_apply_state = applyRes && applyRes.state ? applyRes.state : "APPLIED_VERIFIED";
+      if (afterSnap) {
+        meta.live_applied = true;
+        meta.live_after_snapshot_id = afterSnap.snapshot_id;
+      } else {
+        // LC-11: a failed after-snapshot must not be recorded as a
+        // verified apply. The compare-report entry must say why instead
+        // of silently doing nothing (see executeCompareLiveReport).
+        meta.live_applied = "unverified";
+        meta.live_apply_state = "APPLIED_UNVERIFIED";
+        meta.live_after_snapshot_id = null;
+        meta.live_after_snapshot_error = afterSnapError;
+        toast("已提交到画布，但未能抓取应用后快照，未验证", "warn");
+      }
+      meta.live_apply_result = applyRes;
+      meta.live_before_snapshot_id = meta.live_snapshot_id || null;
+      return applyRes;
+    } finally {
+      liveApplyAbortController = null;
+    }
   }
 
   async function executeLiveApply(meta, board, opts) {
     if (busy) return false;
     setBusy(true);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    liveApplyAbortController = controller;
     try {
-      await applyLiveOpsToMessage(meta, board, opts);
+      await applyLiveOpsToMessage(
+        meta,
+        board,
+        Object.assign({}, opts || {}, controller ? { signal: controller.signal } : {})
+      );
       toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
       return true;
     } catch (err) {
       const tab = activeTab();
       tab.messages.push({ role: "assistant", error: err.message || String(err) });
-      toast("应用到画布失败，已自动回滚", "err");
+      // LC-10/LC-02: never claim "已自动回滚" here. The apply layer
+      // reports verified rollback, cancellation, or STATE_UNKNOWN itself.
+      if (err && err.liveState === "STATE_UNKNOWN") {
+        toast("画布状态未知（STATE_UNKNOWN），请勿重试，先人工核对画布", "err");
+      } else if (err && err.liveState === "CANCELLED") {
+        toast("已取消画布应用", "warn");
+      } else {
+        toast("应用到画布失败，详见上方消息", "err");
+      }
       return false;
     } finally {
+      liveApplyAbortController = null;
       setBusy(false);
       saveState();
       renderTopbar();
@@ -5372,7 +5793,15 @@ body.win-gesture {
   }
 
   async function executeCompareLiveReport(beforeSnapId, afterSnapId) {
-    if (busy || !beforeSnapId || !afterSnapId) return;
+    if (busy) return;
+    if (!beforeSnapId || !afterSnapId) {
+      // LC-11: never silently do nothing when the after-snapshot is
+      // missing (e.g. the post-apply snapshot capture failed). Say why.
+      const tab = activeTab();
+      tab.messages.push({ role: "assistant", error: "无法生成对比报告：缺少应用前/应用后快照（应用后快照抓取失败时，提交状态为未验证，请重新抓取快照后再对比）。" });
+      renderMessages();
+      return;
+    }
     const tab = activeTab();
     tab.messages.push({ role: "user", text: "生成当前画布修改前后对比红线报告" });
     const placeholder = { role: "assistant", pending: true, text: "正在对比修改前后画布快照生成双栏红线报告..." };
@@ -6602,6 +7031,15 @@ body.win-gesture {
     renderTopbar();
     renderTabs();
     renderMessages();
+    // LC-14: warn before closing mid-apply. A group already begun
+    // in EDA cannot be cancelled from here, and its outcome would
+    // be unknown (STATE_UNKNOWN) rather than cleanly rolled back.
+    window.addEventListener("beforeunload", (e) => {
+      if (busy) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
     initWindowControls().catch(() => {});
     document
       .querySelectorAll("#quick-grid .quick-chip, .welcome-secondary .quick-pill-btn, .welcome-tip")

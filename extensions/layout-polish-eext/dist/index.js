@@ -20,6 +20,8 @@ var edaEsbuildExportName = (function () {
 
 	var initialized = false;
 	var rpcRegistered = false;
+	// LC-08: batch_id -> first apply result, for exact-retry replay.
+	var appliedLiveBatches = {};
 	var isOpen = false;
 	var isVisible = false;
 	var warnedOffline = false;
@@ -360,6 +362,17 @@ var edaEsbuildExportName = (function () {
 		if (direct) {
 			var dVal = String(readState(direct, "getState_Value", "value") || "");
 			if (!op.designator || dVal === String(op.designator)) {
+				// LC-05: a direct ID hit must also verify the old coordinates,
+				// exactly like lines do. An ID reused by a rebuilt object (same
+				// designator, different position) must not be modified blindly.
+				if (op.oldX !== undefined && op.oldY !== undefined) {
+					var cx = Number(readState(direct, "getState_X", "x"));
+					var cy = Number(readState(direct, "getState_Y", "y"));
+					if (ptDist(cx, cy, op.oldX, op.oldY) <= 2.5) {
+						return { target: direct, matchedBy: "id" };
+					}
+					return { target: null, reason: "ID 命中的丝印坐标已变化（原坐标 " + op.oldX + ", " + op.oldY + "，当前 " + cx + ", " + cy + "），可能为重建对象，已拒绝误改" };
+				}
 				return { target: direct, matchedBy: "id" };
 			}
 		}
@@ -376,7 +389,18 @@ var edaEsbuildExportName = (function () {
 			if (op.layer !== undefined && Number(readState(a, "getState_Layer", "layer")) !== Number(op.layer)) continue;
 			candidates.push(a);
 		}
+		// LC-05: a designator fallback may only hit a candidate whose old
+		// coordinates are within tolerance of the op's old coordinates.
+		// A same-designator object created after the original was deleted
+		// must never be silently modified ("同名不同物").
+		function coordOk(c) {
+			if (op.oldX === undefined || op.oldY === undefined) return true;
+			return ptDist(readState(c, "getState_X", "x"), readState(c, "getState_Y", "y"), op.oldX, op.oldY) <= 5.0;
+		}
 		if (candidates.length === 1) {
+			if (!coordOk(candidates[0])) {
+				return { target: null, reason: "位号 " + wantDes + " 的唯一候选坐标与原坐标不符，可能为同名不同物，已拒绝误改" };
+			}
 			return { target: candidates[0], matchedBy: "designator" };
 		}
 		if (candidates.length > 1) {
@@ -384,7 +408,12 @@ var edaEsbuildExportName = (function () {
 				var byParent = candidates.filter(function (c) {
 					return String(readState(c, "getState_ParentPrimitiveId", "parentPrimitiveId") || "") === String(op.parentPrimitiveId);
 				});
-				if (byParent.length === 1) return { target: byParent[0], matchedBy: "parent" };
+				if (byParent.length === 1) {
+					if (!coordOk(byParent[0])) {
+						return { target: null, reason: "位号 " + wantDes + " 的父对象候选坐标与原坐标不符，已拒绝误改" };
+					}
+					return { target: byParent[0], matchedBy: "parent" };
+				}
 			}
 			if (op.oldX !== undefined && op.oldY !== undefined) {
 				var near = candidates.filter(function (c) {
@@ -442,15 +471,44 @@ var edaEsbuildExportName = (function () {
 		};
 	}
 
-	async function liveApplyCanvasOps(req) {
+	async function liveApplyCanvasOps(req, opts) {
 		var ops = req && req.canvas_ops ? req.canvas_ops : req;
 		var autoRebuildPours = req && req.rebuild_pours !== undefined ? Boolean(req.rebuild_pours) : Boolean(ops && ops.rebuild_pours);
 		if (!ops || typeof ops !== "object") {
 			throw new Error("缺少有效的 canvas_ops 变更指令集");
 		}
+		// LC-08: exact-retry replay. A retry of the same batch (same
+		// batch_id) returns the first result without touching the canvas.
+		// This MUST run before any resolution or context check: after a
+		// lost response the canvas already holds the applied values, so
+		// re-resolving against the old coordinates would reject the retry
+		// instead of replaying it.
+		var batchId = ops.batch_id ? String(ops.batch_id) : "";
+		if (batchId && appliedLiveBatches[batchId]) {
+			var replayed = {};
+			var stored = appliedLiveBatches[batchId];
+			for (var k in stored) replayed[k] = stored[k];
+			replayed.replayedFromBatch = true;
+			return replayed;
+		}
+		// LC-14: cooperative cancellation. The signal is supplied by a
+		// direct caller via opts.signal (RPC payloads cannot carry one).
+		var signal = (opts && opts.signal) || (req && req.signal) || null;
+		function throwIfAborted() {
+			if (signal && signal.aborted) {
+				var abortErr = new Error("已取消画布应用");
+				abortErr.liveState = "CANCELLED";
+				throw abortErr;
+			}
+		}
 		var ctx = await liveGetContext();
 		if (!ctx.isPcbActive) {
 			throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
+		}
+		// LC-07: refuse to apply one board's ops to another board. Ops
+		// without a pcb_uuid (older payloads) skip the check.
+		if (ops.pcb_uuid && ctx.pcbUuid && String(ops.pcb_uuid) !== String(ctx.pcbUuid)) {
+			throw new Error("当前激活 PCB 与快照生成的 PCB 不一致（快照板 " + ops.pcb_uuid + "，当前板 " + ctx.pcbUuid + "），已拒绝应用。");
 		}
 		if (!eda.pcb_Document || typeof eda.pcb_Document.beginCommandGroup !== "function") {
 			throw new Error("当前嘉立创 EDA 版本不支持 beginCommandGroup（需 V4.1.93+）");
@@ -460,6 +518,15 @@ var edaEsbuildExportName = (function () {
 		var createStrs = Array.isArray(ops.create_strings) ? ops.create_strings : [];
 		var modLines = Array.isArray(ops.modify_lines) ? ops.modify_lines : [];
 		var createLines = Array.isArray(ops.create_lines) ? ops.create_lines : [];
+		var createVias = Array.isArray(ops.create_vias) ? ops.create_vias : [];
+		// LC-01: pcb_PrimitiveVia.create is NOT verified in lceda-pro doc
+		// api (no reference exists anywhere in this repo). Refuse outright
+		// instead of silently dropping the vias and reporting ok:true.
+		// Do NOT implement via creation from a guessed signature: when doc
+		// api confirms the API, add the create loop and count created_vias.
+		if (createVias.length) {
+			throw new Error("当前 Live Canvas 不支持实时创建过孔（本次包含 " + createVias.length + " 个 create_vias），请改用磁盘写回；已拒绝应用，未修改画布。");
+		}
 
 		// Pre-resolve every attribute & line target BEFORE mutating canvas
 		var resolvedAttrs = [];
@@ -477,9 +544,10 @@ var edaEsbuildExportName = (function () {
 				if (!aRes.target) {
 					throw new Error("丝印属性匹配失败：" + aRes.reason);
 				}
+				// LC-04: locked attributes abort the whole batch, exactly
+				// like locked lines below.
 				if (readState(aRes.target, "getState_PrimitiveLock", "primitiveLock") === true) {
-					skippedOps.push("已跳过画布锁定丝印：" + (aOp.designator || aOp.primitiveId));
-					continue;
+					throw new Error("目标丝印在画布上已锁定，无法安全重排：" + (aOp.designator || aOp.primitiveId));
 				}
 				resolvedAttrs.push({
 					id: String(readState(aRes.target, "getState_PrimitiveId", "primitiveId")),
@@ -515,13 +583,220 @@ var edaEsbuildExportName = (function () {
 			}
 		}
 
+		throwIfAborted();
 		var groupName = String(ops.command_group_name || "LayoutPolish 实时画布修改");
-		var grpRes = await eda.pcb_Document.beginCommandGroup(groupName);
-		var groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
-		if (!groupId) {
-			throw new Error("开启画布命令组失败，已中止修改。");
+
+		function stringKey(text, x, y, layer) {
+			return [String(text), Number(x).toFixed(4), Number(y).toFixed(4), Number(layer)].join("|");
+		}
+		function lineKey(net, layer, sx, sy, ex, ey) {
+			var a = [Number(sx).toFixed(4), Number(sy).toFixed(4)].join(",");
+			var b = [Number(ex).toFixed(4), Number(ey).toFixed(4)].join(",");
+			var ends = a <= b ? a + "->" + b : b + "->" + a;
+			return [String(net || ""), Number(layer), ends].join("|");
 		}
 
+		// LC-06: re-read the target right before each modify. Resolution
+		// happened before beginCommandGroup; the user may have edited the
+		// canvas in between (TOCTOU). Any drift aborts the whole batch.
+		async function recheckAttrBeforeModify(item) {
+			var fresh = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
+			var cur = null;
+			for (var i = 0; i < fresh.length; i++) {
+				if (String(readState(fresh[i], "getState_PrimitiveId", "primitiveId") || "") === item.id) { cur = fresh[i]; break; }
+			}
+			if (!cur) throw new Error("目标丝印在应用过程中已失效（" + (item.op.designator || item.id) + "），已中止并回滚。");
+			if (readState(cur, "getState_PrimitiveLock", "primitiveLock") === true) {
+				throw new Error("目标丝印在应用过程中被锁定（" + (item.op.designator || item.id) + "），已中止并回滚。");
+			}
+			var ao = item.op;
+			if (ao.oldX !== undefined && ao.oldY !== undefined) {
+				var cx = Number(readState(cur, "getState_X", "x"));
+				var cy = Number(readState(cur, "getState_Y", "y"));
+				if (ptDist(cx, cy, ao.oldX, ao.oldY) > 2.5) {
+					throw new Error("目标丝印在应用过程中已被移动（" + (item.op.designator || item.id) + "），已中止并回滚。");
+				}
+			}
+		}
+		async function recheckLineBeforeModify(item) {
+			var fresh = (await eda.pcb_PrimitiveLine.getAll()) || [];
+			var cur = null;
+			for (var i = 0; i < fresh.length; i++) {
+				if (String(readState(fresh[i], "getState_PrimitiveId", "primitiveId") || "") === item.id) { cur = fresh[i]; break; }
+			}
+			if (!cur) throw new Error("目标走线在应用过程中已失效（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+			if (readState(cur, "getState_PrimitiveLock", "primitiveLock") === true) {
+				throw new Error("目标走线在应用过程中被锁定（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+			}
+			var lo = item.op;
+			if (lo.oldStartX !== undefined && lo.oldEndX !== undefined) {
+				var csx = Number(readState(cur, "getState_StartX", "startX"));
+				var csy = Number(readState(cur, "getState_StartY", "startY"));
+				var cex = Number(readState(cur, "getState_EndX", "endX"));
+				var cey = Number(readState(cur, "getState_EndY", "endY"));
+				var fwd = ptDist(csx, csy, lo.oldStartX, lo.oldStartY) <= 2.5 && ptDist(cex, cey, lo.oldEndX, lo.oldEndY) <= 2.5;
+				var rev = ptDist(csx, csy, lo.oldEndX, lo.oldEndY) <= 2.5 && ptDist(cex, cey, lo.oldStartX, lo.oldStartY) <= 2.5;
+				if (!fwd && !rev) throw new Error("目标走线在应用过程中已被移动（" + (item.op.primitiveId || item.op.net) + "），已中止并回滚。");
+			}
+		}
+
+		// LC-02: a rollback is only claimed after it is verified by
+		// re-reading every target THIS batch actually modified and
+		// comparing with its old value, and by confirming every object
+		// this batch created is gone again. Targets the batch never
+		// touched are NOT verified: a user edit to them between resolve
+		// and modify is the user's own state, not a rollback failure
+		// (verifying them would wrongly report STATE_UNKNOWN when the
+		// user simply moved an object mid-apply).
+		// Unverifiable rollback => STATE_UNKNOWN, never "已回滚".
+		async function verifyRollback() {
+			try {
+				if (modifiedAttrs.length) {
+					var fresh = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
+					var byId = {};
+					for (var i = 0; i < fresh.length; i++) {
+						var aid = String(readState(fresh[i], "getState_PrimitiveId", "primitiveId") || "");
+						if (aid) byId[aid] = fresh[i];
+					}
+					for (var a = 0; a < modifiedAttrs.length; a++) {
+						var item = modifiedAttrs[a];
+						var cur = byId[item.id];
+						if (!cur) return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 在画布上找不到了。" };
+						var ao = item.op;
+						if (ao.oldX !== undefined && ao.oldY !== undefined) {
+							var cx = Number(readState(cur, "getState_X", "x"));
+							var cy = Number(readState(cur, "getState_Y", "y"));
+							if (ptDist(cx, cy, ao.oldX, ao.oldY) > 0.01) {
+								return { ok: false, reason: "回滚验证：丝印 " + (item.op.designator || item.id) + " 未恢复到原坐标。" };
+							}
+						}
+					}
+				}
+				if (modifiedLines.length) {
+					var freshLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+					var byIdL = {};
+					for (var j = 0; j < freshLines.length; j++) {
+						var lid = String(readState(freshLines[j], "getState_PrimitiveId", "primitiveId") || "");
+						if (lid) byIdL[lid] = freshLines[j];
+					}
+					for (var b = 0; b < modifiedLines.length; b++) {
+						var lItem = modifiedLines[b];
+						var curL = byIdL[lItem.id];
+						if (!curL) return { ok: false, reason: "回滚验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 在画布上找不到了。" };
+						var lo = lItem.op;
+						if (lo.oldStartX === undefined || lo.oldEndX === undefined) continue;
+						var csx = Number(readState(curL, "getState_StartX", "startX"));
+						var csy = Number(readState(curL, "getState_StartY", "startY"));
+						var cex = Number(readState(curL, "getState_EndX", "endX"));
+						var cey = Number(readState(curL, "getState_EndY", "endY"));
+						var fwd = ptDist(csx, csy, lo.oldStartX, lo.oldStartY) <= 0.01 && ptDist(cex, cey, lo.oldEndX, lo.oldEndY) <= 0.01;
+						var rev = ptDist(csx, csy, lo.oldEndX, lo.oldEndY) <= 0.01 && ptDist(cex, cey, lo.oldStartX, lo.oldStartY) <= 0.01;
+						if (!fwd && !rev) return { ok: false, reason: "回滚验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 未恢复到原端点。" };
+					}
+				}
+				if (createdStringKeys.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
+					var freshStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
+					var strKeySet = {};
+					for (var s = 0; s < freshStrs.length; s++) {
+						var st = freshStrs[s];
+						strKeySet[stringKey(readState(st, "getState_Text", "text"), readState(st, "getState_X", "x"), readState(st, "getState_Y", "y"), readState(st, "getState_Layer", "layer"))] = true;
+					}
+					for (var d = 0; d < createdStringKeys.length; d++) {
+						if (strKeySet[createdStringKeys[d]]) return { ok: false, reason: "回滚验证：新建标脚字符串未被回滚删除。" };
+					}
+				}
+				if (createdLineKeys.length) {
+					var freshLines2 = (await eda.pcb_PrimitiveLine.getAll()) || [];
+					var lineKeySet = {};
+					for (var m = 0; m < freshLines2.length; m++) {
+						var ln = freshLines2[m];
+						lineKeySet[lineKey(readState(ln, "getState_Net", "net"), readState(ln, "getState_Layer", "layer"), readState(ln, "getState_StartX", "startX"), readState(ln, "getState_StartY", "startY"), readState(ln, "getState_EndX", "endX"), readState(ln, "getState_EndY", "endY"))] = true;
+					}
+					for (var e = 0; e < createdLineKeys.length; e++) {
+						if (lineKeySet[createdLineKeys[e]]) return { ok: false, reason: "回滚验证：新建走线未被回滚删除。" };
+					}
+				}
+				return { ok: true };
+			} catch (err) {
+				return { ok: false, reason: "回滚验证重读画布失败：" + errMsg(err) };
+			}
+		}
+
+		// LC-09: post-commit verification. A commit that did not throw is
+		// APPLIED_UNVERIFIED until every target is re-read and compared.
+		async function verifyAppliedAfterCommit(createdStrKeys, createdLineKeys) {
+			try {
+				if (resolvedAttrs.length) {
+					var fresh = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
+					var byId = {};
+					for (var i = 0; i < fresh.length; i++) {
+						var aid = String(readState(fresh[i], "getState_PrimitiveId", "primitiveId") || "");
+						if (aid) byId[aid] = fresh[i];
+					}
+					for (var a = 0; a < resolvedAttrs.length; a++) {
+						var item = resolvedAttrs[a];
+						var cur = byId[item.id];
+						if (!cur) return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 在画布上找不到了。" };
+						var ao = item.op;
+						if (Math.abs(Number(readState(cur, "getState_X", "x")) - Number(ao.x)) > 0.01
+							|| Math.abs(Number(readState(cur, "getState_Y", "y")) - Number(ao.y)) > 0.01) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 坐标与期望不符。" };
+						}
+						if (ao.rotation !== undefined && Math.abs(Number(readState(cur, "getState_Rotation", "rotation")) - Number(ao.rotation)) > 0.01) {
+							return { ok: false, reason: "提交后验证：丝印 " + (item.op.designator || item.id) + " 朝向与期望不符。" };
+						}
+					}
+				}
+				if (resolvedLines.length || createdLineKeys.length) {
+					var freshLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+					var byIdL = {};
+					var keySet = {};
+					for (var j = 0; j < freshLines.length; j++) {
+						var l = freshLines[j];
+						var lid = String(readState(l, "getState_PrimitiveId", "primitiveId") || "");
+						if (lid) byIdL[lid] = l;
+						keySet[lineKey(readState(l, "getState_Net", "net"), readState(l, "getState_Layer", "layer"), readState(l, "getState_StartX", "startX"), readState(l, "getState_StartY", "startY"), readState(l, "getState_EndX", "endX"), readState(l, "getState_EndY", "endY"))] = true;
+					}
+					for (var b = 0; b < resolvedLines.length; b++) {
+						var lItem = resolvedLines[b];
+						var curL = byIdL[lItem.id];
+						if (!curL) return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 在画布上找不到了。" };
+						var lo = lItem.op;
+						var csx = Number(readState(curL, "getState_StartX", "startX"));
+						var csy = Number(readState(curL, "getState_StartY", "startY"));
+						var cex = Number(readState(curL, "getState_EndX", "endX"));
+						var cey = Number(readState(curL, "getState_EndY", "endY"));
+						var expSx = lItem.reversed ? Number(lo.endX) : Number(lo.startX);
+						var expSy = lItem.reversed ? Number(lo.endY) : Number(lo.startY);
+						var expEx = lItem.reversed ? Number(lo.startX) : Number(lo.endX);
+						var expEy = lItem.reversed ? Number(lo.startY) : Number(lo.endY);
+						if (ptDist(csx, csy, expSx, expSy) > 0.01 || ptDist(cex, cey, expEx, expEy) > 0.01) {
+							return { ok: false, reason: "提交后验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 端点与期望不符。" };
+						}
+					}
+					for (var c = 0; c < createdLineKeys.length; c++) {
+						if (!keySet[createdLineKeys[c]]) return { ok: false, reason: "提交后验证：新建走线在画布上找不到了。" };
+					}
+				}
+				if (createdStrKeys.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
+					var freshStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
+					var strKeySet = {};
+					for (var s = 0; s < freshStrs.length; s++) {
+						var st = freshStrs[s];
+						strKeySet[stringKey(readState(st, "getState_Text", "text"), readState(st, "getState_X", "x"), readState(st, "getState_Y", "y"), readState(st, "getState_Layer", "layer"))] = true;
+					}
+					for (var d = 0; d < createdStrKeys.length; d++) {
+						if (!strKeySet[createdStrKeys[d]]) return { ok: false, reason: "提交后验证：新建标脚字符串在画布上找不到了。" };
+					}
+				}
+				return { ok: true };
+			} catch (err) {
+				return { ok: false, reason: "提交后验证重读画布失败：" + errMsg(err) };
+			}
+		}
+
+		var groupId = null;
+		var rebuildSucceeded = false;
 		var counts = {
 			modified_attributes: 0,
 			created_strings: 0,
@@ -530,10 +805,28 @@ var edaEsbuildExportName = (function () {
 			rebuilt_pours: 0,
 			fallback_matched: 0
 		};
-
+		var createdStringKeys = [];
+		var createdLineKeys = [];
+		// LC-02: only targets this batch actually modified are rollback-
+		// verified (see verifyRollback). Populated after each successful
+		// modify; created keys above serve the same role for creations.
+		var modifiedAttrs = [];
+		var modifiedLines = [];
 		try {
+			var grpRes = await eda.pcb_Document.beginCommandGroup(groupName);
+			groupId = grpRes && typeof grpRes === "object" ? grpRes.groupId : grpRes;
+			if (!groupId) {
+				throw new Error("开启画布命令组失败，已中止修改。");
+			}
+			// LC-07: the board may have switched between resolve and begin.
+			var ctxAfterBegin = await liveGetContext();
+			if (ops.pcb_uuid && ctxAfterBegin.pcbUuid && String(ops.pcb_uuid) !== String(ctxAfterBegin.pcbUuid)) {
+				throw new Error("应用开始后激活 PCB 已切换，已中止并回滚。");
+			}
 			for (var ma = 0; ma < resolvedAttrs.length; ma++) {
+				throwIfAborted();
 				var item = resolvedAttrs[ma];
+				await recheckAttrBeforeModify(item);
 				var ao = item.op;
 				var prop = {
 					x: Number(ao.x),
@@ -546,12 +839,35 @@ var edaEsbuildExportName = (function () {
 				if (ao.layer !== undefined) prop.layer = Number(ao.layer);
 				if (ao.mirror !== undefined) prop.mirror = Boolean(ao.mirror);
 				await eda.pcb_PrimitiveAttribute.modify(item.id, prop);
+				modifiedAttrs.push(item);
 				counts.modified_attributes += 1;
 				if (item.matchedBy !== "id") counts.fallback_matched += 1;
 			}
 
+			// LC-08: skip strings that already exist on the canvas (the
+			// in-memory batch registry above covers exact retries; this
+			// scan covers retries after a workbench reload).
+			var existingStringKeys = null;
+			if (createStrs.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
+				try {
+					var allStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
+					existingStringKeys = {};
+					for (var si = 0; si < allStrs.length; si++) {
+						var s0 = allStrs[si];
+						existingStringKeys[stringKey(readState(s0, "getState_Text", "text"), readState(s0, "getState_X", "x"), readState(s0, "getState_Y", "y"), readState(s0, "getState_Layer", "layer"))] = true;
+					}
+				} catch (_) {
+					existingStringKeys = null;
+				}
+			}
 			for (var cs = 0; cs < createStrs.length; cs++) {
+				throwIfAborted();
 				var so = createStrs[cs];
+				var sKey = stringKey(so.text || "", so.x, so.y, so.layer !== undefined ? so.layer : 3);
+				if (existingStringKeys && existingStringKeys[sKey]) {
+					skippedOps.push("已跳过已存在的标脚字符串：" + (so.text || "") + "（" + so.x + ", " + so.y + "）");
+					continue;
+				}
 				await eda.pcb_PrimitiveString.create(
 					Number(so.layer !== undefined ? so.layer : 3),
 					Number(so.x),
@@ -568,11 +884,15 @@ var edaEsbuildExportName = (function () {
 					Boolean(so.primitiveLock)
 				);
 				counts.created_strings += 1;
+				createdStringKeys.push(sKey);
+				if (existingStringKeys) existingStringKeys[sKey] = true;
 			}
 
 			// Shorten existing corner segments BEFORE creating 45-degree bridges to avoid unwanted line splits
 			for (var ml = 0; ml < resolvedLines.length; ml++) {
+				throwIfAborted();
 				var lItem = resolvedLines[ml];
+				await recheckLineBeforeModify(lItem);
 				var lo = lItem.op;
 				var lProp = lItem.reversed
 					? {
@@ -589,12 +909,32 @@ var edaEsbuildExportName = (function () {
 					};
 				if (lo.lineWidth !== undefined) lProp.lineWidth = Number(lo.lineWidth);
 				await eda.pcb_PrimitiveLine.modify(lItem.id, lProp);
+				modifiedLines.push(lItem);
 				counts.modified_lines += 1;
 				if (lItem.matchedBy !== "id") counts.fallback_matched += 1;
 			}
 
+			var existingLineKeys = null;
+			if (createLines.length) {
+				try {
+					var allLinesNow = (await eda.pcb_PrimitiveLine.getAll()) || [];
+					existingLineKeys = {};
+					for (var li = 0; li < allLinesNow.length; li++) {
+						var ln = allLinesNow[li];
+						existingLineKeys[lineKey(readState(ln, "getState_Net", "net"), readState(ln, "getState_Layer", "layer"), readState(ln, "getState_StartX", "startX"), readState(ln, "getState_StartY", "startY"), readState(ln, "getState_EndX", "endX"), readState(ln, "getState_EndY", "endY"))] = true;
+					}
+				} catch (_) {
+					existingLineKeys = null;
+				}
+			}
 			for (var cl = 0; cl < createLines.length; cl++) {
+				throwIfAborted();
 				var co = createLines[cl];
+				var lKey = lineKey(co.net || "", co.layer, co.startX, co.startY, co.endX, co.endY);
+				if (existingLineKeys && existingLineKeys[lKey]) {
+					skippedOps.push("已跳过已存在的走线：" + (co.net || "") + "（" + co.startX + ", " + co.startY + " → " + co.endX + ", " + co.endY + "）");
+					continue;
+				}
 				await eda.pcb_PrimitiveLine.create(
 					String(co.net || ""),
 					Number(co.layer),
@@ -606,28 +946,76 @@ var edaEsbuildExportName = (function () {
 					Boolean(co.primitiveLock)
 				);
 				counts.created_lines += 1;
+				createdLineKeys.push(lKey);
+				if (existingLineKeys) existingLineKeys[lKey] = true;
 			}
 
-			if (autoRebuildPours && eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
+			if (autoRebuildPours) {
+				// LC-03: a requested rebuild that never ran must not be
+				// reported as rebuilt. Refuse to commit instead.
+				if (!eda.pcb_PrimitivePour || typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions !== "function") {
+					throw new Error("本次要求重建铺铜，但当前 EDA 未提供 rebuildAllCopperRegions，已拒绝提交。");
+				}
 				var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 				counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
+				rebuildSucceeded = true;
 			}
 
+			throwIfAborted();
 			await eda.pcb_Document.commitCommandGroup(groupId);
-			return {
-				ok: true,
-				groupId: groupId,
-				groupName: groupName,
-				counts: counts,
-				poursRebuilt: Boolean(autoRebuildPours),
-				skipped: skippedOps
-			};
 		} catch (applyErr) {
+			if (applyErr && applyErr.liveState === "CANCELLED" && !groupId) throw applyErr;
+			if (!groupId) {
+				throw new Error("画布应用失败（命令组未开启，无需回滚）：" + errMsg(applyErr));
+			}
+			var rollbackError = null;
 			try {
 				await eda.pcb_Document.rollbackCommandGroup(groupId);
-			} catch (_) {}
-			throw new Error("画布应用失败，已自动回滚全部修改（" + errMsg(applyErr) + "）");
+			} catch (rbErr) {
+				rollbackError = rbErr;
+			}
+			if (rollbackError) {
+				var unknown = new Error("画布应用失败，且回滚失败，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。原始错误：" + errMsg(applyErr) + "；回滚错误：" + errMsg(rollbackError));
+				unknown.liveState = "STATE_UNKNOWN";
+				throw unknown;
+			}
+			var rb = await verifyRollback();
+			if (!rb.ok) {
+				var unknown2 = new Error("画布应用失败，回滚后验证未通过，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。" + rb.reason);
+				unknown2.liveState = "STATE_UNKNOWN";
+				throw unknown2;
+			}
+			if (rebuildSucceeded) {
+				// R-01: whether a pour rebuild is undone by rollback is
+				// unverified in real EDA, so a verified geometry rollback is
+				// not a verified full rollback once a rebuild already ran.
+				var unknown3 = new Error("画布应用失败，几何修改已回滚并验证恢复；但本次已执行铺铜重建，其回滚状态无法确认（STATE_UNKNOWN）：请人工核对铺铜后再继续。原始错误：" + errMsg(applyErr));
+				unknown3.liveState = "STATE_UNKNOWN";
+				throw unknown3;
+			}
+			if (applyErr && applyErr.liveState === "CANCELLED") throw applyErr;
+			throw new Error("画布应用失败，修改已回滚并验证恢复（" + errMsg(applyErr) + "）");
 		}
+		// LC-09: post-commit verification. Deliberately outside the try
+		// above: a committed group must never be rolled back blindly.
+		var verification = await verifyAppliedAfterCommit(createdStringKeys, createdLineKeys);
+		if (!verification.ok) {
+			var unknownV = new Error("画布应用已提交，但提交后验证失败，画布状态未知（STATE_UNKNOWN）：请勿继续修改，先人工核对画布。" + verification.reason);
+			unknownV.liveState = "STATE_UNKNOWN";
+			throw unknownV;
+		}
+		var result = {
+			ok: true,
+			state: "APPLIED_VERIFIED",
+			verified: true,
+			groupId: groupId,
+			groupName: groupName,
+			counts: counts,
+			poursRebuilt: counts.rebuilt_pours > 0,
+			skipped: skippedOps
+		};
+		if (batchId) appliedLiveBatches[batchId] = result;
+		return result;
 	}
 
 	async function liveNavigate(req) {

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 import webbrowser
 from datetime import datetime
 from http import HTTPStatus
@@ -750,6 +751,25 @@ class BridgeBackend:
         if live_snap is not None:
             resp["live_snapshot_id"] = live_snap.snapshot_id
             resp["live_snapshot"] = live_snap.to_public_dict()
+            # LC-07/LC-08: stamp every live canvas_ops payload with the
+            # snapshot's PCB identity and a fresh idempotency batch id, so
+            # the apply side can refuse cross-board applies and safely
+            # replay a lost response instead of re-creating strings/lines.
+            if isinstance(result, dict):
+                batch_id = uuid.uuid4().hex
+                for b in result.get("boards") or []:
+                    ops = b.get("canvas_ops") if isinstance(b, dict) else None
+                    if not isinstance(ops, dict):
+                        continue
+                    if not ops.get("pcb_uuid"):
+                        ops["pcb_uuid"] = live_snap.active_pcb_uuid
+                    if not ops.get("batch_id"):
+                        ops["batch_id"] = batch_id
+            # LC-12: pin the before-snapshot while its op is still pending
+            # so FIFO eviction cannot drop the compare baseline. The pin is
+            # released when the snapshot is deleted / cleaned up.
+            if resp.get("pending_live_apply"):
+                self.live_snapshots.pin_snapshot(live_snap.snapshot_id)
         return resp
 
     def run(self, payload: dict[str, Any]) -> dict[str, Any]:

@@ -11,6 +11,7 @@ All coordinates are in JLCEDA Pro data-origin space (mil, no Y flip), matching b
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 LIVE_CANVAS_OPS_SCHEMA = "live-canvas-ops-v1"
@@ -51,6 +52,17 @@ def origin_to_eda_align_mode(origin: str | int | None, default: int = 3) -> int:
     return ALIGN_MODE_TO_EDA_ENUM.get(key, default)
 
 
+def _new_batch_id() -> str:
+    """Fresh idempotency key for one `canvas_ops` batch (LC-08).
+
+    The key travels with the payload: a retry of the *same* payload reuses
+    the same batch id, so the Live Canvas apply side can return the first
+    result instead of re-creating strings/lines. A re-run of the command
+    builds a new payload and therefore a new batch id.
+    """
+    return uuid.uuid4().hex
+
+
 def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
     """Build deterministic `canvas_ops` for M1 silkscreen designator re-layout."""
     modify_attributes: list[dict[str, Any]] = []
@@ -81,6 +93,11 @@ def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
         "command": "silkscreen",
         "command_group_name": "LayoutPolish M1 丝印无碰撞重排",
         "coordinate_space": "data_origin_mil",
+        # LC-07/LC-08: pcb_uuid is stamped by the Bridge from the live
+        # snapshot when the ops are served ("" here = unknown, apply side
+        # only enforces the check when a non-empty uuid is present).
+        "pcb_uuid": "",
+        "batch_id": _new_batch_id(),
         "modify_attributes": modify_attributes,
         "create_strings": [],
         "modify_lines": [],
@@ -123,6 +140,8 @@ def build_pin_labels_canvas_ops(placed: list[Any]) -> dict[str, Any]:
         "command": "pin-labels",
         "command_group_name": "LayoutPolish M1 排针功能标脚",
         "coordinate_space": "data_origin_mil",
+        "pcb_uuid": "",
+        "batch_id": _new_batch_id(),
         "modify_attributes": [],
         "create_strings": create_strings,
         "modify_lines": [],
@@ -148,6 +167,8 @@ def build_chamfer_canvas_ops(
         "command": "chamfer",
         "command_group_name": "LayoutPolish M2 安全 45° 倒角",
         "coordinate_space": "data_origin_mil",
+        "pcb_uuid": "",
+        "batch_id": _new_batch_id(),
         "modify_attributes": [],
         "create_strings": [],
         "modify_lines": list(modify_lines),
@@ -197,6 +218,14 @@ def build_gnd_vias_canvas_ops(
         "command": "gnd-vias",
         "command_group_name": "LayoutPolish M3/M5 电容就近补打地过孔",
         "coordinate_space": "data_origin_mil",
+        # NOTE (LC-01): `create_vias` below is intentionally kept in the
+        # payload: the Studio preview renders it and disk writeback uses it.
+        # The Live Canvas apply side explicitly REJECTS any payload carrying
+        # create_vias (pcb_PrimitiveVia.create is unverified in lceda-pro
+        # doc api; see server/static/app.js and dist/index.js) instead of
+        # silently dropping the vias and reporting ok:true.
+        "pcb_uuid": "",
+        "batch_id": _new_batch_id(),
         "modify_attributes": [],
         "create_strings": [],
         "modify_lines": [],
