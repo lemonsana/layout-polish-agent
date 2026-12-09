@@ -870,6 +870,11 @@ def chamfer_pcb(
                 "net": seg.net_name,
                 "layer": int(seg.layer_id),
                 "lineWidth": round(float(seg.width), 4),
+                # R4-01: chamfer never changes a segment's width, so the
+                # old width equals the new one; recording it lets
+                # reconcile's isOld branch compare width symmetrically
+                # with isNew instead of judging by endpoints alone.
+                "oldLineWidth": round(float(seg.width), 4),
                 "oldStartX": round(float(ox1), 4),
                 "oldStartY": round(float(oy1), 4),
                 "oldEndX": round(float(ox2), 4),

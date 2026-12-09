@@ -140,6 +140,35 @@ class TestCanvasOpsBatchId(unittest.TestCase):
         self.assertEqual(via_ops["command"], "gnd-vias")
         self.assertEqual(len(via_ops["create_vias"]), 1)
 
+    def test_silkscreen_ops_record_old_field_values(self) -> None:
+        """R4-01: every modify_attributes op records the old values of all
+        fields it sets, so reconcile's isOld branch can compare them
+        symmetrically with isNew instead of judging by coordinates alone."""
+        proj = load_eprj3_project(SAMPLES_DIR / "usb_hub_board")
+        pcb = proj.pcbs[0]
+        ops = optimize_silkscreen(pcb, dry_run=True).to_dict()["canvas_ops"]
+        self.assertGreater(len(ops["modify_attributes"]), 0)
+        for op in ops["modify_attributes"]:
+            for key in ("oldX", "oldY", "oldRotation", "oldFontSize", "oldLineWidth", "oldLayer", "oldMirror"):
+                self.assertIn(key, op, f"modify_attributes op {op.get('designator')} lacks {key}")
+            self.assertGreater(op["oldFontSize"], 0)
+            self.assertGreater(op["oldLineWidth"], 0)
+            self.assertEqual(op["oldLayer"], op["layer"])
+            self.assertEqual(op["oldMirror"], op["mirror"])
+
+    def test_chamfer_ops_record_old_line_width(self) -> None:
+        """R4-01 (lines): every modify_lines op records oldLineWidth so
+        reconcile's isOld branch can compare width, not just endpoints."""
+        proj = load_eprj3_project(SAMPLES_DIR / "usb_hub_board")
+        pcb = proj.pcbs[0]
+        ops = chamfer_pcb(pcb, dry_run=True).to_dict()["canvas_ops"]
+        self.assertGreater(len(ops["modify_lines"]), 0)
+        for op in ops["modify_lines"]:
+            self.assertIn("oldLineWidth", op)
+            self.assertGreater(op["oldLineWidth"], 0)
+            # Chamfer never changes a segment's width.
+            self.assertEqual(op["oldLineWidth"], op["lineWidth"])
+
 
 class TestMatchActivePcbRefusesDefault(unittest.TestCase):
     """LC-07: a multi-PCB project with no exact match must raise, never default."""
@@ -274,6 +303,23 @@ class TestLiveCanvasJsContracts(unittest.TestCase):
         for marker in ("SPLIT_RISK", "segmentsCrossAtInterior", "verifyPourRollback"):
             self.assertIn(marker, self.iframe_html)
 
+    def test_round4_reconcile_old_fields_in_both_copies(self) -> None:
+        # D-R4-01: reconcile's isOld branch compares all fields (with
+        # recorded old values) in both JS copies, and the misleading
+        # "坐标既非期望新值也非旧值" reason is gone from both.
+        for src in (self.app_js, self.dist_js):
+            for marker in (
+                "oldFontSize",
+                "oldLineWidth",
+                "R4-01",
+                "字段与期望不符",
+            ):
+                self.assertIn(marker, src, f"missing R4-01 marker {marker!r}")
+            self.assertNotIn("坐标既非期望新值也非旧值", src)
+            self.assertNotIn("端点/线宽既非期望新值也非旧值", src)
+        for marker in ("oldFontSize", "R4-01"):
+            self.assertIn(marker, self.iframe_html)
+
     def test_round3_polygon_validator_consistent(self) -> None:
         # R3-06: the complexPolygon gate is identical in app.js and the
         # generated iframe (whitespace-normalized); dist carries the same
@@ -287,7 +333,7 @@ class TestLiveCanvasJsContracts(unittest.TestCase):
 
 
 class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
-    """D-R3-01..D-R3-08: Node fault-injection suite against the real
+    """D-R3-01..D-R3-08 + D-R4-01: Node fault-injection suite against the real
     extracted apply functions (fake EDA models native line splitting).
     The extractor regenerates the _under_test bundles from the shipped
     files first, so the suite always tests current code."""
@@ -314,7 +360,8 @@ class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
             timeout=180,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("60/60 passed", res.stdout)
+        # 60 third-round cases + 6 fourth-round (D-R4-01) cases.
+        self.assertIn("66/66 passed", res.stdout)
 
 
 @slow_test

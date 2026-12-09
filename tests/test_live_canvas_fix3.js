@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-/* Third-round Live Canvas regression suite (D-R3-01..D-R3-08).
+/* Third-round Live Canvas regression suite (D-R3-01..D-R3-08) plus
+ * fourth-round D-R4-01 (reconcile isOld full-field comparison).
  *
  * Code under test: byte-identical excerpts of the FIXED shipped code
  * (extract_live_apply_fix3.py) from ~/workspace/live-canvas-fix3:
@@ -755,6 +756,65 @@ async function main() {
       record('R3-08d', copy, 'reconcile: applied -> APPLIED_VERIFIED, fontSize-drifted -> STATE_UNKNOWN',
         r1.state === 'APPLIED_VERIFIED' && r2.state === 'STATE_UNKNOWN',
         `applied=${r1.state} drifted=${r2.state} reason=${r2.reason}`);
+    }
+    // ---- R4-01: reconcile must not judge a field-only drift as rolled back
+    // Exact round-4 repro (R4 E1): fontSize 45 -> 60 with coordinates
+    // unchanged; an external edit then drifts fontSize to 99. The old
+    // isOld branch only compared coordinates, so it reported
+    // ROLLBACK_VERIFIED for a canvas that was neither new nor old.
+    {
+      const s = makeSession();
+      const ops = baseOps('b-r401a', 'pcb-uuid-1');
+      // Legacy op shape (as produced by the round-4 drivers): no old
+      // field values recorded, only oldX/oldY.
+      ops.modify_attributes = [{ primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, x: 100, y: 100, rotation: 0, fontSize: 60, lineWidth: 6, alignMode: 3, layer: 3, mirror: false }];
+      const fake = new FakeEda();
+      fake.canvas.attrs[0].fontSize = 45; // pre-apply canvas state (R4 C1 was fs45)
+      const applied = await callApply(s, fake, ops);
+      const rApplied = await s.reconcile(fake, ops);
+      fake.canvas.attrs[0].fontSize = 99; // external drift, coordinates untouched
+      const rDrift = await s.reconcile(fake, ops);
+      record('R4-01a', copy, 'reconcile: field-only fontSize drift (coords unchanged, no old values) -> STATE_UNKNOWN, not ROLLBACK_VERIFIED; reason names the fontSize',
+        applied.ok && rApplied.state === 'APPLIED_VERIFIED' && rDrift.state === 'STATE_UNKNOWN' && /字号/.test(rDrift.reason || '') && /99/.test(rDrift.reason || '') && !/坐标既非期望新值也非旧值/.test(rDrift.reason || ''),
+        `applied=${applied.ok} appliedState=${rApplied.state} drifted=${rDrift.state} reason=${rDrift.reason}`);
+    }
+    // ---- R4-01b: with recorded old values, all three states are provable
+    {
+      const s = makeSession();
+      const op = { primitiveId: 'attr-1', parentPrimitiveId: 'comp-R1', designator: 'R1', oldX: 100, oldY: 100, oldRotation: 0, oldFontSize: 45, oldLineWidth: 6, oldLayer: 3, oldMirror: false, x: 100, y: 100, rotation: 0, fontSize: 60, lineWidth: 6, alignMode: 3, layer: 3, mirror: false };
+      const ops = baseOps('b-r401b', 'pcb-uuid-1');
+      ops.modify_attributes = [op];
+      const fake = new FakeEda();
+      fake.canvas.attrs[0].fontSize = 45;
+      await callApply(s, fake, ops);
+      const rApplied = await s.reconcile(fake, ops);
+      const fakeOld = new FakeEda();
+      fakeOld.canvas.attrs[0].fontSize = 45; // canvas exactly at the old values
+      const rOld = await s.reconcile(fakeOld, ops);
+      const fakeDrift = new FakeEda();
+      fakeDrift.canvas.attrs[0].fontSize = 99;
+      const rDrift = await s.reconcile(fakeDrift, ops);
+      record('R4-01b', copy, 'reconcile with recorded old values: applied -> APPLIED_VERIFIED, rolled back -> ROLLBACK_VERIFIED, drifted -> STATE_UNKNOWN',
+        rApplied.state === 'APPLIED_VERIFIED' && rOld.state === 'ROLLBACK_VERIFIED' && rDrift.state === 'STATE_UNKNOWN' && /字号/.test(rDrift.reason || ''),
+        `applied=${rApplied.state} rolledBack=${rOld.state} drifted=${rDrift.state} reason=${rDrift.reason}`);
+    }
+    // ---- R4-01c: same defect class for lines (width-only modify)
+    {
+      const s = makeSession();
+      const lineOp = { primitiveId: 'line-1', net: 'NET1', layer: 1, lineWidth: 12, oldStartX: 0, oldStartY: 0, oldEndX: 100, oldEndY: 0, oldLineWidth: 10, startX: 0, startY: 0, endX: 100, endY: 0 };
+      const ops = baseOps('b-r401c', 'pcb-uuid-1');
+      ops.modify_attributes = [];
+      ops.modify_lines = [lineOp];
+      const fake = new FakeEda();
+      const applied = await callApply(s, fake, ops);
+      const rApplied = await s.reconcile(fake, ops);
+      fake.canvas.lines[0].lineWidth = 99; // external drift, endpoints untouched
+      const rDrift = await s.reconcile(fake, ops);
+      const fakeOld = new FakeEda(); // width 10, endpoints at the old values
+      const rOld = await s.reconcile(fakeOld, ops);
+      record('R4-01c', copy, 'reconcile: width-only line drift -> STATE_UNKNOWN (reason names line width); rolled back -> ROLLBACK_VERIFIED',
+        applied.ok && rApplied.state === 'APPLIED_VERIFIED' && rDrift.state === 'STATE_UNKNOWN' && /线宽/.test(rDrift.reason || '') && rOld.state === 'ROLLBACK_VERIFIED',
+        `applied=${applied.ok} appliedState=${rApplied.state} drifted=${rDrift.state} rolledBack=${rOld.state} reason=${rDrift.reason}`);
     }
   }
 

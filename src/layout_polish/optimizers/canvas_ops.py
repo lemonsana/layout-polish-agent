@@ -92,6 +92,18 @@ def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
                 "designator": str(act.designator),
                 "oldX": round(float(act.old_x), 4),
                 "oldY": round(float(act.old_y), 4),
+                # R4-01: reconcile's isOld branch must compare ALL fields
+                # the op sets, symmetric with isNew. The old values are
+                # recorded here so a rollback can actually be proven;
+                # without them a field-only op (e.g. fontSize 45->60 with
+                # unchanged coordinates) whose value drifts externally
+                # would be misjudged as ROLLBACK_VERIFIED. M1 never
+                # changes layer/mirror, so old == new for those two.
+                "oldRotation": round(float(act.old_angle), 4),
+                "oldFontSize": round(float(act.old_font_size), 4),
+                "oldLineWidth": round(float(act.old_stroke_width), 4),
+                "oldLayer": int(act.layer_id),
+                "oldMirror": mirror,
                 "x": round(float(act.new_x), 4),
                 "y": round(float(act.new_y), 4),
                 "rotation": round(float(act.new_angle), 4),

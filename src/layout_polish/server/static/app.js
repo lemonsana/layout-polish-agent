@@ -1014,9 +1014,14 @@
         // 线宽、零长度走线）同样在这里拒绝，EDA 对这些输入要么抛错
         // 要么静默接受，提前拒绝比事后对账更便宜。
         const OP_FIELDS = {
-          modify_attributes: new Set(["primitiveId", "parentPrimitiveId", "designator", "oldX", "oldY", "oldRotation", "x", "y", "rotation", "fontSize", "lineWidth", "alignMode", "origin", "layer", "mirror", "value", "valueVisible", "keyVisible", "primitiveLock"]),
+          // R4-01: old* fields are reconcile bookkeeping (recorded old
+          // values so isOld can compare all fields symmetrically with
+          // isNew). They are never passed to eda.modify — the apply
+          // path builds its EDA props field by field from the new
+          // values only — so they need no EDA acceptance check.
+          modify_attributes: new Set(["primitiveId", "parentPrimitiveId", "designator", "oldX", "oldY", "oldRotation", "oldFontSize", "oldLineWidth", "oldLayer", "oldMirror", "oldValue", "x", "y", "rotation", "fontSize", "lineWidth", "alignMode", "origin", "layer", "mirror", "value", "valueVisible", "keyVisible", "primitiveLock"]),
           create_strings: new Set(["designator", "pinNumber", "net", "layer", "x", "y", "text", "fontFamily", "fontSize", "lineWidth", "rotation", "alignMode", "origin", "reverse", "expansion", "mirror", "primitiveLock"]),
-          modify_lines: new Set(["primitiveId", "net", "layer", "lineWidth", "oldStartX", "oldStartY", "oldEndX", "oldEndY", "startX", "startY", "endX", "endY", "primitiveLock"]),
+          modify_lines: new Set(["primitiveId", "net", "layer", "lineWidth", "oldLineWidth", "oldStartX", "oldStartY", "oldEndX", "oldEndY", "startX", "startY", "endX", "endY", "primitiveLock"]),
           create_lines: new Set(["lineId", "net", "layer", "startX", "startY", "endX", "endY", "lineWidth", "primitiveLock"]),
         };
         const _failUnknownField = (kind, key) => {
@@ -1041,9 +1046,11 @@
             }
           }
           for (const aOp of modAttrs) {
-            _checkFinite("modify_attributes", aOp, ["x", "y", "rotation", "fontSize", "lineWidth"]);
+            _checkFinite("modify_attributes", aOp, ["x", "y", "rotation", "fontSize", "lineWidth", "oldRotation", "oldFontSize", "oldLineWidth"]);
             if (aOp.fontSize !== undefined && !(Number(aOp.fontSize) > 0)) throw new Error("丝印字号必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
             if (aOp.lineWidth !== undefined && !(Number(aOp.lineWidth) > 0)) throw new Error("丝印线宽必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
+            if (aOp.oldFontSize !== undefined && !(Number(aOp.oldFontSize) > 0)) throw new Error("丝印旧字号必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
+            if (aOp.oldLineWidth !== undefined && !(Number(aOp.oldLineWidth) > 0)) throw new Error("丝印旧线宽必须为正数（" + (aOp.designator || aOp.primitiveId) + "）。");
           }
           for (const so of createStrs) {
             _checkFinite("create_strings", so, ["x", "y", "rotation", "fontSize", "lineWidth"]);
@@ -1052,7 +1059,7 @@
             if (so.lineWidth !== undefined && !(Number(so.lineWidth) > 0)) throw new Error("新建标脚字符串线宽必须为正数。");
           }
           for (const lOp of modLines.concat(createLines)) {
-            _checkFinite("modify_lines/create_lines", lOp, ["startX", "startY", "endX", "endY", "lineWidth"]);
+            _checkFinite("modify_lines/create_lines", lOp, ["startX", "startY", "endX", "endY", "lineWidth", "oldLineWidth"]);
             if (ptDist2d(Number(lOp.startX), Number(lOp.startY), Number(lOp.endX), Number(lOp.endY)) <= 0.01) {
               throw new Error("走线长度为零（" + (lOp.net || "") + " " + lOp.startX + ", " + lOp.startY + "），已拒绝应用。");
             }
@@ -2105,11 +2112,75 @@
               && (aOp.layer === undefined || _closeOrUnreadable("getState_Layer", "layer", aOp.layer))
               && (aOp.mirror === undefined || _sameOrUnreadable("getState_Mirror", "mirror", Boolean(aOp.mirror)))
               && (aOp.value === undefined || _sameOrUnreadable("getState_Value", "value", aOp.value));
+            // R4-01: isOld must compare ALL fields the op sets, symmetric
+            // with isNew. A set field proves "old" only when its current
+            // value matches the recorded old value. When the op carries no
+            // old value for a field it sets, that field's rollback is
+            // unprovable: a readable current value is neither new nor
+            // provably old, so the op is not old. (A rollback claim needs
+            // evidence, not the absence of a contradiction — the old code
+            // judged by coordinates alone, so a field-only op whose value
+            // drifted externally was misjudged as ROLLBACK_VERIFIED.)
+            const _oldClose = (getter, prop, oldExpected, newExpected) => {
+              const v = readEdaState(cur, getter, prop);
+              if (v === undefined || v === null || !Number.isFinite(Number(v))) return true;
+              if (oldExpected !== undefined) return Math.abs(Number(v) - Number(oldExpected)) <= 0.01;
+              if (newExpected === undefined) return true;
+              return false;
+            };
+            const _oldSame = (getter, prop, oldExpected, newExpected) => {
+              const v = readEdaState(cur, getter, prop);
+              if (v === undefined || v === null) return true;
+              if (oldExpected !== undefined) return String(v) === String(oldExpected);
+              if (newExpected === undefined) return true;
+              return false;
+            };
             const isOld = aOp.oldX !== undefined && aOp.oldY !== undefined && ptDist2d(cx, cy, aOp.oldX, aOp.oldY) <= 0.01
-              && (aOp.oldRotation === undefined || Math.abs(rot - Number(aOp.oldRotation)) <= 0.01);
+              && _oldClose("getState_Rotation", "rotation", aOp.oldRotation, aOp.rotation)
+              && _oldClose("getState_FontSize", "fontSize", aOp.oldFontSize, aOp.fontSize)
+              && _oldClose("getState_LineWidth", "lineWidth", aOp.oldLineWidth, aOp.lineWidth)
+              && _oldClose("getState_Layer", "layer", aOp.oldLayer, aOp.layer)
+              && _oldSame("getState_Mirror", "mirror", aOp.oldMirror === undefined ? undefined : Boolean(aOp.oldMirror), aOp.mirror === undefined ? undefined : Boolean(aOp.mirror))
+              && _oldSame("getState_Value", "value", aOp.oldValue, aOp.value);
             if (isNew) verdicts.push("new");
             else if (isOld) verdicts.push("old");
-            else return { state: "STATE_UNKNOWN", reason: "对账失败：丝印 " + (aOp.designator || aOp.primitiveId) + " 坐标既非期望新值也非旧值。" };
+            else {
+              // R4-01: name the fields that actually drifted instead of
+              // blaming the coordinates (the old text said "坐标既非期望
+              // 新值也非旧值" even when the coordinates were exactly the
+              // new values and only e.g. the fontSize had drifted).
+              const _fmtOld = (v) => (v === undefined ? "未记录" : String(v));
+              const _mismatchNum = (label, getter, prop, newExpected, oldExpected) => {
+                if (newExpected === undefined) return null;
+                const v = readEdaState(cur, getter, prop);
+                if (v === undefined || v === null || !Number.isFinite(Number(v))) return null;
+                if (Math.abs(Number(v) - Number(newExpected)) <= 0.01) return null;
+                if (oldExpected !== undefined && Math.abs(Number(v) - Number(oldExpected)) <= 0.01) return null;
+                return label + "：期望新值 " + newExpected + " / 旧值 " + _fmtOld(oldExpected) + "，实际 " + v;
+              };
+              const _mismatchStr = (label, getter, prop, newExpected, oldExpected) => {
+                if (newExpected === undefined) return null;
+                const v = readEdaState(cur, getter, prop);
+                if (v === undefined || v === null) return null;
+                if (String(v) === String(newExpected)) return null;
+                if (oldExpected !== undefined && String(v) === String(oldExpected)) return null;
+                return label + "：期望新值 " + newExpected + " / 旧值 " + _fmtOld(oldExpected) + "，实际 " + v;
+              };
+              const _mismatched = [];
+              const _coordNew = Math.abs(cx - Number(aOp.x)) <= 0.01 && Math.abs(cy - Number(aOp.y)) <= 0.01;
+              const _coordOld = aOp.oldX !== undefined && aOp.oldY !== undefined && ptDist2d(cx, cy, aOp.oldX, aOp.oldY) <= 0.01;
+              if (!_coordNew && !_coordOld) _mismatched.push("坐标：期望新值 (" + aOp.x + "," + aOp.y + ") / 旧值 (" + _fmtOld(aOp.oldX) + "," + _fmtOld(aOp.oldY) + ")，实际 (" + cx + "," + cy + ")");
+              const _fieldMismatches = [
+                _mismatchNum("角度", "getState_Rotation", "rotation", aOp.rotation, aOp.oldRotation),
+                _mismatchNum("字号", "getState_FontSize", "fontSize", aOp.fontSize, aOp.oldFontSize),
+                _mismatchNum("线宽", "getState_LineWidth", "lineWidth", aOp.lineWidth, aOp.oldLineWidth),
+                _mismatchNum("层", "getState_Layer", "layer", aOp.layer, aOp.oldLayer),
+                _mismatchStr("镜像", "getState_Mirror", "mirror", aOp.mirror === undefined ? undefined : Boolean(aOp.mirror), aOp.oldMirror === undefined ? undefined : Boolean(aOp.oldMirror)),
+                _mismatchStr("值", "getState_Value", "value", aOp.value, aOp.oldValue),
+              ];
+              for (const _m of _fieldMismatches) if (_m) _mismatched.push(_m);
+              return { state: "STATE_UNKNOWN", reason: "对账失败：丝印 " + (aOp.designator || aOp.primitiveId) + " 字段与期望不符（" + (_mismatched.length ? _mismatched.join("；") : "无法确定各字段与期望值的关系") + "）。" };
+            }
           }
         }
         if (modLines.length || createLines.length) {
@@ -2140,6 +2211,18 @@
               if (w === undefined || w === null || !Number.isFinite(Number(w))) return true;
               return Math.abs(Number(w) - Number(lOp.lineWidth)) <= 0.01;
             };
+            // R4-01: matchOld must compare the width too, symmetric with
+            // matchNew + widthMatchesNew. A width-only op whose width
+            // drifted was judged "old" by endpoints alone. When no old
+            // width was recorded, a readable width is unprovable as
+            // rolled back (same rule as the attribute side).
+            const widthMatchesOld = (l) => {
+              if (lOp.lineWidth === undefined) return true;
+              const w = readEdaState(l, "getState_LineWidth", "lineWidth");
+              if (w === undefined || w === null || !Number.isFinite(Number(w))) return true;
+              if (lOp.oldLineWidth !== undefined) return Math.abs(Number(w) - Number(lOp.oldLineWidth)) <= 0.01;
+              return false;
+            };
             const matchNew = (e) => ((ptDist2d(e.sx, e.sy, lOp.startX, lOp.startY) <= 0.01 && ptDist2d(e.ex, e.ey, lOp.endX, lOp.endY) <= 0.01)
               || (ptDist2d(e.sx, e.sy, lOp.endX, lOp.endY) <= 0.01 && ptDist2d(e.ex, e.ey, lOp.startX, lOp.startY) <= 0.01));
             const matchOld = (e) => lOp.oldStartX !== undefined && lOp.oldEndX !== undefined
@@ -2153,8 +2236,21 @@
               return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 在画布上找不到了。" };
             }
             if (matchNew(ends) && widthMatchesNew(cur)) verdicts.push("new");
-            else if (matchOld(ends)) verdicts.push("old");
-            else return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 端点/线宽既非期望新值也非旧值。" };
+            else if (matchOld(ends) && widthMatchesOld(cur)) verdicts.push("old");
+            else {
+              // R4-01: name the part that actually drifted (endpoints
+              // and/or width) instead of the generic "端点/线宽既非期望
+              // 新值也非旧值".
+              const _lineParts = [];
+              if (!matchNew(ends) && !matchOld(ends)) _lineParts.push("端点：期望新值 (" + lOp.startX + "," + lOp.startY + ")->(" + lOp.endX + "," + lOp.endY + ") / 旧值 (" + (lOp.oldStartX === undefined ? "未记录" : lOp.oldStartX) + "," + (lOp.oldStartY === undefined ? "未记录" : lOp.oldStartY) + ")->(" + (lOp.oldEndX === undefined ? "未记录" : lOp.oldEndX) + "," + (lOp.oldEndY === undefined ? "未记录" : lOp.oldEndY) + ")，实际 (" + ends.sx + "," + ends.sy + ")->(" + ends.ex + "," + ends.ey + ")");
+              if (lOp.lineWidth !== undefined) {
+                const _w = readEdaState(cur, "getState_LineWidth", "lineWidth");
+                if (_w !== undefined && _w !== null && Number.isFinite(Number(_w)) && Math.abs(Number(_w) - Number(lOp.lineWidth)) > 0.01 && (lOp.oldLineWidth === undefined || Math.abs(Number(_w) - Number(lOp.oldLineWidth)) > 0.01)) {
+                  _lineParts.push("线宽：期望新值 " + lOp.lineWidth + " / 旧值 " + (lOp.oldLineWidth === undefined ? "未记录" : lOp.oldLineWidth) + "，实际 " + _w);
+                }
+              }
+              return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 字段与期望不符（" + (_lineParts.length ? _lineParts.join("；") : "无法确定各字段与期望值的关系") + "）。" };
+            }
           }
           if (createLines.length) {
             const lineByKey = {};
