@@ -595,7 +595,8 @@ class TestLiveSnapshotAndHttpApi(unittest.TestCase):
             mgr.ingest_epro2(epro2_base64=base64.b64encode(zbuf.getvalue()).decode("ascii"))
         self.assertEqual(mgr.list_snapshots(), [])
 
-        # 5) Server shutdown automatically cleans up live temp snapshots
+        # 5) Server shutdown keeps live snapshot dirs for forensics /
+        # reconciliation (R2-13); only explicit /api/live/cleanup removes them.
         clean_dir = self.td_path / "shutdown_snaps"
         clean_backend = BridgeBackend(samples_dirs=[SAMPLES_DIR], live_snapshot_dir=clean_dir)
         epro2_b64 = _pack_eprj3_to_epro2_b64(SAMPLES_DIR / "usb_hub_board")
@@ -604,6 +605,12 @@ class TestLiveSnapshotAndHttpApi(unittest.TestCase):
         self.assertTrue(snap_folder.is_dir())
         clean_srv = create_server("127.0.0.1", 0, backend=clean_backend, write_state=False)
         clean_srv.server_close()
+        self.assertTrue(snap_folder.is_dir())
+        self.assertTrue((clean_dir / "live_state.json").is_file())
+        removed = clean_backend.cleanup_live_snapshots(
+            {"snapshot_id": s_info["snapshot_id"]}
+        )
+        self.assertEqual(removed["removed"], 1)
         self.assertFalse(snap_folder.exists())
 
     def test_extension_and_ui_live_canvas_static_contracts(self) -> None:

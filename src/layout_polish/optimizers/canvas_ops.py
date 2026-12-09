@@ -11,6 +11,8 @@ All coordinates are in JLCEDA Pro data-origin space (mil, no Y flip), matching b
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from typing import Any
 
@@ -52,6 +54,19 @@ def origin_to_eda_align_mode(origin: str | int | None, default: int = 3) -> int:
     return ALIGN_MODE_TO_EDA_ENUM.get(key, default)
 
 
+def canvas_ops_payload_hash(ops: dict[str, Any]) -> str:
+    """Idempotency fingerprint of a ``canvas_ops`` payload (CONTRACT_R2 §1).
+
+    Canonical JSON (``sort_keys=True``, compact separators, ``ensure_ascii=False``)
+    over all keys except ``batch_id`` and ``payload_hash`` themselves, then
+    sha256 hex. The Bridge recomputes this after stamping ``pcb_uuid`` /
+    ``batch_id``, so builders stamp a preliminary value here.
+    """
+    clean = {k: v for k, v in ops.items() if k not in ("batch_id", "payload_hash")}
+    canonical = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _new_batch_id() -> str:
     """Fresh idempotency key for one `canvas_ops` batch (LC-08).
 
@@ -88,7 +103,7 @@ def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
                 "mirror": mirror,
             }
         )
-    return {
+    ops: dict[str, Any] = {
         "schema_version": LIVE_CANVAS_OPS_SCHEMA,
         "command": "silkscreen",
         "command_group_name": "LayoutPolish M1 丝印无碰撞重排",
@@ -107,6 +122,8 @@ def build_silkscreen_canvas_ops(actions: list[Any]) -> dict[str, Any]:
         "affected_pour_layers": [],
         "total_ops": len(modify_attributes),
     }
+    ops["payload_hash"] = canvas_ops_payload_hash(ops)
+    return ops
 
 
 def build_pin_labels_canvas_ops(placed: list[Any]) -> dict[str, Any]:
@@ -135,7 +152,7 @@ def build_pin_labels_canvas_ops(placed: list[Any]) -> dict[str, Any]:
                 "primitiveLock": False,
             }
         )
-    return {
+    ops = {
         "schema_version": LIVE_CANVAS_OPS_SCHEMA,
         "command": "pin-labels",
         "command_group_name": "LayoutPolish M1 排针功能标脚",
@@ -151,6 +168,8 @@ def build_pin_labels_canvas_ops(placed: list[Any]) -> dict[str, Any]:
         "affected_pour_layers": [],
         "total_ops": len(create_strings),
     }
+    ops["payload_hash"] = canvas_ops_payload_hash(ops)
+    return ops
 
 
 def build_chamfer_canvas_ops(
@@ -162,7 +181,7 @@ def build_chamfer_canvas_ops(
     has_changes = bool(modify_lines or create_lines)
     pour_layers = sorted({int(p.layer_id) for p in affected_pours if getattr(p, "layer_id", None) is not None})
     rebuild_pours = bool(has_changes and len(affected_pours) > 0)
-    return {
+    ops = {
         "schema_version": LIVE_CANVAS_OPS_SCHEMA,
         "command": "chamfer",
         "command_group_name": "LayoutPolish M2 安全 45° 倒角",
@@ -178,6 +197,8 @@ def build_chamfer_canvas_ops(
         "affected_pour_layers": pour_layers,
         "total_ops": len(modify_lines) + len(create_lines),
     }
+    ops["payload_hash"] = canvas_ops_payload_hash(ops)
+    return ops
 
 
 def build_gnd_vias_canvas_ops(
@@ -213,7 +234,7 @@ def build_gnd_vias_canvas_ops(
                     "lineWidth": round(float(item.fanout_width_mil), 4),
                 }
             )
-    return {
+    ops = {
         "schema_version": LIVE_CANVAS_OPS_SCHEMA,
         "command": "gnd-vias",
         "command_group_name": "LayoutPolish M3/M5 电容就近补打地过孔",
@@ -235,3 +256,5 @@ def build_gnd_vias_canvas_ops(
         "affected_pour_layers": sorted(set(int(lid) for lid in pour_layers)),
         "total_ops": len(create_vias) + len(create_lines),
     }
+    ops["payload_hash"] = canvas_ops_payload_hash(ops)
+    return ops

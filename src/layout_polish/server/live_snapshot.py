@@ -15,6 +15,7 @@ import base64
 import binascii
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -369,7 +370,52 @@ class LiveSnapshotManager:
         # LC-12: snapshots referenced by a not-yet-applied Live Canvas op
         # are pinned so FIFO eviction cannot drop their before-baseline.
         self._pinned: set[str] = set()
-        atexit.register(self.cleanup_all)
+        # R2-13: pins survive Bridge restarts via pins.json next to the
+        # snapshot dirs; only pins whose snapshot dir still exists on disk
+        # are restored.
+        self._pins_path = self.base_dir / "pins.json"
+        self._load_pins()
+        atexit.register(self._flush_on_exit)
+
+    def _load_pins(self) -> None:
+        """Restore pins from ``pins.json`` (R2-13). Only pins whose snapshot
+        directory still exists on disk are kept; anything else is dropped."""
+        try:
+            raw = self._pins_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            pinned = data.get("pinned") if isinstance(data, dict) else None
+            if not isinstance(pinned, list):
+                return
+        except (OSError, ValueError):
+            return
+        for sid in pinned:
+            clean = str(sid or "").strip()
+            if _SNAPSHOT_ID_RE.match(clean) and (self.base_dir / clean).is_dir():
+                self._pinned.add(clean)
+
+    def _save_pins_locked(self) -> None:
+        """Atomically persist the pin set. Caller must hold ``self._lock``."""
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.base_dir / f"pins.json.tmp-{os.getpid()}"
+        tmp.write_text(
+            json.dumps({"pinned": sorted(self._pinned)}, ensure_ascii=False),
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp, self._pins_path)
+
+    def persist_pins(self) -> None:
+        """Flush the pin set to ``pins.json`` (called on shutdown)."""
+        with self._lock:
+            self._save_pins_locked()
+
+    def _flush_on_exit(self) -> None:
+        """atexit hook (R2-13): only persist pins + state, never delete
+        snapshot directories — they are kept for forensics/reconciliation."""
+        try:
+            self.persist_pins()
+        except Exception:
+            pass
 
     def _new_snapshot_id(self) -> str:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -413,6 +459,7 @@ class LiveSnapshotManager:
             if clean not in self._snapshots:
                 return False
             self._pinned.add(clean)
+            self._save_pins_locked()
             return True
 
     def unpin_snapshot(self, snapshot_id: str) -> bool:
@@ -423,12 +470,22 @@ class LiveSnapshotManager:
         with self._lock:
             if clean in self._pinned:
                 self._pinned.discard(clean)
+                self._save_pins_locked()
                 return True
             return False
 
     def pinned_snapshot_ids(self) -> list[str]:
         with self._lock:
-            return [sid for sid in self._order if sid in self._pinned]
+            known = [sid for sid in self._order if sid in self._pinned]
+            # Pins restored from pins.json after a restart have no registry
+            # entry yet (snapshots themselves are not re-registered); they
+            # still count as pinned while their directory exists on disk.
+            restored = [
+                sid
+                for sid in sorted(self._pinned)
+                if sid not in self._order and (self.base_dir / sid).is_dir()
+            ]
+            return known + restored
 
     def get(self, snapshot_id: str) -> LiveSnapshot | None:
         clean = snapshot_id.strip()
@@ -458,20 +515,28 @@ class LiveSnapshotManager:
             self._pinned.discard(clean)
             if clean in self._order:
                 self._order.remove(clean)
+            self._save_pins_locked()
         if snap is not None:
             self._safe_rmtree(snap.root_dir)
             return True
         return False
 
     def cleanup_all(self) -> int:
+        """Explicit cleanup (``/api/live/cleanup``): delete every snapshot
+        EXCEPT pinned ones (R2-13). Pinned snapshots keep both their
+        directory and their registry entry. Returns the deleted count."""
         with self._lock:
-            snaps = list(self._snapshots.values())
-            self._snapshots.clear()
-            self._order.clear()
-            self._pinned.clear()
-        for snap in snaps:
+            victims = [
+                snap for sid, snap in self._snapshots.items() if sid not in self._pinned
+            ]
+            for snap in victims:
+                self._snapshots.pop(snap.snapshot_id, None)
+                if snap.snapshot_id in self._order:
+                    self._order.remove(snap.snapshot_id)
+            self._save_pins_locked()
+        for snap in victims:
             self._safe_rmtree(snap.root_dir)
-        return len(snaps)
+        return len(victims)
 
     def ingest_payload(self, payload: dict[str, Any]) -> LiveSnapshot:
         """Ingest a JSON payload from `POST /api/live/snapshot` (epro2 or document_source fallback)."""

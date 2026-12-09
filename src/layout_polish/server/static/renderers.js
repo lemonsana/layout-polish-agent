@@ -97,6 +97,15 @@
   function liveStateBadgeText(meta, res) {
     if (!meta.live_mode) return res.dry_run ? "预览" : "已写回";
     if (meta.live_applied === "unverified") return "已提交但未验证";
+    // R2-09/R2-10: APPLIED_VERIFIED is geometry-only — when pours were
+    // requested the badge must say so instead of a plain "已应用到画布".
+    if (
+      meta.live_apply_state === "APPLIED_VERIFIED" &&
+      meta.live_apply_result &&
+      meta.live_apply_result.poursVerified === false
+    ) {
+      return "已应用到画布 · 铺铜未验证（仅几何已验证）";
+    }
     return meta.live_applied ? "已应用到画布" : "画布直连预览";
   }
 
@@ -719,6 +728,12 @@
         : false;
       if (done) {
         bar.replaceWith(badge("已实时应用到当前画布（支持 Ctrl+Z 一键撤销）", "ok"));
+      } else if (meta && (meta.live_apply_blocked || meta.live_apply_state === "STATE_UNKNOWN")) {
+        // R2-02: a frozen board must not offer "重试应用到当前画布" —
+        // the retry entry stays disabled until reconciliation clears it.
+        okBtn.disabled = true;
+        cancelBtn.disabled = false;
+        okBtn.textContent = "已冻结：请先对账";
       } else {
         okBtn.disabled = false;
         cancelBtn.disabled = false;
@@ -729,6 +744,24 @@
       meta.pending_live_apply = false;
       bar.replaceWith(badge("已取消应用到画布", ""));
     });
+
+    // R2-16: reconcile entry point, rendered whenever the Studio action
+    // exists. It re-captures a snapshot and compares it read-only.
+    if (actions && typeof actions.reconcileLiveUnknown === "function") {
+      const recBtn = el("button", "btn-secondary-sm", "重新抓取快照对账");
+      recBtn.type = "button";
+      recBtn.addEventListener("click", async () => {
+        recBtn.disabled = true;
+        recBtn.textContent = "正在抓取快照对账...";
+        try {
+          await actions.reconcileLiveUnknown(meta, board);
+        } finally {
+          recBtn.disabled = false;
+          recBtn.textContent = "重新抓取快照对账";
+        }
+      });
+      btns.appendChild(recBtn);
+    }
 
     btns.appendChild(okBtn);
     btns.appendChild(cancelBtn);
@@ -741,7 +774,21 @@
     const wrap = el("div", "live-applied-banner");
     const head = el("div", "live-applied-head");
     const unverified = meta && meta.live_apply_state === "APPLIED_UNVERIFIED";
-    head.appendChild(el("span", "", unverified ? "⚠ 已提交但未验证" : "✓ 已实时应用到当前画布"));
+    // R2-09/R2-10: APPLIED_VERIFIED is geometry-only — when pours were
+    // requested, say the pours are unverified instead of a plain "已实时应用".
+    const poursUnverified =
+      liveRes && liveRes.state === "APPLIED_VERIFIED" && liveRes.poursVerified === false;
+    head.appendChild(
+      el(
+        "span",
+        "",
+        unverified
+          ? "⚠ 已提交但未验证"
+          : poursUnverified
+            ? "✓ 已实时应用到当前画布（铺铜未验证，仅几何已验证）"
+            : "✓ 已实时应用到当前画布"
+      )
+    );
     head.appendChild(badge(unverified ? "未能抓取应用后快照" : "支持 Ctrl+Z 撤销", unverified ? "warn" : "ok"));
     wrap.appendChild(head);
 
@@ -751,7 +798,7 @@
     if (c.created_strings) parts.push("创建丝印 " + c.created_strings);
     if (c.modified_lines) parts.push("更新走线 " + c.modified_lines);
     if (c.created_lines) parts.push("新增倒角段 " + c.created_lines);
-    if (liveRes && liveRes.poursRebuilt) parts.push("已自动重建铺铜");
+    if (liveRes && liveRes.poursRebuilt) parts.push(poursUnverified ? "已自动重建铺铜（铺铜未验证）" : "已自动重建铺铜");
     if (c.fallback_matched) parts.push("兜底匹配 " + c.fallback_matched);
     wrap.appendChild(
       el("div", "live-applied-sub", (parts.join(" · ") || "画布已更新") + " · 无需关闭重开工程")

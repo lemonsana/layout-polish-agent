@@ -70,6 +70,7 @@ from layout_polish.parser.epcb2_writer import (
     Epcb2ValidationError,
 )
 from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
+from layout_polish.optimizers.canvas_ops import canvas_ops_payload_hash
 from layout_polish.server.lifecycle import (
     TOKEN_ENV_VAR,
     TOKEN_HEADER,
@@ -82,6 +83,7 @@ from layout_polish.server.live_snapshot import (
     LiveSnapshot,
     LiveSnapshotManager,
 )
+from layout_polish.server.live_state import LiveStateStore
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
@@ -135,12 +137,21 @@ class BridgeBackend:
             base_dir=live_snapshot_dir,
             max_upload_bytes=max_live_upload_bytes,
         )
+        # R2-01/R2-12: persistent per-PCB freeze records + batch registry,
+        # stored as live_state.json next to the snapshots (CONTRACT_R2 §4).
+        self.live_state_store = LiveStateStore(
+            base_dir=self.live_snapshots.base_dir,
+            snapshot_getter=self.live_snapshots.get,
+        )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         load_local_env(self.env_path)
 
     def cleanup(self) -> None:
-        """Release temporary live-canvas snapshot directories on shutdown."""
-        self.live_snapshots.cleanup_all()
+        """Shutdown cleanup (R2-13): only persist pins + live state.
+        Snapshot directories are deliberately kept for forensics and
+        reconciliation; explicit removal stays on ``/api/live/cleanup``."""
+        self.live_snapshots.persist_pins()
+        self.live_state_store.flush()
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -172,6 +183,90 @@ class BridgeBackend:
             return {"ok": True, "removed": 1 if removed else 0, "snapshot_id": sid}
         count = self.live_snapshots.cleanup_all()
         return {"ok": True, "removed": count}
+
+    # ---- live canvas state (CONTRACT_R2 §4/§7) ------------------------
+    def live_state(self, pcb_uuid: str) -> dict[str, Any]:
+        """Freeze lookup for one board (``GET /api/live/state``)."""
+        uuid = (pcb_uuid or "").strip()
+        return {"ok": True, "pcb_uuid": uuid, "frozen": self.live_state_store.get_frozen(uuid)}
+
+    def live_freeze(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Record a board as STATE_UNKNOWN (``POST /api/live/freeze``).
+        Idempotent: an existing freeze keeps the earliest record."""
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        if not pcb_uuid:
+            raise ValueError("冻结需要 pcb_uuid")
+        rec = self.live_state_store.freeze(
+            pcb_uuid,
+            str(payload.get("batch_id") or ""),
+            str(payload.get("reason") or "STATE_UNKNOWN"),
+            project_id=payload.get("project_id"),
+            project_name=payload.get("project_name"),
+        )
+        return {"ok": True, "pcb_uuid": pcb_uuid, "frozen": rec}
+
+    def live_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Clear a freeze after explicit user confirmation (``POST
+        /api/live/reconcile``). On success the frozen batch's snapshot pin
+        is released (R2-21); on rejection the freeze is kept."""
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        snapshot_id = str(payload.get("snapshot_id") or "").strip()
+        confirmed_by = str(payload.get("confirmed_by") or "").strip()
+        note = str(payload.get("note") or "")
+        state = str(payload.get("state") or "APPLIED_VERIFIED").strip()
+        res = self.live_state_store.reconcile(
+            pcb_uuid, snapshot_id, confirmed_by, note=note, state=state
+        )
+        if res.get("ok"):
+            batch_id = str(res.get("batch_id") or "")
+            entry = self.live_state_store.get_batch(batch_id) if batch_id else None
+            sid = (entry or {}).get("snapshot_id")
+            if sid:
+                self.live_snapshots.unpin_snapshot(str(sid))
+        return res
+
+    def live_batch_record(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply report from the JS side (``POST /api/live/apply-report``).
+        Records the outcome (deep copy); terminal states release the
+        batch's snapshot pin, STATE_UNKNOWN additionally writes a freeze
+        record (R2-01/R2-21)."""
+        batch_id = str(payload.get("batch_id") or "").strip()
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        state = str(payload.get("state") or "").strip()
+        if not batch_id or not pcb_uuid or not state:
+            raise ValueError("apply-report 需要 batch_id / pcb_uuid / state")
+        result = payload.get("result")
+        result_dict = result if isinstance(result, dict) else {}
+        entry = self.live_state_store.record_batch(
+            batch_id,
+            pcb_uuid,
+            str(payload.get("payload_hash") or ""),
+            state,
+            result_dict,
+            project_id=payload.get("project_id"),
+            snapshot_id=str(payload.get("snapshot_id") or "") or None,
+        )
+        if state in ("APPLIED_VERIFIED", "ROLLBACK_VERIFIED"):
+            sid = entry.get("snapshot_id")
+            if sid:
+                self.live_snapshots.unpin_snapshot(str(sid))
+        elif state == "STATE_UNKNOWN":
+            reason = (
+                str(result_dict.get("error") or result_dict.get("reason") or "")
+                or "apply 报告为 STATE_UNKNOWN"
+            )[:200]
+            self.live_state_store.freeze(
+                pcb_uuid,
+                batch_id,
+                reason,
+                project_id=payload.get("project_id"),
+            )
+        return {"ok": True, "batch_id": batch_id, "state": state, "batch": entry}
+
+    def live_batch_get(self, batch_id: str) -> dict[str, Any]:
+        """Batch registry lookup (``GET /api/live/batch``)."""
+        bid = (batch_id or "").strip()
+        return {"ok": True, "batch_id": bid, "batch": self.live_state_store.get_batch(bid)}
 
     def _resolve_live_snapshot(self, ref: str | None) -> LiveSnapshot | None:
         if not ref or not isinstance(ref, str) or not ref.startswith(LIVE_PROJECT_PREFIX):
@@ -671,6 +766,27 @@ class BridgeBackend:
         resolved = self.resolve_project(project, intent.project_hint)
         live_snap = self._resolve_live_snapshot(resolved) if isinstance(resolved, str) and resolved.startswith(LIVE_PROJECT_PREFIX) else None
         is_live = live_snap is not None
+        # R2-01/R2-12: frozen board gate — never execute a command for a
+        # board in STATE_UNKNOWN until it is reconciled. run()/chat() both
+        # funnel through _respond, so this covers every live entry point.
+        if live_snap is not None:
+            frozen = self.live_state_store.get_frozen(live_snap.active_pcb_uuid)
+            if frozen is not None:
+                return {
+                    "ok": False,
+                    "code": "LIVE_PCB_FROZEN",
+                    "error": (
+                        "该板处于未知态，请先对账"
+                        f"（batch {frozen.get('batch_id') or '?'}，"
+                        f"{frozen.get('reason') or 'STATE_UNKNOWN'}）"
+                    ),
+                    "live_apply_state": "STATE_UNKNOWN",
+                    "pcb_uuid": live_snap.active_pcb_uuid,
+                    "command": command,
+                    "project": resolved,
+                    "live_mode": True,
+                    "pending_live_apply": False,
+                }
         writes = bool(COMMAND_SPECS[command]["writes"])
         effective_dry_run = bool((dry_run or is_live) and writes)
         exec_notices = list(notices)
@@ -765,6 +881,17 @@ class BridgeBackend:
                         ops["pcb_uuid"] = live_snap.active_pcb_uuid
                     if not ops.get("batch_id"):
                         ops["batch_id"] = batch_id
+                    # R2-01/R2-12: payload_hash covers the stamped pcb_uuid,
+                    # so recompute it after stamping and register the batch
+                    # server-side (with payload_hash + snapshot_id).
+                    ops["payload_hash"] = canvas_ops_payload_hash(ops)
+                    self.live_state_store.register_batch(
+                        str(ops["batch_id"]),
+                        live_snap.active_pcb_uuid,
+                        str(ops["payload_hash"]),
+                        project_id=live_snap.project_name,
+                        snapshot_id=live_snap.snapshot_id,
+                    )
             # LC-12: pin the before-snapshot while its op is still pending
             # so FIFO eviction cannot drop the compare baseline. The pin is
             # released when the snapshot is deleted / cleaned up.
@@ -1412,6 +1539,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._token_ok():
                 return
             self._dispatch(auth_routes[path])
+        elif path == "/api/live/state":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            pcb_uuid = (qs.get("pcb_uuid") or [""])[0]
+            self._dispatch(lambda: self._backend.live_state(pcb_uuid))
+        elif path == "/api/live/batch":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            batch_id = (qs.get("batch_id") or [""])[0]
+            self._dispatch(lambda: self._backend.live_batch_get(batch_id))
         elif path == "/api/studio/geometry":
             self._handle_studio_geometry()
         elif path == "/api/studio/snapshots":
@@ -1497,6 +1636,9 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/projects/add": lambda: self._backend.add_project(str(payload.get("path", ""))),
             "/api/live/snapshot": lambda: self._backend.upload_live_snapshot(payload),
             "/api/live/cleanup": lambda: self._backend.cleanup_live_snapshots(payload),
+            "/api/live/freeze": lambda: self._backend.live_freeze(payload),
+            "/api/live/reconcile": lambda: self._backend.live_reconcile(payload),
+            "/api/live/apply-report": lambda: self._backend.live_batch_record(payload),
             "/api/studio/import-epro2": lambda: self._backend.studio_import_epro2(payload),
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),

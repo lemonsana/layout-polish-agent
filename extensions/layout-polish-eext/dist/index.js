@@ -17,11 +17,20 @@ var edaEsbuildExportName = (function () {
 	var RPC_LIVE_CAPTURE = "lp_live_capture";
 	var RPC_LIVE_APPLY = "lp_live_apply";
 	var RPC_LIVE_NAVIGATE = "lp_live_navigate";
+	var RPC_LIVE_RECONCILE = "lp_live_reconcile";
 
 	var initialized = false;
 	var rpcRegistered = false;
 	// LC-08: batch_id -> first apply result, for exact-retry replay.
-	var appliedLiveBatches = {};
+	// R2-23: a Map (like Studio), never a plain object — "__proto__" /
+	// "constructor" batch_ids must not fake-replay via the prototype chain.
+	// R2-22: capped at 512 entries, FIFO eviction of the oldest.
+	// Entry shape (CONTRACT_R2 §2): { result, payloadHash, pcbUuid, projectId, at }.
+	var appliedLiveBatches = new Map();
+	// R2-05: batch_id -> in-flight apply Promise (concurrency guard).
+	var liveApplyInFlight = new Map();
+	// R2-01: pcb_uuid set frozen in STATE_UNKNOWN until reconciled.
+	var liveFrozenPcbs = new Set();
 	var isOpen = false;
 	var isVisible = false;
 	var warnedOffline = false;
@@ -40,6 +49,119 @@ var edaEsbuildExportName = (function () {
 		if (!err) return "未知错误";
 		if (typeof err === "string") return err;
 		return err.message || String(err);
+	}
+
+	// R2-24 / CONTRACT_R2 §2: deep copy for the batch registry. Results are
+	// plain JSON, so JSON round-trip is the copy. `undefined` passes through.
+	function liveDeepCopy(o) {
+		if (o === undefined) return undefined;
+		return JSON.parse(JSON.stringify(o));
+	}
+
+	// R2-03 / CONTRACT_R2 §1: canonical JSON — recursive key sort, excluding
+	// batch_id / payload_hash at every level. Only used for the JS FNV
+	// fingerprint; never compared against Python's sha256.
+	function canonicalJson(value) {
+		if (value === null || typeof value !== "object") return JSON.stringify(value);
+		if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+		var keys = Object.keys(value)
+			.filter(function (k) { return k !== "batch_id" && k !== "payload_hash"; })
+			.sort();
+		return "{" + keys.map(function (k) { return JSON.stringify(k) + ":" + canonicalJson(value[k]); }).join(",") + "}";
+	}
+
+	// R2-03 / R2-15 / CONTRACT_R2 §1: FNV-1a 32-bit over canonical JSON.
+	// Returns "fnv1a-" + 8 hex digits.
+	function liveCanvasPayloadHash(ops) {
+		var canon = canonicalJson(ops);
+		var h = 0x811c9dc5;
+		for (var i = 0; i < canon.length; i++) {
+			h ^= canon.charCodeAt(i);
+			h = Math.imul(h, 0x01000193) >>> 0;
+		}
+		return "fnv1a-" + ("0000000" + h.toString(16)).slice(-8);
+	}
+
+	// Bridge session-token header (server/lifecycle.py TOKEN_HEADER).
+	var TOKEN_HEADER = "X-LayoutPolish-Token";
+
+	// R2-01/R2-14 / CONTRACT_R2 §5: best-effort Bridge HTTP calls (frozen
+	// check, apply-report, freeze report). The token comes from the stored
+	// handshake token, refreshed via handshakeBridgeToken() when missing; a
+	// 401 retries once after a fresh handshake. Any failure throws to the
+	// caller, which treats it as best-effort (local-only fallback for the
+	// frozen check; apply-report/freeze failures never affect the result).
+	async function liveBridgeRequest(path, method, payload) {
+		if (!eda.sys_ClientUrl || typeof eda.sys_ClientUrl.request !== "function") {
+			throw new Error("当前环境不支持 sys_ClientUrl");
+		}
+		var url = "http://127.0.0.1:" + DEFAULT_PORT + path;
+		async function readStoredToken() {
+			try {
+				if (eda.sys_Storage && typeof eda.sys_Storage.getExtensionUserConfig === "function") {
+					var saved = await eda.sys_Storage.getExtensionUserConfig(TOKEN_STORAGE_KEY);
+					if (saved && typeof saved.token === "string" && saved.token) return saved.token;
+				}
+			} catch (_) {}
+			return null;
+		}
+		async function doRequest(token) {
+			var hdrs = { "Content-Type": "application/json" };
+			hdrs[CLIENT_HEADER] = CLIENT_ID;
+			if (token) hdrs[TOKEN_HEADER] = token;
+			if (payload !== undefined) {
+				return await eda.sys_ClientUrl.request(url, method, JSON.stringify(payload), { headers: hdrs });
+			}
+			return await eda.sys_ClientUrl.request(url, method, undefined, { headers: hdrs });
+		}
+		var token = await readStoredToken();
+		if (!token) token = await handshakeBridgeToken();
+		var resp = await doRequest(token);
+		if (resp && resp.status === 401) {
+			var fresh = await handshakeBridgeToken();
+			if (fresh) resp = await doRequest(fresh);
+		}
+		if (!resp || resp.status < 200 || resp.status >= 300) {
+			throw new Error("桥接请求失败 (HTTP " + (resp ? resp.status : "?") + ")：" + path);
+		}
+		var text = await resp.text();
+		try { return JSON.parse(text || "{}"); } catch (_) { return {}; }
+	}
+
+	// R2-01 / CONTRACT_R2 §5: frozen check. Injected opts.liveState wins;
+	// otherwise Bridge GET /api/live/state; any failure falls back to the
+	// local in-session frozen set. Returns the frozen record or null.
+	async function checkLiveFrozen(pcbUuid, liveState) {
+		if (!pcbUuid) return null;
+		// R2-02 fix: a consulted authority that positively answers
+		// "not frozen" evicts a stale local entry. The Bridge (or, in
+		// tests, the injected liveState store) is the persistent
+		// authority: a fresh "not frozen" means the board was
+		// reconciled, or was never frozen server-side. Any authority
+		// reporting frozen wins immediately; any failed lookup keeps
+		// the local entry — clearing only ever follows a positive
+		// answer, never a failed lookup. Without this, a board stays
+		// blocked in this session forever after a successful server
+		// reconcile, until the extension reloads.
+		var serverSaidClear = false;
+		if (liveState && typeof liveState.checkFrozen === "function") {
+			try {
+				var rec = await liveState.checkFrozen(pcbUuid);
+				if (rec) return rec;
+				serverSaidClear = true;
+			} catch (_) {}
+		}
+		try {
+			var st = await liveBridgeRequest("/api/live/state?pcb_uuid=" + encodeURIComponent(pcbUuid), "GET");
+			if (st && st.frozen) return st.frozen;
+			if (st && st.state === "STATE_UNKNOWN") return st;
+			if (st && st.ok !== false) serverSaidClear = true;
+		} catch (_) {}
+		if (serverSaidClear) liveFrozenPcbs.delete(pcbUuid);
+		if (liveFrozenPcbs.has(pcbUuid)) {
+			return { state: "STATE_UNKNOWN", pcb_uuid: pcbUuid, batch_id: null, reason: "本地冻结记录" };
+		}
+		return null;
 	}
 
 	async function getActiveProjectName() {
@@ -477,20 +599,6 @@ var edaEsbuildExportName = (function () {
 		if (!ops || typeof ops !== "object") {
 			throw new Error("缺少有效的 canvas_ops 变更指令集");
 		}
-		// LC-08: exact-retry replay. A retry of the same batch (same
-		// batch_id) returns the first result without touching the canvas.
-		// This MUST run before any resolution or context check: after a
-		// lost response the canvas already holds the applied values, so
-		// re-resolving against the old coordinates would reject the retry
-		// instead of replaying it.
-		var batchId = ops.batch_id ? String(ops.batch_id) : "";
-		if (batchId && appliedLiveBatches[batchId]) {
-			var replayed = {};
-			var stored = appliedLiveBatches[batchId];
-			for (var k in stored) replayed[k] = stored[k];
-			replayed.replayedFromBatch = true;
-			return replayed;
-		}
 		// LC-14: cooperative cancellation. The signal is supplied by a
 		// direct caller via opts.signal (RPC payloads cannot carry one).
 		var signal = (opts && opts.signal) || (req && req.signal) || null;
@@ -501,7 +609,136 @@ var edaEsbuildExportName = (function () {
 				throw abortErr;
 			}
 		}
-		var ctx = await liveGetContext();
+		throwIfAborted();
+		// R2: helpers may live outside the extracted apply function (see
+		// CONTRACT_R2 §9); fall back to local implementations so the
+		// extracted function stays self-contained.
+		var _deepCopy = (typeof liveDeepCopy === "function") ? liveDeepCopy : function (o) {
+			if (o === undefined) return undefined;
+			return JSON.parse(JSON.stringify(o));
+		};
+		var _payloadHash = (typeof liveCanvasPayloadHash === "function") ? liveCanvasPayloadHash : function (opsArg) {
+			var canon = (function stringify(v) {
+				if (v === null || typeof v !== "object") return JSON.stringify(v);
+				if (Array.isArray(v)) return "[" + v.map(stringify).join(",") + "]";
+				var keys = Object.keys(v).filter(function (k) { return k !== "batch_id" && k !== "payload_hash"; }).sort();
+				return "{" + keys.map(function (k) { return JSON.stringify(k) + ":" + stringify(v[k]); }).join(",") + "}";
+			})(opsArg);
+			var h = 0x811c9dc5;
+			for (var i = 0; i < canon.length; i++) { h ^= canon.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+			return "fnv1a-" + ("0000000" + h.toString(16)).slice(-8);
+		};
+		var inFlightMap = (typeof liveApplyInFlight !== "undefined") ? liveApplyInFlight : (globalThis.__lpLiveApplyInFlight || (globalThis.__lpLiveApplyInFlight = new Map()));
+		var frozenSet = (typeof liveFrozenPcbs !== "undefined") ? liveFrozenPcbs : (globalThis.__lpLiveFrozenPcbs || (globalThis.__lpLiveFrozenPcbs = new Set()));
+
+		// CONTRACT_R2 §3 step 1: batchId (deterministic legacy id when
+		// missing), payloadHash (ops value or FNV), pcbUuid.
+		var batchIdDerived = !(ops && ops.batch_id);
+		var batchId = batchIdDerived ? "legacy-" + _payloadHash(ops) : String(ops.batch_id);
+		var payloadHash = ops && ops.payload_hash ? String(ops.payload_hash) : _payloadHash(ops);
+		var pcbUuid = ops && ops.pcb_uuid ? String(ops.pcb_uuid) : "";
+
+		// CONTRACT_R2 §3 step 2 (entry): a second call for an in-flight
+		// batch awaits the first one's result/error instead of executing.
+		var inFlightAtEntry = inFlightMap.get(batchId);
+		if (inFlightAtEntry) {
+			var firstRes = await inFlightAtEntry;
+			return _deepCopy(firstRes);
+		}
+
+		// CONTRACT_R2 §3 step 3: context checks BEFORE any replay return,
+		// so a replay can never bypass LC-07 / activity.
+		var earlyCtx = await liveGetContext();
+		if (!earlyCtx.isPcbActive) {
+			throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
+		}
+		// LC-07: refuse to apply one board's ops to another board. Ops
+		// without a pcb_uuid (older payloads) skip the check.
+		if (pcbUuid && earlyCtx.pcbUuid && pcbUuid !== String(earlyCtx.pcbUuid)) {
+			throw new Error("当前激活 PCB 与快照生成的 PCB 不一致（快照板 " + pcbUuid + "，当前板 " + earlyCtx.pcbUuid + "），已拒绝应用。");
+		}
+
+		// CONTRACT_R2 §3 step 4: frozen gate. No command group is opened
+		// and the canvas is untouched when the board is STATE_UNKNOWN.
+		var frozenRecord = null;
+		if (typeof checkLiveFrozen === "function") {
+			frozenRecord = await checkLiveFrozen(pcbUuid, opts && opts.liveState);
+		} else {
+			if (opts && opts.liveState && typeof opts.liveState.checkFrozen === "function") {
+				try { frozenRecord = await opts.liveState.checkFrozen(pcbUuid); } catch (_) { frozenRecord = null; }
+			}
+			if (!frozenRecord && pcbUuid && frozenSet.has(pcbUuid)) {
+				frozenRecord = { state: "STATE_UNKNOWN", pcb_uuid: pcbUuid, batch_id: null, reason: "本地冻结记录" };
+			}
+		}
+		if (frozenRecord) {
+			var frozenErr = new Error("该板处于未知态，请先对账（" + (frozenRecord.reason || frozenRecord.batch_id || pcbUuid) + "），暂不发起新的画布应用。");
+			frozenErr.liveState = "STATE_UNKNOWN";
+			frozenErr.code = "LIVE_PCB_FROZEN";
+			throw frozenErr;
+		}
+
+		// CONTRACT_R2 §3 step 5: replay. Compares payloadHash + pcbUuid,
+		// not batch_id alone; a mismatch is BATCH_CONFLICT, never a silent
+		// return of the first result.
+		// R2-23: appliedLiveBatches is a Map, so "__proto__" / "constructor"
+		// batch_ids cannot fake-replay via the prototype chain.
+		if (appliedLiveBatches.has(batchId)) {
+			var storedEntry = appliedLiveBatches.get(batchId);
+			var storedResult = storedEntry && storedEntry.result !== undefined ? storedEntry.result : storedEntry;
+			var storedHash = storedEntry && storedEntry.payloadHash !== undefined ? storedEntry.payloadHash : (storedResult && storedResult.payloadHash);
+			var storedPcb = storedEntry && storedEntry.pcbUuid !== undefined ? storedEntry.pcbUuid : (storedResult && storedResult.pcbUuid);
+			if (storedHash === payloadHash && (storedPcb || "") === (pcbUuid || "")) {
+				var replayed = _deepCopy(storedResult);
+				if (replayed && typeof replayed === "object") replayed.replayedFromBatch = true;
+				return replayed;
+			}
+			var conflict = new Error("batch_id 已用于不同内容/不同板（batch_id " + batchId + " 已登记为另一份内容或另一块板），已拒绝应用。");
+			conflict.liveState = "BATCH_CONFLICT";
+			throw conflict;
+		}
+
+		// Registry write (CONTRACT_R2 §2): deep copy in, FIFO cap 512.
+		var storeLiveBatch = function (res) {
+			var entry = {
+				result: _deepCopy(res),
+				payloadHash: payloadHash,
+				pcbUuid: pcbUuid,
+				projectId: (earlyCtx && earlyCtx.projectUuid) || "",
+				at: Date.now() / 1000
+			};
+			appliedLiveBatches.set(batchId, entry);
+			while (appliedLiveBatches.size > 512) {
+				var oldest = appliedLiveBatches.keys().next().value;
+				if (oldest === undefined) break;
+				appliedLiveBatches.delete(oldest);
+			}
+		};
+		// Best-effort apply-report to Bridge (CONTRACT_R2 §3 step 7 / §7).
+		// Failures never affect the returned result.
+		var reportLiveApplyResult = async function (res) {
+			try {
+				var snapshotId = (opts && opts.snapshotId) || (ops && ops.snapshot_id) || null;
+				var applyState = res && res.state ? res.state : "APPLIED_VERIFIED";
+				if (opts && opts.liveState && typeof opts.liveState.recordBatch === "function") {
+					await opts.liveState.recordBatch({ batchId: batchId, pcbUuid: pcbUuid, payloadHash: payloadHash, state: applyState, result: _deepCopy(res), snapshotId: snapshotId });
+				} else if (typeof liveBridgeRequest === "function") {
+					await liveBridgeRequest("/api/live/apply-report", "POST", { batch_id: batchId, pcb_uuid: pcbUuid, payload_hash: payloadHash, state: applyState, result: _deepCopy(res), snapshot_id: snapshotId });
+				}
+			} catch (_) {}
+		};
+
+		// CONTRACT_R2 §3 step 2 (re-check): the replay check above and this
+		// placeholder write are adjacent synchronous statements, so a second
+		// concurrent call that slipped past the entry check still sees the
+		// placeholder here and awaits the first call instead of executing.
+		var raced = inFlightMap.get(batchId);
+		if (raced) {
+			var firstRes2 = await raced;
+			return _deepCopy(firstRes2);
+		}
+		var execPromise = (async function () {
+		var ctx = earlyCtx || (await liveGetContext());
 		if (!ctx.isPcbActive) {
 			throw new Error("当前激活标签页不是 PCB 画布，请先切换回目标 PCB 再应用修改。");
 		}
@@ -580,6 +817,39 @@ var edaEsbuildExportName = (function () {
 					reversed: lRes.reversed,
 					matchedBy: lRes.matchedBy
 				});
+			}
+		}
+
+		// R2-06: dedup pre-check BEFORE begin. If creations exist but the
+		// corresponding getAll is missing or throws, refuse with
+		// DEDUP_UNAVAILABLE while no command group is open (no rollback
+		// needed). The in-group scans below stay as a second check.
+		if (createStrs.length) {
+			if (!eda.pcb_PrimitiveString || typeof eda.pcb_PrimitiveString.getAll !== "function") {
+				var dedupErrS = new Error("创建去重不可用：无法读取已有标脚字符串（pcb_PrimitiveString.getAll 不可用），为避免重复创建已拒绝应用。");
+				dedupErrS.code = "DEDUP_UNAVAILABLE";
+				throw dedupErrS;
+			}
+			try {
+				await eda.pcb_PrimitiveString.getAll();
+			} catch (probeErrS) {
+				var dedupErrS2 = new Error("创建去重不可用：读取已有标脚字符串失败（" + errMsg(probeErrS) + "），为避免重复创建已拒绝应用。");
+				dedupErrS2.code = "DEDUP_UNAVAILABLE";
+				throw dedupErrS2;
+			}
+		}
+		if (createLines.length) {
+			if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.getAll !== "function") {
+				var dedupErrL = new Error("创建去重不可用：无法读取已有走线（pcb_PrimitiveLine.getAll 不可用），为避免重复创建已拒绝应用。");
+				dedupErrL.code = "DEDUP_UNAVAILABLE";
+				throw dedupErrL;
+			}
+			try {
+				await eda.pcb_PrimitiveLine.getAll();
+			} catch (probeErrL) {
+				var dedupErrL2 = new Error("创建去重不可用：读取已有走线失败（" + errMsg(probeErrL) + "），为避免重复创建已拒绝应用。");
+				dedupErrL2.code = "DEDUP_UNAVAILABLE";
+				throw dedupErrL2;
 			}
 		}
 
@@ -694,7 +964,12 @@ var edaEsbuildExportName = (function () {
 						if (!fwd && !rev) return { ok: false, reason: "回滚验证：走线 " + (lItem.op.primitiveId || lItem.op.net) + " 未恢复到原端点。" };
 					}
 				}
-				if (createdStringKeys.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
+				if (createdStringKeys.length) {
+					// R2-06: a missing/unreadable string list means the rollback
+					// of creations is unverifiable — never silently skip it.
+					if (!eda.pcb_PrimitiveString || typeof eda.pcb_PrimitiveString.getAll !== "function") {
+						return { ok: false, reason: "回滚验证无法读取标脚字符串（pcb_PrimitiveString.getAll 不可用），回滚结果未知。" };
+					}
 					var freshStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
 					var strKeySet = {};
 					for (var s = 0; s < freshStrs.length; s++) {
@@ -706,6 +981,10 @@ var edaEsbuildExportName = (function () {
 					}
 				}
 				if (createdLineKeys.length) {
+					// R2-06: same as strings above — unverifiable is UNKNOWN.
+					if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.getAll !== "function") {
+						return { ok: false, reason: "回滚验证无法读取走线（pcb_PrimitiveLine.getAll 不可用），回滚结果未知。" };
+					}
 					var freshLines2 = (await eda.pcb_PrimitiveLine.getAll()) || [];
 					var lineKeySet = {};
 					for (var m = 0; m < freshLines2.length; m++) {
@@ -748,6 +1027,10 @@ var edaEsbuildExportName = (function () {
 					}
 				}
 				if (resolvedLines.length || createdLineKeys.length) {
+					// R2-06: lines cannot be verified without a readable list.
+					if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.getAll !== "function") {
+						return { ok: false, reason: "提交后验证无法读取走线（pcb_PrimitiveLine.getAll 不可用），提交结果未知。" };
+					}
 					var freshLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
 					var byIdL = {};
 					var keySet = {};
@@ -778,7 +1061,12 @@ var edaEsbuildExportName = (function () {
 						if (!keySet[createdLineKeys[c]]) return { ok: false, reason: "提交后验证：新建走线在画布上找不到了。" };
 					}
 				}
-				if (createdStrKeys.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
+				if (createdStrKeys.length) {
+					// R2-06: a missing/unreadable string list means the commit
+					// of creations is unverifiable — never silently skip it.
+					if (!eda.pcb_PrimitiveString || typeof eda.pcb_PrimitiveString.getAll !== "function") {
+						return { ok: false, reason: "提交后验证无法读取标脚字符串（pcb_PrimitiveString.getAll 不可用），提交结果未知。" };
+					}
 					var freshStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
 					var strKeySet = {};
 					for (var s = 0; s < freshStrs.length; s++) {
@@ -796,7 +1084,10 @@ var edaEsbuildExportName = (function () {
 		}
 
 		var groupId = null;
-		var rebuildSucceeded = false;
+		// R2-07/R2-08: rebuildAttempted is set BEFORE the rebuild call.
+		// Once a rebuild was attempted, any later failure is STATE_UNKNOWN
+		// — a rebuild's side effects cannot be disproven by rollback.
+		var rebuildAttempted = false;
 		var counts = {
 			modified_attributes: 0,
 			created_strings: 0,
@@ -846,7 +1137,8 @@ var edaEsbuildExportName = (function () {
 
 			// LC-08: skip strings that already exist on the canvas (the
 			// in-memory batch registry above covers exact retries; this
-			// scan covers retries after a workbench reload).
+			// scan covers retries after a workbench reload). R2-06: a failed
+			// scan is DEDUP_UNAVAILABLE, never a silent skip.
 			var existingStringKeys = null;
 			if (createStrs.length && eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === "function") {
 				try {
@@ -856,8 +1148,10 @@ var edaEsbuildExportName = (function () {
 						var s0 = allStrs[si];
 						existingStringKeys[stringKey(readState(s0, "getState_Text", "text"), readState(s0, "getState_X", "x"), readState(s0, "getState_Y", "y"), readState(s0, "getState_Layer", "layer"))] = true;
 					}
-				} catch (_) {
-					existingStringKeys = null;
+				} catch (scanErrS) {
+					var dedupScanErrS = new Error("创建去重扫描失败：无法读取已有标脚字符串（" + errMsg(scanErrS) + "），为避免重复创建已中止并回滚。");
+					dedupScanErrS.code = "DEDUP_UNAVAILABLE";
+					throw dedupScanErrS;
 				}
 			}
 			for (var cs = 0; cs < createStrs.length; cs++) {
@@ -923,8 +1217,10 @@ var edaEsbuildExportName = (function () {
 						var ln = allLinesNow[li];
 						existingLineKeys[lineKey(readState(ln, "getState_Net", "net"), readState(ln, "getState_Layer", "layer"), readState(ln, "getState_StartX", "startX"), readState(ln, "getState_StartY", "startY"), readState(ln, "getState_EndX", "endX"), readState(ln, "getState_EndY", "endY"))] = true;
 					}
-				} catch (_) {
-					existingLineKeys = null;
+				} catch (scanErrL) {
+					var dedupScanErrL = new Error("创建去重扫描失败：无法读取已有走线（" + errMsg(scanErrL) + "），为避免重复创建已中止并回滚。");
+					dedupScanErrL.code = "DEDUP_UNAVAILABLE";
+					throw dedupScanErrL;
 				}
 			}
 			for (var cl = 0; cl < createLines.length; cl++) {
@@ -956,9 +1252,9 @@ var edaEsbuildExportName = (function () {
 				if (!eda.pcb_PrimitivePour || typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions !== "function") {
 					throw new Error("本次要求重建铺铜，但当前 EDA 未提供 rebuildAllCopperRegions，已拒绝提交。");
 				}
+				rebuildAttempted = true;
 				var poured = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 				counts.rebuilt_pours = Array.isArray(poured) ? poured.length : 1;
-				rebuildSucceeded = true;
 			}
 
 			throwIfAborted();
@@ -966,7 +1262,9 @@ var edaEsbuildExportName = (function () {
 		} catch (applyErr) {
 			if (applyErr && applyErr.liveState === "CANCELLED" && !groupId) throw applyErr;
 			if (!groupId) {
-				throw new Error("画布应用失败（命令组未开启，无需回滚）：" + errMsg(applyErr));
+				var wrap = new Error("画布应用失败（命令组未开启，无需回滚）：" + errMsg(applyErr));
+				if (applyErr && applyErr.code) wrap.code = applyErr.code;
+				throw wrap;
 			}
 			var rollbackError = null;
 			try {
@@ -985,16 +1283,20 @@ var edaEsbuildExportName = (function () {
 				unknown2.liveState = "STATE_UNKNOWN";
 				throw unknown2;
 			}
-			if (rebuildSucceeded) {
-				// R-01: whether a pour rebuild is undone by rollback is
-				// unverified in real EDA, so a verified geometry rollback is
-				// not a verified full rollback once a rebuild already ran.
-				var unknown3 = new Error("画布应用失败，几何修改已回滚并验证恢复；但本次已执行铺铜重建，其回滚状态无法确认（STATE_UNKNOWN）：请人工核对铺铜后再继续。原始错误：" + errMsg(applyErr));
+			if (rebuildAttempted) {
+				// R2-07/R2-08: a rebuild was attempted, so a verified geometry
+				// rollback is not a verified full rollback — pour side effects
+				// cannot be disproven (no pour read API exists). STATE_UNKNOWN.
+				var unknown3 = new Error("画布应用失败，几何修改已回滚并验证恢复；但本次已尝试铺铜重建，其回滚状态无法确认（STATE_UNKNOWN）：请人工核对铺铜后再继续。原始错误：" + errMsg(applyErr));
 				unknown3.liveState = "STATE_UNKNOWN";
 				throw unknown3;
 			}
 			if (applyErr && applyErr.liveState === "CANCELLED") throw applyErr;
-			throw new Error("画布应用失败，修改已回滚并验证恢复（" + errMsg(applyErr) + "）");
+			// R2-19: a verified rollback is machine-readable now.
+			var rolledBack = new Error("画布应用失败，修改已回滚并验证恢复（" + errMsg(applyErr) + "）");
+			rolledBack.liveState = "ROLLBACK_VERIFIED";
+			if (applyErr && applyErr.code) rolledBack.code = applyErr.code;
+			throw rolledBack;
 		}
 		// LC-09: post-commit verification. Deliberately outside the try
 		// above: a committed group must never be rolled back blindly.
@@ -1004,6 +1306,8 @@ var edaEsbuildExportName = (function () {
 			unknownV.liveState = "STATE_UNKNOWN";
 			throw unknownV;
 		}
+		// R2-09/R2-10: APPLIED_VERIFIED means geometry verified only.
+		// There is no pour read API, so pours are never verified here.
 		var result = {
 			ok: true,
 			state: "APPLIED_VERIFIED",
@@ -1012,10 +1316,210 @@ var edaEsbuildExportName = (function () {
 			groupName: groupName,
 			counts: counts,
 			poursRebuilt: counts.rebuilt_pours > 0,
-			skipped: skippedOps
+			poursVerified: false,
+			verificationScope: "geometry-only",
+			skipped: skippedOps,
+			batchId: batchId,
+			pcbUuid: pcbUuid,
+			payloadHash: payloadHash
 		};
-		if (batchId) appliedLiveBatches[batchId] = result;
+		if (batchIdDerived) result.batchIdDerived = true;
+		storeLiveBatch(result);
+		await reportLiveApplyResult(result);
 		return result;
+		})();
+		inFlightMap.set(batchId, execPromise);
+		try {
+			var res = await execPromise;
+			return _deepCopy(res);
+		} catch (err) {
+			// R2-01: entering STATE_UNKNOWN freezes this board locally (and
+			// best-effort reports it to Bridge) until it is reconciled.
+			if (err && err.liveState === "STATE_UNKNOWN" && pcbUuid) {
+				frozenSet.add(pcbUuid);
+				try {
+					var report = null;
+					if (opts && opts.liveState && typeof opts.liveState.reportUnknown === "function") {
+						report = opts.liveState.reportUnknown({ pcbUuid: pcbUuid, batchId: batchId, reason: err.message || String(err), projectId: "" });
+					} else if (typeof liveBridgeRequest === "function") {
+						report = liveBridgeRequest("/api/live/freeze", "POST", { pcb_uuid: pcbUuid, batch_id: batchId, reason: err.message || String(err) });
+					}
+					if (report && typeof report.catch === "function") report.catch(function () {});
+				} catch (_) {}
+			}
+			throw err;
+		} finally {
+			if (inFlightMap.get(batchId) === execPromise) inFlightMap.delete(batchId);
+		}
+	}
+
+	// R2-16 / CONTRACT_R2 §7: read-only reconciliation. Never calls any
+	// modify/create/commit API — it only re-reads the canvas and compares
+	// each op's expected NEW value against its OLD value.
+	// All new -> APPLIED_VERIFIED; all old (creations absent) ->
+	// ROLLBACK_VERIFIED; anything else (or a re-read failure) ->
+	// STATE_UNKNOWN.
+	async function reconcileLiveBatch(canvasOps, opts) {
+		if (typeof eda === "undefined" || !eda) {
+			return { state: "STATE_UNKNOWN", reason: "当前不在嘉立创 EDA 扩展环境中，无法读取画布。" };
+		}
+		function stringKey(text, x, y, layer) {
+			return [String(text), Number(x).toFixed(4), Number(y).toFixed(4), Number(layer)].join("|");
+		}
+		function lineKey(net, layer, sx, sy, ex, ey) {
+			var a = [Number(sx).toFixed(4), Number(sy).toFixed(4)].join(",");
+			var b = [Number(ex).toFixed(4), Number(ey).toFixed(4)].join(",");
+			var ends = a <= b ? a + "->" + b : b + "->" + a;
+			return [String(net || ""), Number(layer), ends].join("|");
+		}
+		try {
+			if (eda.pcb_Document && typeof eda.pcb_Document.beginCommandGroup === "function") {
+				var ctx = await liveGetContext();
+				if (!ctx.isPcbActive) {
+					return { state: "STATE_UNKNOWN", reason: "当前激活标签页不是 PCB 画布，无法对账。" };
+				}
+				if (canvasOps && canvasOps.pcb_uuid && ctx.pcbUuid && String(canvasOps.pcb_uuid) !== String(ctx.pcbUuid)) {
+					return { state: "STATE_UNKNOWN", reason: "当前激活 PCB 与快照生成的 PCB 不一致，无法对账。" };
+				}
+			}
+			var modAttrs = Array.isArray(canvasOps && canvasOps.modify_attributes) ? canvasOps.modify_attributes : [];
+			var createStrs = Array.isArray(canvasOps && canvasOps.create_strings) ? canvasOps.create_strings : [];
+			var modLines = Array.isArray(canvasOps && canvasOps.modify_lines) ? canvasOps.modify_lines : [];
+			var createLines = Array.isArray(canvasOps && canvasOps.create_lines) ? canvasOps.create_lines : [];
+			var createVias = Array.isArray(canvasOps && canvasOps.create_vias) ? canvasOps.create_vias : [];
+			if (createVias.length) {
+				return { state: "STATE_UNKNOWN", reason: "本次包含无法验证的过孔创建（create_vias），无法对账。" };
+			}
+			var verdicts = [];
+			if (modAttrs.length) {
+				if (!eda.pcb_PrimitiveAttribute || typeof eda.pcb_PrimitiveAttribute.getAll !== "function") {
+					return { state: "STATE_UNKNOWN", reason: "对账重读失败：pcb_PrimitiveAttribute.getAll 不可用。" };
+				}
+				var allAttrs = (await eda.pcb_PrimitiveAttribute.getAll()) || [];
+				for (var ai = 0; ai < modAttrs.length; ai++) {
+					var aOp = modAttrs[ai];
+					var cur = null;
+					if (aOp.primitiveId) {
+						for (var fi = 0; fi < allAttrs.length; fi++) {
+							if (String(readState(allAttrs[fi], "getState_PrimitiveId", "primitiveId") || "") === String(aOp.primitiveId)) { cur = allAttrs[fi]; break; }
+						}
+					}
+					if (!cur && aOp.designator) {
+						var cands = [];
+						for (var ci = 0; ci < allAttrs.length; ci++) {
+							var ca = allAttrs[ci];
+							var ck = String(readState(ca, "getState_Key", "key") || "");
+							var cv = String(readState(ca, "getState_Value", "value") || "");
+							if (ck !== "Designator" || cv !== String(aOp.designator)) continue;
+							if (aOp.layer !== undefined && Number(readState(ca, "getState_Layer", "layer")) !== Number(aOp.layer)) continue;
+							cands.push(ca);
+						}
+						if (cands.length === 1) cur = cands[0];
+						else if (cands.length > 1) {
+							return { state: "STATE_UNKNOWN", reason: "对账失败：位号 " + aOp.designator + " 存在多个候选，无法唯一确定。" };
+						}
+					}
+					if (!cur) {
+						return { state: "STATE_UNKNOWN", reason: "对账失败：丝印 " + (aOp.designator || aOp.primitiveId) + " 在画布上找不到了。" };
+					}
+					var cx = Number(readState(cur, "getState_X", "x"));
+					var cy = Number(readState(cur, "getState_Y", "y"));
+					var rot = Number(readState(cur, "getState_Rotation", "rotation"));
+					var isNew = Math.abs(cx - Number(aOp.x)) <= 0.01 && Math.abs(cy - Number(aOp.y)) <= 0.01
+						&& (aOp.rotation === undefined || Math.abs(rot - Number(aOp.rotation)) <= 0.01);
+					var isOld = aOp.oldX !== undefined && aOp.oldY !== undefined && ptDist(cx, cy, aOp.oldX, aOp.oldY) <= 0.01
+						&& (aOp.oldRotation === undefined || Math.abs(rot - Number(aOp.oldRotation)) <= 0.01);
+					if (isNew) verdicts.push("new");
+					else if (isOld) verdicts.push("old");
+					else return { state: "STATE_UNKNOWN", reason: "对账失败：丝印 " + (aOp.designator || aOp.primitiveId) + " 坐标既非期望新值也非旧值。" };
+				}
+			}
+			if (modLines.length || createLines.length) {
+				if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.getAll !== "function") {
+					return { state: "STATE_UNKNOWN", reason: "对账重读失败：pcb_PrimitiveLine.getAll 不可用。" };
+				}
+				var allLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+				var byId = {};
+				for (var bi = 0; bi < allLines.length; bi++) {
+					var bid = String(readState(allLines[bi], "getState_PrimitiveId", "primitiveId") || "");
+					if (bid) byId[bid] = allLines[bi];
+				}
+				var lineEnds = function (l) {
+					return {
+						sx: Number(readState(l, "getState_StartX", "startX")),
+						sy: Number(readState(l, "getState_StartY", "startY")),
+						ex: Number(readState(l, "getState_EndX", "endX")),
+						ey: Number(readState(l, "getState_EndY", "endY"))
+					};
+				};
+				for (var mi = 0; mi < modLines.length; mi++) {
+					var lOp = modLines[mi];
+					var curL = lOp.primitiveId ? byId[String(lOp.primitiveId)] : null;
+					var ends = curL ? lineEnds(curL) : null;
+					var matchNew = function (e) {
+						return (ptDist(e.sx, e.sy, lOp.startX, lOp.startY) <= 0.01 && ptDist(e.ex, e.ey, lOp.endX, lOp.endY) <= 0.01)
+							|| (ptDist(e.sx, e.sy, lOp.endX, lOp.endY) <= 0.01 && ptDist(e.ex, e.ey, lOp.startX, lOp.startY) <= 0.01);
+					};
+					var matchOld = function (e) {
+						return lOp.oldStartX !== undefined && lOp.oldEndX !== undefined
+							&& ((ptDist(e.sx, e.sy, lOp.oldStartX, lOp.oldStartY) <= 0.01 && ptDist(e.ex, e.ey, lOp.oldEndX, lOp.oldEndY) <= 0.01)
+							|| (ptDist(e.sx, e.sy, lOp.oldEndX, lOp.oldEndY) <= 0.01 && ptDist(e.ex, e.ey, lOp.oldStartX, lOp.oldStartY) <= 0.01));
+					};
+					if (!curL) {
+						for (var gi = 0; gi < allLines.length; gi++) {
+							var ge = lineEnds(allLines[gi]);
+							if (matchNew(ge) || matchOld(ge)) { curL = allLines[gi]; ends = ge; break; }
+						}
+					}
+					if (!curL) {
+						return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 在画布上找不到了。" };
+					}
+					if (matchNew(ends)) verdicts.push("new");
+					else if (matchOld(ends)) verdicts.push("old");
+					else return { state: "STATE_UNKNOWN", reason: "对账失败：走线 " + (lOp.primitiveId || lOp.net) + " 端点既非期望新值也非旧值。" };
+				}
+				if (createLines.length) {
+					var lineKeySet = {};
+					for (var ki = 0; ki < allLines.length; ki++) {
+						var kl = allLines[ki];
+						lineKeySet[lineKey(readState(kl, "getState_Net", "net"), readState(kl, "getState_Layer", "layer"), readState(kl, "getState_StartX", "startX"), readState(kl, "getState_StartY", "startY"), readState(kl, "getState_EndX", "endX"), readState(kl, "getState_EndY", "endY"))] = true;
+					}
+					for (var cl2 = 0; cl2 < createLines.length; cl2++) {
+						var co = createLines[cl2];
+						var ckey = lineKey(co.net || "", co.layer, co.startX, co.startY, co.endX, co.endY);
+						verdicts.push(lineKeySet[ckey] ? "new" : "old");
+					}
+				}
+			}
+			if (createStrs.length) {
+				if (!eda.pcb_PrimitiveString || typeof eda.pcb_PrimitiveString.getAll !== "function") {
+					return { state: "STATE_UNKNOWN", reason: "对账重读失败：pcb_PrimitiveString.getAll 不可用。" };
+				}
+				var allStrs = (await eda.pcb_PrimitiveString.getAll()) || [];
+				var strKeySet = {};
+				for (var si2 = 0; si2 < allStrs.length; si2++) {
+					var ss = allStrs[si2];
+					strKeySet[stringKey(readState(ss, "getState_Text", "text"), readState(ss, "getState_X", "x"), readState(ss, "getState_Y", "y"), readState(ss, "getState_Layer", "layer"))] = true;
+				}
+				for (var cs2 = 0; cs2 < createStrs.length; cs2++) {
+					var so = createStrs[cs2];
+					var skey = stringKey(so.text || "", so.x, so.y, so.layer !== undefined ? so.layer : 3);
+					verdicts.push(strKeySet[skey] ? "new" : "old");
+				}
+			}
+			if (!verdicts.length) return { state: "APPLIED_VERIFIED", reason: "无可比对的修改项" };
+			var allNew = true;
+			var allOld = true;
+			for (var vi = 0; vi < verdicts.length; vi++) {
+				if (verdicts[vi] !== "new") allNew = false;
+				if (verdicts[vi] !== "old") allOld = false;
+			}
+			if (allNew) return { state: "APPLIED_VERIFIED" };
+			if (allOld) return { state: "ROLLBACK_VERIFIED" };
+			return { state: "STATE_UNKNOWN", reason: "对账失败：部分目标符合新值、部分符合旧值，画布处于混合状态。" };
+		} catch (err) {
+			return { state: "STATE_UNKNOWN", reason: "对账重读画布失败：" + errMsg(err) };
+		}
 	}
 
 	async function liveNavigate(req) {
@@ -1050,6 +1554,10 @@ var edaEsbuildExportName = (function () {
 				});
 				eda.sys_MessageBus.rpcService(RPC_LIVE_APPLY, function (payload) {
 					return liveApplyCanvasOps(payload);
+				});
+				eda.sys_MessageBus.rpcService(RPC_LIVE_RECONCILE, function (payload) {
+					var ops = payload && payload.canvas_ops ? payload.canvas_ops : payload;
+					return reconcileLiveBatch(ops, payload && payload.opts);
 				});
 				eda.sys_MessageBus.rpcService(RPC_LIVE_NAVIGATE, function (payload) {
 					return liveNavigate(payload);
