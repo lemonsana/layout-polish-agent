@@ -7,10 +7,12 @@ on-demand custom URI protocol (`layoutpolish://start`).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,6 +189,131 @@ def _resolve_python_executable() -> Path:
     return exe
 
 
+def _is_windows() -> bool:
+    """Indirection over ``os.name == "nt"`` so the Windows-only spawn
+    branch in :func:`start_bridge_background` is unit-testable without
+    patching ``os.name`` (which would break ``pathlib.Path`` itself)."""
+    return os.name == "nt"
+
+
+def _build_wmi_bridge_command(
+    *,
+    exe: Path,
+    host: str,
+    port: int,
+    lceda_bin: str | None,
+    open_browser: bool,
+    repo_root: Path,
+    pythonpath: str,
+    state_dir: Path,
+    log_path: Path,
+) -> tuple[str, str]:
+    """Build the (inner cmd, PowerShell script) pair for a WMI bridge spawn (D-S2-01).
+
+    The inner command is the exact shape verified on Windows 2026-12-10
+    (VERIFY-WINDOWS.md §2.1): ``cmd /c cd /d <repo> && set PYTHONPATH=… &&
+    <pythonw> -m layout_polish.cli serve … > <log> 2>&1``. It is passed to
+    ``Win32_Process.Create`` as one single-quoted PowerShell string, so no
+    script file is ever written — script files with Chinese paths
+    (``个人学习``) were mis-decoded by PowerShell 5.1 / cmd when written
+    UTF-8 without BOM, which silently produced no process. The PowerShell
+    script itself is passed via ``-EncodedCommand`` (UTF-16LE base64), so
+    Chinese paths survive the SSH command line intact.
+
+    Deliberately NOT passed here: ``LAYOUT_POLISH_TOKEN``. A session token
+    in a WMI command line would be visible in the process list; the
+    spawned bridge generates its own token and writes it to the
+    restricted state file, exactly as the verified manual restart did.
+    Callers that need a fixed token must use the plain ``Popen`` path.
+    Returns ``(inner_cmd, ps_script)``; ``ps_script`` prints
+    ``RETURNVALUE=<n>`` / ``PROCESSID=<n>`` lines for the caller to parse.
+    """
+    parts = [f'cmd /c cd /d "{repo_root}"', f"set PYTHONPATH={pythonpath}"]
+    if state_dir:
+        parts.append(f"set {STATE_DIR_ENV_VAR}={state_dir}")
+    serve = [f'"{exe}"', "-m", "layout_polish.cli"]
+    if lceda_bin:
+        serve.extend(["--lceda-bin", str(lceda_bin)])
+    serve.extend(["serve", "--host", host, "--port", str(int(port))])
+    if open_browser:
+        serve.append("--open")
+    parts.append(" ".join(serve))
+    inner = " && ".join(parts) + f' > "{log_path}" 2>&1'
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$rc = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        f"-Arguments @{{ CommandLine = '{inner}' }}\n"
+        "Write-Output \"RETURNVALUE=$($rc.ReturnValue)\"\n"
+        "Write-Output \"PROCESSID=$($rc.ProcessId)\"\n"
+        "exit [int]$rc.ReturnValue\n"
+    )
+    return inner, ps_script
+
+
+def _spawn_bridge_via_wmi(
+    *,
+    exe: Path,
+    host: str,
+    port: int,
+    lceda_bin: str | None,
+    open_browser: bool,
+    repo_root: Path,
+    pythonpath: str,
+    state_dir: Path,
+    log_path: Path,
+) -> dict[str, Any]:
+    """Spawn the bridge through WMI ``Win32_Process.Create`` (Windows only).
+
+    The process is created by the WMI provider host, outside the Win32-
+    OpenSSH session's job object, so it survives the SSH session closing
+    — plain ``DETACHED_PROCESS`` / ``start /b`` children are killed with
+    the session (D-S2-01, verified 2026-12-10: pid 32976 stayed healthy
+    across sessions). Returns ``{"ok": True, "pid": <int>}`` or
+    ``{"ok": False, "error": <str>}``; callers fall back to the plain
+    ``Popen`` spawn when this fails.
+    """
+    powershell = shutil.which("powershell") or shutil.which("powershell.exe")
+    if not powershell:
+        return {"ok": False, "error": "WMI 启动失败：未找到 powershell"}
+    _inner, ps_script = _build_wmi_bridge_command(
+        exe=exe,
+        host=host,
+        port=port,
+        lceda_bin=lceda_bin,
+        open_browser=open_browser,
+        repo_root=repo_root,
+        pythonpath=pythonpath,
+        state_dir=state_dir,
+        log_path=log_path,
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError:
+        return {"ok": False, "error": "WMI 启动失败：未找到 powershell"}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": f"WMI 启动失败：{exc}"}
+    out = proc.stdout or ""
+    ret_m = re.search(r"RETURNVALUE=(\d+)", out)
+    pid_m = re.search(r"PROCESSID=(\d+)", out)
+    if ret_m is None or int(ret_m.group(1)) != 0 or pid_m is None:
+        detail = (proc.stderr or "").strip() or out.strip()
+        return {
+            "ok": False,
+            "error": (
+                "WMI 启动失败（Win32_Process.Create 返回 "
+                f"{ret_m.group(1) if ret_m else '未知'}）"
+                + (f"：{detail[-300:]}" if detail else "")
+            ),
+        }
+    return {"ok": True, "pid": int(pid_m.group(1))}
+
+
 def start_bridge_background(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -197,7 +324,16 @@ def start_bridge_background(
     session_token: str | None = None,
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Start the local bridge in a detached process on demand (auto-upgrades stale versions)."""
+    """Start the local bridge in a detached process on demand (auto-upgrades stale versions).
+
+    On Windows the spawn goes through WMI ``Win32_Process.Create`` (D-S2-01):
+    a bridge started from an SSH session must survive that session closing,
+    and plain detached children are killed with the session's job object.
+    If WMI is unavailable or fails (or a fixed ``session_token`` was
+    requested, which must not travel on a WMI command line), it falls back
+    to the plain detached ``Popen`` spawn and reports the reason in
+    ``wmi_fallback_reason``.
+    """
     current = bridge_status(host, port, timeout=1.0)
     restarted_from: str | None = None
     if current["running"]:
@@ -246,17 +382,53 @@ def start_bridge_background(
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
-    if os.name == "nt":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        popen_kwargs["creationflags"] = flags
-    else:
-        popen_kwargs["start_new_session"] = True
+    # D-S2-01: on Windows a bridge spawned from an SSH session dies with
+    # the session (sshd's job object kills DETACHED_PROCESS children too).
+    # Spawn through WMI Win32_Process.Create instead: the WMI provider
+    # host creates the process outside that job object, so it survives
+    # the session closing (verified 2026-12-10). The token is NOT passed
+    # on the WMI command line (it would be visible in the process list);
+    # the spawned bridge generates its own token into the restricted
+    # state file. When a fixed token was requested, or WMI is
+    # unavailable/fails, fall back to the plain detached spawn below.
+    spawn_method = "popen"
+    wmi_error: str | None = None
+    wmi_pid: int | None = None
+    proc: subprocess.Popen[Any] | None = None
+    if _is_windows() and session_token is None:
+        log_path = bridge_state_dir(state_dir) / f"bridge_{int(port)}.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        wmi_res = _spawn_bridge_via_wmi(
+            exe=exe,
+            host=host,
+            port=port,
+            lceda_bin=lceda_bin,
+            open_browser=open_browser,
+            repo_root=_REPO_ROOT,
+            pythonpath=env.get("PYTHONPATH", str(_SRC_DIR)),
+            state_dir=bridge_state_dir(state_dir),
+            log_path=log_path,
+        )
+        if wmi_res.get("ok"):
+            spawn_method = "wmi"
+            wmi_pid = int(wmi_res["pid"])
+        else:
+            wmi_error = str(wmi_res.get("error") or "未知错误")
+    if proc is None and spawn_method == "popen":
+        if os.name == "nt":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            popen_kwargs["creationflags"] = flags
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
     deadline = time.monotonic() + max(1.0, float(timeout))
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc is not None and proc.poll() is not None:
             return {
                 "ok": False,
                 "running": False,
@@ -269,9 +441,12 @@ def start_bridge_background(
             out = {
                 **st,
                 "already_running": False,
-                "spawned_pid": proc.pid,
+                "spawned_pid": proc.pid if proc is not None else wmi_pid,
+                "spawn_method": spawn_method,
                 "state_file": str(bridge_state_file(port, state_dir=state_dir)),
             }
+            if wmi_error is not None:
+                out["wmi_fallback_reason"] = wmi_error
             if restarted_from is not None:
                 out["restarted_from_version"] = restarted_from
             return out

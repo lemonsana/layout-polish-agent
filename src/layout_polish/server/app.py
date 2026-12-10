@@ -949,6 +949,66 @@ class BridgeBackend:
         if deduped_warnings:
             result["writeback_warnings"] = deduped_warnings
 
+    def _stamp_live_canvas_ops(self, live_snap: Any, result: dict[str, Any]) -> bool:
+        """Stamp every live ``canvas_ops`` payload in ``result`` with the
+        snapshot's PCB identity and a fresh idempotency batch id (LC-07/
+        LC-08), recompute ``payload_hash`` over the stamped payload and
+        register each batch server-side. Returns True when at least one
+        payload carries ``total_ops > 0`` (a pending live apply). Used by
+        both ``_respond`` and ``studio_preview`` (D-S2-03: the preview
+        path previously bypassed ``_respond`` and returned an empty
+        ``canvas_ops.pcb_uuid``, which ``live_link_submit_apply`` then
+        refused as inconsistent)."""
+        if not isinstance(result, dict):
+            return False
+        pending = False
+        batch_id = uuid.uuid4().hex
+        for b in result.get("boards") or []:
+            if not isinstance(b, dict):
+                continue
+            # Selective fix: stamp each per-batch payload (one fresh
+            # batch_id per batch, so batches stay independently
+            # replayable / reconcilable).
+            for batch in b.get("canvas_ops_batches") or []:
+                bops = batch.get("canvas_ops") if isinstance(batch, dict) else None
+                if not isinstance(bops, dict):
+                    continue
+                if int(bops.get("total_ops", 0) or 0) > 0:
+                    pending = True
+                if not bops.get("pcb_uuid"):
+                    bops["pcb_uuid"] = live_snap.active_pcb_uuid
+                if not bops.get("batch_id"):
+                    bops["batch_id"] = uuid.uuid4().hex
+                bops["payload_hash"] = canvas_ops_payload_hash(bops)
+                self.live_state_store.register_batch(
+                    str(bops["batch_id"]),
+                    live_snap.active_pcb_uuid,
+                    str(bops["payload_hash"]),
+                    project_id=live_snap.project_name,
+                    snapshot_id=live_snap.snapshot_id,
+                )
+            ops = b.get("canvas_ops")
+            if not isinstance(ops, dict):
+                continue
+            if int(ops.get("total_ops", 0) or 0) > 0:
+                pending = True
+            if not ops.get("pcb_uuid"):
+                ops["pcb_uuid"] = live_snap.active_pcb_uuid
+            if not ops.get("batch_id"):
+                ops["batch_id"] = batch_id
+            # R2-01/R2-12: payload_hash covers the stamped pcb_uuid,
+            # so recompute it after stamping and register the batch
+            # server-side (with payload_hash + snapshot_id).
+            ops["payload_hash"] = canvas_ops_payload_hash(ops)
+            self.live_state_store.register_batch(
+                str(ops["batch_id"]),
+                live_snap.active_pcb_uuid,
+                str(ops["payload_hash"]),
+                project_id=live_snap.project_name,
+                snapshot_id=live_snap.snapshot_id,
+            )
+        return pending
+
     def _respond(
         self,
         intent: Intent,
@@ -1078,52 +1138,11 @@ class BridgeBackend:
             # snapshot's PCB identity and a fresh idempotency batch id, so
             # the apply side can refuse cross-board applies and safely
             # replay a lost response instead of re-creating strings/lines.
-            if isinstance(result, dict):
-                batch_id = uuid.uuid4().hex
-                for b in result.get("boards") or []:
-                    if not isinstance(b, dict):
-                        continue
-                    # Selective fix: stamp each per-batch payload (one fresh
-                    # batch_id per batch, so batches stay independently
-                    # replayable / reconcilable).
-                    for batch in b.get("canvas_ops_batches") or []:
-                        bops = batch.get("canvas_ops") if isinstance(batch, dict) else None
-                        if not isinstance(bops, dict):
-                            continue
-                        if not bops.get("pcb_uuid"):
-                            bops["pcb_uuid"] = live_snap.active_pcb_uuid
-                        if not bops.get("batch_id"):
-                            bops["batch_id"] = uuid.uuid4().hex
-                        bops["payload_hash"] = canvas_ops_payload_hash(bops)
-                        self.live_state_store.register_batch(
-                            str(bops["batch_id"]),
-                            live_snap.active_pcb_uuid,
-                            str(bops["payload_hash"]),
-                            project_id=live_snap.project_name,
-                            snapshot_id=live_snap.snapshot_id,
-                        )
-                    ops = b.get("canvas_ops")
-                    if not isinstance(ops, dict):
-                        continue
-                    if not ops.get("pcb_uuid"):
-                        ops["pcb_uuid"] = live_snap.active_pcb_uuid
-                    if not ops.get("batch_id"):
-                        ops["batch_id"] = batch_id
-                    # R2-01/R2-12: payload_hash covers the stamped pcb_uuid,
-                    # so recompute it after stamping and register the batch
-                    # server-side (with payload_hash + snapshot_id).
-                    ops["payload_hash"] = canvas_ops_payload_hash(ops)
-                    self.live_state_store.register_batch(
-                        str(ops["batch_id"]),
-                        live_snap.active_pcb_uuid,
-                        str(ops["payload_hash"]),
-                        project_id=live_snap.project_name,
-                        snapshot_id=live_snap.snapshot_id,
-                    )
+            pending = self._stamp_live_canvas_ops(live_snap, result)
             # LC-12: pin the before-snapshot while its op is still pending
             # so FIFO eviction cannot drop the compare baseline. The pin is
             # released when the snapshot is deleted / cleaned up.
-            if resp.get("pending_live_apply"):
+            if pending:
                 self.live_snapshots.pin_snapshot(live_snap.snapshot_id)
         return resp
 
@@ -1392,11 +1411,22 @@ class BridgeBackend:
         board_res = boards[0]
         canvas_ops = board_res.get("canvas_ops") or {}
 
+        # D-S2-03: a live preview runs through execute() directly and
+        # used to bypass _respond's stamping, so canvas_ops.pcb_uuid came
+        # back empty and live_link_submit_apply refused it as
+        # inconsistent. Stamp from the registered snapshot, exactly like
+        # _respond does (pcb_uuid + batch_id + payload_hash, batch
+        # registered server-side, snapshot pinned while the op is pending).
+        live_snap = self._resolve_live_snapshot(resolved)
+        if live_snap is not None:
+            if self._stamp_live_canvas_ops(live_snap, res):
+                self.live_snapshots.pin_snapshot(live_snap.snapshot_id)
+
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
         before_geom = geom_bundle["geometry"]
         after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
 
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "command": command,
             "project": resolved,
@@ -1410,6 +1440,10 @@ class BridgeBackend:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
+        if live_snap is not None:
+            resp["live_snapshot_id"] = live_snap.snapshot_id
+            resp["live_snapshot"] = live_snap.to_public_dict()
+        return resp
 
     def studio_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command") or "").strip().lower()

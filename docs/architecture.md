@@ -178,3 +178,4 @@ flowchart TD
   5. **诚实的状态**：Studio 只在回执 `state == APPLIED_VERIFIED` 时报成功；`APPLIED_UNVERIFIED` / `STATE_UNKNOWN` / 超时一律如实显示，不升格、不谎称。
 - **收益**：Studio 里的调试修复真正落回真实画布并经重读验证，插件与桌面端共享同一套应用与验证逻辑，不引入第二条写回路径。
 - **已知局限**：插件宿主与工作台 iframe 各跑一个轮询器，重复执行靠服务端派发标记 + `batch_id` 幂等兜底，未做长稳测试；插件宿主的新代码需重装 `.eext` 才生效（iframe 部分随桥接更新）。
+- **修正（2026-12-10，D-S2-01/02/03，本地提交未推送）**：桥接重启不再丢快照——快照登记持久化到 `snapshots.json`（与 `live_link.json` 同款原子写+损坏备份），无登记文件的旧快照目录按单板启发式从磁盘重建；Windows 下桥接改走 WMI `Win32_Process.Create` 派生，逃出 sshd 作业对象、SSH 会话关闭后存活（失败回退原有 detached 派生）；`studio_preview` 对 live 工程复用与 `_respond` 同一套盖章（`_stamp_live_canvas_ops`），`canvas_ops.pcb_uuid` 由登记快照填入。WMI 存活本身只在离线验证了命令形状与回退逻辑，真机 SSH 会话关闭复测仍待做。

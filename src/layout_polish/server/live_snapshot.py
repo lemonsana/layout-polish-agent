@@ -68,6 +68,14 @@ DEFAULT_MAX_DECODED_BYTES = 30 * 1024 * 1024  # 30 MiB decoded binary/text limit
 DEFAULT_MAX_EPRU_BYTES = 128 * 1024 * 1024    # 128 MiB zip-bomb guard for .epru
 DEFAULT_MAX_RETAINED = 16
 _SNAPSHOT_ID_RE = re.compile(r"^live_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}$")
+# D-S2-02: persistent snapshot registry (``snapshots.json``) next to the
+# snapshot dirs, written atomically (tmp + ``os.replace``) exactly like
+# ``live_link.json`` / ``live_state.json``. Without it the registry was
+# memory-only and every snapshot id died with a bridge restart, even
+# though the snapshot directories (and the mailbox pushes pointing at
+# them) survived on disk.
+SNAPSHOT_REGISTRY_FILENAME = "snapshots.json"
+SNAPSHOT_REGISTRY_VERSION = 1
 
 
 @dataclass
@@ -89,8 +97,7 @@ class LiveSnapshot:
     warnings: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
-    def to_public_dict(self) -> dict[str, Any]:
-        return {
+    def to_public_dict(self) -> dict[str, Any]:        return {
             "snapshot_id": self.snapshot_id,
             "project_ref": f"{LIVE_PROJECT_PREFIX}{self.snapshot_id}",
             "mode": self.mode,
@@ -109,6 +116,63 @@ class LiveSnapshot:
             # returned so callers cannot mutate the shared constant.
             "multilayer": dict(LIVE_MULTILAYER_UNKNOWN),
         }
+
+    def to_record_dict(self) -> dict[str, Any]:
+        """Serializable registry record (D-S2-02). Paths are stored as
+        strings; everything else is already JSON-safe."""
+        return {
+            "snapshot_id": self.snapshot_id,
+            "mode": self.mode,
+            "project_name": self.project_name,
+            "root_dir": str(self.root_dir),
+            "eprj3_dir": str(self.eprj3_dir),
+            "manifest_path": str(self.manifest_path),
+            "active_pcb_path": str(self.active_pcb_path),
+            "active_pcb_title": self.active_pcb_title,
+            "active_pcb_uuid": self.active_pcb_uuid,
+            "active_pcb_index": self.active_pcb_index,
+            "pcb_count": self.pcb_count,
+            "has_schematic": self.has_schematic,
+            "canvas_origin": dict(self.canvas_origin),
+            "stats": dict(self.stats),
+            "warnings": list(self.warnings),
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_record_dict(cls, rec: dict[str, Any]) -> "LiveSnapshot | None":
+        """Rebuild a snapshot from a registry record. Returns ``None``
+        when the record is malformed or its files are gone (the caller
+        drops such entries instead of crashing the bridge)."""
+        try:
+            snap_id = str(rec["snapshot_id"])
+            if not _SNAPSHOT_ID_RE.match(snap_id):
+                return None
+            root_dir = Path(str(rec["root_dir"]))
+            manifest_path = Path(str(rec["manifest_path"]))
+            active_pcb_path = Path(str(rec["active_pcb_path"]))
+            if not root_dir.is_dir() or not manifest_path.is_file() or not active_pcb_path.is_file():
+                return None
+            return cls(
+                snapshot_id=snap_id,
+                mode=str(rec.get("mode") or "epro2"),
+                project_name=str(rec.get("project_name") or "LiveProject"),
+                root_dir=root_dir,
+                eprj3_dir=Path(str(rec["eprj3_dir"])),
+                manifest_path=manifest_path,
+                active_pcb_path=active_pcb_path,
+                active_pcb_title=str(rec.get("active_pcb_title") or ""),
+                active_pcb_uuid=str(rec.get("active_pcb_uuid") or ""),
+                active_pcb_index=int(rec.get("active_pcb_index") or 0),
+                pcb_count=int(rec.get("pcb_count") or 1),
+                has_schematic=bool(rec.get("has_schematic", False)),
+                canvas_origin=_normalize_canvas_origin(rec.get("canvas_origin")),
+                stats={str(k): int(v) for k, v in (rec.get("stats") or {}).items()},
+                warnings=[str(w) for w in (rec.get("warnings") or [])],
+                created_at=float(rec.get("created_at") or 0.0),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 def _normalize_canvas_origin(raw: Any) -> dict[str, float]:
@@ -406,6 +470,10 @@ class LiveSnapshotManager:
         # are restored.
         self._pins_path = self.base_dir / "pins.json"
         self._load_pins()
+        # D-S2-02: the snapshot registry itself survives restarts via
+        # snapshots.json (same atomic-write approach as live_link.json).
+        self._registry_path = self.base_dir / SNAPSHOT_REGISTRY_FILENAME
+        self._load_registry()
         atexit.register(self._flush_on_exit)
 
     def _load_pins(self) -> None:
@@ -440,11 +508,164 @@ class LiveSnapshotManager:
         with self._lock:
             self._save_pins_locked()
 
+    # ---- snapshot registry persistence (D-S2-02) ----------------------
+    def _load_registry(self) -> None:
+        """Restore the snapshot registry from ``snapshots.json``.
+
+        Entries whose files are gone are dropped. A corrupt file is
+        backed up (``snapshots.json.corrupt-<ts>``) and rebuilt empty,
+        mirroring ``LiveLinkStore`` / ``LiveStateStore``. Snapshot
+        directories on disk with no registry entry (e.g. created before
+        this fix) are rebuilt best-effort from the manifest on disk, so
+        a bridge upgrade does not orphan snapshots pushed earlier.
+        """
+        records: list[dict[str, Any]] = []
+        try:
+            raw = self._registry_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if (
+                isinstance(data, dict)
+                and data.get("version") == SNAPSHOT_REGISTRY_VERSION
+                and isinstance(data.get("snapshots"), list)
+            ):
+                records = [r for r in data["snapshots"] if isinstance(r, dict)]
+            else:
+                raise ValueError("快照登记文件格式非法")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            try:
+                stamp = int(time.time())
+                target = self._registry_path.with_name(
+                    f"{SNAPSHOT_REGISTRY_FILENAME}.corrupt-{stamp}"
+                )
+                n = 0
+                while target.exists():
+                    n += 1
+                    target = self._registry_path.with_name(
+                        f"{SNAPSHOT_REGISTRY_FILENAME}.corrupt-{stamp}-{n}"
+                    )
+                os.replace(self._registry_path, target)
+            except OSError:
+                pass
+        for rec in records:
+            snap = LiveSnapshot.from_record_dict(rec)
+            if snap is not None and snap.snapshot_id not in self._snapshots:
+                self._snapshots[snap.snapshot_id] = snap
+                self._order.append(snap.snapshot_id)
+        self._order.sort(key=lambda sid: self._snapshots[sid].created_at)
+        self._recover_orphan_dirs()
+
+    def _recover_orphan_dirs(self) -> None:
+        """Rebuild registry entries for snapshot dirs on disk that have
+        no ``snapshots.json`` record (pre-fix snapshots). Only single-PCB
+        projects are rebuilt: with several PCBs the active board cannot
+        be identified without the original match inputs. Mode is inferred
+        from the manifest shape (``document_source`` manifests lack the
+        ``boards``/``config`` keys the epro2 unpacker writes); the
+        recovered entry carries an explicit warning saying so, and any
+        directory that fails to load is left alone."""
+        try:
+            children = list(self.base_dir.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir() or not _SNAPSHOT_ID_RE.match(child.name):
+                continue
+            if child.name in self._snapshots:
+                continue
+            try:
+                snap = self._rebuild_orphan(child)
+            except Exception:
+                snap = None
+            if snap is not None:
+                self._snapshots[snap.snapshot_id] = snap
+                self._order.append(snap.snapshot_id)
+        if self._snapshots:
+            self._order.sort(key=lambda sid: self._snapshots[sid].created_at)
+
+    def _rebuild_orphan(self, snap_root: Path) -> LiveSnapshot | None:
+        eprj3_dir = snap_root / "project"
+        manifests = sorted(eprj3_dir.glob("*.eprj3"))
+        if not manifests:
+            return None
+        manifest_path = manifests[0]
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(manifest, dict):
+            return None
+        proj = load_eprj3_project(manifest_path)
+        if len(proj.pcbs) != 1:
+            return None
+        active_pcb = proj.pcbs[0]
+        matched_uuid = _read_pcb_dochead_uuid(active_pcb.pcb_path)
+        mode = "epro2" if "boards" in manifest else "document_source"
+        created_at = snap_root.stat().st_mtime
+        warnings = [
+            "快照登记系桥接重启后从磁盘恢复（登记文件缺失），原始上传警告已丢失；"
+            "如为 document_source 降级快照，仍不含原理图网表。"
+        ]
+        return LiveSnapshot(
+            snapshot_id=snap_root.name,
+            mode=mode,
+            project_name=proj.name,
+            root_dir=snap_root.resolve(),
+            eprj3_dir=eprj3_dir.resolve(),
+            manifest_path=manifest_path.resolve(),
+            active_pcb_path=active_pcb.pcb_path,
+            active_pcb_title=active_pcb.title,
+            active_pcb_uuid=matched_uuid,
+            active_pcb_index=0,
+            pcb_count=1,
+            has_schematic=proj.schematic is not None,
+            canvas_origin={"offsetX": 0.0, "offsetY": 0.0},
+            stats={
+                "components": len(active_pcb.components),
+                "pads": sum(len(c.pads) for c in active_pcb.components.values()),
+                "tracks": len(active_pcb.tracks),
+                "vias": len(active_pcb.vias),
+                "pours": len(active_pcb.pours),
+                "nets": len(active_pcb.nets),
+            },
+            warnings=warnings,
+            created_at=created_at,
+        )
+
+    def _save_registry_locked(self) -> None:
+        """Atomically persist the registry. Caller must hold ``self._lock``."""
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": SNAPSHOT_REGISTRY_VERSION,
+            "snapshots": [
+                self._snapshots[sid].to_record_dict()
+                for sid in self._order
+                if sid in self._snapshots
+            ],
+        }
+        tmp = self.base_dir / f"{SNAPSHOT_REGISTRY_FILENAME}.tmp-{os.getpid()}"
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp, self._registry_path)
+
+    def persist_registry(self) -> None:
+        """Flush the registry to ``snapshots.json`` (called on shutdown)."""
+        with self._lock:
+            self._save_registry_locked()
+
     def _flush_on_exit(self) -> None:
         """atexit hook (R2-13): only persist pins + state, never delete
         snapshot directories — they are kept for forensics/reconciliation."""
         try:
             self.persist_pins()
+        except Exception:
+            pass
+        try:
+            self.persist_registry()
         except Exception:
             pass
 
@@ -476,6 +697,9 @@ class LiveSnapshotManager:
                 old_snap = self._snapshots.pop(victim, None)
                 if old_snap is not None:
                     evict_dirs.append(old_snap.root_dir)
+            # D-S2-02: persist the registry on every mutation so a
+            # bridge restart restores the same snapshot ids.
+            self._save_registry_locked()
         for d in evict_dirs:
             self._safe_rmtree(d)
 
@@ -547,6 +771,7 @@ class LiveSnapshotManager:
             if clean in self._order:
                 self._order.remove(clean)
             self._save_pins_locked()
+            self._save_registry_locked()
         if snap is not None:
             self._safe_rmtree(snap.root_dir)
             return True
@@ -565,6 +790,7 @@ class LiveSnapshotManager:
                 if snap.snapshot_id in self._order:
                     self._order.remove(snap.snapshot_id)
             self._save_pins_locked()
+            self._save_registry_locked()
         for snap in victims:
             self._safe_rmtree(snap.root_dir)
         return len(victims)
