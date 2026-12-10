@@ -15,6 +15,7 @@
 
 ## 2. 已完成里程碑
 
+- [x] **Studio Phase 2 · 插件双向联动（2026-12-10，未推送，本地提交待填）**：桌面端自动接管同版本本地桥接（`127.0.0.1:8765`，读受限状态文件令牌，退出不关接管的桥；旧版走 `start_bridge_background` 重启升级；无桥接才自起）；新增桥接收件箱 `/api/live/link/*`（`live_link.py`，`live_link.json` 原子持久化）：插件一键「推送到 Studio」（复用现有快照抓取+上传），Studio「Live Canvas 联动」区加载 `live:<snapshot_id>`、预演后点「应用到嘉立创画布」/「在嘉立创中定位」发请求入队，插件工作台 2 秒轮询取回并调既有 `liveApplyCanvasOps` / `navigateToCoordinates` 执行（不重写应用路径；服务端再拦 `create_vias`；`STATE_UNKNOWN` 冻结；回执 `APPLIED_VERIFIED` 才报成功）。详见 `~/workspace/studio-phase2/REPORT.md`。新套件 `tests/test_studio_phase2_link.py` 26/26，`test_live_canvas_fix` 18/18（含三拷贝门禁扩展），demo 16.197s 全 true，快速离线 359 tests OK，全量离线（待填）。回归修一真 bug：link 测试多重 `mock.patch` 同目标时 `tearDown` 须倒序停用，否则残留 mock 会让后续套件误认裸 socket 为健康桥接。**真机验证尚未做**（完整一圈需 Windows + 重装 `.eext`，见报告 U-2P1）。
 - [x] **选择性修复（`selective.py` + `services.run_selective_fix`，2026-12-10，未推送）**：每条 M1–M5 检查结果有稳定 `finding_id`（对象 ID 派生，不靠自然语言）；`list_findings` / `run_selective_fix` 为 CLI、Studio/Bridge、MCP 的唯一统一入口；执行前重读预检（PCB 指纹变化整批阻止、目标存在/变化/锁定/依赖与冲突逐项核对）；仅执行已选项（优化器 allowlist + 纵深防御授权断言 + 修复后重读对账，未选中问题无故消失即报授权违规）；逐项状态 `APPLIED_VERIFIED / APPLIED_UNVERIFIED / FAILED / BLOCKED / SKIPPED`；`request_id` 幂等（重复提交返回 `replayed: true`）；`cancel_after` 中途取消；一键修复原样保留；Live Canvas JS 零改动。新增 `tests/test_selective_fix.py` 18 测试覆盖任务书 12 项；demo 16.643s 全 true，fast offline 175 测试 226.341s OK，full offline 175 测试 307.763s OK。本地提交尚未推送（`git push` 无凭据，connector `push-files` 审批超时，远端 head 仍为 `1806038`，待用户批准后重试）；**真 EDA 重验尚未做**（用户电脑已关机，待开机后补做：Live 多批 canvas_ops 端到端、`lceda-pro format validate` 门禁等）。详见 `~/workspace/selective-fix/REPORT.md`。
 - [x] **CLI 桥接层（`bridge/lceda_cli.py`）**：打通 `doctor`、`mode query`、`session list`、`format validate`、`open --headless`、`session close --destroy`、`invoke`。
 - [x] **格式解包与安全读写层（`parser/`）**：
@@ -66,7 +67,7 @@
 
 每次新开一个会话专注完成其中 **1 个独立任务** 并提交 Commit：
 
-1. **[Studio Phase 2 · 插件双向联动（独立会话 2）]** 桌面端自动接管/协同 `127.0.0.1:8765` 桥接宿主，打通 `.eext` 插件将当前嘉立创在线画布实时推送到 LayoutPolish Studio，以及在 Studio 内点击「应用到嘉立创画布 / 在嘉立创中定位」远程触发 `canvas_ops`（含 `Ctrl+Z` 撤销）与坐标居中跳转，并单独提交 Commit。
+1. **[Studio Phase 2 · 插件双向联动]** ✅ 已完成（2026-12-10，未推送；真机一圈验证待 Windows，见 `~/workspace/studio-phase2/REPORT.md` U-2P1）。
 2. **[Studio Phase 3 · 独有高阶功能 & 一键安装包（独立会话 3）]** 落地 T7（交互式焊接装配位号图 SVG/PDF + 立创 SMT 扩展库阻容基础库替换建议）、可视化 T6 12 家模型横评看板、丝印人工锁定与微调闭环，并配置 Windows 单文件/安装包打包（`PyInstaller + pywebview` 或 `Tauri`），单独提交 Commit。
 3. **[P1 · T6 补全实测厂商]** 补齐其余厂商 API Key / 本地 Ollama 后复跑 `python scripts/eval_models.py`（当前已落地完整 12 家框架与 2 家本机实测，达 ≥8 家实测通过即可将 T6 置为 ✅ 已完成）。
 4. **[P2 · 后续前端模块化]** 在 P0 稳定后，视需将 `server/static/app.js` 与 `style.css` 按功能模块拆分以进一步贴合单文件精简规范。

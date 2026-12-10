@@ -16,7 +16,35 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from layout_polish import __version__
+from layout_polish.server import lifecycle
 from layout_polish.studio.workspace import default_samples_dirs, find_studio_dist_dir
+
+# Lifecycle entry points, re-exported at module level so tests can
+# monkeypatch either ``layout_polish.studio.launcher.<name>`` or
+# ``layout_polish.server.lifecycle.<name>``; _resolve_lifecycle_fn()
+# prefers whichever copy was patched.
+bridge_status = lifecycle.bridge_status
+read_bridge_token = lifecycle.read_bridge_token
+start_bridge_background = lifecycle.start_bridge_background
+_ORIG_LIFECYCLE_FNS = {
+    "bridge_status": lifecycle.bridge_status,
+    "read_bridge_token": lifecycle.read_bridge_token,
+    "start_bridge_background": lifecycle.start_bridge_background,
+}
+
+
+def _resolve_lifecycle_fn(name: str) -> Any:
+    """Return the lifecycle function to call, honouring a monkeypatch
+    applied either to this module or to ``lifecycle`` itself."""
+    orig = _ORIG_LIFECYCLE_FNS[name]
+    current_global = globals().get(name)
+    if current_global is not None and current_global is not orig:
+        return current_global
+    current_module = getattr(lifecycle, name, None)
+    if current_module is not None and current_module is not orig:
+        return current_module
+    return orig
 
 
 class StudioJsApi:
@@ -199,62 +227,69 @@ def _build_studio_url(
     return f"{backend_url}/studio"
 
 
-def launch_studio(
+def _adopt_existing_bridge(host: str, port: int) -> dict[str, Any] | None:
+    """Probe ``host:port`` for a healthy same-version LayoutPolish bridge.
+
+    Returns ``{"host", "port", "token", "version", "url"}`` when a bridge
+    is running there with ``version == layout_polish.__version__`` and
+    ``live_canvas_supported`` and its session token can be read from the
+    restricted per-user state file; otherwise ``None`` (nothing listening,
+    a stale version, no Live Canvas support, or no readable token — the
+    caller decides the next step instead of silently starting a second
+    bridge). Unit-testable without a real server by monkeypatching
+    ``bridge_status`` / ``read_bridge_token``.
+    """
+    if port <= 0:
+        return None
+    status = _resolve_lifecycle_fn("bridge_status")(host, port) or {}
+    if not status.get("running"):
+        return None
+    if status.get("version") != __version__ or not status.get("live_canvas_supported"):
+        return None
+    token = _resolve_lifecycle_fn("read_bridge_token")(port)
+    if not token:
+        return None
+    return {
+        "host": host,
+        "port": int(port),
+        "token": str(token),
+        "version": status.get("version"),
+        "url": f"http://{host}:{int(port)}",
+    }
+
+
+def _bridge_watch_thread(host: str, port: int) -> threading.Thread:
+    """Daemon thread that stays alive while the adopted bridge responds,
+    so the browser-session wait can end when the bridge stops."""
+
+    def _watch() -> None:
+        while True:
+            try:
+                status = _resolve_lifecycle_fn("bridge_status")(host, port) or {}
+            except Exception:
+                return
+            if not status.get("running"):
+                return
+            time.sleep(0.5)
+
+    thread = threading.Thread(target=_watch, name="layout-polish-bridge-watch", daemon=True)
+    thread.start()
+    return thread
+
+
+def _open_studio_window(
+    url: str,
     *,
-    host: str = "127.0.0.1",
-    port: int = 8765,
-    project: str | None = None,
-    lceda_bin: str | None = None,
     use_browser: bool = False,
-    dev_url: str | None = None,
+    auto_open: bool = True,
     width: int = 1440,
     height: int = 900,
-    auto_open: bool = True,
-) -> dict[str, Any]:
-    """Start local bridge server and open LayoutPolish Studio in pywebview or browser app mode."""
-    from layout_polish.server.app import BridgeBackend, _ensure_std_streams, create_server
-
-    _ensure_std_streams()
-    dist_dir = find_studio_dist_dir()
-    if dist_dir is None and not dev_url:
-        raise FileNotFoundError(
-            "未找到 Studio 前端构建产物（src/layout_polish/studio/web_dist/index.html）。"
-            "请先在 studio/ 目录执行 npm run build。"
-        )
-
-    backend = BridgeBackend(
-        lceda_bin=lceda_bin,
-        samples_dirs=default_samples_dirs(),
-    )
-    bind_port = 0 if (port != 0 and _is_tcp_port_open(host, port)) else port
-    try:
-        httpd = create_server(
-            host=host,
-            port=bind_port,
-            backend=backend,
-            write_state=True,
-        )
-    except OSError:
-        if bind_port == 0:
-            raise
-        httpd = create_server(
-            host=host,
-            port=0,
-            backend=backend,
-            write_state=True,
-        )
-
-    actual_port = int(httpd.server_address[1])
-    token = httpd.session_token
-    url = _build_studio_url(host, actual_port, token, project=project, dev_url=dev_url)
-
-    server_thread = threading.Thread(
-        target=httpd.serve_forever,
-        name="layout-polish-studio-httpd",
-        daemon=True,
-    )
-    server_thread.start()
-
+    wait_thread: threading.Thread | None = None,
+) -> str:
+    """Open Studio in pywebview (blocking) or a standalone browser app
+    window, waiting on ``wait_thread`` in browser mode. Returns the mode
+    (``"pywebview"`` or ``"browser"``). The caller owns the server /
+    bridge lifecycle; this helper never shuts anything down."""
     mode = "browser"
     launched_pywebview = False
     if not use_browser:
@@ -294,13 +329,139 @@ def launch_studio(
                         file=sys.stderr,
                     )
 
+    if not launched_pywebview:
+        mode = "browser"
+        if use_browser and sys.stderr is not None:
+            print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
+        proc = _open_standalone_browser_window(url, width=width, height=height) if auto_open else None
+        if wait_thread is not None:
+            _wait_for_browser_session(proc, wait_thread)
+    return mode
+
+
+def launch_studio(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    project: str | None = None,
+    lceda_bin: str | None = None,
+    use_browser: bool = False,
+    dev_url: str | None = None,
+    width: int = 1440,
+    height: int = 900,
+    auto_open: bool = True,
+) -> dict[str, Any]:
+    """Start local bridge server and open LayoutPolish Studio in pywebview or browser app mode.
+
+    Studio Phase 2: when a healthy same-version bridge is already
+    listening on the requested port, adopt it (no second bridge, and
+    the adopted bridge is NOT shut down on exit). A running stale
+    bridge is restarted via ``lifecycle.start_bridge_background``;
+    only when nothing is listening is a fresh bridge created here.
+    """
+    from layout_polish.server.app import BridgeBackend, _ensure_std_streams, create_server
+
+    _ensure_std_streams()
+    dist_dir = find_studio_dist_dir()
+    if dist_dir is None and not dev_url:
+        raise FileNotFoundError(
+            "未找到 Studio 前端构建产物（src/layout_polish/studio/web_dist/index.html）。"
+            "请先在 studio/ 目录执行 npm run build。"
+        )
+
+    # --- Phase 2 adoption: reuse a healthy same-version bridge -------
+    if port != 0:
+        adopted = _adopt_existing_bridge(host, port)
+        if adopted is not None:
+            url = _build_studio_url(
+                host, adopted["port"], adopted["token"], project=project, dev_url=dev_url
+            )
+            mode = _open_studio_window(
+                url,
+                use_browser=use_browser,
+                auto_open=auto_open,
+                width=width,
+                height=height,
+                wait_thread=_bridge_watch_thread(host, adopted["port"]),
+            )
+            return {"ok": True, "mode": mode, "url": url, "port": adopted["port"], "adopted": True}
+
+        # A bridge is running but stale / without Live Canvas support:
+        # let lifecycle handle the old-version restart; never start a
+        # second bridge on a random port next to it.
+        running_status = _resolve_lifecycle_fn("bridge_status")(host, port) or {}
+        if running_status.get("running"):
+            restarted = _resolve_lifecycle_fn("start_bridge_background")(
+                host, port, lceda_bin=lceda_bin
+            ) or {}
+            if not restarted.get("ok") or not restarted.get("running"):
+                raise RuntimeError(
+                    "已有旧版桥接占用端口 "
+                    f"{port}（v{running_status.get('version') or 'unknown'}）且无法自动重启："
+                    f"{restarted.get('error') or '未知错误'}"
+                )
+            token = _resolve_lifecycle_fn("read_bridge_token")(port)
+            if not token:
+                raise RuntimeError(
+                    f"重启后的桥接未返回会话令牌（端口 {port}），无法打开 Studio"
+                )
+            url = _build_studio_url(
+                host, int(port), str(token), project=project, dev_url=dev_url
+            )
+            mode = _open_studio_window(
+                url,
+                use_browser=use_browser,
+                auto_open=auto_open,
+                width=width,
+                height=height,
+                wait_thread=_bridge_watch_thread(host, int(port)),
+            )
+            # The restarted bridge is a detached background process, not
+            # owned by this launch: adopt it, do not shut it down.
+            return {"ok": True, "mode": mode, "url": url, "port": int(port), "adopted": True}
+
+    backend = BridgeBackend(
+        lceda_bin=lceda_bin,
+        samples_dirs=default_samples_dirs(),
+    )
+    bind_port = 0 if (port != 0 and _is_tcp_port_open(host, port)) else port
     try:
-        if not launched_pywebview:
-            mode = "browser"
-            if use_browser and sys.stderr is not None:
-                print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
-            proc = _open_standalone_browser_window(url, width=width, height=height) if auto_open else None
-            _wait_for_browser_session(proc, server_thread)
+        httpd = create_server(
+            host=host,
+            port=bind_port,
+            backend=backend,
+            write_state=True,
+        )
+    except OSError:
+        if bind_port == 0:
+            raise
+        httpd = create_server(
+            host=host,
+            port=0,
+            backend=backend,
+            write_state=True,
+        )
+
+    actual_port = int(httpd.server_address[1])
+    token = httpd.session_token
+    url = _build_studio_url(host, actual_port, token, project=project, dev_url=dev_url)
+
+    server_thread = threading.Thread(
+        target=httpd.serve_forever,
+        name="layout-polish-studio-httpd",
+        daemon=True,
+    )
+    server_thread.start()
+
+    try:
+        mode = _open_studio_window(
+            url,
+            use_browser=use_browser,
+            auto_open=auto_open,
+            width=width,
+            height=height,
+            wait_thread=server_thread,
+        )
     finally:
         try:
             httpd.shutdown()
@@ -311,7 +472,7 @@ def launch_studio(
         except Exception:
             pass
 
-    return {"ok": True, "mode": mode, "url": url, "port": actual_port}
+    return {"ok": True, "mode": mode, "url": url, "port": actual_port, "adopted": False}
 
 
 def main(argv: list[str] | None = None) -> int:

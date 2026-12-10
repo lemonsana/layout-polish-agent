@@ -347,12 +347,79 @@ export interface PreviewResponse {
   pcb_index: number;
   options?: Record<string, unknown>;
   summary: Record<string, unknown>;
+  /** Live Canvas ops for this preview (empty / absent when nothing to apply). */
+  canvas_ops?: Record<string, unknown>;
   before_geometry: StudioGeometry;
   after_geometry: StudioGeometry;
   diff_meta: DiffMeta;
   has_changes?: boolean;
   elapsed_ms: number;
   notices: string[];
+}
+
+/** One canvas pushed from JLCEDA Pro via POST /api/live/link/pushes. */
+export interface LivePush {
+  push_id: string;
+  snapshot_id: string;
+  project_ref: string;
+  pcb_uuid: string;
+  project_name: string;
+  pcb_title: string;
+  /** ISO string or epoch (seconds / milliseconds) — server format may vary. */
+  pushed_at: string | number;
+}
+
+/** Honest apply states returned by the Live Canvas link mailbox. Never
+ * display "applied" unless the state is APPLIED_VERIFIED. */
+export type LiveLinkState =
+  | "APPLIED_VERIFIED"
+  | "APPLIED_UNVERIFIED"
+  | "STATE_UNKNOWN"
+  | "FAILED";
+
+export type LiveLinkKind = "apply" | "locate";
+
+export interface LiveLinkApplyPayload {
+  request_id?: string;
+  pcb_uuid: string;
+  snapshot_id: string;
+  /** Must include batch_id + pcb_uuid (pcb_uuid is stamped at send time
+   * when the preview payload carries an empty one). */
+  canvas_ops: Record<string, unknown>;
+  command?: string;
+  note?: string;
+}
+
+export interface LiveLinkLocatePayload {
+  request_id?: string;
+  pcb_uuid: string;
+  snapshot_id: string;
+  x: number;
+  y: number;
+  command?: string;
+  note?: string;
+}
+
+export interface LiveLinkSubmitResponse {
+  ok: boolean;
+  request_id: string;
+  status: string;
+}
+
+export interface LiveLinkResultDetail {
+  ok?: boolean;
+  state: LiveLinkState;
+  verified?: boolean;
+  error?: string;
+  counts?: Record<string, unknown>;
+  batch_id?: string;
+}
+
+export interface LiveLinkResult {
+  ok: boolean;
+  request_id: string;
+  status: "queued" | "delivered" | "done";
+  result?: LiveLinkResultDetail;
 }
 
 export interface ApplyResponse {

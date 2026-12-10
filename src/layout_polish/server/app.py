@@ -83,6 +83,7 @@ from layout_polish.server.live_snapshot import (
     LiveSnapshot,
     LiveSnapshotManager,
 )
+from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
 from layout_polish.server.live_state import LiveStateStore
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
@@ -97,6 +98,7 @@ ALLOWED_HANDSHAKE_CLIENTS = frozenset(
 )
 RULES_MODEL_ID = "rules"
 _LOG_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
+_LINK_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _MAX_DRAIN_BYTES = 65536
 DEFAULT_MAX_POST_BYTES = 10 * 1024 * 1024  # 10 MiB for normal JSON commands
 
@@ -143,6 +145,13 @@ class BridgeBackend:
             base_dir=self.live_snapshots.base_dir,
             snapshot_getter=self.live_snapshots.get,
         )
+        # Studio Phase 2: Live Canvas link mailbox (live_link.json next
+        # to live_state.json). The snapshot getter lets push validate
+        # that the snapshot exists and matches the board.
+        self.live_link = LiveLinkStore(
+            base_dir=self.live_snapshots.base_dir,
+            snapshot_getter=self.live_snapshots.get,
+        )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         load_local_env(self.env_path)
 
@@ -152,6 +161,7 @@ class BridgeBackend:
         reconciliation; explicit removal stays on ``/api/live/cleanup``."""
         self.live_snapshots.persist_pins()
         self.live_state_store.flush()
+        self.live_link.flush()
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -267,6 +277,178 @@ class BridgeBackend:
         """Batch registry lookup (``GET /api/live/batch``)."""
         bid = (batch_id or "").strip()
         return {"ok": True, "batch_id": bid, "batch": self.live_state_store.get_batch(bid)}
+
+    # ---- live canvas link mailbox (Studio Phase 2) ---------------------
+    def live_link_push(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Register a snapshot push (``POST /api/live/link/push``).
+        The snapshot must exist and its active PCB must match."""
+        sid = str(payload.get("snapshot_id") or "").strip()
+        if not sid:
+            raise ValueError("live link push 需要 snapshot_id")
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        if not pcb_uuid:
+            raise ValueError("live link push 需要 pcb_uuid")
+        snap = self.live_snapshots.get(sid)
+        if snap is None:
+            raise ValueError(f"live link 快照不存在（snapshot_id={sid}），请重新抓取快照")
+        if snap.active_pcb_uuid != pcb_uuid:
+            raise ValueError(
+                "live link 快照 PCB 不匹配"
+                f"（snapshot active_pcb_uuid={snap.active_pcb_uuid}，push pcb_uuid={pcb_uuid}）"
+            )
+        rec = self.live_link.register_push(
+            snapshot_id=sid,
+            pcb_uuid=pcb_uuid,
+            project_name=str(payload.get("project_name") or snap.project_name),
+            pcb_title=str(payload.get("pcb_title") or snap.active_pcb_title),
+        )
+        return {"ok": True, "push": rec}
+
+    def live_link_pushes(self) -> dict[str, Any]:
+        """List snapshot pushes, newest first (``GET /api/live/link/pushes``)."""
+        return {"ok": True, "pushes": self.live_link.list_pushes()}
+
+    @staticmethod
+    def _live_link_has_create_vias(canvas_ops: dict[str, Any]) -> bool:
+        """LC-01 server-side guard: a via-creation must never reach the canvas."""
+        vias = canvas_ops.get("create_vias")
+        if isinstance(vias, list) and vias:
+            return True
+        if isinstance(vias, dict) and vias:
+            return True
+        ops = canvas_ops.get("ops")
+        if isinstance(ops, list):
+            for op in ops:
+                if isinstance(op, dict) and str(op.get("type") or "") == "create_vias":
+                    return True
+        return False
+
+    def live_link_submit_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Queue an apply/locate request (``POST /api/live/link/apply``).
+        Idempotent on ``request_id``: re-submit returns the stored
+        request unchanged."""
+        request_id = str(payload.get("request_id") or "").strip()
+        if not request_id:
+            raise ValueError("live link 请求需要 request_id")
+        if not _LINK_REQUEST_ID_RE.match(request_id):
+            raise ValueError(f"request_id 格式非法（须为 32 位小写十六进制）：{request_id}")
+        existing = self.live_link.get_request(request_id)
+        if existing is not None:
+            return {"ok": True, "request": existing}
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        if not pcb_uuid:
+            raise ValueError("live link 请求需要 pcb_uuid")
+        kind = str(payload.get("kind") or "apply").strip()
+        if kind not in ("apply", "locate"):
+            raise ValueError(f"live link kind 非法（仅允许 apply / locate）：{kind}")
+        frozen = self.live_state_store.get_frozen(pcb_uuid)
+        if frozen is not None:
+            raise ValueError(
+                "该板处于 STATE_UNKNOWN 冻结状态，请先对账"
+                f"（batch {frozen.get('batch_id') or '?'}，"
+                f"{frozen.get('reason') or 'STATE_UNKNOWN'}）"
+            )
+        if self.live_link.count_non_done(pcb_uuid) >= MAX_NON_DONE_PER_PCB:
+            raise ValueError(
+                f"该板未完成请求已达上限（{MAX_NON_DONE_PER_PCB}），请等待画布回执后再提交"
+            )
+        canvas_ops: dict[str, Any] | None = None
+        x: float | None = None
+        y: float | None = None
+        if kind == "apply":
+            raw_ops = payload.get("canvas_ops")
+            if not isinstance(raw_ops, dict):
+                raise ValueError("apply 请求需要 canvas_ops（JSON 对象）")
+            canvas_ops = raw_ops
+            batch_id = str(canvas_ops.get("batch_id") or "").strip()
+            if not _LINK_REQUEST_ID_RE.match(batch_id):
+                raise ValueError(f"canvas_ops.batch_id 格式非法（须为 32 位小写十六进制）：{batch_id}")
+            if str(canvas_ops.get("pcb_uuid") or "").strip() != pcb_uuid:
+                raise ValueError("canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
+            if self._live_link_has_create_vias(canvas_ops):
+                raise ValueError("不支持实时创建过孔（create_vias）：请改用离线写回或手动布线")
+        else:  # locate
+            for axis in ("x", "y"):
+                val = payload.get(axis)
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
+                    raise ValueError(f"locate 请求需要数值坐标 {axis}")
+            x = float(payload["x"])
+            y = float(payload["y"])
+        rec = self.live_link.submit_request(
+            request_id=request_id,
+            kind=kind,
+            pcb_uuid=pcb_uuid,
+            snapshot_id=str(payload.get("snapshot_id") or ""),
+            canvas_ops=canvas_ops,
+            x=x,
+            y=y,
+            command=str(payload.get("command") or ""),
+            note=str(payload.get("note") or ""),
+        )
+        return {"ok": True, "request": rec}
+
+    def live_link_poll_requests(self, pcb_uuid: str) -> dict[str, Any]:
+        """Claim queued/stale requests for one board (``GET /api/live/link/requests``)."""
+        uuid = (pcb_uuid or "").strip()
+        if not uuid:
+            raise ValueError("live link poll 需要 pcb_uuid")
+        return {"ok": True, "pcb_uuid": uuid, "requests": self.live_link.poll_requests(uuid)}
+
+    def live_link_record_result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Record a request result (``POST /api/live/link/result``).
+        Idempotent: a second call returns the stored result. A result
+        carrying ``batch_id`` is also recorded in the server-side batch
+        registry; ``STATE_UNKNOWN`` additionally freezes the board."""
+        request_id = str(payload.get("request_id") or "").strip()
+        if not request_id:
+            raise ValueError("live link 结果需要 request_id")
+        req = self.live_link.get_request(request_id)
+        if req is None:
+            raise ValueError(f"live link 请求不存在（request_id={request_id}）")
+        raw_result = payload.get("result")
+        if isinstance(raw_result, dict):
+            result: dict[str, Any] = dict(raw_result)
+        else:
+            result = {k: v for k, v in payload.items() if k != "request_id"}
+        if not isinstance(result.get("ok"), bool) or not isinstance(result.get("state"), str) or not result["state"]:
+            raise ValueError("live link 结果需要 ok（bool）与 state（str）")
+        state = str(result["state"])
+        stored = self.live_link.record_result(request_id, result)
+        # record_result is idempotent, so side effects below run only on
+        # the first (non-done) recording; a replay must not re-freeze or
+        # overwrite the batch registry entry.
+        if req.get("status") != "done":
+            pcb_uuid = str(req.get("pcb_uuid") or "")
+            batch_id = str(result.get("batch_id") or "").strip()
+            if batch_id:
+                self.live_state_store.record_batch(
+                    batch_id,
+                    pcb_uuid,
+                    payload_hash="",
+                    state=state,
+                    result=result,
+                    snapshot_id=str(req.get("snapshot_id") or "") or None,
+                )
+            if state == "STATE_UNKNOWN":
+                reason = (
+                    str(result.get("error") or result.get("reason") or "")
+                    or "live link 回执为 STATE_UNKNOWN"
+                )[:200]
+                self.live_state_store.freeze(pcb_uuid, batch_id, reason)
+        return {"ok": True, "request_id": request_id, "status": "done", "result": stored}
+
+    def live_link_get_result(self, request_id: str) -> dict[str, Any]:
+        """Result lookup (``GET /api/live/link/result``)."""
+        rid = (request_id or "").strip()
+        if not rid:
+            raise ValueError("live link 结果查询需要 request_id")
+        req = self.live_link.get_request(rid)
+        return {
+            "ok": True,
+            "request_id": rid,
+            "status": (req or {}).get("status"),
+            "result": self.live_link.get_result(rid),
+        }
 
     def _resolve_live_snapshot(self, ref: str | None) -> LiveSnapshot | None:
         if not ref or not isinstance(ref, str) or not ref.startswith(LIVE_PROJECT_PREFIX):
@@ -1597,6 +1779,22 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             batch_id = (qs.get("batch_id") or [""])[0]
             self._dispatch(lambda: self._backend.live_batch_get(batch_id))
+        elif path == "/api/live/link/pushes":
+            if not self._token_ok():
+                return
+            self._dispatch(self._backend.live_link_pushes)
+        elif path == "/api/live/link/requests":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            pcb_uuid = (qs.get("pcb_uuid") or [""])[0]
+            self._dispatch(lambda: self._backend.live_link_poll_requests(pcb_uuid))
+        elif path == "/api/live/link/result":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            request_id = (qs.get("request_id") or [""])[0]
+            self._dispatch(lambda: self._backend.live_link_get_result(request_id))
         elif path == "/api/studio/geometry":
             self._handle_studio_geometry()
         elif path == "/api/studio/snapshots":
@@ -1685,6 +1883,9 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/live/freeze": lambda: self._backend.live_freeze(payload),
             "/api/live/reconcile": lambda: self._backend.live_reconcile(payload),
             "/api/live/apply-report": lambda: self._backend.live_batch_record(payload),
+            "/api/live/link/push": lambda: self._backend.live_link_push(payload),
+            "/api/live/link/apply": lambda: self._backend.live_link_submit_apply(payload),
+            "/api/live/link/result": lambda: self._backend.live_link_record_result(payload),
             "/api/studio/import-epro2": lambda: self._backend.studio_import_epro2(payload),
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),

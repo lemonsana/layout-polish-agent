@@ -2432,6 +2432,164 @@ var edaEsbuildExportName = (function () {
 		return { ok: Boolean(ok), dataX: x, dataY: y, canvasX: canvasPt.x, canvasY: canvasPt.y };
 	}
 
+	// ---- Studio Phase 2: push canvas to Studio + bridge mailbox link ----
+	// The Studio server owns POST /api/live/link/push,
+	// GET /api/live/link/requests and POST /api/live/link/result. This
+	// extension only pushes its current canvas and executes link requests
+	// against the live canvas; it never reimplements apply — locate goes
+	// through liveNavigate and apply through liveApplyCanvasOps, with
+	// their outcome reported honestly (never upgraded to VERIFIED).
+	var LIVE_LINK_POLL_MS = 2000;
+	var LIVE_LINK_BACKOFF_MS = 10000;
+	var LIVE_LINK_MAX_RESULT_ATTEMPTS = 3;
+	var liveLinkPollerTimer = null;
+	var liveLinkPollerBusy = false;
+	var liveLinkPollerBackoffUntil = 0;
+	var liveLinkPendingResults = [];
+
+	async function pushCurrentCanvasToStudio() {
+		try {
+			// Reuse the existing snapshot capture path, then upload it
+			// through the same /api/live/snapshot endpoint the workbench
+			// uses for "当前画布（实时直连）".
+			var rawPayload = await liveCaptureSnapshot();
+			var snap = await liveBridgeRequest("/api/live/snapshot", "POST", rawPayload);
+			var snapshotId = snap && snap.snapshot_id ? String(snap.snapshot_id) : "";
+			if (!snapshotId) {
+				throw new Error("快照上传未返回 snapshot_id，推送失败。");
+			}
+			var ctx = await liveGetContext();
+			var pcbUuid = (ctx && ctx.pcbUuid) || "";
+			if (!pcbUuid) {
+				throw new Error("未读取到当前画布 pcb_uuid，推送失败。");
+			}
+			await liveBridgeRequest("/api/live/link/push", "POST", {
+				snapshot_id: snapshotId,
+				pcb_uuid: pcbUuid,
+				project_name: (ctx && ctx.projectName) || "",
+				pcb_title: (ctx && ctx.pcbName) || ""
+			});
+			toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "success", 5);
+			return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid };
+		} catch (err) {
+			toast("推送到 Studio 失败：" + errMsg(err), "error", 5);
+			return { ok: false, error: errMsg(err) };
+		}
+	}
+
+	async function flushLiveLinkPendingResults() {
+		while (liveLinkPendingResults.length) {
+			var entry = liveLinkPendingResults[0];
+			entry.attempts += 1;
+			try {
+				await liveBridgeRequest("/api/live/link/result", "POST", entry.payload);
+				liveLinkPendingResults.shift();
+			} catch (_) {
+				if (entry.attempts >= LIVE_LINK_MAX_RESULT_ATTEMPTS) {
+					try {
+						console.warn("[LayoutPolish] Studio link result 上报失败已达 " + LIVE_LINK_MAX_RESULT_ATTEMPTS + " 次，丢弃（服务端 120s 后会重派，应用本身按 batch_id 幂等）：" + entry.payload.request_id);
+					} catch (_) {}
+					liveLinkPendingResults.shift();
+				}
+				return; // keep the rest queued; retry on the next poll tick.
+			}
+		}
+	}
+
+	async function postLiveLinkResult(payload) {
+		liveLinkPendingResults.push({ payload: payload, attempts: 0 });
+		await flushLiveLinkPendingResults();
+	}
+
+	async function liveLinkPollOnce() {
+		if (liveLinkPollerBusy) return;
+		if (Date.now() < liveLinkPollerBackoffUntil) return;
+		liveLinkPollerBusy = true;
+		try {
+			var ctx = await liveGetContext();
+			var pcbUuid = (ctx && ctx.pcbUuid) || "";
+			if (!ctx || !ctx.isPcbActive || !pcbUuid) return;
+			await flushLiveLinkPendingResults();
+			var data;
+			try {
+				data = await liveBridgeRequest("/api/live/link/requests?pcb_uuid=" + encodeURIComponent(pcbUuid), "GET");
+			} catch (_) {
+				// Bridge unreachable: back off silently to one attempt
+				// per 10s, never spam the UI with error toasts.
+				liveLinkPollerBackoffUntil = Date.now() + LIVE_LINK_BACKOFF_MS;
+				return;
+			}
+			liveLinkPollerBackoffUntil = 0;
+			var requests = (data && Array.isArray(data.requests)) ? data.requests : [];
+			// One at a time, in order; never two concurrent link applies.
+			for (var i = 0; i < requests.length; i++) {
+				var req = requests[i];
+				if (!req || req.pcb_uuid !== pcbUuid) continue; // other board: server re-queues it.
+				if (req.kind === "locate") {
+					var ok = false;
+					var error = null;
+					try {
+						var nav = await liveNavigate(req);
+						ok = Boolean(nav && nav.ok);
+						if (!ok) error = "画布跳转未生效";
+					} catch (err) {
+						error = errMsg(err);
+					}
+					var locatePayload = { request_id: req.request_id, ok: ok, state: ok ? "APPLIED_VERIFIED" : "APPLIED_UNVERIFIED", verified: ok };
+					if (error) locatePayload.error = error;
+					await postLiveLinkResult(locatePayload);
+				} else if (req.kind === "apply") {
+					if (!req.canvas_ops || typeof req.canvas_ops !== "object") {
+						await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "link 请求缺少 canvas_ops" });
+						continue;
+					}
+					var outcome;
+					try {
+						var res = await liveApplyCanvasOps(req.canvas_ops);
+						outcome = {
+							request_id: req.request_id,
+							ok: Boolean(res && res.state === "APPLIED_VERIFIED"),
+							state: (res && res.state) || "APPLIED_UNVERIFIED",
+							verified: Boolean(res && res.state === "APPLIED_VERIFIED")
+						};
+						if (res && res.error) outcome.error = res.error;
+						if (res && res.counts) outcome.counts = res.counts;
+						outcome.batch_id = req.canvas_ops.batch_id;
+						if (req.canvas_ops.snapshot_id) outcome.snapshot_id = req.canvas_ops.snapshot_id;
+					} catch (err) {
+						outcome = {
+							request_id: req.request_id,
+							ok: false,
+							state: (err && err.liveState) || "FAILED",
+							verified: false,
+							error: errMsg(err),
+							batch_id: req.canvas_ops.batch_id
+						};
+					}
+					await postLiveLinkResult(outcome);
+				} else {
+					// Unknown kind: report honestly instead of executing anything.
+					await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "未知的 link 请求类型：" + String(req.kind) });
+				}
+			}
+		} finally {
+			liveLinkPollerBusy = false;
+		}
+	}
+
+	function startLiveLinkPoller() {
+		if (liveLinkPollerTimer) return; // double-start is a no-op.
+		liveLinkPollerTimer = setInterval(function () { liveLinkPollOnce(); }, LIVE_LINK_POLL_MS);
+		liveLinkPollOnce();
+	}
+
+	function stopLiveLinkPoller() {
+		if (liveLinkPollerTimer) {
+			clearInterval(liveLinkPollerTimer);
+			liveLinkPollerTimer = null;
+		}
+	}
+
 	function registerLiveRpcServices() {
 		if (rpcRegistered) return;
 		// R3-03: registration failures used to be swallowed by an empty
@@ -2538,6 +2696,7 @@ var edaEsbuildExportName = (function () {
 				var shown = await eda.sys_IFrame.showIFrame(WORKBENCH_ID);
 				if (shown) {
 					isVisible = true;
+					startLiveLinkPoller();
 					return true;
 				}
 			} catch (_) {}
@@ -2568,6 +2727,7 @@ var edaEsbuildExportName = (function () {
 							if (btn === "close") {
 								isOpen = false;
 								isVisible = false;
+								stopLiveLinkPoller();
 							}
 						}
 					}
@@ -2575,6 +2735,7 @@ var edaEsbuildExportName = (function () {
 				if (opened) {
 					isOpen = true;
 					isVisible = true;
+					startLiveLinkPoller();
 				}
 				return Boolean(opened);
 			}
@@ -2591,6 +2752,7 @@ var edaEsbuildExportName = (function () {
 				var hidden = await eda.sys_IFrame.hideIFrame(WORKBENCH_ID);
 				if (hidden) {
 					isVisible = false;
+					stopLiveLinkPoller();
 					return true;
 				}
 			} catch (_) {}
@@ -2790,6 +2952,9 @@ var edaEsbuildExportName = (function () {
 		startBridge: startBridge,
 		quickPcbScan: quickPcbScan,
 		checkBridge: checkBridge,
+		pushCurrentCanvasToStudio: pushCurrentCanvasToStudio,
+		startLiveLinkPoller: startLiveLinkPoller,
+		stopLiveLinkPoller: stopLiveLinkPoller,
 		about: about
 	};
 })();

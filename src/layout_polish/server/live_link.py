@@ -1,0 +1,336 @@
+"""Live Canvas link mailbox (Studio Phase 2).
+
+Stdlib only. Persists to ``live_link.json`` under the same base dir as
+``LiveStateStore`` (next to the live snapshots). The Studio front-end
+pushes a snapshot link here; the JLCEDA extension (live side) polls for
+queued apply/locate requests and reports results back through the same
+mailbox, so Studio and the canvas stay linked without a second bridge.
+
+- ``pushes``: one record per ``snapshot_id`` (cap 20, oldest evicted).
+- ``requests``: one record per ``request_id`` (cap 128; oldest ``done``
+  evicted first, never evict a ``delivered`` request awaiting its result).
+
+Writes are atomic (tmp file + ``os.replace``) under a ``threading.Lock``.
+A corrupt on-disk file is backed up to ``live_link.json.corrupt-<ts>``
+and rebuilt empty instead of crashing the Bridge. All accessors return
+deep copies, mirroring :class:`LiveStateStore`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+LIVE_LINK_FILENAME = "live_link.json"
+LIVE_LINK_VERSION = 1
+MAX_PUSHES = 20
+MAX_REQUESTS = 128
+MAX_NON_DONE_PER_PCB = 32
+CLAIM_TIMEOUT_S = 120.0
+
+
+def _empty_state() -> dict[str, Any]:
+    return {
+        "version": LIVE_LINK_VERSION,
+        "pushes": {},
+        "push_order": [],
+        "requests": {},
+        "request_order": [],
+    }
+
+
+class LiveLinkStore:
+    """Thread-safe persistent store for the Live Canvas link mailbox."""
+
+    def __init__(
+        self,
+        base_dir: Path | None = None,
+        *,
+        snapshot_getter: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.base_dir = (
+            Path(base_dir).resolve()
+            if base_dir is not None
+            else (Path(tempfile.gettempdir()) / "layout_polish_live_snapshots").resolve()
+        )
+        self._path = self.base_dir / LIVE_LINK_FILENAME
+        # Optional snapshot resolver (LiveSnapshotManager.get). When
+        # present, register_push() validates that the snapshot exists and
+        # its active_pcb_uuid matches the push's pcb_uuid.
+        self._snapshot_getter = snapshot_getter
+        self._lock = threading.Lock()
+        self._state = self._load()
+
+    # ---- persistence ---------------------------------------------------
+    def _load(self) -> dict[str, Any]:
+        try:
+            raw = self._path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except FileNotFoundError:
+            return _empty_state()
+        except (OSError, ValueError):
+            self._backup_corrupt()
+            return _empty_state()
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != LIVE_LINK_VERSION
+            or not isinstance(data.get("pushes"), dict)
+            or not isinstance(data.get("push_order"), list)
+            or not isinstance(data.get("requests"), dict)
+            or not isinstance(data.get("request_order"), list)
+        ):
+            self._backup_corrupt()
+            return _empty_state()
+        return data
+
+    def _backup_corrupt(self) -> None:
+        try:
+            stamp = int(time.time())
+            target = self._path.with_name(f"{LIVE_LINK_FILENAME}.corrupt-{stamp}")
+            n = 0
+            while target.exists():
+                n += 1
+                target = self._path.with_name(f"{LIVE_LINK_FILENAME}.corrupt-{stamp}-{n}")
+            os.replace(self._path, target)
+        except OSError:
+            pass
+
+    def _save_locked(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.base_dir / f"{LIVE_LINK_FILENAME}.tmp-{os.getpid()}"
+        tmp.write_text(
+            json.dumps(self._state, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp, self._path)
+
+    def flush(self) -> None:
+        """Persist the current in-memory state to disk."""
+        with self._lock:
+            self._save_locked()
+
+    # ---- pushes ----------------------------------------------------------
+    def register_push(
+        self,
+        snapshot_id: str | dict[str, Any] | None = None,
+        pcb_uuid: str | None = None,
+        project_name: str | None = None,
+        pcb_title: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Record (or refresh) a snapshot push. Re-push of the same
+        ``snapshot_id`` dedupes: the record is refreshed in place and
+        stays a single entry."""
+        if isinstance(snapshot_id, dict):
+            payload = dict(snapshot_id)
+            snapshot_id = str(payload.get("snapshot_id") or "")
+            pcb_uuid = pcb_uuid if pcb_uuid is not None else payload.get("pcb_uuid")
+            project_name = project_name if project_name is not None else payload.get("project_name")
+            pcb_title = pcb_title if pcb_title is not None else payload.get("pcb_title")
+        sid = str(snapshot_id or "").strip()
+        if not sid:
+            raise ValueError("live link push 需要 snapshot_id")
+        uuid = str(pcb_uuid or "").strip()
+        if not uuid:
+            raise ValueError("live link push 需要 pcb_uuid")
+        if self._snapshot_getter is not None:
+            snap = self._snapshot_getter(sid)
+            if snap is None:
+                raise ValueError(f"live link 快照不存在（snapshot_id={sid}），请重新抓取快照")
+            active = str(getattr(snap, "active_pcb_uuid", "") or "")
+            if active and active != uuid:
+                raise ValueError(
+                    f"live link 快照 PCB 不匹配（snapshot active_pcb_uuid={active}，push pcb_uuid={uuid}）"
+                )
+            if project_name is None:
+                project_name = getattr(snap, "project_name", None)
+            if pcb_title is None:
+                pcb_title = getattr(snap, "active_pcb_title", None)
+        with self._lock:
+            rec: dict[str, Any] = {
+                "push_id": sid,
+                "snapshot_id": sid,
+                "project_ref": f"live:{sid}",
+                "pcb_uuid": uuid,
+                "project_name": str(project_name or ""),
+                "pcb_title": str(pcb_title or ""),
+                "pushed_at": time.time(),
+            }
+            if sid not in self._state["pushes"]:
+                self._state["push_order"].append(sid)
+            self._state["pushes"][sid] = rec
+            while len(self._state["push_order"]) > MAX_PUSHES:
+                victim = self._state["push_order"].pop(0)
+                self._state["pushes"].pop(victim, None)
+            self._save_locked()
+            return copy.deepcopy(rec)
+
+    def list_pushes(self) -> list[dict[str, Any]]:
+        """Pushes, newest first."""
+        with self._lock:
+            items = [
+                copy.deepcopy(self._state["pushes"][sid])
+                for sid in reversed(self._state["push_order"])
+                if sid in self._state["pushes"]
+            ]
+        return items
+
+    # ---- requests --------------------------------------------------------
+    def _evict_locked(self) -> None:
+        """Enforce the 128-request cap: evict the oldest ``done`` request
+        first; never evict a ``delivered`` request awaiting its result.
+        If nothing evictable exists (all queued/delivered), the cap is
+        allowed to overflow rather than drop an in-flight request."""
+        while len(self._state["request_order"]) > MAX_REQUESTS:
+            victim = next(
+                (
+                    rid
+                    for rid in self._state["request_order"]
+                    if self._state["requests"].get(rid, {}).get("status") == "done"
+                ),
+                None,
+            )
+            if victim is None:
+                victim = next(
+                    (
+                        rid
+                        for rid in self._state["request_order"]
+                        if self._state["requests"].get(rid, {}).get("status") == "queued"
+                    ),
+                    None,
+                )
+            if victim is None:
+                break
+            self._state["request_order"].remove(victim)
+            self._state["requests"].pop(victim, None)
+
+    def submit_request(
+        self,
+        request_id: str | dict[str, Any] | None = None,
+        kind: str | None = None,
+        pcb_uuid: str | None = None,
+        snapshot_id: str | None = None,
+        canvas_ops: dict[str, Any] | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        command: str | None = None,
+        note: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Queue a request. Idempotent on ``request_id``: re-submitting an
+        existing id returns the stored request unchanged (no duplicate,
+        no status reset)."""
+        if isinstance(request_id, dict):
+            payload = dict(request_id)
+            request_id = str(payload.get("request_id") or "")
+            kind = kind if kind is not None else payload.get("kind")
+            pcb_uuid = pcb_uuid if pcb_uuid is not None else payload.get("pcb_uuid")
+            snapshot_id = snapshot_id if snapshot_id is not None else payload.get("snapshot_id")
+            canvas_ops = canvas_ops if canvas_ops is not None else payload.get("canvas_ops")
+            x = x if x is not None else payload.get("x")
+            y = y if y is not None else payload.get("y")
+            command = command if command is not None else payload.get("command")
+            note = note if note is not None else payload.get("note")
+        rid = str(request_id or "").strip()
+        if not rid:
+            raise ValueError("live link 请求需要 request_id")
+        with self._lock:
+            existing = self._state["requests"].get(rid)
+            if existing is not None:
+                return copy.deepcopy(existing)
+            rec: dict[str, Any] = {
+                "request_id": rid,
+                "kind": str(kind or "apply"),
+                "pcb_uuid": str(pcb_uuid or "").strip(),
+                "snapshot_id": str(snapshot_id or "").strip(),
+                "canvas_ops": copy.deepcopy(canvas_ops) if isinstance(canvas_ops, dict) else None,
+                "x": x,
+                "y": y,
+                "command": str(command or ""),
+                "note": str(note or ""),
+                "status": "queued",
+                "queued_at": time.time(),
+                "delivered_at": None,
+                "result": None,
+            }
+            self._state["requests"][rid] = rec
+            self._state["request_order"].append(rid)
+            self._evict_locked()
+            self._save_locked()
+            return copy.deepcopy(rec)
+
+    def count_non_done(self, pcb_uuid: str) -> int:
+        """Number of requests for ``pcb_uuid`` not yet ``done``."""
+        uuid = (pcb_uuid or "").strip()
+        with self._lock:
+            return sum(
+                1
+                for rec in self._state["requests"].values()
+                if rec.get("pcb_uuid") == uuid and rec.get("status") != "done"
+            )
+
+    def poll_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
+        """Claim work for one board: queued requests plus delivered ones
+        whose ``delivered_at`` is older than ``CLAIM_TIMEOUT_S`` (the
+        previous claimer is presumed dead). Returned requests are marked
+        ``delivered`` with ``delivered_at=now``."""
+        uuid = (pcb_uuid or "").strip()
+        now = time.time()
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            for rid in list(self._state["request_order"]):
+                rec = self._state["requests"].get(rid)
+                if rec is None or rec.get("pcb_uuid") != uuid:
+                    continue
+                status = rec.get("status")
+                if status == "queued":
+                    rec["status"] = "delivered"
+                    rec["delivered_at"] = now
+                    claimed.append(copy.deepcopy(rec))
+                elif status == "delivered":
+                    delivered_at = rec.get("delivered_at")
+                    if isinstance(delivered_at, (int, float)) and now - float(delivered_at) > CLAIM_TIMEOUT_S:
+                        rec["delivered_at"] = now
+                        claimed.append(copy.deepcopy(rec))
+            if claimed:
+                self._save_locked()
+        return claimed
+
+    def record_result(self, request_id: str, result: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Record a request's result and mark it ``done``. Idempotent: a
+        second call returns the stored result unchanged. Returns ``None``
+        when the request does not exist."""
+        rid = (request_id or "").strip()
+        with self._lock:
+            rec = self._state["requests"].get(rid)
+            if rec is None:
+                return None
+            if rec.get("status") == "done":
+                return copy.deepcopy(rec.get("result"))
+            rec["result"] = copy.deepcopy(result) if result is not None else None
+            rec["status"] = "done"
+            self._save_locked()
+            return copy.deepcopy(rec.get("result"))
+
+    def get_result(self, request_id: str) -> dict[str, Any] | None:
+        """Stored result for a request, or ``None`` when unknown / not done."""
+        rid = (request_id or "").strip()
+        with self._lock:
+            rec = self._state["requests"].get(rid)
+        if rec is None:
+            return None
+        return copy.deepcopy(rec.get("result"))
+
+    def get_request(self, request_id: str) -> dict[str, Any] | None:
+        """Stored request record, or ``None`` when unknown."""
+        rid = (request_id or "").strip()
+        with self._lock:
+            rec = self._state["requests"].get(rid)
+        return copy.deepcopy(rec) if rec is not None else None

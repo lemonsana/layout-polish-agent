@@ -2574,6 +2574,7 @@ body.win-gesture {
               </button>
             </div>
             <div class="composer-right">
+              <button id="btn-push-studio" class="ctl-accent subtle" type="button" title="将当前画布快照推送到 Studio，在 Studio 中打开 live: 链接继续处理">推送到 Studio</button>
               <label id="yolo-wrap" class="yolo-wrap" title="关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）">
                 <span id="yolo-label" class="yolo-text">直接写回</span>
                 <input id="toggle-yolo" type="checkbox" />
@@ -4103,6 +4104,7 @@ body.win-gesture {
     yoloWrap: $("yolo-wrap"),
     yoloLabel: $("yolo-label"),
     btnSend: $("btn-send"),
+    btnPushStudio: $("btn-push-studio"),
     toasts: $("toasts"),
   };
 
@@ -6401,6 +6403,186 @@ body.win-gesture {
     return res;
   }
 
+  // ---- Studio Phase 2: push canvas to Studio + bridge mailbox link ----
+  // The Studio server owns POST /api/live/link/push,
+  // GET /api/live/link/requests and POST /api/live/link/result. This
+  // workbench only pushes its current canvas and executes link requests
+  // against the live canvas; it never reimplements apply — locate goes
+  // through LiveCanvasBridge.navigate and apply through
+  // LiveCanvasBridge.applyCanvasOps, with their outcome reported
+  // honestly (never upgraded to VERIFIED).
+  const LIVE_LINK_POLL_MS = 2000;
+  const LIVE_LINK_BACKOFF_MS = 10000;
+  const LIVE_LINK_MAX_RESULT_ATTEMPTS = 3;
+  let liveLinkPollerTimer = null;
+  let liveLinkPollerBusy = false;
+  let liveLinkPollerBackoffUntil = 0;
+  const liveLinkPendingResults = [];
+
+  async function pushCurrentCanvasToStudio() {
+    try {
+      if (!LiveCanvasBridge.isAvailable()) {
+        throw new Error("当前不在嘉立创 EDA 扩展环境中，无法推送当前画布。");
+      }
+      // Reuse the exact snapshot capture+upload path the workbench
+      // already uses for "当前画布（实时直连）".
+      const snap = await captureAndUploadLiveSnapshot();
+      const snapshotId = snap && snap.snapshot_id ? String(snap.snapshot_id) : "";
+      if (!snapshotId) {
+        throw new Error("快照上传未返回 snapshot_id，推送失败。");
+      }
+      const ctx = await LiveCanvasBridge.getContext();
+      const pcbUuid = (ctx && ctx.pcbUuid) || "";
+      if (!pcbUuid) {
+        throw new Error("未读取到当前画布 pcb_uuid，推送失败。");
+      }
+      await apiRequest("/api/live/link/push", "POST", {
+        snapshot_id: snapshotId,
+        pcb_uuid: pcbUuid,
+        project_name: (ctx && ctx.projectName) || (state.project && state.project.activeProjectName) || "",
+        pcb_title: (ctx && ctx.pcbName) || (state.project && state.project.activePcbName) || "",
+      });
+      toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "ok");
+      return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid };
+    } catch (err) {
+      toast("推送到 Studio 失败：" + (err && err.message ? err.message : String(err)), "err");
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  async function flushLiveLinkPendingResults() {
+    while (liveLinkPendingResults.length) {
+      const entry = liveLinkPendingResults[0];
+      entry.attempts += 1;
+      try {
+        await apiRequest("/api/live/link/result", "POST", entry.payload);
+        liveLinkPendingResults.shift();
+      } catch (_) {
+        if (entry.attempts >= LIVE_LINK_MAX_RESULT_ATTEMPTS) {
+          console.warn(
+            "[LayoutPolish] Studio link result 上报失败已达 " + LIVE_LINK_MAX_RESULT_ATTEMPTS +
+            " 次，丢弃（服务端 120s 后会重派，应用本身按 batch_id 幂等）：" + entry.payload.request_id
+          );
+          liveLinkPendingResults.shift();
+        }
+        return; // keep the rest queued; retry on the next poll tick.
+      }
+    }
+  }
+
+  async function postLiveLinkResult(payload) {
+    liveLinkPendingResults.push({ payload, attempts: 0 });
+    await flushLiveLinkPendingResults();
+  }
+
+  async function liveLinkPollOnce() {
+    if (liveLinkPollerBusy) return;
+    if (Date.now() < liveLinkPollerBackoffUntil) return;
+    if (!LiveCanvasBridge.isAvailable() || !isLiveProject(state.project)) return;
+    liveLinkPollerBusy = true;
+    try {
+      const ctx = await LiveCanvasBridge.getContext();
+      const pcbUuid = (ctx && ctx.pcbUuid) || "";
+      if (!ctx || !ctx.isPcbActive || !pcbUuid) return;
+      await flushLiveLinkPendingResults();
+      let data;
+      try {
+        data = await apiRequest("/api/live/link/requests?pcb_uuid=" + encodeURIComponent(pcbUuid), "GET");
+      } catch (_) {
+        // Bridge unreachable: back off silently to one attempt per
+        // 10s, never spam the UI with error toasts.
+        liveLinkPollerBackoffUntil = Date.now() + LIVE_LINK_BACKOFF_MS;
+        return;
+      }
+      liveLinkPollerBackoffUntil = 0;
+      const requests = data && Array.isArray(data.requests) ? data.requests : [];
+      // One at a time, in order; never two concurrent link applies.
+      for (const req of requests) {
+        if (!req || req.pcb_uuid !== pcbUuid) continue; // other board: server re-queues it.
+        if (req.kind === "locate") {
+          let ok = false;
+          let error;
+          try {
+            const nav = await LiveCanvasBridge.navigate(Number(req.x), Number(req.y));
+            ok = Boolean(nav && nav.ok);
+            if (!ok) error = "画布跳转未生效";
+          } catch (err) {
+            error = err && err.message ? err.message : String(err);
+          }
+          await postLiveLinkResult({
+            request_id: req.request_id,
+            ok,
+            state: ok ? "APPLIED_VERIFIED" : "APPLIED_UNVERIFIED",
+            verified: ok,
+            ...(error ? { error } : {}),
+          });
+        } else if (req.kind === "apply") {
+          if (!req.canvas_ops || typeof req.canvas_ops !== "object") {
+            await postLiveLinkResult({
+              request_id: req.request_id, ok: false, state: "FAILED", verified: false,
+              error: "link 请求缺少 canvas_ops",
+            });
+            continue;
+          }
+          let outcome;
+          try {
+            const res = await LiveCanvasBridge.applyCanvasOps(req.canvas_ops, {});
+            outcome = {
+              request_id: req.request_id,
+              ok: Boolean(res && res.state === "APPLIED_VERIFIED"),
+              state: (res && res.state) || "APPLIED_UNVERIFIED",
+              verified: Boolean(res && res.state === "APPLIED_VERIFIED"),
+              ...(res && res.error ? { error: res.error } : {}),
+              ...(res && res.counts ? { counts: res.counts } : {}),
+              batch_id: req.canvas_ops.batch_id,
+              ...(req.canvas_ops.snapshot_id ? { snapshot_id: req.canvas_ops.snapshot_id } : {}),
+            };
+          } catch (err) {
+            outcome = {
+              request_id: req.request_id,
+              ok: false,
+              state: (err && err.liveState) || "FAILED",
+              verified: false,
+              error: err && err.message ? err.message : String(err),
+              batch_id: req.canvas_ops.batch_id,
+            };
+          }
+          await postLiveLinkResult(outcome);
+        } else {
+          // Unknown kind: report honestly instead of executing anything.
+          await postLiveLinkResult({
+            request_id: req.request_id, ok: false, state: "FAILED", verified: false,
+            error: "未知的 link 请求类型：" + String(req.kind),
+          });
+        }
+      }
+    } finally {
+      liveLinkPollerBusy = false;
+    }
+  }
+
+  function startLiveLinkPoller() {
+    if (liveLinkPollerTimer) return; // double-start is a no-op.
+    if (!LiveCanvasBridge.isAvailable()) return;
+    liveLinkPollerTimer = setInterval(() => { liveLinkPollOnce(); }, LIVE_LINK_POLL_MS);
+    liveLinkPollOnce();
+  }
+
+  function stopLiveLinkPoller() {
+    if (liveLinkPollerTimer) {
+      clearInterval(liveLinkPollerTimer);
+      liveLinkPollerTimer = null;
+    }
+  }
+
+  function syncLiveLinkPoller() {
+    if (isLiveProject(state.project) && LiveCanvasBridge.isAvailable()) {
+      startLiveLinkPoller();
+    } else {
+      stopLiveLinkPoller();
+    }
+  }
+
   function saveState() {
     try {
       const slim = {
@@ -6920,6 +7102,14 @@ body.win-gesture {
         ? "关闭：先预览再确认应用到当前画布；开启：直接实时应用到画布（支持 Ctrl+Z 一键撤销）"
         : "关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）";
     }
+
+    if (dom.btnPushStudio) {
+      dom.btnPushStudio.classList.toggle("hidden", !live);
+      dom.btnPushStudio.title = live
+        ? "将当前画布快照推送到 Studio，在 Studio 中打开 live: 链接继续处理"
+        : "";
+    }
+    syncLiveLinkPoller();
 
     const isCustom = Object.keys(DEFAULT_PARAMS).some((k) => state.params[k] !== DEFAULT_PARAMS[k]);
     dom.paramsLabel.textContent = isCustom ? "自定义" : "标准";
@@ -8291,6 +8481,12 @@ body.win-gesture {
     saveState();
     renderTopbar();
   });
+  if (dom.btnPushStudio) {
+    dom.btnPushStudio.addEventListener("click", () => {
+      pushCurrentCanvasToStudio();
+    });
+  }
+
   dom.toggleYolo.addEventListener("change", () => {
     state.yolo = dom.toggleYolo.checked;
     saveState();
@@ -8593,6 +8789,7 @@ body.win-gesture {
     // R2-18: also warn when a board is frozen in STATE_UNKNOWN — closing
     // would drop the in-memory replay registry with it.
     window.addEventListener("beforeunload", (e) => {
+      stopLiveLinkPoller();
       if (busy || liveFrozenPcbs.size > 0) {
         e.preventDefault();
         e.returnValue = busy

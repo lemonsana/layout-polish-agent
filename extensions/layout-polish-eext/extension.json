@@ -43,6 +43,11 @@
 						"registerFn": "openWorkbench"
 					},
 					{
+						"id": "lp_home_push_studio",
+						"title": "推送到 Studio",
+						"registerFn": "pushCurrentCanvasToStudio"
+					},
+					{
 						"id": "lp_home_start_bridge",
 						"title": "一键启动本地桥接",
 						"registerFn": "startBridge"
@@ -71,6 +76,11 @@
 						"registerFn": "openWorkbench"
 					},
 					{
+						"id": "lp_sch_push_studio",
+						"title": "推送到 Studio",
+						"registerFn": "pushCurrentCanvasToStudio"
+					},
+					{
 						"id": "lp_sch_start_bridge",
 						"title": "一键启动本地桥接",
 						"registerFn": "startBridge"
@@ -97,6 +107,11 @@
 						"id": "lp_pcb_workbench",
 						"title": "打开 LayoutPolish 工作台 (Alt+Shift+L)",
 						"registerFn": "openWorkbench"
+					},
+					{
+						"id": "lp_pcb_push_studio",
+						"title": "推送到 Studio",
+						"registerFn": "pushCurrentCanvasToStudio"
 					},
 					{
 						"id": "lp_pcb_start_bridge",

@@ -1,6 +1,11 @@
 import type {
   ApplyResponse,
   GeometryBundleResponse,
+  LiveLinkApplyPayload,
+  LiveLinkLocatePayload,
+  LiveLinkResult,
+  LiveLinkSubmitResponse,
+  LivePush,
   ModelVendor,
   OptCommand,
   PreviewResponse,
@@ -267,6 +272,53 @@ class StudioApiClient {
       body: JSON.stringify({ command: "validate", project, options: {} }),
     });
   }
+
+  // ---- Live Canvas 联动 (Studio Phase 2) ----
+
+  async getLivePushes(): Promise<{ pushes: LivePush[] }> {
+    return this.request("/api/live/link/pushes");
+  }
+
+  async submitLiveLinkApply(
+    payload: LiveLinkApplyPayload
+  ): Promise<LiveLinkSubmitResponse> {
+    return this.request("/api/live/link/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        request_id: payload.request_id ?? newLiveLinkRequestId(),
+        ...payload,
+        kind: "apply",
+      }),
+    });
+  }
+
+  async submitLiveLinkLocate(
+    payload: LiveLinkLocatePayload
+  ): Promise<LiveLinkSubmitResponse> {
+    return this.request("/api/live/link/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        request_id: payload.request_id ?? newLiveLinkRequestId(),
+        ...payload,
+        kind: "locate",
+      }),
+    });
+  }
+
+  async getLiveLinkResult(requestId: string): Promise<LiveLinkResult> {
+    const qs = new URLSearchParams({ request_id: requestId });
+    return this.request(`/api/live/link/result?${qs.toString()}`);
+  }
+}
+
+/** 32 lowercase hex chars, as required by POST /api/live/link/apply. */
+export function newLiveLinkRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().replace(/-/g, "");
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export const studioApi = new StudioApiClient();

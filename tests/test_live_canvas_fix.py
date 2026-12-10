@@ -351,6 +351,58 @@ class TestLiveCanvasJsContracts(unittest.TestCase):
         self.assertIn("function validateComplexPolygonInput(", self.dist_js)
 
 
+class TestStudioPhase2LinkJs(unittest.TestCase):
+    """Studio Phase 2 (extension side): push canvas to Studio + poll the
+    bridge mailbox and execute link requests. Markers must exist in all
+    three JS copies; no second apply implementation may appear."""
+
+    # beginCommandGroup counts measured before the Phase 2 change
+    # (2026-12-10): the new code reuses the existing apply entry point
+    # and must not add another command-group implementation.
+    BEGIN_COMMAND_GROUP_COUNTS = {
+        "app.js": 8,
+        "dist/index.js": 7,
+        "iframe/index.html": 8,
+    }
+
+    def setUp(self) -> None:
+        self.app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        self.dist_js = (EXT_DIR / "dist" / "index.js").read_text(encoding="utf-8")
+        self.iframe_html = (EXT_DIR / "iframe" / "index.html").read_text(encoding="utf-8")
+
+    def test_phase2_markers_in_all_three_copies(self) -> None:
+        for src in (self.app_js, self.dist_js, self.iframe_html):
+            for marker in (
+                "pushCurrentCanvasToStudio",
+                "startLiveLinkPoller",
+                "stopLiveLinkPoller",
+                "/api/live/link/requests",
+                "/api/live/link/result",
+                "/api/live/link/push",
+                "推送到 Studio",
+            ):
+                self.assertIn(marker, src, f"missing Phase 2 marker {marker!r}")
+
+    def test_no_second_apply_implementation(self) -> None:
+        for name, src in (
+            ("app.js", self.app_js),
+            ("dist/index.js", self.dist_js),
+            ("iframe/index.html", self.iframe_html),
+        ):
+            self.assertEqual(
+                src.count("beginCommandGroup"),
+                self.BEGIN_COMMAND_GROUP_COUNTS[name],
+                f"{name} gained a second apply implementation",
+            )
+
+    def test_poller_calls_existing_apply_entry_point(self) -> None:
+        self.assertIn("LiveCanvasBridge.applyCanvasOps(req.canvas_ops", self.app_js)
+        self.assertIn("liveApplyCanvasOps(req.canvas_ops)", self.dist_js)
+        # The poller must reuse the existing navigate helper too.
+        self.assertIn("LiveCanvasBridge.navigate(", self.app_js)
+        self.assertIn("liveNavigate(req)", self.dist_js)
+
+
 class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
     """D-R3-01..D-R3-08 + D-R4-01: Node fault-injection suite against the real
     extracted apply functions (fake EDA models native line splitting).

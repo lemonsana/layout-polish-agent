@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -11,18 +11,23 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
+  Link2,
   Loader2,
+  LocateFixed,
   Play,
   ShieldCheck,
   Sparkles,
   UploadCloud,
 } from "lucide-react";
+import { studioApi } from "../api/client";
 import type {
   ApplyResponse,
   BoardAudit,
   ChatMessage,
   ChatPendingAction,
   LayerVisibility,
+  LiveLinkState,
+  LivePush,
   ModelVendor,
   ModuleId,
   OptCommand,
@@ -446,6 +451,16 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               </div>
             )}
           </div>
+
+          {/* Live Canvas 联动（Studio Phase 2）：加载嘉立创推送的画布快照，
+              并把预演结果应用回画布 / 在画布中定位告警。 */}
+          <LiveCanvasLinkSection
+            selectedProject={selectedProject}
+            pcbTitle={pcbTitle}
+            lastPreview={lastPreview}
+            selectedOverlay={selectedOverlay}
+            onSelectProject={onSelectProject}
+          />
         </div>
       )}
 
@@ -1110,6 +1125,423 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               })
             )}
           </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const LIVE_PROJECT_PREFIX = "live:";
+const LIVE_PUSH_POLL_MS = 5000;
+const LIVE_LINK_POLL_MS = 2000;
+const LIVE_LINK_TIMEOUT_MS = 90_000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function formatPushedAt(value: string | number): string {
+  try {
+    const date =
+      typeof value === "number"
+        ? new Date(value < 1e12 ? value * 1000 : value)
+        : new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString("zh-CN", { hour12: false });
+  } catch {
+    return String(value);
+  }
+}
+
+interface LiveCanvasLinkSectionProps {
+  selectedProject: string;
+  pcbTitle: string;
+  lastPreview: PreviewResponse | null;
+  selectedOverlay: OverlayItem | null;
+  onSelectProject: (path: string) => void;
+}
+
+type LinkTone = "idle" | "waiting" | "success" | "warn" | "error";
+
+/**
+ * Live Canvas 联动（Studio Phase 2）。
+ *
+ * - 展开时每 5s 轮询 GET /api/live/link/pushes，收起 / 切走标签页即停。
+ * - “加载”复用 App 已有的工程加载路径（onSelectProject → getGeometry，
+ *   project ref 为 live:<snapshot_id>），不另写 loader。
+ * - “应用到嘉立创画布”复用 App 已持有的 lastPreview.canvas_ops，不重算预演；
+ *   回执按 APPLIED_VERIFIED / APPLIED_UNVERIFIED / STATE_UNKNOWN / FAILED
+ *   如实展示，只有 APPLIED_VERIFIED 才算成功。
+ */
+const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
+  selectedProject,
+  pcbTitle,
+  lastPreview,
+  selectedOverlay,
+  onSelectProject,
+}) => {
+  const [expanded, setExpanded] = useState(true);
+  const [pushes, setPushes] = useState<LivePush[]>([]);
+  const [pushesError, setPushesError] = useState<string | null>(null);
+  const [linkBusy, setLinkBusy] = useState<"apply" | "locate" | null>(null);
+  const [linkTone, setLinkTone] = useState<LinkTone>("idle");
+  const [linkMessage, setLinkMessage] = useState("");
+  const [lastLinkState, setLastLinkState] = useState<LiveLinkState | null>(null);
+  const aliveRef = useRef(true);
+  const pollSeqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await studioApi.getLivePushes();
+        if (!cancelled) {
+          setPushes(res.pushes || []);
+          setPushesError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPushesError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), LIVE_PUSH_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [expanded]);
+
+  const isLive = selectedProject.startsWith(LIVE_PROJECT_PREFIX);
+  const snapshotId = isLive ? selectedProject.slice(LIVE_PROJECT_PREFIX.length) : "";
+  const currentPush =
+    pushes.find((p) => p.snapshot_id === snapshotId) ||
+    pushes.find((p) => p.project_ref === selectedProject);
+
+  const canvasOps =
+    lastPreview && lastPreview.project === selectedProject
+      ? lastPreview.canvas_ops
+      : undefined;
+  const totalOps = Number(
+    (canvasOps as { total_ops?: unknown } | undefined)?.total_ops ?? 0
+  );
+  const hasPreviewOps = Boolean(canvasOps) && Number.isFinite(totalOps) && totalOps > 0;
+  // pcb_uuid 以推送列表为准；预演 canvas_ops 里的只是后备（studio 预演
+  // 不经过 _respond 的盖章路径时可能为空）。
+  const previewPcbUuid =
+    typeof canvasOps?.pcb_uuid === "string" && canvasOps.pcb_uuid
+      ? String(canvasOps.pcb_uuid)
+      : "";
+  const pcbUuid = currentPush?.pcb_uuid || previewPcbUuid;
+
+  const selectedHasCoords =
+    selectedOverlay !== null && selectedOverlay.x !== null && selectedOverlay.y !== null;
+
+  const applyDisabledReason = !isLive
+    ? "请先加载一个 Live Canvas 快照"
+    : !hasPreviewOps
+      ? "请先在「优化」页预演一次（Dry-Run），生成待应用的画布操作"
+      : !pcbUuid
+        ? "正在等待推送列表提供当前画布的 PCB 编号…"
+        : linkBusy
+          ? "正在等待嘉立创回执…"
+          : "";
+
+  const reportLinkState = (
+    state: LiveLinkState | null,
+    kind: "apply" | "locate",
+    errorText?: string
+  ) => {
+    setLastLinkState(state);
+    const verb = kind === "apply" ? "应用到嘉立创画布" : "在嘉立创中定位";
+    const suffix = errorText ? `：${errorText}` : "";
+    if (state === "APPLIED_VERIFIED") {
+      setLinkTone("success");
+      setLinkMessage(
+        kind === "apply"
+          ? "已应用到嘉立创画布并校验通过"
+          : "已在嘉立创画布中定位"
+      );
+    } else if (state === "APPLIED_UNVERIFIED") {
+      setLinkTone("warn");
+      setLinkMessage(`画布已应用，但未完成校验，请在嘉立创工作台核对画布状态${suffix}`);
+    } else if (state === "STATE_UNKNOWN") {
+      setLinkTone("warn");
+      setLinkMessage(`画布状态未知，请在嘉立创工作台核对画布状态${suffix}`);
+    } else if (state === "FAILED") {
+      setLinkTone("error");
+      setLinkMessage(`${verb}失败${suffix || "，请在嘉立创工作台确认画布状态"}`);
+    } else {
+      setLinkTone("warn");
+      setLinkMessage(
+        `收到未知回执状态${state ? `（${state}）` : ""}，请在嘉立创工作台确认画布状态${suffix}`
+      );
+    }
+  };
+
+  /** 每 2s 轮询回执，最长 90s；超时不宣称成功。调用方负责清 linkBusy。 */
+  const pollLinkResult = async (requestId: string, kind: "apply" | "locate") => {
+    const seq = ++pollSeqRef.current;
+    const deadline = Date.now() + LIVE_LINK_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await sleep(LIVE_LINK_POLL_MS);
+      if (!aliveRef.current || pollSeqRef.current !== seq) return;
+      let res;
+      try {
+        res = await studioApi.getLiveLinkResult(requestId);
+      } catch (err) {
+        if (!aliveRef.current || pollSeqRef.current !== seq) return;
+        setLinkTone("error");
+        setLinkMessage(
+          `查询回执失败：${err instanceof Error ? err.message : String(err)}，请在嘉立创工作台确认画布状态`
+        );
+        setLinkBusy(null);
+        return;
+      }
+      if (res.status === "done") {
+        if (!aliveRef.current || pollSeqRef.current !== seq) return;
+        reportLinkState(res.result?.state ?? null, kind, res.result?.error);
+        setLinkBusy(null);
+        return;
+      }
+      // queued / delivered：继续等。
+    }
+    if (!aliveRef.current || pollSeqRef.current !== seq) return;
+    setLinkTone("warn");
+    setLinkMessage("等待回执超时（90s），请在嘉立创工作台确认画布状态");
+    setLinkBusy(null);
+  };
+
+  const handleApplyToCanvas = async () => {
+    if (!isLive || !hasPreviewOps || linkBusy || !lastPreview || !canvasOps) return;
+    if (!pcbUuid) {
+      setLinkTone("error");
+      setLinkMessage("未获取到当前画布 PCB 编号，请等待推送列表刷新后重试");
+      return;
+    }
+    const batchId = canvasOps.batch_id;
+    if (typeof batchId !== "string" || !batchId) {
+      setLinkTone("error");
+      setLinkMessage("当前预演缺少 batch_id，无法保证幂等应用，请重新预演");
+      return;
+    }
+    setLinkBusy("apply");
+    setLinkTone("waiting");
+    setLinkMessage("已发送到画布，等待嘉立创回执…");
+    try {
+      const res = await studioApi.submitLiveLinkApply({
+        pcb_uuid: pcbUuid,
+        snapshot_id: snapshotId,
+        // studio 预演的 canvas_ops 可能未盖 pcb_uuid，这里用推送列表
+        // 核实过的编号补齐；batch_id 保持预演原值以保证幂等。
+        canvas_ops: { ...canvasOps, pcb_uuid: pcbUuid },
+        command: lastPreview.command,
+      });
+      await pollLinkResult(res.request_id, "apply");
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setLinkTone("error");
+      setLinkMessage(
+        `发送失败：${err instanceof Error ? err.message : String(err)}`
+      );
+      setLinkBusy(null);
+    }
+  };
+
+  const handleLocateOnCanvas = async () => {
+    if (!isLive || !selectedHasCoords || linkBusy || !selectedOverlay) return;
+    if (!pcbUuid) {
+      setLinkTone("error");
+      setLinkMessage("未获取到当前画布 PCB 编号，请等待推送列表刷新后重试");
+      return;
+    }
+    setLinkBusy("locate");
+    setLinkTone("waiting");
+    setLinkMessage("已发送定位请求，等待嘉立创回执…");
+    try {
+      const res = await studioApi.submitLiveLinkLocate({
+        pcb_uuid: pcbUuid,
+        snapshot_id: snapshotId,
+        x: selectedOverlay.x as number,
+        y: selectedOverlay.y as number,
+        note: selectedOverlay.title,
+      });
+      await pollLinkResult(res.request_id, "locate");
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setLinkTone("error");
+      setLinkMessage(
+        `发送失败：${err instanceof Error ? err.message : String(err)}`
+      );
+      setLinkBusy(null);
+    }
+  };
+
+  return (
+    <div className="border-t border-black/[0.06] pt-4 dark:border-white/[0.07]">
+      <button
+        type="button"
+        onClick={() => setExpanded((e) => !e)}
+        className="mb-2 flex w-full items-center justify-between px-1 text-left"
+      >
+        <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+          <Link2 className="h-3.5 w-3.5" />
+          Live Canvas 联动
+          {isLive && (
+            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              已加载 Live 快照
+            </span>
+          )}
+        </span>
+        <ChevronRight
+          className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${expanded ? "rotate-90" : ""}`}
+        />
+      </button>
+
+      {expanded && (
+        <div className="space-y-2.5">
+          {/* 当前联动状态 */}
+          <div className="rounded-xl border border-black/[0.07] bg-black/[0.03] p-2.5 text-[11px] leading-relaxed text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-zinc-400">
+            {isLive ? (
+              <>
+                <div>
+                  当前工程为 Live 快照
+                  {pcbTitle ? ` · ${pcbTitle}` : ""}
+                </div>
+                <div className="mt-0.5 break-all font-mono text-[10px]">
+                  PCB：{pcbUuid || "（等待推送列表提供编号…）"}
+                </div>
+                {lastLinkState && (
+                  <div className="mt-0.5">
+                    最近一次联动回执：{lastLinkState}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div>当前工程不是 Live Canvas 快照。加载下方推送的画布快照后，可把预演结果应用回嘉立创画布。</div>
+            )}
+          </div>
+
+          {/* 推送的画布列表 */}
+          {pushesError && (
+            <p className="px-1 text-[11px] text-rose-500">
+              推送列表刷新失败：{pushesError}
+            </p>
+          )}
+          {pushes.length === 0 ? (
+            <p className="px-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              暂无嘉立创推送的画布快照。在嘉立创插件中推送当前画布后，这里会出现对应快照。
+            </p>
+          ) : (
+            <div className="space-y-1">
+              {pushes.map((push) => {
+                const loaded = push.project_ref === selectedProject;
+                return (
+                  <div
+                    key={push.push_id}
+                    className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs bg-black/[0.03] dark:bg-white/[0.04]"
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate font-medium text-zinc-900 dark:text-zinc-100">
+                        {push.project_name}
+                      </span>
+                      <span className="block truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {push.pcb_title} · {formatPushedAt(push.pushed_at)}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loaded}
+                      onClick={() => onSelectProject(push.project_ref)}
+                      className="shrink-0 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+                    >
+                      {loaded ? "已加载" : "加载"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 应用 / 定位 */}
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={Boolean(applyDisabledReason)}
+              title={applyDisabledReason || undefined}
+              onClick={() => void handleApplyToCanvas()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-900 px-3 py-2 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+            >
+              {linkBusy === "apply" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              )}
+              应用到嘉立创画布
+            </button>
+            <button
+              type="button"
+              disabled={!isLive || !selectedHasCoords || linkBusy !== null}
+              title={
+                !isLive
+                  ? "请先加载一个 Live Canvas 快照"
+                  : !selectedHasCoords
+                    ? "请先选中一个带坐标的告警"
+                    : undefined
+              }
+              onClick={() => void handleLocateOnCanvas()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-black/[0.12] bg-black/[0.03] px-3 py-2 text-xs font-medium text-zinc-800 transition hover:bg-black/[0.07] disabled:opacity-45 dark:border-white/[0.14] dark:bg-white/[0.05] dark:text-zinc-100 dark:hover:bg-white/[0.1]"
+            >
+              {linkBusy === "locate" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <LocateFixed className="h-3.5 w-3.5" />
+              )}
+              在嘉立创中定位
+            </button>
+            {applyDisabledReason && linkBusy === null && (
+              <p className="px-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                {applyDisabledReason}
+              </p>
+            )}
+            {selectedOverlay && !selectedHasCoords && isLive && (
+              <p className="px-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                当前选中的告警没有坐标，无法定位。
+              </p>
+            )}
+          </div>
+
+          {/* 联动回执（只认 APPLIED_VERIFIED 为成功） */}
+          {linkTone !== "idle" && linkMessage && (
+            <div
+              className={`flex items-start gap-1.5 rounded-xl border p-2.5 text-[11px] leading-relaxed ${
+                linkTone === "success"
+                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : linkTone === "waiting"
+                    ? "border-black/[0.08] bg-black/[0.03] text-zinc-700 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-zinc-300"
+                    : linkTone === "error"
+                      ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              {linkTone === "waiting" ? (
+                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+              ) : linkTone === "success" ? (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{linkMessage}</span>
+            </div>
+          )}
         </div>
       )}
     </div>
