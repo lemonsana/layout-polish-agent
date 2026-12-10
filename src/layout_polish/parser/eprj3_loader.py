@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from layout_polish.parser.stackup import Stackup, build_stackup
+
 if TYPE_CHECKING:
     from layout_polish.parser.esch2_loader import SchematicModel
 
@@ -410,6 +412,9 @@ class PcbModel:
     silkscreen_texts: list[SilkscreenText] = field(default_factory=list)
     keepout_regions: list[CopperKeepout] = field(default_factory=list)
     active_copper_layers: list[int] = field(default_factory=list)
+    # Declared physical stackup (LAYER_PHYS + PREFERENCE); Stack() means the
+    # file carried no usable stackup records (completeness "unknown").
+    stackup: Stackup = field(default_factory=Stackup)
 
 
 @dataclass
@@ -566,6 +571,8 @@ class _PcbLoadState:
     board_record_outlines: list[Any] = field(default_factory=list)
     board_record_cutouts: list[Any] = field(default_factory=list)
     poured_by_id: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    layer_phys: dict[int, dict[str, Any]] = field(default_factory=dict)
+    preference: dict[str, Any] | None = None
 
 
 def _on_pcb_meta(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
@@ -573,11 +580,50 @@ def _on_pcb_meta(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[
     model.title = str(data.get("title") or state.title_fallback)
 
 
+def _layer_id_from_record_id(rec_id: str) -> int | None:
+    """Parse the layer number from a record id string like `["LAYER",15]`."""
+    try:
+        parsed = json.loads(rec_id)
+    except Exception:
+        return None
+    if isinstance(parsed, list) and len(parsed) >= 2:
+        candidate = parsed[1]
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+        if isinstance(candidate, float) and candidate.is_integer():
+            return int(candidate)
+    return None
+
+
 def _on_pcb_layer(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
-    """Apply one PCB LAYER record to the model under construction."""
+    """Apply one PCB LAYER record to the model under construction.
+
+    E13: new-format EDA files carry no `layerId` field in the record data --
+    the layer number lives only in the record id string (`["LAYER",15]`).
+    Old-format records keep using `data.layerId`; the record id is only a
+    fallback, so old-format behaviour is unchanged.
+    """
     lid = data.get("layerId")
+    if isinstance(lid, bool) or not isinstance(lid, (int, float)):
+        lid = None
+    elif isinstance(lid, float):
+        lid = int(lid) if lid.is_integer() else None
+    if lid is None:
+        lid = _layer_id_from_record_id(rec_id)
     if isinstance(lid, int):
         model.layers[lid] = data
+
+
+def _on_pcb_layer_phys(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Collect one PCB LAYER_PHYS record (stackup); resolved in load_pcb_file."""
+    phys_id = _layer_id_from_record_id(rec_id)
+    if phys_id is not None:
+        state.layer_phys[phys_id] = data
+
+
+def _on_pcb_preference(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Collect the PCB PREFERENCE record (stackup template code); resolved in load_pcb_file."""
+    state.preference = data
 
 
 def _on_pcb_net(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
@@ -796,6 +842,10 @@ def _apply_pcb_record(
         _on_pcb_meta(model, state, rec_id, data)
     elif rec_type == "LAYER":
         _on_pcb_layer(model, state, rec_id, data)
+    elif rec_type == "LAYER_PHYS":
+        _on_pcb_layer_phys(model, state, rec_id, data)
+    elif rec_type == "PREFERENCE":
+        _on_pcb_preference(model, state, rec_id, data)
     elif rec_type == "NET":
         _on_pcb_net(model, state, rec_id, data)
     elif rec_type == "COMPONENT":
@@ -1052,6 +1102,7 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
     _hydrate_components(model, footprints, footprint_graphics, device_footprints, state)
     _decode_poured_fills(model, state.poured_by_id)
     _resolve_active_copper_layers(model)
+    model.stackup = build_stackup(state.layer_phys, state.preference, model.layers)
     return model
 
 

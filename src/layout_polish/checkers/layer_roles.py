@@ -1,0 +1,494 @@
+"""Read-only multilayer layer-role identification (Phase 2).
+
+Implements DESIGN-DISPATCH-BY-LAYER.md §11.6 (role model) and §11.7
+(minimal safe first step): given a `PcbModel`, output one role table per
+PCB -- per-layer role with evidence + confidence, per-net role
+cross-referenced with the existing `_classify_signal` net classifier, and
+a reference map derived from `zIndex` adjacency.
+
+No checker consumes this table yet in this phase; it is output only. The
+table is the input Phase 3 will use for the reference-layer lookup and the
+"inner layer is a power plane" replacement.
+
+Role values (see §11.6.1): `SIGNAL`, `GROUND_PLANE`, `GROUND_PLANE_CUT`,
+`POWER_PLANE`, `SPLIT_POWER`, `MIXED_SIGNAL_POUR`, `MIXED_GND_ROUTING`,
+`MIXED_POWER_GND`, `UNUSED_DECLARED`, `UNKNOWN`.
+
+Calibrated thresholds (all explicit here, none hidden; §11.9 -- calibrated
+on the Lin Hai boards + the synthetic 4-layer benchmark, needs a human
+re-check before Phase 3 relies on them):
+- a pour is significant at >= 20% of board area (mirrors the Tier-1 20%
+  rule in `power_graph.py`); a net dominates a layer's pours at >= 80%;
+- a power layer is `POWER_PLANE` when one power net holds >= 50% of the
+  layer's pour area, else `SPLIT_POWER` (benchmark L16: +3V3 holds 73% ->
+  POWER_PLANE; ErdemA33 L3: four zones, largest ~37% -> SPLIT_POWER);
+- a ground plane is continuous when its largest connected copper island
+  holds >= 80% of its filled area, else `GROUND_PLANE_CUT`;
+- routing is significant when a layer's total track length reaches the
+  board diagonal ("board-diagonal magnitude", §11.6.1).
+
+Connectivity note: `POURED` fill items are emitted per connected copper
+island (verified: the independent TEST-4L-LINHAI-FC "group" counts equal
+the fill-item counts on every pour checked), so the largest connected
+component is the largest fill item, with items sharing an exact boundary
+vertex merged first. No polygon union is attempted; overlapping same-net
+pours are de-duplicated by `deduplicate_layer_regions`, and a total fill
+above 100% of the board area is reported (capped) as suspected overlap
+rather than silently summed.
+
+Net-name note: power/ground roles use the `power_graph` name patterns,
+extended here by one local voltage-rail pattern. The existing
+`POWER_NET_RE` misses real rails whose names carry a letter prefix or a
+digit after the volt marker (`D5V`, `4V5`, `F5V`, `3V3-BARO` on the Lin
+Hai boards) -- a known net-name fragility (ARCH-REVIEW E6/R4). The
+extension lives only in this read-only module and changes no checker;
+which pattern matched is recorded in each net entry's evidence.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from layout_polish.checkers.copper_index import deduplicate_layer_regions
+from layout_polish.checkers.power_graph import GND_NET_RE, MIL_TO_MM, POWER_NET_RE
+from layout_polish.checkers.split_plane_audit import _classify_signal
+from layout_polish.optimizers.geometry2d import polygon_area, pour_path_bbox
+from layout_polish.parser.eprj3_loader import PcbModel
+from layout_polish.parser.stackup import Stackup
+
+# Calibrated thresholds (see module docstring).
+POUR_SIGNIFICANT_FRAC = 0.20
+POUR_DOMINANT_SHARE = 0.80
+POWER_SINGLE_NET_SHARE = 0.50
+CONNECTED_FRAC = 0.80
+POUR_PRESENT_FRAC = 0.05
+
+LAYER_ROLES = (
+    "SIGNAL", "GROUND_PLANE", "GROUND_PLANE_CUT", "POWER_PLANE", "SPLIT_POWER",
+    "MIXED_SIGNAL_POUR", "MIXED_GND_ROUTING", "MIXED_POWER_GND",
+    "UNUSED_DECLARED", "UNKNOWN",
+)
+NET_ROLES = ("GROUND", "POWER", "HIGH_SPEED", "SWITCHING", "ANALOG", "CLOCK", "GENERAL")
+
+# Voltage-rail names `POWER_NET_RE` misses: an optional 1-2 letter prefix
+# (D/F/...), a voltage number, `V`, an optional trailing digit, then a
+# separator (`D5V`, `4V5`, `F5V`, `3V3-BARO`, `12V`). Anchored, so signal
+# names such as `PWM10`, `BOOT0`, `USB_DP`, `I2C1_SDA` do not match.
+_VOLTAGE_RAIL_RE = re.compile(r"^(?:[+-]?|[A-Z]{1,2})?\d+V\d*(?:$|[-_]|\d)", re.I)
+
+
+def _is_ground_net(net_name: str) -> bool:
+    return bool(GND_NET_RE.match(net_name))
+
+
+def _is_power_net(net_name: str) -> bool:
+    return bool(POWER_NET_RE.match(net_name) or _VOLTAGE_RAIL_RE.match(net_name))
+
+
+def _power_evidence(net_name: str) -> str:
+    if POWER_NET_RE.match(net_name):
+        return "power_graph.POWER_NET_RE name pattern"
+    return "layer_roles voltage-rail name pattern (D5V/4V5/F5V style)"
+
+
+@dataclass
+class LayerRoleEntry:
+    layer_id: int
+    role: str
+    confidence: str  # "derived" | "unknown" (no template matching in Phase 2)
+    evidence: dict[str, Any] = field(default_factory=dict)
+    sources: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer_id": self.layer_id, "role": self.role, "confidence": self.confidence,
+            "evidence": self.evidence, "sources": self.sources,
+        }
+
+
+@dataclass
+class NetRoleEntry:
+    net: str
+    role: str
+    evidence: str
+    confidence: str = "derived"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"net": self.net, "role": self.role, "evidence": self.evidence, "confidence": self.confidence}
+
+
+@dataclass
+class LayerRoleTable:
+    board_title: str
+    stackup_status: str  # Stackup.completeness: complete | incomplete | unknown
+    declared_copper_layers: list[int] | None  # None when the stackup is unknown
+    layers: dict[int, LayerRoleEntry] = field(default_factory=dict)
+    net_roles: dict[str, NetRoleEntry] = field(default_factory=dict)
+    reference_map: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def declared_layer_count(self) -> int | None:
+        return len(self.declared_copper_layers) if self.declared_copper_layers is not None else None
+
+    def role_of(self, layer_id: int) -> str:
+        entry = self.layers.get(layer_id)
+        return entry.role if entry is not None else "UNKNOWN"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "board_title": self.board_title,
+            "stackup_status": self.stackup_status,
+            "declared_copper_layers": self.declared_copper_layers,
+            "declared_layer_count": self.declared_layer_count,
+            "layers": {str(lid): e.to_dict() for lid, e in sorted(self.layers.items())},
+            "net_roles": {net: e.to_dict() for net, e in sorted(self.net_roles.items())},
+            "reference_map": {str(lid): refs for lid, refs in sorted(self.reference_map.items())},
+            "notes": list(self.notes),
+        }
+
+
+def _board_bbox(pcb: PcbModel) -> tuple[float, float, float, float] | None:
+    """Board outline bbox `(x1, y1, x2, y2)` in mil (tracks/components fallback)."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for outline in pcb.board_outline:
+        bbox = pour_path_bbox(outline)
+        if bbox is not None:
+            xs.extend((bbox[0], bbox[2]))
+            ys.extend((bbox[1], bbox[3]))
+    if not xs:
+        for comp in pcb.components.values():
+            xs.append(comp.x)
+            ys.append(comp.y)
+        for seg in pcb.tracks:
+            xs.extend((seg.x1, seg.x2))
+            ys.extend((seg.y1, seg.y2))
+    if len(xs) < 2:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _is_copper_layer(layer_id: int) -> bool:
+    return layer_id in (1, 2) or 15 <= layer_id <= 46
+
+
+def _merge_shared_vertex_areas(
+    areas: list[float], outers: list[list[tuple[float, float]]]
+) -> list[float]:
+    """Merge fill-item areas sharing an exact boundary vertex (one island split in two)."""
+    parent = list(range(len(areas)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    by_vertex: dict[tuple[float, float], int] = {}
+    for idx, outer in enumerate(outers):
+        for x, y in outer:
+            key = (round(x, 6), round(y, 6))
+            other = by_vertex.setdefault(key, idx)
+            if other != idx:
+                ra, rb = find(idx), find(other)
+                if ra != rb:
+                    parent[rb] = ra
+    merged: dict[int, float] = {}
+    for idx, area in enumerate(areas):
+        root = find(idx)
+        merged[root] = merged.get(root, 0.0) + area
+    return list(merged.values())
+
+
+def _layer_stats(pcb: PcbModel, layer_id: int) -> dict[str, Any]:
+    """Per-net filled-copper stats + track stats for one layer (de-duplicated)."""
+    regions, _exclusions = deduplicate_layer_regions(pcb, layer_id)
+    by_net: dict[str, dict[str, Any]] = {}
+    for region in regions:
+        area = polygon_area(region.outer) - sum(polygon_area(h) for h in region.holes)
+        if area <= 0.0:
+            continue
+        slot = by_net.setdefault(region.net_name, {"areas": [], "outers": []})
+        slot["areas"].append(area)
+        slot["outers"].append(region.outer)
+    pours: dict[str, Any] = {}
+    for net, slot in by_net.items():
+        components = _merge_shared_vertex_areas(slot["areas"], slot["outers"])
+        total = sum(components)
+        pours[net] = {
+            "area_mil2": total,
+            "largest_component_mil2": max(components),
+            "largest_component_frac": (max(components) / total) if total > 0 else 0.0,
+            "n_regions": len(slot["areas"]),
+            "n_components": len(components),
+        }
+    segments = 0
+    total_length_mil = 0.0
+    by_track_net: dict[str, int] = {}
+    for seg in pcb.tracks:
+        if seg.layer_id != layer_id or not seg.net_name:
+            continue
+        segments += 1
+        total_length_mil += seg.length
+        by_track_net[seg.net_name] = by_track_net.get(seg.net_name, 0) + 1
+    return {
+        "pours": pours,
+        "fill_source": (
+            "POURED"
+            if any(p.filled_regions for p in pcb.pours if p.layer_id == layer_id)
+            else ("border-fallback" if pours else "none")
+        ),
+        "track_segments": segments,
+        "track_length_mil": total_length_mil,
+        "track_length_mm": total_length_mil * MIL_TO_MM,
+        "track_nets": len(by_track_net),
+        "top_track_nets": [[n, c] for n, c in sorted(by_track_net.items(), key=lambda kv: (-kv[1], kv[0]))[:5]],
+    }
+
+
+def _decide_role(
+    *,
+    layer_id: int,
+    declared: bool,
+    stats: dict[str, Any],
+    board_area_mil2: float,
+    diagonal_mil: float,
+) -> tuple[str, list[str]]:
+    """Decide one layer's role from its pour + track evidence. Returns (role, notes)."""
+    notes: list[str] = []
+    pours = stats["pours"]
+    total_pour = sum(net["area_mil2"] for net in pours.values())
+    total_frac = (total_pour / board_area_mil2) if board_area_mil2 > 0 else 0.0
+    if total_frac > 1.0:
+        notes.append(
+            f"pour fill totals {total_frac:.2f} of board area (>1.0): "
+            "overlapping same-net pours suspected, fractions capped at 1.0"
+        )
+        total_frac = 1.0
+
+    def frac(pred) -> float:
+        area = sum(net["area_mil2"] for name, net in pours.items() if pred(name))
+        return (area / board_area_mil2) if board_area_mil2 > 0 else 0.0
+
+    def share(pred) -> float:
+        area = sum(net["area_mil2"] for name, net in pours.items() if pred(name))
+        return (area / total_pour) if total_pour > 0 else 0.0
+
+    gnd_frac, gnd_share = frac(_is_ground_net), share(_is_ground_net)
+    pwr_frac, pwr_share = frac(_is_power_net), share(_is_power_net)
+    routing = stats["track_segments"] > 0 and diagonal_mil > 0 and stats["track_length_mil"] >= diagonal_mil
+    has_copper = bool(pours) or stats["track_segments"] > 0
+
+    if declared and not has_copper:
+        return "UNUSED_DECLARED", notes
+    if not has_copper:
+        return "UNKNOWN", notes + ["no pours and no tracks on this layer"]
+    if routing:
+        if 15 <= layer_id <= 46 and gnd_share >= POUR_DOMINANT_SHARE and gnd_frac >= POUR_SIGNIFICANT_FRAC:
+            return "MIXED_GND_ROUTING", notes
+        if total_frac >= POUR_PRESENT_FRAC:
+            return "MIXED_SIGNAL_POUR", notes
+        return "SIGNAL", notes
+    if total_frac < POUR_PRESENT_FRAC:
+        return "SIGNAL", notes + ["routing below significance threshold and no significant pour"]
+    if gnd_share >= POUR_DOMINANT_SHARE and gnd_frac >= POUR_SIGNIFICANT_FRAC:
+        largest_cc = max(net["largest_component_frac"] for name, net in pours.items() if _is_ground_net(name))
+        if largest_cc >= CONNECTED_FRAC:
+            return "GROUND_PLANE", notes
+        return "GROUND_PLANE_CUT", notes + [
+            f"largest GND connected island is {largest_cc:.2f} of GND fill (< {CONNECTED_FRAC})"
+        ]
+    if pwr_share >= POUR_DOMINANT_SHARE and pwr_frac >= POUR_SIGNIFICANT_FRAC:
+        pwr_nets = {name: net for name, net in pours.items() if _is_power_net(name)}
+        largest_share = max(net["area_mil2"] for net in pwr_nets.values()) / total_pour
+        if largest_share >= POWER_SINGLE_NET_SHARE:
+            return "POWER_PLANE", notes
+        return "SPLIT_POWER", notes + [
+            f"largest power net holds {largest_share:.2f} of pour area "
+            f"(< {POWER_SINGLE_NET_SHARE}); {len(pwr_nets)} power nets share the layer"
+        ]
+    if gnd_frac >= POUR_PRESENT_FRAC and pwr_frac >= POUR_PRESENT_FRAC:
+        return "MIXED_POWER_GND", notes
+    return "UNKNOWN", notes + ["pour mix matches no role rule; evidence recorded, no guess made"]
+
+
+def _reference_map(
+    stackup: Stackup,
+    ordered_copper: list[int],
+    roles: dict[int, LayerRoleEntry],
+    track_layers: set[int],
+) -> dict[int, list[dict[str, Any]]]:
+    """Adjacent copper layers per routed layer, from physical (zIndex) order.
+
+    Each neighbour records its role and the dielectric thickness between the
+    two copper layers (sum of the physical layers strictly between them in
+    the stackup). Thickness is None (unknown) when the stackup is missing
+    or an intermediate layer carries no usable thickness -- never guessed.
+    """
+    if not ordered_copper:
+        return {}
+    position = {lid: i for i, lid in enumerate(ordered_copper)}
+    phys_order = stackup.layers  # zIndex order; empty when stackup unknown
+
+    def dielectric_between(a: int, b: int) -> float | None:
+        if not phys_order:
+            return None
+        pos = {layer.layer_id: i for i, layer in enumerate(phys_order) if layer.layer_id is not None}
+        if a not in pos or b not in pos:
+            return None
+        lo, hi = min(pos[a], pos[b]), max(pos[a], pos[b])
+        between = phys_order[lo + 1 : hi]
+        if not between or any(layer.thickness_mil is None or layer.thickness_mil <= 0 for layer in between):
+            return None
+        return sum(layer.thickness_mil or 0.0 for layer in between)
+
+    ref_map: dict[int, list[dict[str, Any]]] = {}
+    for lid in sorted(track_layers):
+        if lid not in position:
+            continue
+        idx = position[lid]
+        neighbours: list[dict[str, Any]] = []
+        for nidx, direction in ((idx - 1, "above"), (idx + 1, "below")):
+            if 0 <= nidx < len(ordered_copper):
+                nid = ordered_copper[nidx]
+                neighbours.append(
+                    {
+                        "layer_id": nid,
+                        "direction": direction,
+                        "role": roles[nid].role if nid in roles else "UNKNOWN",
+                        "dielectric_mil": dielectric_between(lid, nid),
+                    }
+                )
+        ref_map[lid] = neighbours
+    return ref_map
+
+
+def identify_layer_roles(
+    pcb: PcbModel,
+    *,
+    high_speed_nets: set[str] | None = None,
+    analog_nets: set[str] | None = None,
+    switching_nets: set[str] | None = None,
+    clock_nets: set[str] | None = None,
+) -> LayerRoleTable:
+    """Build the read-only layer-role table for one PCB.
+
+    Net signal classes come from the caller-provided sets (as computed by
+    `check_ground_system`); when they are not provided, signal nets fall
+    back to GENERAL with an explicit note. GND/POWER net roles come from
+    the `power_graph` name patterns, matching the existing checkers.
+    """
+    stackup = pcb.stackup if isinstance(pcb.stackup, Stackup) else Stackup()
+    notes: list[str] = []
+    if stackup.completeness == "unknown":
+        notes.append("stackup unknown: no LAYER_PHYS records; declared layer list unavailable")
+    elif stackup.completeness == "incomplete":
+        notes.append(f"stackup incomplete: {'; '.join(stackup.missing)}")
+
+    bbox = _board_bbox(pcb)
+    if bbox is None:
+        board_area, diagonal = 0.0, 0.0
+        notes.append("board area unknown: no outline and no track/component bbox")
+    else:
+        board_area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+        diagonal = math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1])
+
+    declared = stackup.copper_layers if stackup.completeness != "unknown" else None
+    declared_set = set(declared) if declared is not None else set()
+    usage_layers = {
+        lid
+        for lid in ({pour.layer_id for pour in pcb.pours} | {seg.layer_id for seg in pcb.tracks})
+        if _is_copper_layer(lid)
+    }
+    if declared is None:
+        notes.append("declared copper layers derived from usage (tracks/pours), not from the stackup")
+        extra = {lid for lid in pcb.active_copper_layers if _is_copper_layer(lid)}
+    else:
+        extra = set()
+    table_layers = sorted(declared_set | usage_layers | extra)
+    for lid in sorted(usage_layers - declared_set):
+        if declared is not None:
+            notes.append(f"layer {lid} is used by tracks/pours but is not in the declared stackup")
+
+    layers: dict[int, LayerRoleEntry] = {}
+    for lid in table_layers:
+        stats = _layer_stats(pcb, lid)
+        role, role_notes = _decide_role(
+            layer_id=lid, declared=lid in declared_set, stats=stats,
+            board_area_mil2=board_area, diagonal_mil=diagonal,
+        )
+        evidence: dict[str, Any] = {
+            "pour_by_net": {
+                net: {
+                    "area_frac_of_board": round(net_stat["area_mil2"] / board_area, 4) if board_area > 0 else 0.0,
+                    "area_mil2": round(net_stat["area_mil2"], 1),
+                    "largest_component_frac": round(net_stat["largest_component_frac"], 3),
+                    "n_regions": net_stat["n_regions"],
+                    "n_components": net_stat["n_components"],
+                }
+                for net, net_stat in sorted(stats["pours"].items())
+            },
+            "fill_source": stats["fill_source"],
+            "track_segments": stats["track_segments"],
+            "track_length_mm": round(stats["track_length_mm"], 1),
+            "track_nets": stats["track_nets"],
+            "top_track_nets": stats["top_track_nets"],
+            "board_area_mil2": round(board_area, 1),
+            "board_diagonal_mm": round(diagonal * MIL_TO_MM, 1),
+            "routing_significant": bool(
+                stats["track_segments"] > 0 and diagonal > 0 and stats["track_length_mil"] >= diagonal
+            ),
+            "declared_in_stackup": lid in declared_set,
+        }
+        if role_notes:
+            evidence["notes"] = role_notes
+        if lid in pcb.layers:
+            if pcb.layers[lid].get("layerType") is not None:
+                evidence["layer_type"] = pcb.layers[lid]["layerType"]
+            if pcb.layers[lid].get("layerName") is not None:
+                evidence["layer_name"] = pcb.layers[lid]["layerName"]
+        layers[lid] = LayerRoleEntry(
+            layer_id=lid, role=role,
+            confidence="unknown" if role == "UNKNOWN" else "derived",
+            evidence=evidence, sources=["LAYER_PHYS", "LAYER", "POUR", "POURED", "LINE", "ARC"],
+        )
+
+    all_nets = sorted(
+        set(pcb.nets)
+        | {seg.net_name for seg in pcb.tracks if seg.net_name}
+        | {pour.net_name for pour in pcb.pours if pour.net_name}
+    )
+    sets_provided = not (
+        high_speed_nets is None and analog_nets is None and switching_nets is None and clock_nets is None
+    )
+    net_roles: dict[str, NetRoleEntry] = {}
+    for net in all_nets:
+        if _is_ground_net(net):
+            net_roles[net] = NetRoleEntry(net, "GROUND", "power_graph.GND_NET_RE name pattern")
+        elif _is_power_net(net):
+            net_roles[net] = NetRoleEntry(net, "POWER", _power_evidence(net))
+        else:
+            sig_cls = _classify_signal(
+                net, high_speed_nets=high_speed_nets or set(), analog_nets=analog_nets or set(),
+                switching_nets=switching_nets or set(), clock_nets=clock_nets or set(),
+            )
+            note = "split_plane_audit._classify_signal"
+            if not sets_provided:
+                note += " (signal-class sets not provided; HIGH_SPEED/SWITCHING/ANALOG/CLOCK may be missed)"
+            net_roles[net] = NetRoleEntry(net, sig_cls, note)
+
+    ordered_copper = list(declared) if declared is not None else list(pcb.active_copper_layers)
+    if not ordered_copper:
+        ordered_copper = sorted(usage_layers, key=lambda lid: (lid != 1, lid == 2, lid))
+    track_layers = {seg.layer_id for seg in pcb.tracks if seg.net_name and _is_copper_layer(seg.layer_id)}
+    ref_map = _reference_map(stackup, ordered_copper, layers, track_layers)
+
+    return LayerRoleTable(
+        board_title=pcb.title, stackup_status=stackup.completeness,
+        declared_copper_layers=declared, layers=layers, net_roles=net_roles,
+        reference_map=ref_map, notes=notes,
+    )
