@@ -279,6 +279,17 @@ class StudioApiClient {
     return this.request("/api/live/link/pushes");
   }
 
+  /** Delete one live snapshot record (server-side only: the registry
+   * entry, its directory, its push record and its queued requests.
+   * The board in EDA is untouched). */
+  async deleteLiveSnapshot(
+    snapshotId: string
+  ): Promise<{ removed: number; snapshot_id: string; voided_requests: number }> {
+    return this.request(`/api/live/snapshots/${encodeURIComponent(snapshotId)}`, {
+      method: "DELETE",
+    });
+  }
+
   async submitLiveLinkApply(
     payload: LiveLinkApplyPayload
   ): Promise<LiveLinkSubmitResponse> {

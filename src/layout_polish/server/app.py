@@ -82,6 +82,7 @@ from layout_polish.server.live_snapshot import (
     LIVE_PROJECT_PREFIX,
     LiveSnapshot,
     LiveSnapshotManager,
+    is_valid_snapshot_id,
 )
 from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
 from layout_polish.server.live_state import LiveStateStore
@@ -154,6 +155,31 @@ class BridgeBackend:
         )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         load_local_env(self.env_path)
+        # One-time migration on bridge startup: snapshots pushed before
+        # the dedupe fix share (project, pcb, content) and collapse to
+        # the newest, so the user's 6 identical Lin Hai snapshots become
+        # 1 automatically. Never fatal to startup.
+        self._startup_snapshot_collapse = self._collapse_duplicate_live_snapshots()
+
+    def _collapse_duplicate_live_snapshots(self) -> dict[str, Any]:
+        """Collapse pre-dedupe duplicate snapshots to the newest of
+        each (project, pcb, content) group. Pinned snapshots (a
+        pending op's before-baseline) are never deleted; their queued
+        requests are never voided either."""
+        collapsed: list[str] = []
+        try:
+            pinned = set(self.live_snapshots.pinned_snapshot_ids())
+            for group in self.live_snapshots.find_duplicate_groups():
+                for sid in group[:-1]:
+                    if sid in pinned:
+                        continue
+                    if self.live_snapshots.delete_snapshot(sid):
+                        self.live_link.remove_push(sid)
+                        self.live_link.void_requests_for_snapshot(sid)
+                        collapsed.append(sid)
+        except Exception as exc:  # noqa: BLE001 -- migration must not break startup
+            print(f"[LayoutPolish] 快照去重合并失败（已跳过）：{exc}", file=sys.stderr)
+        return {"collapsed": collapsed}
 
     def cleanup(self) -> None:
         """Shutdown cleanup (R2-13): only persist pins + live state.
@@ -180,19 +206,59 @@ class BridgeBackend:
     # ---- live canvas snapshots -----------------------------------------
     def upload_live_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
         snap = self.live_snapshots.ingest_payload(payload)
-        return {"ok": True, **snap.to_public_dict()}
+        # ``already_exists`` is a per-call flag (a re-push of identical
+        # content returned the stored snapshot): read it for this
+        # response, then clear it so later listings do not carry a
+        # stale True.
+        resp = {"ok": True, **snap.to_public_dict()}
+        snap.already_exists = False
+        return resp
 
     def list_live_snapshots(self) -> dict[str, Any]:
         return {"ok": True, "snapshots": self.live_snapshots.list_snapshots()}
+
+    def delete_live_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+        """Delete one Studio-side snapshot record (``DELETE
+        /api/live/snapshots/<snapshot_id>``).
+
+        Only the bridge-side snapshot is removed: the registry entry,
+        the snapshot directory on disk, its mailbox push record, and
+        any still-queued requests for it (voided, so they can never
+        execute later). The board in EDA and every project file are
+        untouched; deleting a snapshot whose board is open in EDA is
+        fine.
+        """
+        sid = (snapshot_id or "").strip()
+        if sid.startswith(LIVE_PROJECT_PREFIX):
+            sid = sid[len(LIVE_PROJECT_PREFIX):]
+        if not is_valid_snapshot_id(sid):
+            raise ValueError(f"snapshot_id 格式非法：{snapshot_id!r}")
+        removed = self.live_snapshots.delete_snapshot(sid)
+        voided = 0
+        if removed:
+            self.live_link.remove_push(sid)
+            voided = self.live_link.void_requests_for_snapshot(sid)
+        return {
+            "ok": True,
+            "removed": 1 if removed else 0,
+            "snapshot_id": sid,
+            "voided_requests": voided,
+        }
 
     def cleanup_live_snapshots(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = payload or {}
         sid = str(opts.get("snapshot_id") or "").strip()
         if sid:
-            removed = self.live_snapshots.delete_snapshot(sid)
-            return {"ok": True, "removed": 1 if removed else 0, "snapshot_id": sid}
+            return self.delete_live_snapshot(sid)
+        before = [s["snapshot_id"] for s in self.live_snapshots.list_snapshots()]
         count = self.live_snapshots.cleanup_all()
-        return {"ok": True, "removed": count}
+        after = {s["snapshot_id"] for s in self.live_snapshots.list_snapshots()}
+        voided = 0
+        for gone in before:
+            if gone not in after:
+                self.live_link.remove_push(gone)
+                voided += self.live_link.void_requests_for_snapshot(gone)
+        return {"ok": True, "removed": count, "voided_requests": voided}
 
     # ---- live canvas state (CONTRACT_R2 §4/§7) ------------------------
     def live_state(self, pcb_uuid: str) -> dict[str, Any]:
@@ -302,7 +368,7 @@ class BridgeBackend:
             project_name=str(payload.get("project_name") or snap.project_name),
             pcb_title=str(payload.get("pcb_title") or snap.active_pcb_title),
         )
-        return {"ok": True, "push": rec}
+        return {"ok": True, "push": rec, "already_exists": bool(rec.get("already_exists"))}
 
     def live_link_pushes(self) -> dict[str, Any]:
         """List snapshot pushes, newest first (``GET /api/live/link/pushes``)."""
@@ -405,6 +471,10 @@ class BridgeBackend:
         req = self.live_link.get_request(request_id)
         if req is None:
             raise ValueError(f"live link 请求不存在（request_id={request_id}）")
+        if req.get("status") == "void":
+            raise ValueError(
+                f"live link 请求已被作废（request_id={request_id}，其快照已被删除），结果不再接受"
+            )
         raw_result = payload.get("result")
         if isinstance(raw_result, dict):
             result: dict[str, Any] = dict(raw_result)
@@ -1974,6 +2044,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._dispatch(routes[path])
         else:
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._guard():
+            return
+        if not self._token_ok():
+            return
+        path = urlparse(self.path).path
+        if path.startswith("/api/live/snapshots/"):
+            sid = path[len("/api/live/snapshots/"):]
+            if not sid or "/" in sid:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "snapshot_id 非法"})
+                return
+            self._dispatch(lambda: self._backend.delete_live_snapshot(sid))
+            return
+        self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
     def _dispatch(self, fn: Any) -> None:
         try:

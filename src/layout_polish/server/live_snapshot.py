@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import base64
 import binascii
+import hashlib
 import json
 import math
 import os
@@ -78,6 +79,49 @@ SNAPSHOT_REGISTRY_FILENAME = "snapshots.json"
 SNAPSHOT_REGISTRY_VERSION = 1
 
 
+def is_valid_snapshot_id(snapshot_id: str) -> bool:
+    """True for a well-formed snapshot id, with or without the ``live:`` prefix."""
+    clean = (snapshot_id or "").strip()
+    if clean.startswith(LIVE_PROJECT_PREFIX):
+        clean = clean[len(LIVE_PROJECT_PREFIX):]
+    return bool(_SNAPSHOT_ID_RE.match(clean))
+
+
+def _fingerprint_eprj3_dir(eprj3_dir: Path) -> str:
+    """Content fingerprint of an unpacked ``.eprj3`` (board log files only).
+
+    The manifest (``.eprj3``) is excluded: ``document_source``
+    snapshots synthesise it with the capture time, so it differs on
+    every push even for an unchanged board. The ``.epcb2``/``.esch2``
+    log streams are the board content and are byte-stable across
+    re-exports of an unchanged board, so identical boards
+    fingerprint identically while any real edit changes the
+    fingerprint. Returns "" when the directory cannot be read
+    (fail-open: no dedupe, never a crash).
+    """
+    try:
+        digest = hashlib.sha256()
+        files = sorted(
+            (
+                p
+                for p in Path(eprj3_dir).rglob("*")
+                if p.is_file() and p.suffix.lower() in (".epcb2", ".esch2")
+            ),
+            key=lambda p: str(p.relative_to(eprj3_dir)),
+        )
+        if not files:
+            return ""
+        for p in files:
+            rel = str(p.relative_to(eprj3_dir)).replace(os.sep, "/")
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(p.read_bytes())
+            digest.update(b"\0")
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
 @dataclass
 class LiveSnapshot:
     snapshot_id: str
@@ -96,6 +140,16 @@ class LiveSnapshot:
     stats: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    # Content fingerprint of the unpacked board logs (see
+    # ``_fingerprint_eprj3_dir``). Two snapshots of the same project +
+    # PCB with equal fingerprints are the same board state, so a
+    # re-push returns the existing snapshot instead of a duplicate.
+    # "" means unknown (pre-upgrade record or unreadable files) and
+    # never matches anything.
+    content_hash: str = ""
+    # Transient per-call flag: True only when this object was returned
+    # because an identical snapshot already existed. Never persisted.
+    already_exists: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:        return {
             "snapshot_id": self.snapshot_id,
@@ -111,6 +165,7 @@ class LiveSnapshot:
             "stats": dict(self.stats),
             "warnings": list(self.warnings),
             "created_at": round(self.created_at, 3),
+            "already_exists": bool(self.already_exists),
             # Item 9 (E12): live-side stackup/roles/topology are explicitly
             # "unknown" -- see LIVE_MULTILAYER_UNKNOWN above. A copy is
             # returned so callers cannot mutate the shared constant.
@@ -137,6 +192,7 @@ class LiveSnapshot:
             "stats": dict(self.stats),
             "warnings": list(self.warnings),
             "created_at": self.created_at,
+            "content_hash": self.content_hash,
         }
 
     @classmethod
@@ -170,6 +226,7 @@ class LiveSnapshot:
                 stats={str(k): int(v) for k, v in (rec.get("stats") or {}).items()},
                 warnings=[str(w) for w in (rec.get("warnings") or [])],
                 created_at=float(rec.get("created_at") or 0.0),
+                content_hash=str(rec.get("content_hash") or ""),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -555,6 +612,47 @@ class LiveSnapshotManager:
                 self._order.append(snap.snapshot_id)
         self._order.sort(key=lambda sid: self._snapshots[sid].created_at)
         self._recover_orphan_dirs()
+        self._backfill_content_hashes()
+
+    def _backfill_content_hashes(self) -> int:
+        """One-time migration: compute fingerprints for pre-upgrade
+        records (created before content hashes existed) from the log
+        files still on disk, so they dedupe and collapse exactly like
+        new ones. Returns the backfilled count."""
+        changed = 0
+        with self._lock:
+            for sid in list(self._order):
+                snap = self._snapshots.get(sid)
+                if snap is None or snap.content_hash:
+                    continue
+                fp = _fingerprint_eprj3_dir(snap.eprj3_dir)
+                if fp:
+                    snap.content_hash = fp
+                    changed += 1
+            if changed:
+                self._save_registry_locked()
+        return changed
+
+    def find_duplicate_groups(self) -> list[list[str]]:
+        """Groups of snapshots describing the same board state, oldest
+        first within each group. Group key is (project_name,
+        active_pcb_uuid, content_hash); records whose fingerprint
+        could not be computed (empty hash) group together by
+        (project, pcb, "") and collapse to the newest -- a deliberate
+        one-time migration choice for pre-upgrade records."""
+        grouped: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
+        with self._lock:
+            for sid in self._order:
+                snap = self._snapshots.get(sid)
+                if snap is None:
+                    continue
+                key = (snap.project_name, snap.active_pcb_uuid, snap.content_hash)
+                grouped.setdefault(key, []).append((sid, snap.created_at))
+        return [
+            [sid for sid, _ in sorted(members, key=lambda m: m[1])]
+            for members in grouped.values()
+            if len(members) > 1
+        ]
 
     def _recover_orphan_dirs(self) -> None:
         """Rebuild registry entries for snapshot dirs on disk that have
@@ -681,9 +779,36 @@ class LiveSnapshotManager:
         except OSError:
             pass
 
-    def _register(self, snap: LiveSnapshot) -> None:
+    def _register(self, snap: LiveSnapshot) -> LiveSnapshot:
+        """Register a snapshot, or return the existing identical one.
+
+        Dedupe (same project + active PCB + content fingerprint):
+        a re-push of an unchanged board returns the stored snapshot
+        with ``already_exists`` set and its timestamp refreshed, so
+        the list shows a single row. Pinned snapshots are never
+        deduped into: a pending op's before-baseline must not move.
+        An empty fingerprint never matches (unknown content). The
+        check and the insert share one lock, so two concurrent
+        identical pushes still yield one snapshot.
+        Returns the snapshot to report (the existing one on dedupe,
+        otherwise the new one)."""
         evict_dirs: list[Path] = []
         with self._lock:
+            if snap.content_hash:
+                for sid in reversed(self._order):
+                    old = self._snapshots.get(sid)
+                    if old is None or sid in self._pinned:
+                        continue
+                    if (
+                        old.project_name == snap.project_name
+                        and old.active_pcb_uuid == snap.active_pcb_uuid
+                        and old.content_hash == snap.content_hash
+                    ):
+                        old.already_exists = True
+                        old.created_at = time.time()
+                        self._order.sort(key=lambda s: self._snapshots[s].created_at)
+                        self._save_registry_locked()
+                        return old
             self._snapshots[snap.snapshot_id] = snap
             self._order.append(snap.snapshot_id)
             while len(self._order) > self.max_retained:
@@ -702,6 +827,7 @@ class LiveSnapshotManager:
             self._save_registry_locked()
         for d in evict_dirs:
             self._safe_rmtree(d)
+        return snap
 
     def pin_snapshot(self, snapshot_id: str) -> bool:
         """Pin a snapshot so eviction skips it (LC-12). Returns False if unknown."""
@@ -913,9 +1039,13 @@ class LiveSnapshotManager:
                 canvas_origin=_normalize_canvas_origin(canvas_origin),
                 stats=stats,
                 warnings=match_warnings,
+                content_hash=_fingerprint_eprj3_dir(eprj3_dir),
             )
-            self._register(snap)
-            return snap
+            registered = self._register(snap)
+            if registered is not snap:
+                # Identical content already stored: drop the fresh unpack.
+                self._safe_rmtree(snap_root)
+            return registered
         except Exception:
             self._safe_rmtree(snap_root)
             raise
@@ -1046,9 +1176,13 @@ class LiveSnapshotManager:
                     "nets": len(active_pcb.nets),
                 },
                 warnings=warnings,
+                content_hash=_fingerprint_eprj3_dir(eprj3_dir),
             )
-            self._register(snap)
-            return snap
+            registered = self._register(snap)
+            if registered is not snap:
+                # Identical content already stored: drop the fresh unpack.
+                self._safe_rmtree(snap_root)
+            return registered
         except Exception:
             self._safe_rmtree(snap_root)
             raise

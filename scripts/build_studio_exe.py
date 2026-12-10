@@ -99,6 +99,7 @@ def build_studio_exe(
     name: str = "LayoutPolishStudio",
     dist_dir: Path | None = None,
     create_zip: bool = False,
+    console: bool = False,
 ) -> Path:
     if not skip_frontend_build:
         studio_dir = REPO_ROOT / "studio"
@@ -118,6 +119,11 @@ def build_studio_exe(
     entry_script = build_dir / "studio_exe_entry.py"
     entry_script.write_text(
         "from __future__ import annotations\n"
+        # First line that can run: if the frozen exe hangs before the
+        # launcher import (D-STUDIO-EXE-01), this diag line is the only
+        # proof the interpreter itself started. diag.py is stdlib-only.
+        "from layout_polish.studio.diag import diag\n"
+        "diag('exe 入口：解释器已启动，开始导入 launcher')\n"
         "from layout_polish.studio.launcher import launch_studio\n"
         "if __name__ == '__main__':\n"
         "    launch_studio(use_browser=False)\n",
@@ -134,8 +140,13 @@ def build_studio_exe(
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--windowed",
-        "--noconsole",
+        # Console build keeps a console + stderr (debug builds only);
+        # the release build stays windowed so double-click shows no black box.
+        *(
+            ["--console"]
+            if console
+            else ["--windowed", "--noconsole"]
+        ),
         "--onedir" if onedir else "--onefile",
         "--name",
         name,
@@ -186,10 +197,13 @@ def build_studio_exe(
         if not exe_config.is_file():
             raise FileNotFoundError(f"未能写入 .NET 远程源配置：{exe_config}")
     subsystem = check_pe_gui_subsystem(out_exe)
-    if subsystem != 2:
-        raise RuntimeError(f"可执行文件非 Windows GUI 子系统（期望 2，实际 {subsystem}）")
+    expected_subsystem = 3 if console else 2
+    if subsystem != expected_subsystem:
+        raise RuntimeError(
+            f"可执行文件子系统异常（期望 {expected_subsystem}，实际 {subsystem}）"
+        )
     size_mb = out_exe.stat().st_size / (1024 * 1024)
-    print(f"[build_studio_exe] OK: {out_exe} ({size_mb:.1f} MB, PE Subsystem={subsystem} GUI)")
+    print(f"[build_studio_exe] OK: {out_exe} ({size_mb:.1f} MB, PE Subsystem={subsystem}{' GUI' if subsystem == 2 else ' CUI'})")
 
     if create_zip:
         archive_base = resolved_dist_dir / f"{name}-win64-portable"
@@ -218,6 +232,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dist-dir", type=Path, default=None, help="自定义输出目录（默认 REPO_ROOT/dist）")
     parser.add_argument("--zip", action="store_true", help="同时生成 win64 便携 ZIP 归档")
     parser.add_argument("--name", default="LayoutPolishStudio", help="输出文件名（默认 LayoutPolishStudio）")
+    parser.add_argument("--console", action="store_true", help="生成带控制台的调试版 exe（保留 stderr，用于排障；不用于发布）")
     return parser
 
 
@@ -229,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         name=args.name,
         dist_dir=args.dist_dir,
         create_zip=args.zip,
+        console=args.console,
     )
     return 0
 

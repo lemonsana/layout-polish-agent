@@ -253,10 +253,15 @@ var edaEsbuildExportName = (function () {
 		};
 	}
 
-	function readWindowGeometry(vw, vh) {
+	// Window-size bug (user report 2026-12-10): getExtensionUserConfig is
+	// ASYNC — it must be awaited (see the token read above). Called
+	// without await, the returned Promise is truthy and typeof "object",
+	// so saved.width is undefined and this always fell back to the
+	// default geometry.
+	async function readWindowGeometry(vw, vh) {
 		var base = defaultWindowGeometry(vw, vh);
 		try {
-			var saved = eda.sys_Storage.getExtensionUserConfig(WINDOW_GEOMETRY_KEY);
+			var saved = await eda.sys_Storage.getExtensionUserConfig(WINDOW_GEOMETRY_KEY);
 			if (saved && typeof saved === "object") {
 				var width = clampNumber(saved.width, MIN_WINDOW_WIDTH, vw, base.width);
 				var height = clampNumber(saved.height, MIN_WINDOW_HEIGHT, vh, base.height);
@@ -2447,7 +2452,19 @@ var edaEsbuildExportName = (function () {
 	var liveLinkPollerBackoffUntil = 0;
 	var liveLinkPendingResults = [];
 
+	// "推送到 Studio" re-entrancy guard: a slow push (snapshot capture
+	// + upload takes seconds) invites repeated clicks, and every click
+	// used to upload a fresh snapshot -- the 6-duplicate incident
+	// (2026-12-10). The server now dedupes identical pushes as well;
+	// this is the UX half of the fix. (The workbench button busy state
+	// lives in app.js; this host copy has no DOM button to disable.)
+	var pushToStudioBusy = false;
+
 	async function pushCurrentCanvasToStudio() {
+		if (pushToStudioBusy) {
+			return { ok: false, error: "推送进行中，请稍候" };
+		}
+		pushToStudioBusy = true;
 		try {
 			// Reuse the existing snapshot capture path, then upload it
 			// through the same /api/live/snapshot endpoint the workbench
@@ -2469,11 +2486,17 @@ var edaEsbuildExportName = (function () {
 				project_name: (ctx && ctx.projectName) || "",
 				pcb_title: (ctx && ctx.pcbName) || ""
 			});
-			toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "success", 5);
-			return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid };
+			if (snap && snap.already_exists) {
+				toast("该画布已在 Studio 中，无需重复推送（live:" + snapshotId + "）", "success", 5);
+			} else {
+				toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "success", 5);
+			}
+			return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid, already_exists: Boolean(snap && snap.already_exists) };
 		} catch (err) {
 			toast("推送到 Studio 失败：" + errMsg(err), "error", 5);
 			return { ok: false, error: errMsg(err) };
+		} finally {
+			pushToStudioBusy = false;
 		}
 	}
 
@@ -2690,7 +2713,7 @@ var edaEsbuildExportName = (function () {
 		registerLiveRpcServices();
 		handshakeBridgeToken();
 		var vp = readViewportSize();
-		var geom = readWindowGeometry(vp.width, vp.height);
+		var geom = await readWindowGeometry(vp.width, vp.height);
 		if (isOpen) {
 			try {
 				var shown = await eda.sys_IFrame.showIFrame(WORKBENCH_ID);
@@ -2703,11 +2726,23 @@ var edaEsbuildExportName = (function () {
 			isOpen = false;
 			isVisible = false;
 		}
-		try {
-			if (eda.sys_Storage && typeof eda.sys_Storage.setExtensionUserConfig === "function") {
-				await eda.sys_Storage.setExtensionUserConfig(WINDOW_GEOMETRY_KEY, geom);
-			}
-		} catch (_) {}
+		// Only write back a geometry that was actually restored from
+		// storage. When nothing was saved yet, readWindowGeometry
+		// returns the computed default; persisting it here would
+		// destroy a previously saved user size on the next open.
+		var baseGeom = defaultWindowGeometry(vp.width, vp.height);
+		var geometryWasRestored =
+			geom.width !== baseGeom.width ||
+			geom.height !== baseGeom.height ||
+			geom.x !== baseGeom.x ||
+			geom.y !== baseGeom.y;
+		if (geometryWasRestored) {
+			try {
+				if (eda.sys_Storage && typeof eda.sys_Storage.setExtensionUserConfig === "function") {
+					await eda.sys_Storage.setExtensionUserConfig(WINDOW_GEOMETRY_KEY, geom);
+				}
+			} catch (_) {}
+		}
 		try {
 			if (eda.sys_IFrame && typeof eda.sys_IFrame.openIFrame === "function") {
 				var opened = await eda.sys_IFrame.openIFrame(

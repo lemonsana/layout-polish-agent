@@ -148,14 +148,21 @@ export function App() {
   }, []);
 
   const loadBoard = useCallback(
-    async (projectPath: string, boardIdx = 0, snapId: string | null = null) => {
+    async (projectPath: string, boardIdx: number | null = null, snapId: string | null = null) => {
       if (!projectPath) return;
       setBusy(true);
       setBannerError(null);
       setValidateNotice(null);
       try {
+        // boardIdx === null means "no explicit board": omit pcb_index
+        // so the server picks the default -- for a live snapshot that
+        // is the snapshot's active_pcb_index, NOT pcb 0. Forcing 0 here
+        // used to load pcb #0 of every multi-PCB live project (for the
+        // Lin Hai audit clone that is the USB small board, whatever the
+        // user actually pushed). Only the explicit PCB switcher sends
+        // a pcb index.
         const bundle = await studioApi.getGeometry(projectPath, {
-          pcbIndex: boardIdx,
+          pcbIndex: boardIdx === null ? undefined : boardIdx,
           compareSnapshot: snapId,
         });
         setGeometry(bundle.geometry);
@@ -202,7 +209,7 @@ export function App() {
         const initial = qp || (list[0]?.path ?? "");
         if (initial) {
           setSelectedProject(initial);
-          await loadBoard(initial, 0, null);
+          await loadBoard(initial, null, null);
         }
       } catch (err) {
         if (!cancelled) {
@@ -229,7 +236,7 @@ export function App() {
     setSelectedProject(path);
     setSelectedSnapshot(null);
     setLastApply(null);
-    await loadBoard(path, 0, null);
+    await loadBoard(path, null, null);
   };
 
   const handleSelectPcbIndex = async (idx: number) => {
@@ -279,7 +286,7 @@ export function App() {
       setProjects((prev) => [entry, ...prev.filter((p) => p.path !== entry.path)]);
       setSelectedProject(entry.path);
       setSelectedSnapshot(null);
-      await loadBoard(entry.path, 0, null);
+      await loadBoard(entry.path, null, null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
       setBusy(false);

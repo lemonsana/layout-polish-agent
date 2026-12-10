@@ -367,6 +367,9 @@ export interface LivePush {
   pcb_title: string;
   /** ISO string or epoch (seconds / milliseconds) — server format may vary. */
   pushed_at: string | number;
+  /** True when this push re-registered an already-pushed snapshot
+   * (server dedupe: refreshed in place, no new row). */
+  already_exists?: boolean;
 }
 
 /** Honest apply states returned by the Live Canvas link mailbox. Never

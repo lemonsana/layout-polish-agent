@@ -9,8 +9,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from urllib.parse import urlencode
 
 from layout_polish import __version__
 from layout_polish.server import lifecycle
+from layout_polish.studio.diag import diag
 from layout_polish.studio.workspace import default_samples_dirs, find_studio_dist_dir
 
 # Lifecycle entry points, re-exported at module level so tests can
@@ -156,6 +159,77 @@ def _browser_app_profile_dir() -> Path | None:
         return None
 
 
+def _webview_storage_path() -> Path | None:
+    """Explicit WebView2 user-data folder for the pywebview window.
+
+    pywebview runs in private mode by default, in which case its winforms
+    backend puts the WebView2 user-data folder in
+    ``tempfile.TemporaryDirectory()`` (winforms.py) — so a frozen exe
+    launched in a context where no temp dir is usable (D-STUDIO-EXE-01:
+    scheduled-task launch) dies in ``webview.start()`` with
+    "No usable temporary directory found" before any window appears.
+    Pointing it at a proven-writable folder removes the temp-dir
+    dependency from the primary window path entirely. Cookies / local
+    storage then persist there, like any desktop app profile.
+
+    Candidates are probed for writability first: the per-user profile
+    folder, then the exe directory (proven writable in every context
+    the frozen exe has run in so far). Returns None when neither works —
+    the caller then lets pywebview fall back to its legacy tempfile
+    behaviour instead of failing outright.
+    """
+    from layout_polish.studio.diag import exe_dir, probe_writable_dir
+
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidates = [base / "LayoutPolish" / "webview2-data"]
+    else:
+        candidates = [Path.home() / ".layout_polish" / "webview2-data"]
+    frozen_dir = exe_dir()
+    if frozen_dir is not None:
+        candidates.append(frozen_dir / "webview2-data")
+    for cand in candidates:
+        if probe_writable_dir(cand):
+            return cand
+    return None
+
+
+def _ensure_usable_temp_dir() -> None:
+    """Make sure ``tempfile`` has a usable directory in this process.
+
+    Belt-and-braces next to the explicit ``storage_path`` above: other
+    code paths (report export, ``.epro2`` import, the bridge log) also
+    call ``tempfile``, and a frozen exe inherits whatever TEMP/TMP the
+    launching context gave it. If the inherited temp dir is unusable,
+    fall back to a probed-writable directory (per-user Temp, then the
+    exe directory) instead of letting a later ``tempfile`` call raise.
+    Never raises itself.
+    """
+    from layout_polish.studio.diag import exe_dir, probe_writable_dir
+
+    try:
+        tempfile.gettempdir()
+        return
+    except OSError:
+        pass
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidates = [base / "Temp"]
+    else:
+        candidates = [Path.home() / ".layout_polish" / "tmp"]
+    frozen_dir = exe_dir()
+    if frozen_dir is not None:
+        candidates.append(frozen_dir / ".layout_polish_tmp")
+    for cand in candidates:
+        if probe_writable_dir(cand):
+            os.environ["TEMP"] = str(cand)
+            os.environ["TMP"] = str(cand)
+            tempfile.tempdir = str(cand)
+            diag(f"launch: 系统临时目录不可用，已改用 {cand}")
+            return
+    diag("launch: 系统临时目录不可用，且备用目录也无法使用")
+
+
 def _open_standalone_browser_window(
     url: str,
     *,
@@ -174,10 +248,26 @@ def _open_standalone_browser_window(
         profile = _browser_app_profile_dir()
         if profile is not None:
             cmd.append(f"--user-data-dir={profile}")
+        # Never log the full URL: in dev mode it carries the session token.
+        diag(f"fallback: 启动独立浏览器 {exe} --app={url.split('?')[0]}")
         try:
-            return subprocess.Popen(cmd)
+            proc = subprocess.Popen(cmd)
         except OSError:
-            pass
+            diag(f"fallback: 启动 {exe} 失败：\n" + traceback.format_exc())
+            proc = None
+        if proc is not None:
+            diag(f"fallback: 浏览器进程已启动 pid={proc.pid}")
+            # A window that dies instantly is the failure mode seen in
+            # D-STUDIO-EXE-01 (fallback printed, no window anywhere):
+            # record it instead of parking silently in the wait loop.
+            time.sleep(3)
+            rc = proc.poll()
+            if rc is None:
+                diag("fallback: 浏览器进程 3s 后仍在运行")
+            else:
+                diag(f"fallback: 浏览器进程 3s 内已退出（exit={rc}），窗口未出现")
+            return proc
+    diag("fallback: 未找到 Edge/Chrome，改用系统默认浏览器打开")
     webbrowser.open(url)
     return None
 
@@ -277,6 +367,41 @@ def _bridge_watch_thread(host: str, port: int) -> threading.Thread:
     return thread
 
 
+def _watch_start_block(
+    main_thread_id: int,
+    done: threading.Event,
+    *,
+    delays: tuple[float, ...] = (20.0, 60.0),
+) -> None:
+    """Diagnostic watchdog for a blocked ``webview.start()``.
+
+    ``webview.start()`` is *supposed* to block until the window closes, so
+    silence alone proves nothing; but if it never returns *and* no window
+    ever appeared (D-STUDIO-EXE-01), the main-thread stack is the only
+    evidence of where it is stuck. Dump it to the diag log after each
+    delay until ``done`` is set (i.e. ``start()`` returned or raised).
+    Note: a main thread parked in ``thread.Join`` inside winforms
+    ``create_window`` means the GUI thread is running its message loop,
+    i.e. the window is open — that is the normal case, not a hang.
+    """
+    for delay in delays:
+        if done.wait(timeout=delay):
+            return
+        try:
+            frame = sys._current_frames().get(main_thread_id)
+            stack = (
+                "".join(traceback.format_stack(frame))
+                if frame is not None
+                else "<main thread frame unavailable>"
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            stack = f"<stack dump failed: {exc}>"
+        diag(
+            f"pywebview start() 未返回（已等待 {delay:.0f}s；主线程若停在 "
+            f"thread.Join，说明窗口已打开属正常）：\n{stack}"
+        )
+
+
 def _open_studio_window(
     url: str,
     *,
@@ -290,6 +415,8 @@ def _open_studio_window(
     window, waiting on ``wait_thread`` in browser mode. Returns the mode
     (``"pywebview"`` or ``"browser"``). The caller owns the server /
     bridge lifecycle; this helper never shuts anything down."""
+    # Never log the full URL: in dev mode it carries the session token.
+    diag(f"open_studio_window: use_browser={use_browser} auto_open={auto_open} url={url.split('?')[0]}")
     mode = "browser"
     launched_pywebview = False
     if not use_browser:
@@ -297,6 +424,7 @@ def _open_studio_window(
             import webview as webview_mod  # type: ignore[import-not-found]
         except Exception as exc:
             webview_mod = None
+            diag("open_studio_window: pywebview 导入失败：\n" + traceback.format_exc())
             if sys.stderr is not None:
                 print(
                     f"[LayoutPolish Studio] pywebview 加载失败（{exc}），自动切换独立无框桌面浏览器窗口。",
@@ -304,6 +432,14 @@ def _open_studio_window(
                 )
 
         if webview_mod is not None:
+            diag("open_studio_window: pywebview 已导入，创建窗口…")
+            start_done = threading.Event()
+            watchdog = threading.Thread(
+                target=_watch_start_block,
+                args=(threading.main_thread().ident, start_done),
+                daemon=True,
+                name="layout-polish-webview-watchdog",
+            )
             try:
                 js_api = StudioJsApi(webview_mod)
                 window = webview_mod.create_window(
@@ -316,13 +452,31 @@ def _open_studio_window(
                     js_api=js_api,
                 )
                 js_api.bind_window(window)
+                diag("open_studio_window: create_window 完成，调用 webview.start()…")
                 start_kw: dict[str, Any] = {}
+                storage_path = _webview_storage_path()
+                if storage_path is not None:
+                    # Explicit user-data folder: without it pywebview's
+                    # private mode falls back to tempfile.TemporaryDirectory()
+                    # and a frozen exe with a broken TEMP dies here
+                    # (D-STUDIO-EXE-01). See _webview_storage_path().
+                    start_kw["storage_path"] = str(storage_path)
+                    diag(f"open_studio_window: WebView2 数据目录 {storage_path}")
+                else:
+                    diag("open_studio_window: 无可用 WebView2 数据目录，沿用 pywebview 默认（临时目录）")
                 if os.name == "nt":
                     start_kw["gui"] = "edgechromium"
-                webview_mod.start(**start_kw)
+                watchdog.start()
+                try:
+                    webview_mod.start(**start_kw)
+                finally:
+                    start_done.set()
+                diag("open_studio_window: webview.start() 已返回")
                 mode = "pywebview"
                 launched_pywebview = True
             except Exception as exc:
+                start_done.set()
+                diag("open_studio_window: pywebview 初始化失败：\n" + traceback.format_exc())
                 if sys.stderr is not None:
                     print(
                         f"[LayoutPolish Studio] 原生 WebView2 初始化受限（{exc}），自动降级到独立无框 Edge/Chrome 窗口。",
@@ -333,6 +487,7 @@ def _open_studio_window(
         mode = "browser"
         if use_browser and sys.stderr is not None:
             print(f"[LayoutPolish Studio] 服务运行中：{url}", file=sys.stderr)
+        diag("open_studio_window: 降级到独立浏览器窗口模式")
         proc = _open_standalone_browser_window(url, width=width, height=height) if auto_open else None
         if wait_thread is not None:
             _wait_for_browser_session(proc, wait_thread)
@@ -362,6 +517,11 @@ def launch_studio(
     from layout_polish.server.app import BridgeBackend, _ensure_std_streams, create_server
 
     _ensure_std_streams()
+    _ensure_usable_temp_dir()
+    diag(
+        f"launch_studio: 启动 host={host} port={port} "
+        f"frozen={getattr(sys, 'frozen', False)} exe={sys.executable}"
+    )
     dist_dir = find_studio_dist_dir()
     if dist_dir is None and not dev_url:
         raise FileNotFoundError(
@@ -373,6 +533,7 @@ def launch_studio(
     if port != 0:
         adopted = _adopt_existing_bridge(host, port)
         if adopted is not None:
+            diag(f"launch_studio: 已接管现有桥接 v{adopted['version']}（端口 {adopted['port']}）")
             url = _build_studio_url(
                 host, adopted["port"], adopted["token"], project=project, dev_url=dev_url
             )

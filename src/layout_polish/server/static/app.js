@@ -2495,7 +2495,24 @@
   let liveLinkPollerBackoffUntil = 0;
   const liveLinkPendingResults = [];
 
+  // "推送到 Studio" re-entrancy guard + button busy state: without it
+  // a slow push (snapshot capture + upload takes seconds) invites
+  // repeated clicks, and every click used to upload a fresh snapshot
+  // -- the 6-duplicate incident (2026-12-10). The server now dedupes
+  // identical pushes as well; this is the UX half of the fix.
+  let pushToStudioBusy = false;
+
   async function pushCurrentCanvasToStudio() {
+    if (pushToStudioBusy) {
+      return { ok: false, error: "推送进行中，请稍候" };
+    }
+    pushToStudioBusy = true;
+    const btn = dom.btnPushStudio;
+    const prevLabel = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "推送中…";
+    }
     try {
       if (!LiveCanvasBridge.isAvailable()) {
         throw new Error("当前不在嘉立创 EDA 扩展环境中，无法推送当前画布。");
@@ -2518,11 +2535,21 @@
         project_name: (ctx && ctx.projectName) || (state.project && state.project.activeProjectName) || "",
         pcb_title: (ctx && ctx.pcbName) || (state.project && state.project.activePcbName) || "",
       });
-      toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "ok");
-      return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid };
+      if (snap && snap.already_exists) {
+        toast("该画布已在 Studio 中，无需重复推送（live:" + snapshotId + "）", "ok");
+      } else {
+        toast("已推送到 Studio，可在 Studio 中打开 live:" + snapshotId, "ok");
+      }
+      return { ok: true, snapshot_id: snapshotId, pcb_uuid: pcbUuid, already_exists: Boolean(snap && snap.already_exists) };
     } catch (err) {
       toast("推送到 Studio 失败：" + (err && err.message ? err.message : String(err)), "err");
       return { ok: false, error: err && err.message ? err.message : String(err) };
+    } finally {
+      pushToStudioBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel || "推送到 Studio";
+      }
     }
   }
 
@@ -4663,12 +4690,17 @@
     };
   }
 
-  function readWindowGeometry() {
+  // Window-size bug (user report 2026-12-10): getExtensionUserConfig is
+  // ASYNC — it must be awaited. Called without await, the returned
+  // Promise is truthy and typeof "object", so saved.width is undefined
+  // and this always fell back to the default geometry; the localStorage
+  // fallback below was unreachable for the same reason.
+  async function readWindowGeometry() {
     const vp = viewportSize();
     const base = defaultWindowGeometry(vp.width, vp.height);
     let saved = null;
     try {
-      saved = winApi.sys_Storage.getExtensionUserConfig(WINDOW_GEOMETRY_KEY);
+      saved = await winApi.sys_Storage.getExtensionUserConfig(WINDOW_GEOMETRY_KEY);
     } catch (_) {}
     if (!saved) {
       try {
@@ -4687,17 +4719,21 @@
   }
 
   let persistTimer = null;
+  function flushWindowGeometry() {
+    if (!winGeom) return;
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    try {
+      const res = winApi.sys_Storage.setExtensionUserConfig(WINDOW_GEOMETRY_KEY, winGeom);
+      if (res && typeof res.catch === "function") res.catch(() => {});
+    } catch (_) {}
+    try {
+      localStorage.setItem(WINDOW_GEOMETRY_KEY, JSON.stringify(winGeom));
+    } catch (_) {}
+  }
   function persistWindowGeometry() {
     clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      try {
-        const res = winApi.sys_Storage.setExtensionUserConfig(WINDOW_GEOMETRY_KEY, winGeom);
-        if (res && typeof res.catch === "function") res.catch(() => {});
-      } catch (_) {}
-      try {
-        localStorage.setItem(WINDOW_GEOMETRY_KEY, JSON.stringify(winGeom));
-      } catch (_) {}
-    }, 350);
+    persistTimer = setTimeout(flushWindowGeometry, 350);
   }
 
   let applyPending = false;
@@ -4798,7 +4834,7 @@
       winApi = null;
       return;
     }
-    winGeom = readWindowGeometry();
+    winGeom = await readWindowGeometry();
 
     const topbar = document.querySelector(".topbar");
     const tabbar = document.querySelector(".tabbar");
@@ -4866,6 +4902,9 @@
     // would drop the in-memory replay registry with it.
     window.addEventListener("beforeunload", (e) => {
       stopLiveLinkPoller();
+      // Persist the last size immediately: the debounced persist above
+      // may not have fired yet if the user resized right before closing.
+      flushWindowGeometry();
       if (busy || liveFrozenPcbs.size > 0) {
         e.preventDefault();
         e.returnValue = busy

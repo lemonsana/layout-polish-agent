@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -17,6 +17,7 @@ import {
   Play,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UploadCloud,
 } from "lucide-react";
 import { studioApi } from "../api/client";
@@ -1182,6 +1183,125 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
   const [pushes, setPushes] = useState<LivePush[]>([]);
   const [pushesError, setPushesError] = useState<string | null>(null);
   const [linkBusy, setLinkBusy] = useState<"apply" | "locate" | null>(null);
+  // Loading feedback for "加载": which snapshot is being loaded right
+  // now (the load itself is async and silent, so without this the
+  // user clicks again -- the 6-duplicate incident).
+  const [loadingSnapshotId, setLoadingSnapshotId] = useState<string | null>(null);
+  // Two-step delete: first click arms the confirm, second confirms.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // Last seen pushed_at per push, to notice a re-push of an already
+  // pushed snapshot exactly once (server dedupe: already_exists).
+  const seenPushAtRef = useRef<Record<string, number>>({});
+  const linkBusyRef = useRef(linkBusy);
+  useEffect(() => {
+    linkBusyRef.current = linkBusy;
+  }, [linkBusy]);
+
+  const refreshPushes = useCallback(async () => {
+    try {
+      const res = await studioApi.getLivePushes();
+      const next = res.pushes || [];
+      const seen = seenPushAtRef.current;
+      const firstPoll = Object.keys(seen).length === 0;
+      let rePushed: LivePush | undefined;
+      for (const p of next) {
+        const at =
+          typeof p.pushed_at === "number"
+            ? p.pushed_at
+            : Date.parse(String(p.pushed_at)) / 1000;
+        if (
+          p.already_exists &&
+          !firstPoll &&
+          seen[p.push_id] !== undefined &&
+          Number.isFinite(at) &&
+          at > seen[p.push_id]
+        ) {
+          rePushed = p;
+        }
+        if (Number.isFinite(at)) seen[p.push_id] = at;
+      }
+      setPushes(next);
+      setPushesError(null);
+      if (rePushed && linkBusyRef.current === null) {
+        setLinkTone("success");
+        setLinkMessage(
+          `该画布已存在，未重复添加，已为你打开原快照（${rePushed.pcb_title || rePushed.project_name}）`
+        );
+      }
+    } catch (err) {
+      setPushesError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    let cancelled = false;
+    const load = async () => {
+      if (cancelled) return;
+      await refreshPushes();
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), LIVE_PUSH_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [expanded, refreshPushes]);
+
+  // Clear the loading state once the board actually loads.
+  useEffect(() => {
+    if (
+      loadingSnapshotId &&
+      selectedProject === `${LIVE_PROJECT_PREFIX}${loadingSnapshotId}`
+    ) {
+      setLoadingSnapshotId(null);
+    }
+  }, [selectedProject, loadingSnapshotId]);
+
+  const handleLoadPush = (push: LivePush) => {
+    if (loadingSnapshotId !== null || deletingId !== null) return;
+    setLoadingSnapshotId(push.snapshot_id);
+    onSelectProject(push.project_ref);
+    // Backstop: never leave a row stuck on "加载中…" if the load
+    // fails silently (onSelectProject reports errors in a banner).
+    window.setTimeout(() => {
+      setLoadingSnapshotId((cur) => (cur === push.snapshot_id ? null : cur));
+    }, 30_000);
+  };
+
+  const handleDeletePush = async (push: LivePush) => {
+    if (deletingId !== null) return;
+    setDeletingId(push.snapshot_id);
+    setConfirmDeleteId(null);
+    try {
+      const res = await studioApi.deleteLiveSnapshot(push.snapshot_id);
+      await refreshPushes();
+      const label = push.pcb_title || push.project_name;
+      if (push.snapshot_id === snapshotId) {
+        setLinkTone("success");
+        setLinkMessage(
+          `已删除快照「${label}」；当前画布仍保留在 Studio 中查看，如需再次预演请重新推送。`
+        );
+      } else {
+        setLinkTone("success");
+        setLinkMessage(
+          `已删除快照「${label}」${
+            res.voided_requests
+              ? `，同时作废了 ${res.voided_requests} 个未执行的画布请求`
+              : ""
+          }。`
+        );
+      }
+    } catch (err) {
+      setLinkTone("error");
+      setLinkMessage(
+        `删除快照失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  };
   const [linkTone, setLinkTone] = useState<LinkTone>("idle");
   const [linkMessage, setLinkMessage] = useState("");
   const [lastLinkState, setLastLinkState] = useState<LiveLinkState | null>(null);
@@ -1194,30 +1314,6 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       aliveRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!expanded) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const res = await studioApi.getLivePushes();
-        if (!cancelled) {
-          setPushes(res.pushes || []);
-          setPushesError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setPushesError(err instanceof Error ? err.message : String(err));
-        }
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), LIVE_PUSH_POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [expanded]);
 
   const isLive = selectedProject.startsWith(LIVE_PROJECT_PREFIX);
   const snapshotId = isLive ? selectedProject.slice(LIVE_PROJECT_PREFIX.length) : "";
@@ -1444,6 +1540,10 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
             <div className="space-y-1">
               {pushes.map((push) => {
                 const loaded = push.project_ref === selectedProject;
+                const loading = loadingSnapshotId === push.snapshot_id;
+                const confirming = confirmDeleteId === push.snapshot_id;
+                const deleting = deletingId === push.snapshot_id;
+                const busy = loadingSnapshotId !== null || deletingId !== null;
                 return (
                   <div
                     key={push.push_id}
@@ -1457,14 +1557,55 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
                         {push.pcb_title} · {formatPushedAt(push.pushed_at)}
                       </span>
                     </span>
-                    <button
-                      type="button"
-                      disabled={loaded}
-                      onClick={() => onSelectProject(push.project_ref)}
-                      className="shrink-0 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
-                    >
-                      {loaded ? "已加载" : "加载"}
-                    </button>
+                    {confirming ? (
+                      <span className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={deleting}
+                          onClick={() => void handleDeletePush(push)}
+                          className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-rose-500 disabled:opacity-45"
+                        >
+                          {deleting ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deleting}
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-500 transition hover:bg-black/[0.06] dark:text-zinc-400 dark:hover:bg-white/[0.08]"
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          title="删除该快照（只删 Studio 这边的记录，不动嘉立创里的板子）"
+                          onClick={() => setConfirmDeleteId(push.snapshot_id)}
+                          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-black/[0.06] hover:text-rose-500 disabled:opacity-45 dark:text-zinc-500 dark:hover:bg-white/[0.08]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loaded || busy}
+                          onClick={() => handleLoadPush(push)}
+                          className="shrink-0 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+                        >
+                          {loading ? (
+                            <span className="inline-flex items-center gap-1">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              加载中…
+                            </span>
+                          ) : loaded ? (
+                            "已加载"
+                          ) : (
+                            "加载"
+                          )}
+                        </button>
+                      </span>
+                    )}
                   </div>
                 );
               })}

@@ -223,9 +223,9 @@ class TestLiveStateStore(unittest.TestCase):
 class TestPinPersistence(unittest.TestCase):
     """R2-13: pins.json survives restart; cleanup_all skips pinned snapshots."""
 
-    def _ingest(self, mgr: LiveSnapshotManager) -> str:
+    def _ingest(self, mgr: LiveSnapshotManager, project_name: str = "pin_test") -> str:
         b64 = _pack_eprj3_to_epro2_b64(SAMPLES_DIR / "usb_hub_board")
-        snap = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test")
+        snap = mgr.ingest_epro2(epro2_base64=b64, project_name=project_name)
         return snap.snapshot_id
 
     def test_pins_persist_and_restore_on_restart(self) -> None:
@@ -248,7 +248,10 @@ class TestPinPersistence(unittest.TestCase):
             base = Path(td)
             mgr = LiveSnapshotManager(base_dir=base, max_retained=16)
             pinned = self._ingest(mgr)
-            other = self._ingest(mgr)
+            # NOTE: an identical re-upload dedupes to the same snapshot
+            # (see test_live_snapshot_dedupe.py), so the second
+            # snapshot needs a distinct project name to exist at all.
+            other = self._ingest(mgr, "pin_test_other")
             self.assertTrue(mgr.pin_snapshot(pinned))
             removed = mgr.cleanup_all()
             self.assertEqual(removed, 1)

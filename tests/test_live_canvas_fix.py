@@ -193,10 +193,13 @@ class TestSnapshotPinEviction(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             mgr = LiveSnapshotManager(base_dir=Path(td), max_retained=2)
             b64 = _pack_eprj3_to_epro2_b64(SAMPLES_DIR / "usb_hub_board")
-            first = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test")
+            # NOTE: identical re-uploads dedupe to one snapshot (see
+            # test_live_snapshot_dedupe.py), so the three snapshots
+            # under test need distinct project names to be distinct.
+            first = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test_1")
             self.assertTrue(mgr.pin_snapshot(first.snapshot_id))
-            second = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test")
-            third = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test")
+            second = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test_2")
+            third = mgr.ingest_epro2(epro2_base64=b64, project_name="pin_test_3")
             kept = {s["snapshot_id"] for s in mgr.list_snapshots()}
             self.assertIn(first.snapshot_id, kept, "pinned before-baseline must not be evicted")
             self.assertIn(third.snapshot_id, kept)

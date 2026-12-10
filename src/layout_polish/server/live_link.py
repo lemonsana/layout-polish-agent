@@ -154,6 +154,7 @@ class LiveLinkStore:
             if pcb_title is None:
                 pcb_title = getattr(snap, "active_pcb_title", None)
         with self._lock:
+            already_exists = sid in self._state["pushes"]
             rec: dict[str, Any] = {
                 "push_id": sid,
                 "snapshot_id": sid,
@@ -162,6 +163,9 @@ class LiveLinkStore:
                 "project_name": str(project_name or ""),
                 "pcb_title": str(pcb_title or ""),
                 "pushed_at": time.time(),
+                # True when this snapshot was already pushed before:
+                # the push is refreshed in place, no new row appears.
+                "already_exists": already_exists,
             }
             if sid not in self._state["pushes"]:
                 self._state["push_order"].append(sid)
@@ -182,6 +186,43 @@ class LiveLinkStore:
             ]
         return items
 
+    def remove_push(self, snapshot_id: str) -> bool:
+        """Drop the push record for a snapshot (e.g. when the snapshot
+        is deleted). Returns False when no such push existed."""
+        sid = (snapshot_id or "").strip()
+        if sid.startswith("live:"):
+            sid = sid[len("live:"):]
+        with self._lock:
+            if sid not in self._state["pushes"]:
+                return False
+            self._state["pushes"].pop(sid, None)
+            if sid in self._state["push_order"]:
+                self._state["push_order"].remove(sid)
+            self._save_locked()
+            return True
+
+    def void_requests_for_snapshot(self, snapshot_id: str) -> int:
+        """Cancel every not-yet-done request for a snapshot (queued or
+        already delivered to a poller but unanswered): they are marked
+        ``void`` and the poller never claims them again, so a deleted
+        snapshot can never execute later. Done requests are history
+        and are left untouched. Returns the voided count."""
+        sid = (snapshot_id or "").strip()
+        if sid.startswith("live:"):
+            sid = sid[len("live:"):]
+        voided = 0
+        with self._lock:
+            for rec in self._state["requests"].values():
+                if str(rec.get("snapshot_id") or "") == sid and rec.get("status") in (
+                    "queued",
+                    "delivered",
+                ):
+                    rec["status"] = "void"
+                    voided += 1
+            if voided:
+                self._save_locked()
+        return voided
+
     # ---- requests --------------------------------------------------------
     def _evict_locked(self) -> None:
         """Enforce the 128-request cap: evict the oldest ``done`` request
@@ -197,6 +238,15 @@ class LiveLinkStore:
                 ),
                 None,
             )
+            if victim is None:
+                victim = next(
+                    (
+                        rid
+                        for rid in self._state["request_order"]
+                        if self._state["requests"].get(rid, {}).get("status") == "void"
+                    ),
+                    None,
+                )
             if victim is None:
                 victim = next(
                     (
@@ -267,13 +317,16 @@ class LiveLinkStore:
             return copy.deepcopy(rec)
 
     def count_non_done(self, pcb_uuid: str) -> int:
-        """Number of requests for ``pcb_uuid`` not yet ``done``."""
+        """Number of requests for ``pcb_uuid`` not yet ``done``.
+        Voided requests (their snapshot was deleted) never count:
+        they can no longer execute, so they must not block new
+        submissions at the per-PCB cap."""
         uuid = (pcb_uuid or "").strip()
         with self._lock:
             return sum(
                 1
                 for rec in self._state["requests"].values()
-                if rec.get("pcb_uuid") == uuid and rec.get("status") != "done"
+                if rec.get("pcb_uuid") == uuid and rec.get("status") not in ("done", "void")
             )
 
     def poll_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
@@ -306,11 +359,14 @@ class LiveLinkStore:
     def record_result(self, request_id: str, result: dict[str, Any] | None) -> dict[str, Any] | None:
         """Record a request's result and mark it ``done``. Idempotent: a
         second call returns the stored result unchanged. Returns ``None``
-        when the request does not exist."""
+        when the request does not exist or was voided (its snapshot was
+        deleted: the result must not resurrect it)."""
         rid = (request_id or "").strip()
         with self._lock:
             rec = self._state["requests"].get(rid)
             if rec is None:
+                return None
+            if rec.get("status") == "void":
                 return None
             if rec.get("status") == "done":
                 return copy.deepcopy(rec.get("result"))
