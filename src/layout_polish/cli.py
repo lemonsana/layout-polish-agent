@@ -88,6 +88,55 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_findings(args: argparse.Namespace) -> int:
+    """List M1-M5 findings with stable finding_ids (read-only selection source)."""
+    payload = services.list_findings(
+        args.project,
+        max_decouple_mm=args.max_decouple_mm,
+        max_gnd_via_mm=args.max_gnd_via_mm,
+        max_skew_mm=args.max_skew_mm,
+        board_margin_mil=args.board_margin_mil,
+        timeout=args.timeout,
+    )
+    _emit(payload, args.out)
+    return 0
+
+
+def cmd_selective_fix(args: argparse.Namespace) -> int:
+    """Fix ONLY the user-selected findings; never touch unselected objects."""
+    finding_ids: list[str] | None = None
+    if args.finding_ids:
+        finding_ids = [item.strip() for raw in args.finding_ids for item in raw.split(",") if item.strip()]
+    skip_ids: list[str] | None = None
+    if args.skip:
+        skip_ids = [item.strip() for raw in args.skip for item in raw.split(",") if item.strip()]
+    try:
+        payload = services.run_selective_fix(
+            args.project,
+            finding_ids=finding_ids,
+            select_all_fixable=args.all_fixable,
+            skip_ids=skip_ids,
+            dry_run=args.dry_run,
+            request_id=args.request_id,
+            cancel_after=args.cancel_after,
+            lceda_bin=args.lceda_bin,
+            max_decouple_mm=args.max_decouple_mm,
+            max_gnd_via_mm=args.max_gnd_via_mm,
+            max_skew_mm=args.max_skew_mm,
+            board_margin_mil=args.board_margin_mil,
+            timeout=args.timeout,
+            validate=not args.no_validate,
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    except Epcb2ValidationError as exc:
+        return _emit_validation_error(exc)
+    _emit(payload, args.out)
+    boards = payload.get("boards") or []
+    return 0 if all(bool(b.get("ok")) for b in boards) else 1
+
+
 def _emit_validation_error(exc: Epcb2ValidationError) -> int:
     _emit(
         {
@@ -438,6 +487,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_fin = sub.add_parser("findings", help="列出全部 M1-M5 检查结果，每条带稳定 finding_id（只读，供 selective-fix 选择）")
+    p_fin.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
+    p_fin.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
+    p_fin.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
+    p_fin.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_fin.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
+    p_fin.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    p_fin.add_argument("--out", default=None, help="将 JSON 发现清单保存到文件")
+    p_fin.set_defaults(func=cmd_findings)
+
+    p_sf = sub.add_parser("selective-fix", help="只修复用户选中的 finding_id，未选中对象绝不修改；支持单选/多选/全选可修复项/跳过")
+    p_sf.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_sf.add_argument("--finding-ids", action="append", default=None, help="要修复的 finding_id（逗号分隔或重复传参；见 findings 命令输出）")
+    p_sf.add_argument("--all-fixable", action="store_true", help="全选全部可修复项（不可修复项仍被排除，需用户主动选择才执行）")
+    p_sf.add_argument("--skip", action="append", default=None, help="主动跳过的 finding_id（逗号分隔或重复传参）")
+    p_sf.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
+    p_sf.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
+    p_sf.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_sf.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
+    p_sf.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    p_sf.add_argument("--request-id", default=None, help="幂等请求 ID；重复提交同一 ID 直接返回首次结果，不重新执行")
+    p_sf.add_argument("--cancel-after", type=int, default=None, help="执行 N 个批次后取消（剩余项记 SKIPPED）")
+    p_sf.add_argument("--dry-run", action="store_true", help="仅预演并输出逐项预检/执行计划，不修改磁盘文件")
+    p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
+    p_sf.set_defaults(func=cmd_selective_fix)
 
     p_ch = sub.add_parser("chamfer", help="对 .eprj3/.epcb2 执行 M2 安全 45° 自动倒角修复并安全写回")
     p_ch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")

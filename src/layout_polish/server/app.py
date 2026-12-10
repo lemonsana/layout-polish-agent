@@ -680,6 +680,23 @@ class BridgeBackend:
         # Live Canvas mode NEVER mutates temporary snapshot files on disk; edits apply in JLCEDA Pro via `canvas_ops`.
         effective_disk_dry = True if live_snap is not None else dry_run
 
+        if command == "findings":
+            return services.list_findings(target_project, **opts)  # type: ignore[arg-type]
+
+        if command == "selective-fix":
+            # Single unified service for CLI / Studio / Bridge. Live mode only
+            # generates filtered canvas_ops batches (never touches disk);
+            # the JS side applies each batch through the existing Live
+            # Canvas transaction and confirms via apply-report/reconcile.
+            if live_snap is not None:
+                return services.run_selective_fix(  # type: ignore[arg-type]
+                    target_project, lceda_bin=bin_, dry_run=True, live=True, **opts
+                )
+            if effective_disk_dry:
+                return services.run_selective_fix(target_project, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
+            with self._write_lock:
+                return services.run_selective_fix(target_project, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
+
         if command == "pin-labels":
             explicit_v = opts.pop("vendor", None)
             vendor, v_notes = self._effective_vendor(model_id, explicit_v)
@@ -817,6 +834,14 @@ class BridgeBackend:
                 if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
                     has_canvas_ops = True
                     break
+                # Selective fix returns one canvas_ops payload per batch.
+                for batch in b.get("canvas_ops_batches") or []:
+                    bops = batch.get("canvas_ops") if isinstance(batch, dict) else None
+                    if isinstance(bops, dict) and int(bops.get("total_ops", 0) or 0) > 0:
+                        has_canvas_ops = True
+                        break
+                if has_canvas_ops:
+                    break
         reply = help_text() if command == "help" else summarize(command, result)
         resp: dict[str, Any] = {
             "ok": True,
@@ -874,7 +899,28 @@ class BridgeBackend:
             if isinstance(result, dict):
                 batch_id = uuid.uuid4().hex
                 for b in result.get("boards") or []:
-                    ops = b.get("canvas_ops") if isinstance(b, dict) else None
+                    if not isinstance(b, dict):
+                        continue
+                    # Selective fix: stamp each per-batch payload (one fresh
+                    # batch_id per batch, so batches stay independently
+                    # replayable / reconcilable).
+                    for batch in b.get("canvas_ops_batches") or []:
+                        bops = batch.get("canvas_ops") if isinstance(batch, dict) else None
+                        if not isinstance(bops, dict):
+                            continue
+                        if not bops.get("pcb_uuid"):
+                            bops["pcb_uuid"] = live_snap.active_pcb_uuid
+                        if not bops.get("batch_id"):
+                            bops["batch_id"] = uuid.uuid4().hex
+                        bops["payload_hash"] = canvas_ops_payload_hash(bops)
+                        self.live_state_store.register_batch(
+                            str(bops["batch_id"]),
+                            live_snap.active_pcb_uuid,
+                            str(bops["payload_hash"]),
+                            project_id=live_snap.project_name,
+                            snapshot_id=live_snap.snapshot_id,
+                        )
+                    ops = b.get("canvas_ops")
                     if not isinstance(ops, dict):
                         continue
                     if not ops.get("pcb_uuid"):

@@ -420,6 +420,7 @@ def _collect_target_pads(
     max_gnd_via_mm: float,
     include_power_modules: bool,
     schematic: Any = None,
+    only_designators: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[tuple[ComponentItem, PadWorld, float | None, str]], int, int]:
     from layout_polish.checkers.decoupling import check_decoupling
     from layout_polish.checkers.ground_plane import check_ground_system
@@ -465,10 +466,14 @@ def _collect_target_pads(
 
     for iss in m3_far_issues:
         if iss.nearest_cap:
+            if only_designators is not None and iss.nearest_cap not in only_designators:
+                continue
             _add_comp_gnd_pad(iss.nearest_cap, None, iss.distance_mm, "M3")
 
     for iss in m5_far_issues:
         if iss.designator:
+            if only_designators is not None and iss.designator not in only_designators:
+                continue
             _add_comp_gnd_pad(iss.designator, iss.net_name, None, "M5")
 
     return (targets, len(m3_far_issues), len(m5_far_issues))
@@ -492,8 +497,14 @@ def place_gnd_vias(
     backup_dir: str | Path | None = None,
     cli: LcedaCli | None = None,
     lceda_bin: str | None = None,
+    only_designators: set[str] | frozenset[str] | None = None,
 ) -> GndViaReport:
-    """Safely place nearby GND vias + short fanout traces for far-GND-via capacitors & power ICs."""
+    """Safely place nearby GND vias + short fanout traces for far-GND-via capacitors & power ICs.
+
+    ``only_designators`` restricts via placement to the given component
+    designators (the fix targets of the selected M3/M5 findings);
+    ``None`` keeps the legacy whole-board behaviour.
+    """
     default_vd, default_hd = _infer_board_via_spec(pcb)
     vd = float(via_diameter_mil) if via_diameter_mil is not None else default_vd
     hd = float(hole_diameter_mil) if hole_diameter_mil is not None else default_hd
@@ -507,6 +518,7 @@ def place_gnd_vias(
         max_gnd_via_mm=max_gnd_via_mm,
         include_power_modules=include_power_modules,
         schematic=schematic,
+        only_designators=only_designators,
     )
 
     obs = _ViaObstacleIndex(pcb)

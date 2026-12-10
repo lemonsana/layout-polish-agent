@@ -58,6 +58,8 @@ REQUIRED_MCP_TOOLS = {
     "test_model",
     "eval_models",
     "tapeout_check",
+    "list_findings",
+    "run_selective_fix",
 }
 
 
@@ -122,7 +124,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 14)
+        self.assertEqual(len(tools), 16)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
         for write_tool in (
@@ -131,6 +133,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
             "chamfer_tracks",
             "add_ground_vias",
             "run_workflow_pipeline",
+            "run_selective_fix",
         ):
             props = tool_by_name[write_tool]["inputSchema"]["properties"]
             self.assertIn("dry_run", props)
@@ -139,6 +142,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertIs(tool_by_name["test_model"]["annotations"]["readOnlyHint"], True)
         self.assertIs(tool_by_name["eval_models"]["annotations"]["readOnlyHint"], True)
         self.assertIs(tool_by_name["tapeout_check"]["annotations"]["readOnlyHint"], True)
+        self.assertIs(tool_by_name["list_findings"]["annotations"]["readOnlyHint"], True)
 
     def test_content_length_framing_roundtrip_with_utf8(self) -> None:
         in_stream = io.BytesIO(

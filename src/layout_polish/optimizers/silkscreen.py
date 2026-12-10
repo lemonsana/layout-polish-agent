@@ -333,8 +333,15 @@ def optimize_silkscreen(
     backup_dir: str | Path | None = None,
     cli: LcedaCli | None = None,
     lceda_bin: str | None = None,
+    only_designators: set[str] | frozenset[str] | None = None,
 ) -> SilkscreenOptimizeReport:
-    """Globally optimize visible PCB silkscreen designators and safely write back via `Epcb2Writer`."""
+    """Globally optimize visible PCB silkscreen designators and safely write back via `Epcb2Writer`.
+
+    ``only_designators`` restricts movement to the given designators;
+    every other visible silkscreen is treated as a fixed obstacle (same
+    mechanics as locked silkscreen, but NOT reported as locked-skipped).
+    ``None`` keeps the legacy whole-board behaviour.
+    """
     model = load_pcb_file(Path(pcb)) if isinstance(pcb, (str, Path)) else pcb
     audit_kwargs = {
         "min_font_size_mil": min_font_size_mil,
@@ -350,6 +357,7 @@ def optimize_silkscreen(
 
     movable_pairs: list[tuple[SilkscreenItem, ComponentItem]] = []
     locked_items: list[SilkscreenItem] = []
+    fixed_items: list[SilkscreenItem] = []  # unselected: fixed obstacles, not "locked"
     skipped: list[SilkscreenSkipped] = []
 
     for comp in sorted(model.components.values(), key=lambda c: (c.designator, c.comp_id)):
@@ -367,6 +375,8 @@ def optimize_silkscreen(
                     detail="丝印属性已锁定（locked=true），自动保留原位并作为固定障碍物避让",
                 )
             )
+        elif only_designators is not None and silk.designator not in only_designators:
+            fixed_items.append(silk)
         else:
             movable_pairs.append((silk, comp))
 
@@ -377,7 +387,7 @@ def optimize_silkscreen(
         board_margin_mil=board_margin_mil,
         mounting_hole_margin_mil=mounting_hole_margin_mil,
         use_solder_mask_expansion=use_solder_mask_expansion,
-        locked_designators=locked_items,
+        locked_designators=locked_items + fixed_items,
     )
     cfg = SilkscreenSolverConfig(
         pad_margin_mil=pad_margin_mil,
@@ -395,7 +405,7 @@ def optimize_silkscreen(
         repack_all=repack_all,
     )
 
-    solver_res = solve_silkscreen_layout(movable_pairs, obs_map, cfg, locked_items=locked_items)
+    solver_res = solve_silkscreen_layout(movable_pairs, obs_map, cfg, locked_items=locked_items + fixed_items)
     applied: list[SilkscreenAction] = []
     unchanged_count = 0
     action_by_attr: dict[str, SilkscreenAction] = {}

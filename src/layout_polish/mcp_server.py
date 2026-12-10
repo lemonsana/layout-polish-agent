@@ -326,6 +326,26 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             required=("project",),
             read_only=True,
         ),
+        _tool(
+            "list_findings",
+            "Read-only list of all M1-M5 findings, each with a stable finding_id (the selection source for run_selective_fix).",
+            {"project": p_proj, **audit_thresh, **board_sel},
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "run_selective_fix",
+            "Fix ONLY the given finding_ids (or all fixable ones with select_all_fixable); unselected objects are never modified. Prechecks and per-item verification included (defaults to dry_run=true).",
+            {
+                "project": p_proj, **write_opts, **board_sel, **audit_thresh,
+                "finding_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids to fix (from list_findings)."},
+                "select_all_fixable": {"type": "boolean", "default": False, "description": "Select every fixable finding (unfixable ones stay excluded)."},
+                "skip_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids the user actively skips."},
+                "request_id": {"type": "string", "description": "Idempotency key; resubmitting it returns the first result."},
+                "cancel_after": {"type": "integer", "description": "Cancel after N batches (rest are SKIPPED)."},
+            },
+            required=("project",),
+        ),
     ]
 
 
@@ -432,6 +452,12 @@ class McpServer:
             return {"count": len(items), "projects": items}
         if name == "run_workflow_pipeline":
             return services.run_workflow_pipeline(
+                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+            )
+        if name == "list_findings":
+            return services.list_findings(args.pop("project"), **args)
+        if name == "run_selective_fix":
+            return services.run_selective_fix(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
         if name == "unpack_project":

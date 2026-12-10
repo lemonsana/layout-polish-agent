@@ -6,12 +6,15 @@ and real engine output (no fabricated metrics).
 
 from __future__ import annotations
 
+import copy
 import html
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +40,17 @@ from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silks
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
+from layout_polish.selective import (
+    Finding,
+    FindingCollection,
+    Selection,
+    allowlist_for_command,
+    collect_findings,
+    findings_for_designator,
+    precheck_selection,
+    select_all_fixable,
+    validate_selection,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -257,6 +271,586 @@ def run_gnd_vias(
         for pcb in pcbs
     ]
     return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+
+
+def list_findings(
+    target: str | Path,
+    *,
+    max_decouple_mm: float = 5.0,
+    max_gnd_via_mm: float = 3.0,
+    max_skew_mm: float = 2.0,
+    board_margin_mil: float = 8.0,
+    timeout: int = 35,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """List every M1-M5 finding with a stable finding_id (read-only).
+
+    This is the selection source for :func:`run_selective_fix`: users pick
+    finding_ids from this output, never from free text.
+    """
+    name, pcbs, schematic = resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    boards = [
+        collect_findings(
+            pcb,
+            schematic,
+            max_decouple_mm=max_decouple_mm,
+            max_gnd_via_mm=max_gnd_via_mm,
+            max_skew_mm=max_skew_mm,
+            board_margin_mil=board_margin_mil,
+            timeout=timeout,
+        ).to_dict()
+        for pcb in pcbs
+    ]
+    return {"project": name, "board_count": len(boards), "boards": boards}
+
+
+# In-memory idempotency registry for selective-fix requests, keyed by
+# (resolved pcb path, request_id). The key deliberately does NOT include the
+# pcb fingerprint: after a successful run the fingerprint changes, and a
+# repeat submission must still find the stored result instead of
+# re-validating against the already-fixed board. The stored request
+# parameters are compared on repeat: a same-id request with different
+# parameters is rejected (fail-closed) rather than replayed or re-executed.
+# Dry-run previews never consult or populate the registry (side-effect-free;
+# a preview must not consume an execution id), and blocked (PCB_CHANGED)
+# runs are never stored either.
+_SELECTIVE_RESULT_REGISTRY: dict[str, dict[str, Any]] = {}
+_SELECTIVE_REGISTRY_LOCK = threading.Lock()
+
+# Batch execution order: chamfer changes tracks first, GND vias second
+# (new vias may need pour rebuild), silkscreen moves last (independent).
+_SELECTIVE_BATCH_ORDER = ("chamfer", "gnd-vias", "silkscreen")
+
+_OPTIMIZER_OPTS: dict[str, frozenset[str]] = {
+    "chamfer": frozenset({
+        "chamfer_mil", "min_chamfer_mil", "min_remaining_mil", "min_clearance_mil",
+        "board_margin_mil", "keepout_margin_mil", "min_seg_mil", "include_acute",
+        "validate", "allow_preexisting_errors", "backup_dir",
+    }),
+    "silkscreen": frozenset({
+        "pad_margin_mil", "silk_margin_mil", "board_margin_mil", "mounting_hole_margin_mil",
+        "use_solder_mask_expansion", "min_font_size_mil", "min_stroke_mil",
+        "target_font_size_mil", "target_stroke_mil", "allow_adaptive_font_shrink",
+        "preferred_angle_deg", "max_search_radius_mil", "sa_iterations", "seed",
+        "repack_all", "validate", "allow_preexisting_errors", "backup_dir",
+    }),
+    "gnd-vias": frozenset({
+        "max_gnd_via_mm", "max_offset_mm", "via_diameter_mil", "hole_diameter_mil",
+        "fanout_width_mil", "min_clearance_mil", "board_margin_mil",
+        "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir",
+    }),
+}
+
+_GND_NETS = frozenset({"GND", "AGND", "DGND", "PGND", "GNDA", "GNDD", "GNDP", "VSS", "VSSA", "VSSD"})
+
+
+def _filter_opts(opts: dict[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
+    return {k: v for k, v in opts.items() if k in allowed}
+
+
+def _split_ids(value: list[str] | set[str] | str | None) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    out: list[str] = []
+    for raw in value:
+        out.extend(item.strip() for item in str(raw).split(",") if item.strip())
+    return out
+
+
+def _action_finding_ids(command: str, action: dict[str, Any], findings: list[Finding], selected: set[str]) -> list[str]:
+    """Map one optimizer applied action back to the selected findings it serves."""
+    if command == "chamfer":
+        line_ids = action.get("line_ids") or []
+        if len(line_ids) == 2:
+            fid = f"M2:{min(line_ids)}:{max(line_ids)}"
+            return [fid] if fid in selected else []
+        return []
+    designator = str(action.get("designator") or "")
+    if not designator:
+        return []
+    return [f.finding_id for f in findings_for_designator(findings, designator, command)
+            if f.finding_id in selected]
+
+
+def _expected_state_found(command: str, action: dict[str, Any], fresh_pcb: PcbModel) -> bool:
+    """Check the applied action's expected post-fix state exists in the fresh model."""
+    if command == "chamfer":
+        p1 = action.get("p1_mil") or []
+        p2 = action.get("p2_mil") or []
+        if len(p1) != 2 or len(p2) != 2:
+            return False
+        for track in fresh_pcb.tracks:
+            if track.net_name != action.get("net") or int(track.layer_id) != int(action.get("layerId", -1)):
+                continue
+            ends = {(track.x1, track.y1), (track.x2, track.y2)}
+            if (abs(p1[0] - track.x1) <= 0.01 and abs(p1[1] - track.y1) <= 0.01
+                    and abs(p2[0] - track.x2) <= 0.01 and abs(p2[1] - track.y2) <= 0.01):
+                return True
+            if (abs(p1[0] - track.x2) <= 0.01 and abs(p1[1] - track.y2) <= 0.01
+                    and abs(p2[0] - track.x1) <= 0.01 and abs(p2[1] - track.y1) <= 0.01):
+                return True
+        return False
+    if command == "silkscreen":
+        to = action.get("to") or {}
+        for comp in fresh_pcb.components.values():
+            silk = comp.silkscreen
+            if silk is None or silk.designator != action.get("designator"):
+                continue
+            return (abs(silk.x - float(to.get("x_mil", silk.x))) <= 0.01
+                    and abs(silk.y - float(to.get("y_mil", silk.y))) <= 0.01
+                    and abs((round(silk.angle) % 360) - (round(float(to.get("angle_deg", silk.angle))) % 360)) <= 0.1)
+        return False
+    if command == "gnd-vias":
+        via_mil = action.get("via_mil") or []
+        if len(via_mil) != 2:
+            return False
+        for via in fresh_pcb.vias:
+            if (via.net_name == action.get("net")
+                    and abs(via.x - float(via_mil[0])) <= 0.01
+                    and abs(via.y - float(via_mil[1])) <= 0.01):
+                return True
+        return False
+    return False
+
+
+def _run_selective_board(
+    pcb: PcbModel,
+    schematic: Any,
+    *,
+    finding_ids: list[str] | None,
+    select_all_fixable_flag: bool,
+    skip_ids: list[str] | None,
+    dry_run: bool,
+    live: bool,
+    request_id: str | None,
+    cancel_after: int | None,
+    cancel_check: Any,
+    lceda_bin: str | None,
+    audit_opts: dict[str, Any],
+    optimizer_opts: dict[str, Any],
+    format_validation: str = "lceda-pro",
+    validation_note: str = "",
+    baseline_override: Any = None,
+) -> dict[str, Any]:
+    """Selective fix for one PCB. See :func:`run_selective_fix`."""
+    baseline = baseline_override if baseline_override is not None else collect_findings(pcb, schematic, **audit_opts)
+    by_id = baseline.by_id()
+    # Idempotency: a repeated request_id returns the stored result untouched.
+    # This must run BEFORE validate_selection: after a successful fix the
+    # selected findings no longer exist on the board, so re-validating the
+    # repeat against the fresh board would wrongly raise "unknown finding_id".
+    req_params: dict[str, Any] = {
+        "finding_ids": sorted(_split_ids(finding_ids)),
+        "skip_ids": sorted(_split_ids(skip_ids)),
+        "select_all_fixable": bool(select_all_fixable_flag),
+        "dry_run": bool(dry_run),
+        "live": bool(live),
+    }
+    registry_key = ""
+    if request_id and not dry_run:
+        registry_key = f"{Path(pcb.pcb_path).resolve()}|{request_id}"
+        with _SELECTIVE_REGISTRY_LOCK:
+            stored = _SELECTIVE_RESULT_REGISTRY.get(registry_key)
+        if stored is not None:
+            if stored["params"] != req_params:
+                raise ValueError(
+                    f"request_id {request_id} 已被用于不同的修复请求，拒绝重复提交"
+                )
+            replayed = copy.deepcopy(stored["result"])
+            replayed["replayed"] = True
+            return replayed
+    if select_all_fixable_flag:
+        selection = select_all_fixable(baseline.findings)
+    else:
+        selection, unknown, unfixable = validate_selection(baseline.findings, finding_ids, skip_ids)
+        if unknown:
+            raise ValueError(f"未知的 finding_id（未执行任何修复）：{', '.join(unknown)}")
+    if skip_ids and not select_all_fixable_flag:
+        selection.skipped |= {i for i in _split_ids(skip_ids) if i in by_id}
+    if select_all_fixable_flag and skip_ids:
+        selection.skipped |= {i for i in _split_ids(skip_ids) if i in by_id}
+        selection.selected -= selection.skipped
+
+    results: dict[str, dict[str, Any]] = {}
+
+    def _record(fid: str, status: str, detail: str, batch: str | None = None) -> None:
+        results[fid] = {"finding_id": fid, "status": status, "detail": detail, "batch": batch}
+
+    # Unfixable items the user explicitly selected are BLOCKED, never queued.
+    if not select_all_fixable_flag:
+        _sel, _unk, unfixable = validate_selection(baseline.findings, finding_ids, skip_ids)
+        for fid in unfixable:
+            _record(fid, "BLOCKED", f"不可自动修复：{by_id[fid].unfixable_reason}")
+    for fid in sorted(selection.skipped):
+        _record(fid, "SKIPPED", "用户主动跳过")
+
+    # Precheck against a freshly re-loaded model (never the collection-time object).
+    fresh_pcb = load_pcb_file(Path(pcb.pcb_path))
+    fresh = collect_findings(fresh_pcb, schematic, **audit_opts)
+    precheck = precheck_selection(baseline, fresh_pcb, fresh, selection)
+    for item in precheck.items:
+        if not item.ok:
+            _record(item.finding_id, "BLOCKED", f"预检失败（{item.code}）：{item.detail}")
+
+    board: dict[str, Any] = {
+        "pcb_title": pcb.title,
+        "pcb_path": str(pcb.pcb_path),
+        "fingerprint": baseline.fingerprint,
+        "total_findings": len(baseline.findings),
+        "fixable_findings": sum(1 for f in baseline.findings if f.fixable),
+        "selected": sorted(selection.selected),
+        "skipped": sorted(selection.skipped),
+        "dependency_groups": precheck.dependency_groups,
+        "precheck": precheck.to_dict(),
+        "live": live,
+        "dry_run": dry_run,
+        "replayed": False,
+        "format_validation": format_validation,
+        "notices": [validation_note] if validation_note else [],
+        "authorization_violation": False,
+        "regressions": [],
+        "shared_resolutions": [],
+        "batches": [],
+        "results": [],
+    }
+    if precheck.pcb_changed:
+        board["results"] = [results[fid] for fid in sorted(results)]
+        board["ok"] = False
+        board["error"] = "PCB 文件已变化，与检查时不一致，整批阻止执行"
+        return board
+
+    executable = sorted(precheck.ok_ids)
+    batches_done = 0
+    cancelled = False
+    # finding_ids whose batch actually started (results for a started batch
+    # are only recorded at verification time, so the cancel handler must not
+    # treat them as "remaining").
+    started_batch_ids: set[str] = set()
+    # action finding_id -> applied action dict (for post-fix verification)
+    applied_by_finding: dict[str, dict[str, Any]] = {}
+    applied_action_by_finding: dict[str, tuple[str, dict[str, Any]]] = {}
+    canvas_ops_batches: list[dict[str, Any]] = []
+
+    for command in _SELECTIVE_BATCH_ORDER:
+        batch_ids = [fid for fid in executable if by_id[fid].fix_command == command]
+        if not batch_ids:
+            continue
+        if cancel_after is not None and batches_done >= cancel_after:
+            cancelled = True
+            break
+        if cancel_check is not None and bool(cancel_check()):
+            cancelled = True
+            break
+        started_batch_ids.update(batch_ids)
+        allow = allowlist_for_command(baseline.findings, Selection(selected=set(batch_ids)), command)
+        batch_pcb = load_pcb_file(Path(pcb.pcb_path))
+        batch_info: dict[str, Any] = {"command": command, "finding_ids": batch_ids, "ok": True}
+        try:
+            if command == "chamfer":
+                report = chamfer_pcb(
+                    batch_pcb, dry_run=dry_run or live, lceda_bin=lceda_bin,
+                    only_finding_ids=set(batch_ids), **_filter_opts(optimizer_opts, _OPTIMIZER_OPTS["chamfer"]),
+                ).to_dict()
+            elif command == "gnd-vias":
+                report = place_gnd_vias(
+                    batch_pcb, schematic=schematic, dry_run=dry_run or live, lceda_bin=lceda_bin,
+                    only_designators=allow, **_filter_opts(optimizer_opts, _OPTIMIZER_OPTS["gnd-vias"]),
+                ).to_dict()
+            else:  # silkscreen
+                report = optimize_silkscreen(
+                    batch_pcb, dry_run=dry_run or live, lceda_bin=lceda_bin,
+                    only_designators=allow, **_filter_opts(optimizer_opts, _OPTIMIZER_OPTS["silkscreen"]),
+                ).to_dict()
+        except Exception as exc:  # one batch failing must not hide the others
+            batch_info["ok"] = False
+            batch_info["error"] = str(exc)
+            board["batches"].append(batch_info)
+            for fid in batch_ids:
+                _record(fid, "FAILED", f"执行批次异常：{exc}", batch=command)
+            batches_done += 1
+            continue
+        batch_info["report_summary"] = report.get("summary") or {}
+        if live:
+            ops = report.get("canvas_ops") or {}
+            if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
+                canvas_ops_batches.append({"command": command, "finding_ids": batch_ids, "canvas_ops": ops})
+        applied_actions = report.get("applied") or report.get("placed") or []
+        # Defense in depth: the optimizer must not touch anything outside the allowlist.
+        for action in applied_actions:
+            mapped = _action_finding_ids(command, action, baseline.findings, set(batch_ids))
+            if not mapped:
+                batch_info["ok"] = False
+                batch_info["error"] = (
+                    f"优化器产出了未授权的动作（{command} {action.get('designator') or action.get('line_ids')}），"
+                    "整批结果不可信"
+                )
+                board["authorization_violation"] = True
+                for fid in batch_ids:
+                    _record(fid, "FAILED", "优化器产出未授权动作，整批作废", batch=command)
+                break
+            for fid in mapped:
+                applied_by_finding[fid] = action
+                applied_action_by_finding[fid] = (command, action)
+        else:
+            # Skipped-by-optimizer actions surface as FAILED at verification time
+            # (their finding stays present); record the skip reasons for the report.
+            skipped_reasons: dict[str, str] = {}
+            for skip in report.get("skipped") or []:
+                if command == "chamfer":
+                    lids = skip.get("line_ids") or []
+                    if len(lids) == 2:
+                        skipped_reasons[f"M2:{min(lids)}:{max(lids)}"] = (
+                            f"{skip.get('reason_code')}: {skip.get('detail')}")
+                else:
+                    des = str(skip.get("designator") or "")
+                    for f in findings_for_designator(baseline.findings, des, command):
+                        if f.finding_id in batch_ids:
+                            skipped_reasons[f.finding_id] = (
+                                f"{skip.get('reason_code')}: {skip.get('detail')}")
+            batch_info["skipped_reasons"] = skipped_reasons
+            for fid in batch_ids:
+                if fid in skipped_reasons:
+                    _record(fid, "FAILED", f"优化器跳过：{skipped_reasons[fid]}", batch=command)
+        board["batches"].append(batch_info)
+        batches_done += 1
+
+    if cancelled:
+        remaining = [fid for fid in executable if fid not in results and fid not in started_batch_ids]
+        for fid in remaining:
+            _record(fid, "SKIPPED", "用户中途取消，未执行")
+        board["cancelled"] = True
+
+    if live:
+        board["canvas_ops_batches"] = canvas_ops_batches
+        for fid in executable:
+            if fid not in results:
+                _record(fid, "APPLIED_UNVERIFIED", "已生成待应用 canvas_ops，待画布应用后对账确认", batch=by_id[fid].fix_command)
+        board["results"] = [results[fid] for fid in sorted(results)]
+        board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
+        if registry_key:
+            with _SELECTIVE_REGISTRY_LOCK:
+                _SELECTIVE_RESULT_REGISTRY[registry_key] = {
+                    "result": copy.deepcopy(board), "params": req_params}
+        return board
+
+    if dry_run:
+        for fid in executable:
+            if fid not in results:
+                if fid in applied_by_finding:
+                    _record(fid, "APPLIED_UNVERIFIED", "dry-run 预演：优化器可生成该修复动作，未写回磁盘",
+                            batch=by_id[fid].fix_command)
+                else:
+                    _record(fid, "FAILED", "dry-run 预演未生成修复动作", batch=by_id[fid].fix_command)
+        board["results"] = [results[fid] for fid in sorted(results)]
+        board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
+        return board
+
+    # Post-fix verification: reload from disk and re-run the checkers.
+    verify_pcb = load_pcb_file(Path(pcb.pcb_path))
+    verify = collect_findings(verify_pcb, schematic, **audit_opts)
+    verify_ids = set(verify.by_id())
+    for fid in executable:
+        if fid in results:
+            continue
+        finding = by_id[fid]
+        if fid in verify_ids:
+            _record(fid, "FAILED", "修复后重新检查，原问题仍然存在", batch=finding.fix_command)
+            continue
+        cmd, action = applied_action_by_finding.get(fid, (finding.fix_command or "", {}))
+        if cmd and action and _expected_state_found(cmd, action, verify_pcb):
+            _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",
+                    batch=finding.fix_command)
+        else:
+            _record(fid, "APPLIED_UNVERIFIED", "原问题已消失，但目标对象状态与预期修复动作对不上，未敢认定成功",
+                    batch=finding.fix_command)
+
+    # Regressions + authorization check on unselected findings.
+    baseline_ids = set(by_id)
+    for fid in sorted(verify_ids - baseline_ids):
+        new_finding = verify.by_id()[fid]
+        targets = {str(t) for t in new_finding.target_ids}
+        touched = any(
+            targets & {str(t) for t in by_id[s].target_ids}
+            for s in executable
+        )
+        if touched:
+            board["regressions"].append({"finding_id": fid, "title": new_finding.title, "detail": new_finding.detail})
+            for s in executable:
+                if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") == "APPLIED_VERIFIED":
+                    results[s]["status"] = "APPLIED_UNVERIFIED"
+                    results[s]["detail"] += f"；注意：修复引入了同目标新问题 {fid}"
+    for fid in sorted(baseline_ids - verify_ids):
+        if fid in selection.selected:
+            continue
+        gone = by_id[fid]
+        # Explained only when the disappeared finding shares its physical fix
+        # target with an executed finding (same silkscreen / same via pad /
+        # same track). Anything else disappearing is an unauthorized change.
+        explained = False
+        for s in executable:
+            other = by_id[s]
+            if gone.module == "M1" and other.module == "M1" and (
+                str(gone.before_state.get("designator") or "")
+                == str(other.before_state.get("designator") or "")
+            ):
+                explained = True
+            elif gone.fix_command == "gnd-vias" and other.fix_command == "gnd-vias" and (
+                str(gone.before_state.get("fix_designator") or "")
+                == str(other.before_state.get("fix_designator") or "")
+            ):
+                explained = True
+            elif gone.module == "M2" and other.module == "M2" and (
+                set(gone.target_ids) & set(other.target_ids)
+            ):
+                explained = True
+        if explained:
+            board["shared_resolutions"].append({
+                "finding_id": fid,
+                "detail": "与已选修复共享同一物理动作而一并解决（非静默：见 dependency_groups）",
+            })
+            continue
+        board["authorization_violation"] = True
+        board.setdefault("authorization_violations", []).append({
+            "finding_id": fid, "detail": "未选中的问题在修复后消失，但无共享动作解释——存在未授权修改",
+        })
+
+    board["results"] = [results[fid] for fid in sorted(results)]
+    board["ok"] = not board["authorization_violation"] and all(
+        r["status"] in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for r in board["results"]
+        if r["finding_id"] in selection.selected
+    )
+    if registry_key:
+        with _SELECTIVE_REGISTRY_LOCK:
+            _SELECTIVE_RESULT_REGISTRY[registry_key] = {
+                "result": copy.deepcopy(board), "params": req_params}
+    return board
+
+
+def run_selective_fix(
+    target: str | Path,
+    *,
+    finding_ids: list[str] | set[str] | str | None = None,
+    select_all_fixable: bool = False,
+    skip_ids: list[str] | set[str] | str | None = None,
+    dry_run: bool = False,
+    live: bool = False,
+    request_id: str | None = None,
+    cancel_after: int | None = None,
+    cancel_check: Any = None,
+    lceda_bin: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    max_decouple_mm: float = 5.0,
+    max_gnd_via_mm: float = 3.0,
+    max_skew_mm: float = 2.0,
+    board_margin_mil: float = 8.0,
+    timeout: int = 35,
+    baseline: FindingCollection | list[FindingCollection] | None = None,
+    **opts: Any,
+) -> dict[str, Any]:
+    """Execute ONLY the user-selected findings, with precheck + per-item verification.
+
+    This is the single selective-fix service used by CLI, Studio/Bridge and
+    MCP alike; there is no second decision path. The legacy one-click
+    workflow (``run_workflow_pipeline`` / ``full_polish``) is untouched and
+    remains available as an explicit bulk operation; ``select_all_fixable=True``
+    here is the finding-level equivalent of "select all fixable".
+
+    Flow per board: collect findings -> validate selection (unknown ids raise,
+    unfixable ids are BLOCKED) -> re-load + precheck (failures BLOCKED, a
+    changed PCB blocks the whole batch) -> execute per-command batches in
+    dependency order (chamfer -> gnd-vias -> silkscreen) through the existing
+    optimizers with allowlists -> per-item post-fix verification by re-running
+    the checkers on the re-loaded model. ``live=True`` only generates
+    filtered ``canvas_ops`` batches for the JS side to apply; those items stay
+    ``APPLIED_UNVERIFIED`` until the existing live apply-report/reconcile
+    flow confirms them. Callers may pass a pre-collected ``baseline`` (the UI
+    flow: list findings -> user picks -> execute against THAT baseline); the
+    precheck still re-loads from disk and re-checks against it, so edits made
+    between listing and execution are caught (whole-batch ``PCB_CHANGED`` on
+    disk, per-item codes in the precheck unit path).
+    """
+    if finding_ids is None and not select_all_fixable:
+        raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
+    if request_id is None:
+        request_id = uuid.uuid4().hex
+    # Format validation needs the lceda-pro binary. When the caller did not
+    # say otherwise, probe for the binary: present -> validate as usual;
+    # absent (e.g. Linux offline) -> skip ONLY the official validation step
+    # (snapshot backup + atomic LF writeback still apply) and say so loudly.
+    # This mirrors the existing offline test practice (validate=False when
+    # LIVE_CLI is None); it never fabricates a validation result.
+    validation_note = ""
+    if "validate" not in opts:
+        try:
+            from layout_polish.bridge.lceda_cli import LcedaCli
+
+            LcedaCli(executable=lceda_bin)  # raises FileNotFoundError when missing
+            opts["validate"] = True
+        except Exception:
+            opts["validate"] = False
+            validation_note = (
+                "离线环境：未找到 lceda-pro，跳过官方格式校验"
+                "（写回仍经快照备份 + 原子 LF 落盘）；真机格式校验待用户电脑开机后补做"
+            )
+    name, pcbs, schematic = resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    audit_opts = {
+        "max_decouple_mm": max_decouple_mm,
+        "max_gnd_via_mm": max_gnd_via_mm,
+        "max_skew_mm": max_skew_mm,
+        "board_margin_mil": board_margin_mil,
+        "timeout": timeout,
+    }
+    # Optional pre-collected baseline (the UI flow: list findings -> user
+    # picks -> execute against THAT baseline). A list must align with the
+    # boards; a single collection only supports single-board projects.
+    if baseline is not None and not isinstance(baseline, list):
+        if len(pcbs) != 1:
+            raise ValueError("传入单个 baseline 只支持单板工程，多板工程请传与板一一对应的 baseline 列表")
+        baselines: list[FindingCollection | None] = [baseline]
+    elif isinstance(baseline, list):
+        if len(baseline) != len(pcbs):
+            raise ValueError(f"baseline 列表长度 {len(baseline)} 与板数 {len(pcbs)} 不一致")
+        baselines = list(baseline)
+    else:
+        baselines = [None] * len(pcbs)
+    boards = [
+        _run_selective_board(
+            pcb,
+            schematic,
+            finding_ids=_split_ids(finding_ids),
+            select_all_fixable_flag=select_all_fixable,
+            skip_ids=_split_ids(skip_ids),
+            dry_run=dry_run,
+            live=live,
+            request_id=request_id,
+            cancel_after=cancel_after,
+            cancel_check=cancel_check,
+            lceda_bin=lceda_bin,
+            audit_opts=audit_opts,
+            optimizer_opts=opts,
+            format_validation="lceda-pro" if opts.get("validate", True) else "skipped-offline-no-lceda-pro",
+            validation_note=validation_note,
+            baseline_override=baselines[idx],
+        )
+        for idx, pcb in enumerate(pcbs)
+    ]
+    return {
+        "project": name,
+        "dry_run": dry_run,
+        "live": live,
+        "request_id": request_id,
+        "board_count": len(boards),
+        "boards": boards,
+        "notices": [validation_note] if validation_note else [],
+    }
 
 
 def _audit_single_snapshot(

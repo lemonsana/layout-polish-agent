@@ -15,6 +15,7 @@
 
 ## 2. 已完成里程碑
 
+- [x] **选择性修复（`selective.py` + `services.run_selective_fix`，2026-12-10，未推送）**：每条 M1–M5 检查结果有稳定 `finding_id`（对象 ID 派生，不靠自然语言）；`list_findings` / `run_selective_fix` 为 CLI、Studio/Bridge、MCP 的唯一统一入口；执行前重读预检（PCB 指纹变化整批阻止、目标存在/变化/锁定/依赖与冲突逐项核对）；仅执行已选项（优化器 allowlist + 纵深防御授权断言 + 修复后重读对账，未选中问题无故消失即报授权违规）；逐项状态 `APPLIED_VERIFIED / APPLIED_UNVERIFIED / FAILED / BLOCKED / SKIPPED`；`request_id` 幂等（重复提交返回 `replayed: true`）；`cancel_after` 中途取消；一键修复原样保留；Live Canvas JS 零改动。新增 `tests/test_selective_fix.py` 18 测试覆盖任务书 12 项；demo 16.643s 全 true，fast offline 175 测试 226.341s OK，full offline 175 测试 307.763s OK。本地提交尚未推送（`git push` 无凭据，connector `push-files` 审批超时，远端 head 仍为 `1806038`，待用户批准后重试）；**真 EDA 重验尚未做**（用户电脑已关机，待开机后补做：Live 多批 canvas_ops 端到端、`lceda-pro format validate` 门禁等）。详见 `~/workspace/selective-fix/REPORT.md`。
 - [x] **CLI 桥接层（`bridge/lceda_cli.py`）**：打通 `doctor`、`mode query`、`session list`、`format validate`、`open --headless`、`session close --destroy`、`invoke`。
 - [x] **格式解包与安全读写层（`parser/`）**：
   - 完成符合官方 `TYAxisDirection` 规范的 `.epro2 → .eprj3` 解包器与自动脱敏；
@@ -78,7 +79,16 @@
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-08 · 阶段五：重复去重 + 大函数拆分 + 离线加速）
+## 5. 最新会话交接摘要（2026-12-10 · 选择性修复：按项选择 + 预检 + 逐项验证）
+
+本地提交尚未推送（见下）。工作环境为 Linux 云端 VM（无 `lceda-pro`），全部离线验证；用户电脑已关机，未做任何 Windows / Tailscale / SSH / 真机 EDA 验证。
+
+- **本次会话完成**：新增 `src/layout_polish/selective.py`（`Finding` / `FindingCollection` / `Selection` / `precheck_selection` / 依赖组 / allowlist；finding_id 由对象 ID 确定性派生，不靠自然语言）与 `services.list_findings()` / `services.run_selective_fix()`（CLI、Studio/Bridge、MCP 的唯一统一入口；依赖序分批 chamfer → gnd-vias → silkscreen；修复后逐项重读验证，状态 `APPLIED_VERIFIED / APPLIED_UNVERIFIED / FAILED / BLOCKED / SKIPPED`；`request_id` 幂等；`cancel_after` 中途取消；纵深防御授权断言——未选中问题无故消失即报 `authorization_violation`）；优化器加可选 allowlist 参数（`None` = 旧整板行为）；CLI 新增 `findings` / `selective-fix`，MCP 新增 `list_findings` / `run_selective_fix`（工具数 14 → 16），Bridge 新增两分支；Live Canvas JS 零改动。新增 `tests/test_selective_fix.py` 18 测试，覆盖任务书 12 项 + 身份稳定性 + 未知/不可修复 + 三入口。
+- **验证状态（本 VM 实测）**：新套件 18/18 通过（95.026s）；demo 16.643s 全 true；fast offline 175 测试 226.341s OK（skipped=28，基线 157 测试 128.437s）；full offline 175 测试 307.763s OK（skipped=2）。测试中发现并修复 3 个实现 bug：取消误标已启动批次、幂等注册表 key 含指纹、地过孔验证取错 `"applied"` 键（实为 `"placed"`）；另修正 `test_mcp_server.py` 工具数断言 14 → 16。
+- **推送阻塞（需用户批准）**：`git push` 在本机无凭据；改走 GitHub connector `push-files` 快照推送时写出审批超时（`approval_expired`，未执行任何写出，远端 head 仍为 `1806038`）。待用户批准后重试：`github push-files --owner lemonsana --repo layout-polish-agent --branch main --message "<本地提交信息>" --source-dir /home/hatch/workspace/live-canvas-fix3 --paths-file <NUL 分隔的 12 文件清单>`，成功后追加 `~/workspace/live-canvas-fix3.muse-github-snapshot-sync.json` 记录并 `git fetch origin && git reset --hard origin/main` 对齐。详见 `~/workspace/selective-fix/REPORT.md`。
+- **遗留与待真机验证**：Live 多批 `canvas_ops` 端到端应用（需工作台 JS 循环，尚未做）；`lceda-pro format validate` 门禁（离线自动跳过）；M2 `primitiveLock` 离线模型缺失；M1 `UNDERSIZED_TEXT` 单项修复不支持；`gnd-vias` Live 批次含 `create_vias`（LC-01 拒绝）；幂等注册表为进程内内存；`selective.py` 606 行超出 PLAN ≤400 行目标。
+
+### 上一次会话交接摘要（2026-12-08 · 阶段五：重复去重 + 大函数拆分 + 离线加速）
 
 本地 patch，未推送。工作环境为 Linux 云端 VM（无 `lceda-pro`、无 API Key），全部离线完成；live 层仍需 Windows + `lceda-pro` 复验。
 

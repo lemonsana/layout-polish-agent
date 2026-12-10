@@ -191,6 +191,26 @@ def help_text() -> str:
     return "\n".join(lines)
 
 
+def _selective_fix_summary(res: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for b in res.get("boards", []):
+        counts: dict[str, int] = {}
+        for item in b.get("results") or []:
+            counts[item.get("status", "?")] = counts.get(item.get("status", "?"), 0) + 1
+        tally = "、".join(f"{k} {v} 项" for k, v in sorted(counts.items()))
+        flag = "（存在未授权修改告警！）" if b.get("authorization_violation") else ""
+        parts.append(f"「{b.get('pcb_title') or res.get('project')}」：{tally}{flag}")
+    if res.get("live"):
+        parts.append("Live 模式：已生成待应用 canvas_ops，待画布应用后对账确认")
+    return f"选择性修复完成。{'；'.join(parts)}。" if parts else "未找到可修复的板。"
+
+
+def _findings_summary(res: dict[str, Any]) -> str:
+    total = sum(int(b.get("total", 0)) for b in res.get("boards", []))
+    fixable = sum(int(b.get("fixable_total", 0)) for b in res.get("boards", []))
+    return f"共发现 {total} 项问题，其中可自动修复 {fixable} 项，不可修复的已标记为仅建议。"
+
+
 _SUMMARIZERS = {
     "audit": _audit_summary,
     "silkscreen": _silk_summary,
@@ -203,6 +223,8 @@ _SUMMARIZERS = {
     "validate": _validate_summary,
     "doctor": _doctor_summary,
     "projects": _projects_summary,
+    "selective-fix": _selective_fix_summary,
+    "findings": _findings_summary,
 }
 
 

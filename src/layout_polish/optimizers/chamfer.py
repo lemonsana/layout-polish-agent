@@ -651,8 +651,15 @@ def chamfer_pcb(
     backup_dir: str | Path | None = None,
     cli: LcedaCli | None = None,
     lceda_bin: str | None = None,
+    only_finding_ids: set[str] | frozenset[str] | None = None,
 ) -> ChamferReport:
-    """Detect and safely 45°-chamfer PCB right-angle/acute trace corners, with snapshot writeback."""
+    """Detect and safely 45°-chamfer PCB right-angle/acute trace corners, with snapshot writeback.
+
+    ``only_finding_ids`` restricts the repair to the given M2 finding ids
+    (``M2:<line_id_a>:<line_id_b>``, sorted); ``None`` keeps the legacy
+    whole-board behaviour. Unselected corners are left untouched and are
+    NOT recorded as skipped -- the selective-fix layer reports them.
+    """
     model = load_pcb_file(Path(pcb)) if isinstance(pcb, (str, Path)) else pcb
     before_issues = check_right_angles(model, min_seg_mil=min_seg_mil)
     before_total, before_right, before_acute = _count_corners(before_issues)
@@ -670,6 +677,10 @@ def chamfer_pcb(
 
     for issue in before_issues:
         id_a, id_b = issue.line_ids
+        if only_finding_ids is not None:
+            finding_id = f"M2:{min(id_a, id_b)}:{max(id_a, id_b)}"
+            if finding_id not in only_finding_ids:
+                continue
         seg_a, seg_b = live_tracks.get(id_a), live_tracks.get(id_b)
 
         def _record_skip(code: str, detail: str) -> None:

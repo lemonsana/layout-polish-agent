@@ -1,0 +1,606 @@
+"""Selective fix: stable finding identities, selection, precheck, dependency analysis.
+
+This module adds the identity layer the checkers never had: every audit result
+becomes a :class:`Finding` with a deterministic, reproducible ``finding_id``
+derived from stable object ids (``line_id`` / ``attr_id`` / designator / net),
+never from natural-language text. Checkers and optimizers are NOT modified;
+this module only maps their existing outputs.
+
+Statuses (per item, carried in the service result, not on the Finding itself):
+``APPLIED_VERIFIED / APPLIED_UNVERIFIED / FAILED / BLOCKED / SKIPPED``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from layout_polish.checkers.decoupling import audit_decoupling
+from layout_polish.checkers.diff_pair import audit_diff_pairs
+from layout_polish.checkers.ground_plane import check_ground_system
+from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.optimizers.silkscreen import audit_silkscreen
+from layout_polish.parser.eprj3_loader import PcbModel
+
+# Fixable issue types / codes. Everything else is advice-only by design:
+# no fixer exists for it, so it must never enter an execution queue.
+M3_VIA_ISSUE_TYPES = frozenset({"GND_VIA_TOO_FAR", "MISSING_GND_VIA"})
+M5_VIA_ISSUE_CODES = frozenset({"FAR_CAP_GND_VIA", "FAR_POWER_GND_VIA"})
+
+_M1_CATEGORY_SEVERITY = {
+    "PAD_OVERLAP": "ERROR",
+    "OUT_OF_BOARD": "ERROR",
+    "SILK_OVERLAP": "WARN",
+    "NON_STANDARD_ANGLE": "WARN",
+    "UNDERSIZED_TEXT": "WARN",
+}
+
+# Precheck failure codes.
+OK = "OK"
+PCB_CHANGED = "PCB_CHANGED"
+TARGET_MISSING = "TARGET_MISSING"
+ISSUE_RESOLVED = "ISSUE_RESOLVED"
+TARGET_CHANGED = "TARGET_CHANGED"
+TARGET_LOCKED = "TARGET_LOCKED"
+CONFLICT = "CONFLICT"
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One auditable problem, addressable by a stable id."""
+
+    finding_id: str
+    module: str  # M1..M5
+    rule: str  # existing code / issue_type / kind
+    target_ids: tuple[str, ...]  # underlying object ids (line_id/attr_id/designator/net)
+    title: str
+    detail: str
+    severity: str  # ERROR | WARN
+    fixable: bool
+    unfixable_reason: str = ""
+    fix_command: str | None = None  # silkscreen | chamfer | gnd-vias | None
+    before_state: dict[str, Any] = field(default_factory=dict)
+    pcb_title: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "finding_id": self.finding_id,
+            "module": self.module,
+            "rule": self.rule,
+            "target_ids": list(self.target_ids),
+            "title": self.title,
+            "detail": self.detail,
+            "severity": self.severity,
+            "fixable": self.fixable,
+            "unfixable_reason": self.unfixable_reason,
+            "fix_command": self.fix_command,
+            "before_state": dict(self.before_state),
+            "pcb_title": self.pcb_title,
+        }
+
+
+@dataclass
+class FindingCollection:
+    findings: list[Finding] = field(default_factory=list)
+    pcb_title: str = ""
+    pcb_path: str = ""
+    fingerprint: str = ""  # sha256 of the .epcb2 file bytes at collection time
+
+    def by_id(self) -> dict[str, Finding]:
+        return {f.finding_id: f for f in self.findings}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pcb_title": self.pcb_title,
+            "pcb_path": self.pcb_path,
+            "fingerprint": self.fingerprint,
+            "total": len(self.findings),
+            "fixable_total": sum(1 for f in self.findings if f.fixable),
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+def pcb_fingerprint(pcb: PcbModel) -> str:
+    """sha256 of the .epcb2 file bytes; empty when the model has no on-disk file."""
+    try:
+        data = Path(pcb.pcb_path).read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fmt_coord(value: float | None) -> str:
+    return f"{value:.2f}" if value is not None else "0.00"
+
+
+def _silk_pose(pcb: PcbModel, designator: str) -> dict[str, Any]:
+    for comp in pcb.components.values():
+        silk = comp.silkscreen
+        if silk is not None and silk.designator == designator:
+            return {
+                "attr_id": silk.attr_id,
+                "x": silk.x,
+                "y": silk.y,
+                "angle": silk.angle,
+                "font_size": silk.font_size,
+                "stroke_width": silk.stroke_width,
+                "locked": bool(silk.locked),
+            }
+    return {}
+
+
+def collect_findings(
+    pcb: PcbModel,
+    schematic: Any = None,
+    *,
+    max_decouple_mm: float = 5.0,
+    max_gnd_via_mm: float = 3.0,
+    max_skew_mm: float = 2.0,
+    board_margin_mil: float = 8.0,
+    timeout: int = 35,
+) -> FindingCollection:
+    """Run the existing M1-M5 checkers and map every result to a Finding.
+
+    No checker is modified and no threshold is changed; this only reuses
+    their outputs. M4 / non-via M3 / non-via M5 results are collected as
+    advice-only findings (``fixable=False``) so the UI can show them as
+    "仅建议" and they can never enter an execution queue.
+    """
+    findings: list[Finding] = []
+    seen: set[str] = set()
+
+    def _add(finding: Finding) -> None:
+        fid = finding.finding_id
+        if fid in seen:  # defensive: ids must stay unique even on odd boards
+            n = 2
+            while f"{fid}#{n}" in seen:
+                n += 1
+            fid = f"{fid}#{n}"
+            finding = Finding(**{**finding.__dict__, "finding_id": fid})
+        seen.add(fid)
+        findings.append(finding)
+
+    # --- M1: silkscreen audit (dicts, no dataclass) ---
+    silk_report = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
+    for hit in silk_report.pad_overlaps:
+        des = str(hit["designator"])
+        pose = _silk_pose(pcb, des)
+        _add(Finding(
+            finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            module="M1", rule="PAD_OVERLAP",
+            target_ids=(pose.get("attr_id", des),) if pose else (des,),
+            title="丝印与焊盘重叠", detail=f"{des} 丝印压 {hit.get('pad', '')} 焊盘",
+            severity="ERROR", fixable=True, fix_command="silkscreen",
+            before_state={**pose, "designator": des}, pcb_title=pcb.title,
+        ))
+    for hit in silk_report.silk_overlaps:
+        des = str(hit["a"])
+        pose = _silk_pose(pcb, des)
+        _add(Finding(
+            finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            module="M1", rule="SILK_OVERLAP",
+            target_ids=(pose.get("attr_id", des),) if pose else (des,),
+            title="丝印互相重叠", detail=f"{hit.get('a')} 与 {hit.get('b')} 丝印重叠",
+            severity="WARN", fixable=True, fix_command="silkscreen",
+            before_state={**pose, "designator": des}, pcb_title=pcb.title,
+        ))
+    for hit in silk_report.non_standard_angles:
+        des = str(hit["designator"])
+        pose = _silk_pose(pcb, des)
+        _add(Finding(
+            finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            module="M1", rule="NON_STANDARD_ANGLE",
+            target_ids=(pose.get("attr_id", des),) if pose else (des,),
+            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°",
+            severity="WARN", fixable=True, fix_command="silkscreen",
+            before_state={**pose, "designator": des}, pcb_title=pcb.title,
+        ))
+    for hit in silk_report.undersized_text:
+        des = str(hit["designator"])
+        pose = _silk_pose(pcb, des)
+        _add(Finding(
+            finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            module="M1", rule="UNDERSIZED_TEXT",
+            target_ids=(pose.get("attr_id", des),) if pose else (des,),
+            title="丝印字号过小",
+            detail=f"{des} 字高 {hit.get('fontSize_mil')} mil / 线宽 {hit.get('strokeWidth_mil')} mil 低于规范",
+            severity="WARN", fixable=False,
+            unfixable_reason="需全局字号归一化，会改动全部丝印，暂不支持单项修复",
+            before_state={**pose, "designator": des}, pcb_title=pcb.title,
+        ))
+    for hit in silk_report.out_of_board:
+        des = str(hit["designator"])
+        pose = _silk_pose(pcb, des)
+        _add(Finding(
+            finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            module="M1", rule="OUT_OF_BOARD",
+            target_ids=(pose.get("attr_id", des),) if pose else (des,),
+            title="丝印超出板框", detail=f"{des} 丝印超出板框（{hit.get('detail', '')}）",
+            severity="ERROR", fixable=True, fix_command="silkscreen",
+            before_state={**pose, "designator": des}, pcb_title=pcb.title,
+        ))
+
+    # --- M2: right/acute angles ---
+    track_by_id = {t.line_id: t for t in pcb.tracks}
+    for issue in check_right_angles(pcb):
+        a, b = sorted(issue.line_ids)
+        fid = f"M2:{a}:{b}"
+        seg_a, seg_b = track_by_id.get(a), track_by_id.get(b)
+        before: dict[str, Any] = {"is_branch": issue.is_branch}
+        if seg_a is not None:
+            before["line_a"] = (seg_a.x1, seg_a.y1, seg_a.x2, seg_a.y2)
+        if seg_b is not None:
+            before["line_b"] = (seg_b.x1, seg_b.y1, seg_b.x2, seg_b.y2)
+        _add(Finding(
+            finding_id=fid, module="M2", rule="RIGHT_ANGLE",
+            target_ids=(a, b),
+            title="走线直角" if issue.severity == "RIGHT_ANGLE" else "走线锐角",
+            detail=f"{issue.net_name} 在 ({issue.x:.1f}, {issue.y:.1f}) mil 处 {issue.angle_deg:.1f}°",
+            severity="ERROR" if issue.severity == "ACUTE" else "WARN",
+            fixable=not issue.is_branch,
+            unfixable_reason="T/Y 分叉拐点不可安全倒角" if issue.is_branch else "",
+            fix_command=None if issue.is_branch else "chamfer",
+            before_state=before, pcb_title=pcb.title,
+        ))
+
+    # --- M3: decoupling ---
+    decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+    for issue in decouple.issues:
+        fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
+        _add(Finding(
+            finding_id=f"M3:{issue.ic_designator}:{issue.ic_pad_num}:{issue.issue_type}:{issue.nearest_cap or '-'}",
+            module="M3", rule=issue.issue_type,
+            target_ids=(issue.ic_designator, issue.nearest_cap or ""),
+            title="去耦电容距离偏大" if issue.issue_type in M3_VIA_ISSUE_TYPES else "去耦拓扑问题",
+            detail=issue.detail or f"{issue.ic_designator}.{issue.ic_pad_num} {issue.issue_type}",
+            severity=issue.severity, fixable=fixable,
+            unfixable_reason="" if fixable else "该类去耦问题无自动修复器，仅建议",
+            fix_command="gnd-vias" if fixable else None,
+            before_state={
+                "ic": issue.ic_designator, "pin": issue.ic_pad_num,
+                "nearest_cap": issue.nearest_cap, "distance_mm": issue.distance_mm,
+                "fix_designator": issue.nearest_cap or "",
+            },
+            pcb_title=pcb.title,
+        ))
+
+    # --- M4: diff pairs (advice-only: no fixer exists) ---
+    diff_audit = audit_diff_pairs(pcb, schematic=schematic, warn_skew_mm=max_skew_mm, timeout=timeout)
+    diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
+    for pair in diff_audit.pairs:
+        if pair.status == "OK":
+            continue
+        _add(Finding(
+            finding_id=f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
+            module="M4", rule="SKEW_OR_COUPLING",
+            target_ids=(pair.pos_net, pair.neg_net),
+            title="差分对长度不匹配" if pair.status == "WARN" else "差分对未布通",
+            detail=pair.reason or f"{pair.pos_net}/{pair.neg_net} skew {pair.skew_mm:.3f} mm",
+            severity="WARN" if pair.status == "WARN" else "ERROR",
+            fixable=False, unfixable_reason="差分对问题无自动修复器，仅建议",
+            before_state={
+                "pos_length_mm": pair.pos_length_mm, "neg_length_mm": pair.neg_length_mm,
+                "skew_mm": pair.skew_mm,
+            },
+            pcb_title=pcb.title,
+        ))
+
+    # --- M5: ground system ---
+    ground = check_ground_system(pcb, schematic, diff_pair_nets=diff_nets, timeout=timeout)
+    for issue in ground.issues:
+        fixable = issue.code in M5_VIA_ISSUE_CODES
+        anchor = issue.designator or issue.net_name or ""
+        _add(Finding(
+            finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
+            module="M5", rule=issue.code,
+            target_ids=(issue.designator,) if issue.designator else (issue.net_name,),
+            title=issue.title, detail=issue.detail,
+            severity=issue.severity, fixable=fixable,
+            unfixable_reason="" if fixable else "该类地回流问题无自动修复器，仅建议",
+            fix_command="gnd-vias" if fixable else None,
+            before_state={
+                "code": issue.code, "designator": issue.designator,
+                "net": issue.net_name, "fix_designator": issue.designator or "",
+            },
+            pcb_title=pcb.title,
+        ))
+    for cross in ground.split_crossings:
+        _add(Finding(
+            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
+            module="M5", rule=cross.kind,
+            target_ids=(cross.line_id,),
+            title="走线跨地分割", detail=cross.detail,
+            severity=cross.severity, fixable=False,
+            unfixable_reason="跨分割走线无自动修复器，仅建议",
+            before_state={"line_id": cross.line_id, "net": cross.net_name},
+            pcb_title=pcb.title,
+        ))
+    for mix in ground.domain_mixing:
+        _add(Finding(
+            finding_id=f"M5:{mix.kind}:{mix.analog_item}:{mix.power_item}",
+            module="M5", rule=mix.kind,
+            target_ids=(mix.analog_item, mix.power_item),
+            title="模拟/电源域混排", detail=mix.detail,
+            severity=mix.severity, fixable=False,
+            unfixable_reason="域混排无自动修复器，仅建议",
+            before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
+            pcb_title=pcb.title,
+        ))
+
+    return FindingCollection(
+        findings=findings,
+        pcb_title=pcb.title,
+        pcb_path=str(pcb.pcb_path),
+        fingerprint=pcb_fingerprint(pcb),
+    )
+
+
+@dataclass
+class Selection:
+    """A user's explicit choice: finding ids to fix and ids to skip."""
+
+    selected: set[str] = field(default_factory=set)
+    skipped: set[str] = field(default_factory=set)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"selected": sorted(self.selected), "skipped": sorted(self.skipped)}
+
+
+def select_all_fixable(findings: list[Finding]) -> Selection:
+    """All fixable findings selected; unfixable ones are never selected."""
+    return Selection(selected={f.finding_id for f in findings if f.fixable})
+
+
+def validate_selection(
+    findings: list[Finding],
+    selected_ids: list[str] | set[str] | None,
+    skipped_ids: list[str] | set[str] | None = None,
+) -> tuple[Selection, list[str], list[str]]:
+    """Split a raw id list into a valid Selection.
+
+    Returns ``(selection, unknown_ids, unfixable_ids)``. Unknown ids are
+    returned (not silently dropped) so the caller can fail fast; unfixable
+    ids are returned and excluded from the selection.
+    """
+    by_id = {f.finding_id: f for f in findings}
+    selected = set(selected_ids or [])
+    skipped = set(skipped_ids or [])
+    unknown = sorted(i for i in selected | skipped if i not in by_id)
+    unfixable = sorted(i for i in selected if i in by_id and not by_id[i].fixable)
+    selection = Selection(selected={i for i in selected if i in by_id and by_id[i].fixable},
+                          skipped={i for i in skipped if i in by_id})
+    return selection, unknown, unfixable
+
+
+@dataclass
+class PrecheckItem:
+    finding_id: str
+    ok: bool
+    code: str
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"finding_id": self.finding_id, "ok": self.ok, "code": self.code, "detail": self.detail}
+
+
+@dataclass
+class PrecheckResult:
+    pcb_changed: bool
+    items: list[PrecheckItem] = field(default_factory=list)
+    dependency_groups: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def ok_ids(self) -> set[str]:
+        return {i.finding_id for i in self.items if i.ok}
+
+    @property
+    def blocked_ids(self) -> set[str]:
+        return {i.finding_id for i in self.items if not i.ok}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pcb_changed": self.pcb_changed,
+            "items": [i.to_dict() for i in self.items],
+            "dependency_groups": self.dependency_groups,
+        }
+
+
+def _close(a: float | None, b: float | None, tol: float) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(a - b) <= tol
+
+
+def _segments_equal(seg_a: tuple[float, ...] | None, seg_b: tuple[float, ...] | None) -> bool:
+    if seg_a is None or seg_b is None:
+        return seg_a is seg_b
+    fwd = all(abs(x - y) <= 0.01 for x, y in zip(seg_a, seg_b))
+    rev = all(abs(x - y) <= 0.01 for x, y in zip(seg_a, (seg_b[2], seg_b[3], seg_b[0], seg_b[1])))
+    return fwd or rev
+
+
+def _target_exists(finding: Finding, fresh_pcb: PcbModel) -> bool:
+    if finding.module == "M1":
+        des = str(finding.before_state.get("designator") or "")
+        for comp in fresh_pcb.components.values():
+            silk = comp.silkscreen
+            if silk is not None and (silk.attr_id in finding.target_ids or (des and silk.designator == des)):
+                return True
+        return False
+    if finding.module == "M2":
+        track_ids = {t.line_id for t in fresh_pcb.tracks}
+        return all(tid in track_ids for tid in finding.target_ids)
+    if finding.module == "M3":
+        return any(c.designator == finding.before_state.get("ic") for c in fresh_pcb.components.values())
+    if finding.module == "M4":
+        return all(n in fresh_pcb.nets for n in finding.target_ids)
+    # M5
+    if finding.rule in ("CROSS_GROUND_DOMAIN", "REF_PLANE_SLOT_CROSSING", "SW_NODE_SPLIT_CROSSING"):
+        return finding.target_ids[0] in {t.line_id for t in fresh_pcb.tracks}
+    des = finding.before_state.get("designator") or ""
+    if des:
+        return any(c.designator == des for c in fresh_pcb.components.values())
+    return bool(finding.target_ids and finding.target_ids[0] in fresh_pcb.nets)
+
+
+def _before_matches(baseline: Finding, fresh: Finding) -> bool:
+    """Key attributes of the target must be unchanged since collection."""
+    b, f = baseline.before_state, fresh.before_state
+    if baseline.module == "M1":
+        return (
+            _close(b.get("x"), f.get("x"), 0.01)
+            and _close(b.get("y"), f.get("y"), 0.01)
+            and _close(b.get("angle"), f.get("angle"), 0.1)
+            and _close(b.get("font_size"), f.get("font_size"), 0.01)
+            and _close(b.get("stroke_width"), f.get("stroke_width"), 0.01)
+        )
+    if baseline.module == "M2":
+        return _segments_equal(b.get("line_a"), f.get("line_a")) and _segments_equal(b.get("line_b"), f.get("line_b"))
+    if baseline.module == "M3":
+        return b.get("nearest_cap") == f.get("nearest_cap") and _close(b.get("distance_mm"), f.get("distance_mm"), 0.05)
+    if baseline.module == "M4":
+        return _close(b.get("skew_mm"), f.get("skew_mm"), 0.01)
+    return True
+
+
+def precheck_selection(
+    baseline: FindingCollection,
+    fresh_pcb: PcbModel,
+    fresh: FindingCollection,
+    selection: Selection,
+    *,
+    min_chamfer_mil: float = 4.0,
+    min_remaining_mil: float = 3.0,
+) -> PrecheckResult:
+    """Re-read the real project state and gate every selected finding.
+
+    ``fresh`` must be collected from a freshly re-loaded model (never the
+    in-memory model used at collection time). Any failure blocks that item
+    with a reason; a fingerprint mismatch blocks the whole batch.
+    """
+    result = PrecheckResult(pcb_changed=False)
+    if baseline.fingerprint and fresh.fingerprint and baseline.fingerprint != fresh.fingerprint:
+        result.pcb_changed = True
+        for fid in sorted(selection.selected):
+            result.items.append(PrecheckItem(fid, False, PCB_CHANGED, "PCB 文件已变化，与检查时不一致，整批阻止执行"))
+        return result
+    fresh_by_id = fresh.by_id()
+    base_by_id = baseline.by_id()
+    track_by_id = {t.line_id: t for t in fresh_pcb.tracks}
+
+    for fid in sorted(selection.selected):
+        finding = base_by_id.get(fid)
+        if finding is None:
+            result.items.append(PrecheckItem(fid, False, TARGET_MISSING, "基线中无此 finding_id"))
+            continue
+        if not _target_exists(finding, fresh_pcb):
+            result.items.append(PrecheckItem(fid, False, TARGET_MISSING, "目标对象已不存在（被删除或改名）"))
+            continue
+        fresh_finding = fresh_by_id.get(fid)
+        if fresh_finding is None:
+            result.items.append(PrecheckItem(fid, False, ISSUE_RESOLVED, "原问题已不存在（可能已被修复）"))
+            continue
+        if finding.module == "M1":
+            silk = None
+            des = str(finding.before_state.get("designator") or "")
+            for comp in fresh_pcb.components.values():
+                s = comp.silkscreen
+                if s is not None and (s.attr_id in finding.target_ids or (des and s.designator == des)):
+                    silk = s
+                    break
+            if silk is not None and silk.locked:
+                result.items.append(PrecheckItem(fid, False, TARGET_LOCKED, "目标丝印已被锁定"))
+                continue
+        if not _before_matches(finding, fresh_finding):
+            result.items.append(PrecheckItem(fid, False, TARGET_CHANGED, "目标对象自检查后已被修改"))
+            continue
+        result.items.append(PrecheckItem(fid, True, OK, "预检通过"))
+
+    # Dependency groups (informational) and true conflicts (blocking).
+    groups: list[dict[str, Any]] = []
+    by_id = base_by_id
+    selected = [by_id[fid] for fid in sorted(selection.selected) if fid in by_id]
+    m1_by_des: dict[str, list[str]] = {}
+    for f in selected:
+        if f.module == "M1":
+            m1_by_des.setdefault(f.before_state.get("attr_id", f.target_ids[-1]), []).append(f.finding_id)
+    for key, ids in m1_by_des.items():
+        if len(ids) > 1:
+            groups.append({"kind": "SHARED_SILKSCREEN", "key": key, "finding_ids": ids,
+                           "detail": "同一丝印的多个问题共用一次移动修复动作"})
+    via_by_des: dict[str, list[str]] = {}
+    for f in selected:
+        if f.fix_command == "gnd-vias" and f.before_state.get("fix_designator"):
+            via_by_des.setdefault(str(f.before_state["fix_designator"]), []).append(f.finding_id)
+    for key, ids in via_by_des.items():
+        if len(ids) > 1:
+            groups.append({"kind": "SHARED_GND_VIA_TARGET", "key": key, "finding_ids": ids,
+                           "detail": "同一焊盘的一次补过孔动作同时解决多个问题"})
+    # True conflict: two selected M2 corners share one track too short for both chamfers.
+    m2_by_line: dict[str, list[Finding]] = {}
+    for f in selected:
+        if f.module == "M2":
+            for line_id in f.target_ids:
+                m2_by_line.setdefault(line_id, []).append(f)
+    need = 2 * min_chamfer_mil + min_remaining_mil
+    conflicted: set[str] = set()
+    for line_id, fs in m2_by_line.items():
+        if len(fs) < 2:
+            continue
+        seg = track_by_id.get(line_id)
+        if seg is None:
+            continue
+        import math
+
+        length = math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1)
+        if length < need:
+            for f in fs:
+                conflicted.add(f.finding_id)
+            groups.append({"kind": "CONFLICT_SHARED_TRACK", "key": line_id,
+                           "finding_ids": [f.finding_id for f in fs],
+                           "detail": f"共享走线 {line_id} 长 {length:.1f} mil，放不下两端倒角（需 ≥ {need:.1f} mil）"})
+    if conflicted:
+        for item in result.items:
+            if item.finding_id in conflicted and item.ok:
+                item.ok = False
+                item.code = CONFLICT
+                item.detail = "与另一选中修复共享同一走线且长度不足，两端倒角互相冲突"
+    result.dependency_groups = groups
+    return result
+
+
+def allowlist_for_command(
+    findings: list[Finding],
+    selection: Selection,
+    command: str,
+) -> set[str]:
+    """Optimizer allowlist for one fix command, derived only from the selection.
+
+    - ``chamfer`` -> set of M2 finding_ids.
+    - ``silkscreen`` / ``gnd-vias`` -> set of designators (fix targets).
+    """
+    out: set[str] = set()
+    for f in findings:
+        if f.finding_id not in selection.selected or f.fix_command != command:
+            continue
+        if command == "chamfer":
+            out.add(f.finding_id)
+        elif command == "silkscreen":
+            out.add(str(f.before_state.get("designator") or f.target_ids[-1]))
+        elif command == "gnd-vias":
+            des = str(f.before_state.get("fix_designator") or "")
+            if des:
+                out.add(des)
+    return out
+
+
+def findings_for_designator(findings: list[Finding], designator: str, command: str | None = None) -> list[Finding]:
+    """Selected findings whose fix target is this designator (for action mapping)."""
+    return [
+        f for f in findings
+        if (command is None or f.fix_command == command)
+        and (str(f.before_state.get("designator") or "") == designator
+             or str(f.before_state.get("fix_designator") or "") == designator)
+    ]
