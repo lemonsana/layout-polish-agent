@@ -30,6 +30,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from layout_polish.checkers.layer_roles import identify_layer_roles  # noqa: E402
+from layout_polish.checkers.power_graph import MIL_TO_MM  # noqa: E402
 from layout_polish.checkers.split_plane_audit import _classify_signal  # noqa: E402
 from layout_polish.parser.eprj3_loader import (  # noqa: E402
     PcbModel,
@@ -81,6 +82,58 @@ class TestLayerRolesSamples(unittest.TestCase):
             self.assertAlmostEqual(
                 table.reference_map[1][0]["dielectric_mil"] or 0.0, 59.449, delta=0.01, msg=name
             )
+
+
+class TestRoleTableUnchangedByWidthEvidence(unittest.TestCase):
+    """§13 regression: width evidence must not change any role decision.
+
+    Full role tables for the 10 runnable boards (3 samples + 5 Lin Hai +
+    2 synthetic benchmarks), compared against the Phase 2 baseline
+    (PHASE2-REPORT §3.1). That report tabulates 26 layer roles
+    explicitly (the dual-gnd benchmark's L1/L2 SIGNAL roles are not
+    tabulated there); this test asserts all 28 layer entries, which
+    covers the 26.
+    """
+
+    def test_samples_and_benchmarks_unchanged(self) -> None:
+        expected_samples = {1: "MIXED_SIGNAL_POUR", 2: "MIXED_SIGNAL_POUR"}
+        for name in SAMPLES:
+            pcb = load_pcb_file(ROOT / "samples" / name / "pcb" / "PCB1.epcb2")
+            self.assertEqual(_roles(identify_layer_roles(pcb)), expected_samples, name)
+        self.assertEqual(
+            _roles(identify_layer_roles(_build_four_layer_high_density_board())),
+            {1: "SIGNAL", 15: "GROUND_PLANE", 16: "POWER_PLANE", 2: "SIGNAL"},
+        )
+        self.assertEqual(
+            _roles(identify_layer_roles(_build_four_layer_high_density_board(dual_gnd_planes=True))),
+            {1: "SIGNAL", 15: "GROUND_PLANE", 16: "MIXED_POWER_GND", 2: "SIGNAL"},
+        )
+
+    def test_width_alone_cannot_flip_a_role(self) -> None:
+        """Two boards identical except for track width must get identical roles.
+
+        Unit-level proof that `_decide_role` never reads the §13 width
+        evidence: 8 mil traces vs 80 mil traces, same geometry, same roles.
+        """
+        def build(width_mil: float) -> PcbModel:
+            return PcbModel(
+                pcb_path=Path("hand.epcb2"),
+                title="hand",
+                tracks=[
+                    TrackSegment(f"t{i}", "SIG_A", 1, i * 100.0, 0.0, i * 100.0 + 90.0, 0.0, width_mil)
+                    for i in range(12)
+                ],
+                board_outline=[["R", 0.0, 1000.0, 1000.0, 1000.0, 0, 0]],
+                active_copper_layers=[1, 2],
+            )
+        thin = identify_layer_roles(build(8.0))
+        wide = identify_layer_roles(build(80.0))
+        self.assertEqual(_roles(thin), _roles(wide))
+        self.assertEqual(thin.layers[1].role, "SIGNAL")
+        # ...while the width evidence itself does record the difference.
+        self.assertEqual(thin.layers[1].evidence["track_width_by_class"]["SIGNAL"]["max_mm"], 0.203)
+        self.assertEqual(wide.layers[1].evidence["track_width_by_class"]["SIGNAL"]["max_mm"], 2.032)
+        self.assertIsNone(thin.layers[1].evidence["max_power_trace_mm"])
 
 
 class TestLayerRolesBenchmark(unittest.TestCase):
@@ -191,6 +244,91 @@ class TestLayerRolesLinhai(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
+
+    def test_linhai_role_tables_unchanged(self) -> None:
+        """§13 regression: width evidence must not change any Lin Hai role."""
+        expected = {
+            "主控板V2.1-4层": {
+                1: "MIXED_SIGNAL_POUR", 2: "MIXED_POWER_GND",
+                15: "MIXED_GND_ROUTING", 16: "MIXED_GND_ROUTING",
+            },
+            "电源板V2.0": {
+                1: "GROUND_PLANE_CUT", 2: "MIXED_SIGNAL_POUR",
+                15: "UNUSED_DECLARED", 16: "UNUSED_DECLARED",
+            },
+            "顶盖板V2.0": {1: "GROUND_PLANE", 2: "MIXED_SIGNAL_POUR"},
+            "USB小板": {1: "MIXED_SIGNAL_POUR", 2: "GROUND_PLANE"},
+            "USB小板_1": {1: "MIXED_SIGNAL_POUR", 2: "GROUND_PLANE"},
+        }
+        for title, roles in expected.items():
+            table = identify_layer_roles(self.by_title[title])
+            self.assertEqual(_roles(table), roles, title)
+
+    def test_main_board_l15_width_by_class(self) -> None:
+        """§13.3.1: L15's 58 segments >=1 mm are all power nets; 112 signal
+        segments are all 0.13 mm. Width separates net classes, not layers."""
+        main = self.by_title["主控板V2.1-4层"]
+        table = identify_layer_roles(main)
+        l15 = table.layers[15].evidence
+        width = l15["track_width_by_class"]
+        self.assertEqual(width["POWER"]["n_segments"], 58)
+        self.assertEqual(width["POWER"]["median_mm"], 2.0)
+        self.assertEqual(width["POWER"]["max_mm"], 2.0)
+        self.assertEqual(width["SIGNAL"]["n_segments"], 112)
+        self.assertEqual(width["SIGNAL"]["median_mm"], 0.13)
+        self.assertEqual(width["SIGNAL"]["max_mm"], 0.13)
+        self.assertNotIn("GROUND", width)  # no GND tracks on L15
+        self.assertEqual(l15["max_power_trace_mm"], 2.0)
+        # Direct track scan: every >=1 mm segment on L15 is a power net,
+        # and 4V5 reaches 2.0 mm (L-12: 4V5 runs 2 mm wide on a GND layer).
+        wide = [
+            s for s in main.tracks
+            if s.layer_id == 15 and s.width * MIL_TO_MM >= 1.0
+        ]
+        self.assertEqual(len(wide), 58)
+        self.assertEqual(
+            {s.net_name for s in wide}, {"3V3_MCU", "4V5", "F5V"}
+        )
+        for seg in wide:
+            self.assertEqual(table.net_roles[seg.net_name].role, "POWER", seg.net_name)
+        four_v5 = [s for s in main.tracks if s.layer_id == 15 and s.net_name == "4V5"]
+        self.assertEqual(max(round(s.width * MIL_TO_MM, 3) for s in four_v5), 2.0)
+        self.assertEqual(
+            sum(1 for s in four_v5 if round(s.width * MIL_TO_MM, 3) == 2.0), 35
+        )
+
+    def test_main_board_l2_length_share_beats_count_share(self) -> None:
+        """§13.3.1: L2 12V is 56.6% of track length but only 42.9% by count."""
+        main = self.by_title["主控板V2.1-4层"]
+        table = identify_layer_roles(main)
+        l2 = table.layers[2].evidence
+        power = l2["track_width_by_class"]["POWER"]
+        self.assertEqual(power["n_segments"], 9)
+        self.assertEqual(power["median_mm"], 2.0)
+        self.assertEqual(power["max_mm"], 2.0)
+        self.assertAlmostEqual(power["length_share_of_layer"], 0.566, delta=0.005)
+        self.assertAlmostEqual(power["n_segments"] / l2["track_segments"], 0.429, delta=0.005)
+        self.assertGreater(
+            power["length_share_of_layer"], power["n_segments"] / l2["track_segments"]
+        )
+        self.assertEqual(l2["max_power_trace_mm"], 2.0)
+        # L16 is the same role as L15 but has no power traces at all (§13.6).
+        l16 = table.layers[16].evidence
+        self.assertEqual(l16["track_width_by_class"]["SIGNAL"]["max_mm"], 0.3)
+        self.assertNotIn("POWER", l16["track_width_by_class"])
+        self.assertIsNone(l16["max_power_trace_mm"])
+
+    def test_power_board_width_is_empty_evidence(self) -> None:
+        """§13.3.2: the power board routes everything at 0.254 mm -- width
+        carries no power signal there; roles still come from pours."""
+        power = self.by_title["电源板V2.0"]
+        table = identify_layer_roles(power)
+        for lid in (1, 2):
+            width = table.layers[lid].evidence["track_width_by_class"]
+            for cls_stats in width.values():
+                self.assertEqual(cls_stats["max_mm"], 0.254, (lid, cls_stats))
+        self.assertIsNone(table.layers[15].evidence["max_power_trace_mm"])
+        self.assertEqual(table.layers[15].evidence["track_width_by_class"], {})
 
     def test_main_board_roles(self) -> None:
         main = self.by_title["主控板V2.1-4层"]

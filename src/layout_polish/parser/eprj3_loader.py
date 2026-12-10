@@ -358,6 +358,21 @@ class ViaItem:
     y: float
     diameter: float
     hole_diameter: float
+    # Phase 3 (multilayer): raw via-type fields retained from the VIA record.
+    # Read-only: parsed and kept, never used to guess a span. `via_type` is
+    # the file's own word ("NORMAL"/"SUTURE"; the EDA API enum is VIA:0 /
+    # BLIND:1 / SUTURE:2). `unused_inner_layers` lists inner layers the via
+    # does not use; in every real board checked so far it is empty (see
+    # checkers/cross_layer.py). New fields are trailing with defaults so
+    # existing positional construction (tests, optimizers) is unaffected,
+    # and they are never written back (LC-01: via creation is EDA-rejected).
+    via_type: str = ""
+    unused_inner_layers: list[int] = field(default_factory=list)
+    # Declared span (KiCad `(layers ...)`; limitations item 8): the model
+    # copper ids the file states this via spans, in physical order. Empty
+    # means "not declared" (every EDA-loaded via): `via_span` then falls
+    # back to the viaType/unusedInnerLayers logic, unchanged.
+    declared_layers: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -732,7 +747,19 @@ def _on_pcb_arc(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[s
 
 
 def _on_pcb_via(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
-    """Apply one PCB VIA record to the model under construction."""
+    """Apply one PCB VIA record to the model under construction.
+
+    Phase 3: `viaType` / `unusedInnerLayers` are retained verbatim (read-only).
+    They are the only type clues the file carries; no span is inferred here.
+    """
+    raw_unused = data.get("unusedInnerLayers") or []
+    unused: list[int] = []
+    if isinstance(raw_unused, (list, tuple)):
+        for value in raw_unused:
+            try:
+                unused.append(int(value))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
     model.vias.append(
         ViaItem(
             via_id=rec_id,
@@ -741,6 +768,8 @@ def _on_pcb_via(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[s
             y=float(data.get("centerY", 0.0) or 0.0),
             diameter=float(data.get("viaDiameter", 24.0) or 24.0),
             hole_diameter=float(data.get("holeDiameter", 12.0) or 12.0),
+            via_type=str(data.get("viaType") or "").strip(),
+            unused_inner_layers=unused,
         )
     )
 

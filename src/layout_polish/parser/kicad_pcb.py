@@ -1,0 +1,724 @@
+"""Read-only KiCad `.kicad_pcb` -> `PcbModel` adapter (limitations item 8).
+
+This is the smallest useful step toward the RESEARCH.md P0 blocker (no
+KiCad import path): a stdlib-only reader for the KiCad S-expression board
+format, sufficient to extract layers, stackup, traces, vias, zones
+(pours) and footprint pads into the project's existing `PcbModel`, so the
+read-only role module (`checkers.layer_roles`) and cross-layer topology
+module (`checkers.cross_layer`) can run on a KiCad board.
+
+Scope -- what is converted:
+- `general/thickness`, `layers`, `setup/stackup` (copper / dielectric /
+  mask / silk / paste, thickness, material, epsilon_r, loss tangent);
+- `segment` (start/end, width, layer, net);
+- `via` (position, size, drill, layer list, net, optional `(type ...)`);
+- `zone` (net, layer, priority, outline polygon, `filled_polygon` rings);
+- `footprint` / `pad` (reference, position, rotation, pad centres, nets);
+- board outline from `gr_rect` / `gr_poly` on `Edge.Cuts`.
+
+Scope -- what is NOT converted (counted in `KicadParseReport`, never
+silently dropped):
+- track `arc` items, `gr_line` / `gr_arc` / `gr_circle` outlines,
+  `dimension`, `gr_text` and any other top-level head (counted per head);
+- footprint graphics (`fp_line`, `fp_rect`, `fp_text`, `fp_circle`,
+  `fp_poly`, `fp_arc`), 3-D `model` blocks, schematic metadata;
+- zone fill settings (`hatch`, `connect_pads`, `min_thickness`, thermal
+  settings): the filled geometry is converted, the settings are not;
+- custom-pad `primitives` shapes: the pad centre/size convert, the
+  custom copper shape does not (4 pads on the ErdemA33 board).
+
+Honest limits, recorded in the report rather than guessed:
+- KiCad files carry NO top-level net list (verified on the ErdemA33
+  board): `pcb.nets` is the set of net names seen on segments, vias,
+  zones and pads.
+- KiCad coordinates are millimetres, Y-down in the file. The adapter
+  scales mm -> mil and preserves file coordinates verbatim (no Y flip):
+  every module fed from here (role identification, cross-layer topology)
+  uses only distances, areas and containment, which are flip-invariant.
+  Ground-truth coordinates in TEST-4L-STM32F405FC.md are file
+  coordinates, so they compare directly.
+- A KiCad `filled_polygon` ring already encodes its clearance holes as
+  bridged detours in the single ring, so the ring's shoelace area IS the
+  net filled area; it is stored as `(outer, holes=[])`, not split into
+  outer + holes (there is no separate hole ring in the file to split).
+- Via span is DECLARED by the file: a KiCad via's `(layers ...)` list
+  states its start/end layers, so the adapter fills
+  `ViaItem.declared_layers` (model copper ids, physical order) and the
+  topology module records `span_basis="declared_layers"`. `via_type` is
+  derived from the same list (full span -> `"NORMAL"`, otherwise
+  `"BLIND"` / `"BURIED"`), overridden by an explicit `(type ...)` token
+  when present.
+- Pad world positions mirror local X for `B.Cu` footprints, then rotate
+  by the footprint angle with KiCad's board-view convention (the
+  transpose of the usual matrix in Y-down file coordinates); the
+  rotation convention is validated empirically in
+  `tests/test_kicad_erdem.py` by pad/track endpoint coincidence.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from layout_polish.parser import kicad_sexpr as sx
+from layout_polish.parser.eprj3_loader import (
+    ComponentItem,
+    CopperPour,
+    PadWorld,
+    PcbModel,
+    TrackSegment,
+    ViaItem,
+)
+from layout_polish.parser.stackup import Stackup, StackupLayer
+
+MM_TO_MIL = 1.0 / 0.0254
+
+# Copper layers, physical (top-to-bottom) order: first -> 1 (Top), last ->
+# 2 (Bottom), inners -> 15, 16, ... -- the same ids the EDA loader uses
+# (Lin Hai 4-layer boards are [1, 15, 16, 2]).
+_INNER_COPPER_IDS = tuple(range(15, 47))
+
+# Top-level heads that carry no copper and are ignored by design.
+_METADATA_TOP_LEVEL = frozenset(
+    {"version", "generator", "generator_version", "general", "paper", "layers", "setup", "embedded_fonts"}
+)
+
+# Child heads consumed as fields (not copper constructs) inside each type.
+_SEGMENT_FIELDS = frozenset({"start", "end", "width", "layer", "net", "uuid"})
+_VIA_FIELDS = frozenset({"at", "size", "drill", "layers", "layers_locked", "net", "uuid", "type", "remove_unused_layers", "zone_layer"})
+_ZONE_FIELDS = frozenset(
+    {"net", "layer", "uuid", "priority", "polygon", "filled_polygon",
+     "hatch", "connect_pads", "min_thickness", "fill", "tstamp", "locked"}
+)
+_FOOTPRINT_FIELDS = frozenset(
+    {"layer", "uuid", "at", "descr", "tags", "property", "path", "sheetname",
+     "sheetfile", "units", "attr", "duplicate_pad_numbers_are_jumpers",
+     "embedded_fonts", "model", "fp_line", "fp_rect", "fp_text", "fp_circle",
+     "fp_poly", "fp_arc", "pad", "tstamp", "locked", "solder_mask_margin"}
+)
+_PAD_FIELDS = frozenset(
+    {"at", "size", "layers", "net", "uuid", "drill", "remove_unused_layers",
+     "pinfunction", "pintype", "roundrect_rratio", "solder_mask_margin",
+     "options", "primitives", "property", "tstamp", "locked", "zone_layer",
+     "thermal_bridge_angle", "thermal_gap", "chamfer", "die_length"}
+)
+
+# Nested heads inside a footprint that are graphics/metadata, not copper.
+# Counted in the report, never converted.
+_FOOTPRINT_NON_COPPER = frozenset(
+    {"fp_line", "fp_rect", "fp_text", "fp_circle", "fp_poly", "fp_arc",
+     "model", "descr", "tags", "path", "sheetname", "sheetfile", "units",
+     "attr", "duplicate_pad_numbers_are_jumpers", "embedded_fonts"}
+)
+
+
+class KicadPcbError(ValueError):
+    """The file is not a readable KiCad board, or has no usable copper."""
+
+
+@dataclass
+class KicadParseReport:
+    """What the adapter converted, skipped and left unparsed (all counted)."""
+
+    source_name: str
+    kicad_version: int | None = None
+    generator: str | None = None
+    thickness_mm: float | None = None
+    stackup_total_mm: float | None = None
+    copper_layer_map: dict[str, int] = field(default_factory=dict)
+    layer_order_source: str = "unknown"  # "stackup" | "layers-list"
+    net_list_present: bool = False
+    converted: dict[str, int] = field(default_factory=dict)
+    skipped: dict[str, int] = field(default_factory=dict)
+    unparsed_top_level: dict[str, int] = field(default_factory=dict)
+    unconverted_nested: dict[str, int] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_name": self.source_name,
+            "kicad_version": self.kicad_version,
+            "generator": self.generator,
+            "thickness_mm": self.thickness_mm,
+            "stackup_total_mm": self.stackup_total_mm,
+            "copper_layer_map": dict(self.copper_layer_map),
+            "layer_order_source": self.layer_order_source,
+            "net_list_present": self.net_list_present,
+            "converted": dict(self.converted),
+            "skipped": dict(self.skipped),
+            "unparsed_top_level": dict(self.unparsed_top_level),
+            "unconverted_nested": dict(self.unconverted_nested),
+            "warnings": list(self.warnings),
+        }
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _bump(counter: dict[str, int], key: str, n: int = 1) -> None:
+    counter[key] = counter.get(key, 0) + n
+
+
+def _warn(report: KicadParseReport, message: str) -> None:
+    if len(report.warnings) < 20:
+        report.warnings.append(message)
+
+
+def _xy_atoms(node: list | None) -> tuple[float, float] | None:
+    if node is None or len(node) < 3:
+        return None
+    x, y = _as_float(node[1]), _as_float(node[2])
+    if x is None or y is None:
+        return None
+    return (x, y)
+
+
+def _single_atom(node: list | None) -> str | None:
+    if node is None or len(node) < 2 or not isinstance(node[1], str):
+        return None
+    return node[1]
+
+
+def _rotate_local_to_world(
+    cx: float, cy: float, angle_deg: float, lx: float, ly: float, bottom: bool
+) -> tuple[float, float]:
+    """Footprint-local -> board coords; mirrors local X on B.Cu first.
+
+    KiCad angles are counter-clockwise in the board-view frame, while the
+    file's coordinates are Y-down, so in file coordinates the rotation is
+    the transpose of the usual matrix (``x' = lx*cos + ly*sin``,
+    ``y' = -lx*sin + ly*cos``). Validated empirically on the ErdemA33
+    board: 360/440 netted pads coincide with a same-net track endpoint
+    with this convention vs 207/440 with the untransposed one; the 80
+    remaining pads are pour-connected (GND/power) or unconnected, not
+    rotation errors (see tests/test_kicad_erdem.py). This is NOT the same
+    convention as `eprj3_loader._rotate_local_to_world` (EDA files are
+    Y-up); do not "fix" it to match.
+    """
+    if bottom:
+        lx = -lx
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    return (cx + lx * ca + ly * sa, cy - lx * sa + ly * ca)
+
+
+def _copper_layer_order(root: list, report: KicadParseReport) -> list[str]:
+    """Copper layer names, top-to-bottom. Stackup order wins; layers-list order is the fallback.
+
+    Never inferred from KiCad layer ids (prompt section II.4).
+    """
+    setup = sx.first_child(root, "setup")
+    if setup is not None:
+        stackup = sx.first_child(setup, "stackup")
+        if stackup is not None:
+            names = [
+                layer[1]
+                for layer in sx.children(stackup, "layer")
+                if len(layer) >= 2 and isinstance(layer[1], str) and layer[1].endswith(".Cu")
+            ]
+            if names:
+                report.layer_order_source = "stackup"
+                return names
+    layers_node = sx.first_child(root, "layers")
+    names = []
+    if layers_node is not None:
+        for entry in layers_node[1:]:
+            if isinstance(entry, list) and len(entry) >= 3 and isinstance(entry[1], str):
+                if entry[1].endswith(".Cu"):
+                    names.append(entry[1])
+    if names:
+        report.layer_order_source = "layers-list"
+    return names
+
+
+def _map_copper_layers(names: list[str]) -> dict[str, int]:
+    """KiCad copper name -> project model id (first 1, last 2, inners 15+)."""
+    mapping: dict[str, int] = {}
+    for idx, name in enumerate(names):
+        if idx == 0:
+            mapping[name] = 1
+        elif idx == len(names) - 1:
+            mapping[name] = 2
+        else:
+            mapping[name] = _INNER_COPPER_IDS[idx - 1]
+    return mapping
+
+
+def _build_stackup(root: list, copper_map: dict[str, int], report: KicadParseReport) -> Stackup:
+    """Build the declared `Stackup` from `(setup (stackup ...))`."""
+    setup = sx.first_child(root, "setup")
+    stackup_node = sx.first_child(setup, "stackup") if setup is not None else None
+    if stackup_node is None:
+        return Stackup(completeness="unknown", missing=["no (setup (stackup ...)) block in file"])
+    layers: list[StackupLayer] = []
+    missing: list[str] = []
+    total_mm = 0.0
+    total_known = True
+    kind_by_type = {
+        "copper": "copper",
+        "core": "dielectric",
+        "prepreg": "dielectric",
+        "top solder mask": "solder_mask",
+        "bottom solder mask": "solder_mask",
+        "top silk screen": "silkscreen",
+        "bottom silk screen": "silkscreen",
+        "top solder paste": "paste",
+        "bottom solder paste": "paste",
+    }
+    for z_index, entry in enumerate(sx.children(stackup_node, "layer")):
+        name = entry[1] if len(entry) >= 2 and isinstance(entry[1], str) else f"layer-{z_index}"
+        type_raw = _single_atom(sx.first_child(entry, "type"))
+        thickness = _as_float(_single_atom(sx.first_child(entry, "thickness")))
+        material = _single_atom(sx.first_child(entry, "material"))
+        epsilon_r = _as_float(_single_atom(sx.first_child(entry, "epsilon_r")))
+        loss = _as_float(_single_atom(sx.first_child(entry, "loss_tangent")))
+        kind = kind_by_type.get((type_raw or "").lower(), "other")
+        layer_id = copper_map.get(name) if kind == "copper" else None
+        # Completeness (Stackup contract) only requires copper + dielectric
+        # layers to carry a thickness: silk / paste / mask entries without
+        # one are normal in KiCad, not missing data. The total sums every
+        # thickness present (mask included: 2 x 0.01 mm on this board).
+        if kind in ("copper", "dielectric") and (thickness is None or thickness <= 0):
+            missing.append(f"stackup layer {name!r}: missing or non-positive thickness")
+            total_known = False
+        if thickness is not None and thickness > 0:
+            total_mm += thickness
+        layers.append(
+            StackupLayer(
+                phys_id=z_index,
+                kind=kind,
+                layer_id=layer_id,
+                material=material,
+                thickness_mil=(thickness * MM_TO_MIL) if thickness is not None else None,
+                z_index=z_index,
+                permittivity_raw=epsilon_r,
+                loss_tangent_raw=loss,
+                layer_type=type_raw,
+                layer_name=name,
+                use=None,
+            )
+        )
+    report.stackup_total_mm = total_mm if total_known else None
+    copper_layers = [layer.layer_id for layer in layers if layer.kind == "copper" and layer.layer_id is not None]
+    return Stackup(
+        layers=layers,
+        copper_layers=copper_layers,
+        total_thickness_mil=(total_mm * MM_TO_MIL) if total_known else None,
+        template_code=None,
+        template_status="absent",
+        completeness="complete" if not missing else "incomplete",
+        missing=missing,
+        dielectric_constant=None,
+    )
+
+
+def _pts_mil(pts_node: list | None) -> list[tuple[float, float]]:
+    """`(pts (xy x y) ...)` -> [(x, y)] in mil; skips malformed points."""
+    out: list[tuple[float, float]] = []
+    if pts_node is None:
+        return out
+    for xy in sx.children(pts_node, "xy"):
+        pt = _xy_atoms(xy)
+        if pt is not None:
+            out.append((pt[0] * MM_TO_MIL, pt[1] * MM_TO_MIL))
+    return out
+
+
+def _convert_segment(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> TrackSegment | None:
+    start = _xy_atoms(sx.first_child(node, "start"))
+    end = _xy_atoms(sx.first_child(node, "end"))
+    width = _as_float(_single_atom(sx.first_child(node, "width")))
+    layer_name = _single_atom(sx.first_child(node, "layer"))
+    net = _single_atom(sx.first_child(node, "net"))
+    if start is None or end is None or width is None:
+        _warn(report, f"segment #{idx}: missing start/end/width, skipped")
+        _bump(report.skipped, "segment_missing_geometry")
+        return None
+    if layer_name is None or layer_name not in copper_map:
+        _warn(report, f"segment #{idx}: layer {layer_name!r} is not a mapped copper layer, skipped")
+        _bump(report.skipped, "segment_unknown_layer")
+        return None
+    if net is None:
+        _warn(report, f"segment #{idx}: missing net, skipped")
+        _bump(report.skipped, "segment_missing_net")
+        return None
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"seg-{idx}"
+    return TrackSegment(
+        line_id=uuid,
+        net_name=net,
+        layer_id=copper_map[layer_name],
+        x1=start[0] * MM_TO_MIL,
+        y1=start[1] * MM_TO_MIL,
+        x2=end[0] * MM_TO_MIL,
+        y2=end[1] * MM_TO_MIL,
+        width=width * MM_TO_MIL,
+    )
+
+
+def _convert_via(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> ViaItem | None:
+    at = _xy_atoms(sx.first_child(node, "at"))
+    size = _as_float(_single_atom(sx.first_child(node, "size")))
+    drill = _as_float(_single_atom(sx.first_child(node, "drill")))
+    layers = sx.child_atoms(node, "layers")
+    net = _single_atom(sx.first_child(node, "net"))
+    if at is None or size is None or drill is None:
+        _warn(report, f"via #{idx}: missing at/size/drill, skipped")
+        _bump(report.skipped, "via_missing_geometry")
+        return None
+    if not layers:
+        _warn(report, f"via #{idx}: missing layers list, skipped")
+        _bump(report.skipped, "via_missing_layers")
+        return None
+    declared = [copper_map[name] for name in layers if name in copper_map]
+    if not declared:
+        _warn(report, f"via #{idx}: layers {layers!r} contain no mapped copper layer, skipped")
+        _bump(report.skipped, "via_unknown_layers")
+        return None
+    if net is None:
+        _warn(report, f"via #{idx}: missing net, skipped")
+        _bump(report.skipped, "via_missing_net")
+        return None
+    raw_type = _single_atom(sx.first_child(node, "type"))
+    # Physical order for span purposes: top, inners in order, bottom.
+    ordered_copper = [copper_map[n] for n in _copper_names_in_order(copper_map)]
+    # KiCad's `(layers ...)` names the via's ENDPOINT layers only: the
+    # span is the contiguous copper range between them, not the two names.
+    # ("F.Cu" "B.Cu") on a 4-layer board spans [1, 15, 16, 2], not [1, 2];
+    # recording only the endpoints would silently drop the inner layers
+    # from the span and from pour-contact judgement.
+    first = min(ordered_copper.index(lid) for lid in declared)
+    last = max(ordered_copper.index(lid) for lid in declared)
+    declared_span = ordered_copper[first : last + 1]
+    if raw_type is not None:
+        via_type = raw_type
+    elif declared_span == ordered_copper:
+        via_type = "NORMAL"
+    elif ordered_copper[0] in declared_span or ordered_copper[-1] in declared_span:
+        via_type = "BLIND"
+    else:
+        via_type = "BURIED"
+    unused = [lid for lid in ordered_copper if lid not in set(declared_span)]
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"via-{idx}"
+    return ViaItem(
+        via_id=uuid,
+        net_name=net,
+        x=at[0] * MM_TO_MIL,
+        y=at[1] * MM_TO_MIL,
+        diameter=size * MM_TO_MIL,
+        hole_diameter=drill * MM_TO_MIL,
+        via_type=via_type,
+        unused_inner_layers=unused,
+        declared_layers=declared_span,
+    )
+
+
+def _copper_names_in_order(copper_map: dict[str, int]) -> list[str]:
+    """KiCad copper names in physical order: Top (1), inners (15..), Bottom (2)."""
+    return sorted(copper_map, key=lambda n: (0 if copper_map[n] == 1 else (2 if copper_map[n] == 2 else 1), copper_map[n]))
+
+
+def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> CopperPour | None:
+    net = _single_atom(sx.first_child(node, "net"))
+    layer_name = _single_atom(sx.first_child(node, "layer"))
+    if net is None or layer_name is None or layer_name not in copper_map:
+        _warn(report, f"zone #{idx}: missing net/layer or non-copper layer {layer_name!r}, skipped")
+        _bump(report.skipped, "zone_missing_net_or_layer")
+        return None
+    polygon = sx.first_child(node, "polygon")
+    outline = _pts_mil(sx.first_child(polygon, "pts") if polygon is not None else None)
+    if len(outline) < 3:
+        _warn(report, f"zone #{idx} ({net} on {layer_name}): outline has <3 points, skipped")
+        _bump(report.skipped, "zone_bad_outline")
+        return None
+    filled: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
+    for filled_node in sx.children(node, "filled_polygon"):
+        ring = _pts_mil(sx.first_child(filled_node, "pts"))
+        if len(ring) >= 3:
+            filled.append((ring, []))
+    if not filled:
+        _bump(report.skipped, "zone_without_filled_polygon")
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"zone-{idx}"
+    # EDA-compatible path: one "L" subpath of numeric pairs (see
+    # geometry2d._iter_pour_polygons). Only a fallback -- filled_regions
+    # above is the primary geometry.
+    flat = ["L"]
+    for x, y in outline:
+        flat.extend([x, y])
+    return CopperPour(
+        pour_id=uuid,
+        net_name=net,
+        layer_id=copper_map[layer_name],
+        name=net,
+        path=[flat],
+        filled_regions=filled,
+    )
+
+
+def _convert_pad(
+    node: list, comp: ComponentItem, fp_x: float, fp_y: float, fp_angle: float,
+    bottom: bool, copper_map: dict[str, int], report: KicadParseReport,
+) -> PadWorld | None:
+    pad_num = node[1] if len(node) >= 2 and isinstance(node[1], str) else ""
+    pad_type = node[2] if len(node) >= 3 and isinstance(node[2], str) else ""
+    at = _xy_atoms(sx.first_child(node, "at"))
+    size = sx.first_child(node, "size")
+    size_xy = _xy_atoms(size) if size is not None else None
+    layers = sx.child_atoms(node, "layers")
+    if at is None or size_xy is None:
+        _warn(report, f"pad {pad_num!r} on {comp.designator}: missing at/size, skipped")
+        _bump(report.skipped, "pad_missing_geometry")
+        return None
+    layer_id: int | None = None
+    is_through_hole = pad_type in ("thru_hole", "np_thru_hole")
+    if "F.Cu" in layers:
+        layer_id = copper_map.get("F.Cu", 1)
+    elif "B.Cu" in layers:
+        layer_id = copper_map.get("B.Cu", 2)
+    elif "*.Cu" in layers:
+        layer_id = copper_map.get("F.Cu", 1)  # nominal top; is_through_hole=True
+    if layer_id is None:
+        _warn(report, f"pad {pad_num!r} on {comp.designator}: no copper layer in {layers!r}, skipped")
+        _bump(report.skipped, "pad_no_copper_layer")
+        return None
+    if sx.first_child(node, "primitives") is not None:
+        _bump(report.skipped, "custom_pad_primitives_not_converted")
+    wx, wy = _rotate_local_to_world(fp_x, fp_y, fp_angle, at[0], at[1], bottom)
+    drill_node = sx.first_child(node, "drill")
+    hole_w = hole_h = 0.0
+    if drill_node is not None:
+        nums = [_as_float(a) for a in drill_node[1:] if isinstance(a, str)]
+        nums = [v for v in nums if v is not None]
+        if nums:
+            hole_w = nums[0] * MM_TO_MIL
+            hole_h = (nums[1] if len(nums) > 1 else nums[0]) * MM_TO_MIL
+    at_node = sx.first_child(node, "at")
+    local_rot = _as_float(at_node[3]) if at_node is not None and len(at_node) > 3 else 0.0
+    world_angle = (fp_angle - local_rot) % 360.0 if bottom else (fp_angle + (local_rot or 0.0)) % 360.0
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"pad-{comp.designator}-{pad_num}"
+    return PadWorld(
+        component_id=comp.comp_id,
+        designator=comp.designator,
+        pad_id=uuid,
+        pad_num=pad_num,
+        net_name=_single_atom(sx.first_child(node, "net")) or "",
+        layer_id=layer_id,
+        x=wx * MM_TO_MIL,
+        y=wy * MM_TO_MIL,
+        width=size_xy[0] * MM_TO_MIL,
+        height=size_xy[1] * MM_TO_MIL,
+        is_through_hole=is_through_hole,
+        angle=world_angle,
+        hole_width=hole_w,
+        hole_height=hole_h,
+    )
+
+
+def _convert_footprint(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> ComponentItem | None:
+    layer_name = _single_atom(sx.first_child(node, "layer"))
+    at = _xy_atoms(sx.first_child(node, "at"))
+    if at is None:
+        _warn(report, f"footprint #{idx}: missing at, skipped")
+        _bump(report.skipped, "footprint_missing_at")
+        return None
+    designator = ""
+    for prop in sx.children(node, "property"):
+        if len(prop) >= 3 and prop[1] == "Reference" and isinstance(prop[2], str):
+            designator = prop[2]
+            break
+    bottom = layer_name == "B.Cu"
+    if layer_name == "F.Cu":
+        layer_id = copper_map.get("F.Cu", 1)
+    elif bottom:
+        layer_id = copper_map.get("B.Cu", 2)
+    else:
+        layer_id = copper_map.get(layer_name, 1) if layer_name in copper_map else 1
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"fp-{idx}"
+    fp_angle = 0.0
+    at_node = sx.first_child(node, "at")
+    if at_node is not None and len(at_node) > 3:
+        fp_angle = _as_float(at_node[3]) or 0.0
+    comp = ComponentItem(
+        comp_id=uuid,
+        designator=designator,
+        footprint_uuid=uuid,
+        layer_id=layer_id,
+        x=at[0] * MM_TO_MIL,
+        y=at[1] * MM_TO_MIL,
+        angle=fp_angle,
+    )
+    for child in node[1:]:
+        if not isinstance(child, list):
+            continue
+        h = sx.head(child)
+        if h == "pad":
+            pad = _convert_pad(child, comp, at[0], at[1], fp_angle, bottom, copper_map, report)
+            if pad is not None:
+                comp.pads.append(pad)
+        elif h in _FOOTPRINT_NON_COPPER:
+            _bump(report.unconverted_nested, h)
+        elif h not in _FOOTPRINT_FIELDS:
+            _bump(report.unconverted_nested, h or "?")
+    return comp
+
+
+def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[PcbModel, KicadParseReport]:
+    """Parse KiCad board text into `(PcbModel, KicadParseReport)`."""
+    report = KicadParseReport(source_name=source_name)
+    root = sx.parse(text)
+    if sx.head(root) != "kicad_pcb":
+        raise KicadPcbError(f"top-level head is {sx.head(root)!r}, expected 'kicad_pcb'")
+    report.kicad_version = int(_as_float(_single_atom(sx.first_child(root, "version"))) or 0) or None
+    report.generator = _single_atom(sx.first_child(root, "generator"))
+    general = sx.first_child(root, "general")
+    if general is not None:
+        report.thickness_mm = _as_float(_single_atom(sx.first_child(general, "thickness")))
+
+    copper_names = _copper_layer_order(root, report)
+    if not copper_names:
+        raise KicadPcbError("no copper layers found (no .Cu layers in stackup or layers list)")
+    copper_map = _map_copper_layers(copper_names)
+    report.copper_layer_map = dict(copper_map)
+    stackup = _build_stackup(root, copper_map, report)
+    if (
+        report.thickness_mm is not None
+        and report.stackup_total_mm is not None
+        and abs(report.thickness_mm - report.stackup_total_mm) > 0.01
+    ):
+        _warn(
+            report,
+            f"general thickness {report.thickness_mm} mm != stackup total {report.stackup_total_mm:.6f} mm",
+        )
+
+    nets: list[str] = []
+    seen_nets: set[str] = set()
+
+    def _note_net(name: str | None) -> None:
+        if name and name not in seen_nets:
+            seen_nets.add(name)
+            nets.append(name)
+
+    tracks: list[TrackSegment] = []
+    for idx, node in enumerate(sx.children(root, "segment")):
+        seg = _convert_segment(node, idx, copper_map, report)
+        if seg is not None:
+            tracks.append(seg)
+            _note_net(seg.net_name)
+        for child in node[1:]:
+            if isinstance(child, list) and sx.head(child) not in _SEGMENT_FIELDS:
+                _bump(report.unconverted_nested, f"segment:{sx.head(child)}")
+    _bump(report.converted, "segments", len(tracks))
+
+    vias: list[ViaItem] = []
+    for idx, node in enumerate(sx.children(root, "via")):
+        via = _convert_via(node, idx, copper_map, report)
+        if via is not None:
+            vias.append(via)
+            _note_net(via.net_name)
+        for child in node[1:]:
+            if isinstance(child, list) and sx.head(child) not in _VIA_FIELDS:
+                _bump(report.unconverted_nested, f"via:{sx.head(child)}")
+    _bump(report.converted, "vias", len(vias))
+
+    pours: list[CopperPour] = []
+    for idx, node in enumerate(sx.children(root, "zone")):
+        pour = _convert_zone(node, idx, copper_map, report)
+        if pour is not None:
+            pours.append(pour)
+            _note_net(pour.net_name)
+        for child in node[1:]:
+            if isinstance(child, list):
+                h = sx.head(child)
+                # Fill settings are not converted (only the geometry is).
+                if h not in _ZONE_FIELDS or h in ("hatch", "connect_pads", "min_thickness", "fill"):
+                    _bump(report.unconverted_nested, f"zone:{h}")
+    _bump(report.converted, "zones", len(pours))
+
+    components: dict[str, ComponentItem] = {}
+    for idx, node in enumerate(sx.children(root, "footprint")):
+        comp = _convert_footprint(node, idx, copper_map, report)
+        if comp is not None:
+            components[comp.comp_id] = comp
+            for pad in comp.pads:
+                _note_net(pad.net_name)
+    _bump(report.converted, "footprints", len(components))
+    _bump(report.converted, "pads", sum(len(c.pads) for c in components.values()))
+
+    # Board outline: Edge.Cuts graphics only. gr_rect -> "R" subpath,
+    # gr_poly -> "L" subpath (EDA token format, see geometry2d).
+    outline: list[Any] = []
+    for node in root[1:]:
+        if not isinstance(node, list):
+            continue
+        h = sx.head(node)
+        if h in ("segment", "via", "zone", "footprint") or h in _METADATA_TOP_LEVEL:
+            continue
+        if h == "gr_rect":
+            layer = _single_atom(sx.first_child(node, "layer"))
+            start = _xy_atoms(sx.first_child(node, "start"))
+            end = _xy_atoms(sx.first_child(node, "end"))
+            if layer == "Edge.Cuts" and start is not None and end is not None:
+                outline.append(
+                    [["R", start[0] * MM_TO_MIL, start[1] * MM_TO_MIL,
+                      (end[0] - start[0]) * MM_TO_MIL, (end[1] - start[1]) * MM_TO_MIL, 0, 0]]
+                )
+                _bump(report.converted, "outline_rects")
+            else:
+                _bump(report.skipped, "gr_rect_not_edge_cuts_or_bad_geometry")
+        elif h == "gr_poly":
+            layer = _single_atom(sx.first_child(node, "layer"))
+            pts = _pts_mil(sx.first_child(node, "pts"))
+            if layer == "Edge.Cuts" and len(pts) >= 3:
+                flat: list[Any] = ["L"]
+                for x, y in pts:
+                    flat.extend([x, y])
+                outline.append([flat])
+                _bump(report.converted, "outline_polys")
+            else:
+                _bump(report.skipped, "gr_poly_not_edge_cuts_or_bad_geometry")
+        elif h == "arc":
+            _bump(report.skipped, "arc_track_not_converted")
+        else:
+            _bump(report.unparsed_top_level, h or "?")
+    if not outline:
+        _warn(report, "no Edge.Cuts outline converted; board area will fall back to tracks/components bbox")
+
+    # Top-level (net ...) list: KiCad 8 writes nets by reference only.
+    report.net_list_present = sx.first_child(root, "net") is not None
+
+    layers_table: dict[int, dict[str, Any]] = {}
+    for name, lid in copper_map.items():
+        layer_type = "TOP" if lid == 1 else ("BOTTOM" if lid == 2 else "SIGNAL")
+        layers_table[lid] = {
+            "layerId": lid,
+            "layerName": name,
+            "layerType": layer_type,
+            "use": True,
+        }
+    ordered_copper = [copper_map[n] for n in copper_names]
+
+    model = PcbModel(
+        pcb_path=Path(source_name),
+        title=Path(source_name).stem,
+        components=components,
+        tracks=tracks,
+        vias=vias,
+        pours=pours,
+        nets=nets,
+        board_outline=outline,
+        layers=layers_table,
+        active_copper_layers=ordered_copper,
+        stackup=stackup,
+    )
+    return model, report
+
+
+def parse_kicad_pcb_file(path: str | Path) -> tuple[PcbModel, KicadParseReport]:
+    """Read a `.kicad_pcb` file (UTF-8) and parse it. Read-only; no code from the file is executed."""
+    path = Path(path)
+    return parse_kicad_pcb_text(path.read_text(encoding="utf-8"), source_name=str(path))

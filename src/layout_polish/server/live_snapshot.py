@@ -36,6 +36,33 @@ from layout_polish.parser.eprj3_loader import (
 from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_to_eprj3
 
 LIVE_PROJECT_PREFIX = "live:"
+
+# Live-side multilayer provenance (E12; LIMITATIONS-REPORT.md item 9).
+# The live side (extension iframe + bridge) has NO stackup source: the
+# extension only reads per-primitive layer ids via getState_Layer, and the
+# `pcb_Layer` API is unverified, so no live stackup, layer-role table or
+# cross-layer topology exists. A live snapshot is re-materialised as
+# `.eprj3`/`.epcb2` log files and re-loaded by the OFFLINE loader, so an
+# offline stackup may be computable from the re-materialised stream -- but
+# that is an offline conclusion about a file, not a live-verified one, and
+# whether the real live `documentSource` even carries LAYER_PHYS records is
+# unverified. Every live report surface therefore states all three fields
+# as "unknown" explicitly, instead of inheriting the offline result or
+# leaving the field absent (an absent field would let a future consumer
+# silently substitute the offline conclusion). Never default to a stackup
+# here, and never call the unverified `pcb_Layer` API to fill one in.
+LIVE_MULTILAYER_UNKNOWN: dict[str, str] = {
+    "stackup": "unknown",
+    "layer_roles": "unknown",
+    "cross_layer_topology": "unknown",
+    "reason": (
+        "E12: the live side (extension/bridge) has no stackup source and the "
+        "pcb_Layer API is unverified; no live stackup, layer-role table or "
+        "cross-layer topology is available, so offline conclusions must not "
+        "be presented as live conclusions."
+    ),
+    "source": "live",
+}
 DEFAULT_MAX_UPLOAD_BYTES = 40 * 1024 * 1024   # 40 MiB JSON HTTP body limit
 DEFAULT_MAX_DECODED_BYTES = 30 * 1024 * 1024  # 30 MiB decoded binary/text limit
 DEFAULT_MAX_EPRU_BYTES = 128 * 1024 * 1024    # 128 MiB zip-bomb guard for .epru
@@ -77,6 +104,10 @@ class LiveSnapshot:
             "stats": dict(self.stats),
             "warnings": list(self.warnings),
             "created_at": round(self.created_at, 3),
+            # Item 9 (E12): live-side stackup/roles/topology are explicitly
+            # "unknown" -- see LIVE_MULTILAYER_UNKNOWN above. A copy is
+            # returned so callers cannot mutate the shared constant.
+            "multilayer": dict(LIVE_MULTILAYER_UNKNOWN),
         }
 
 

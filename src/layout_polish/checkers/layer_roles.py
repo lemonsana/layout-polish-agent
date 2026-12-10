@@ -21,11 +21,25 @@ re-check before Phase 3 relies on them):
   rule in `power_graph.py`); a net dominates a layer's pours at >= 80%;
 - a power layer is `POWER_PLANE` when one power net holds >= 50% of the
   layer's pour area, else `SPLIT_POWER` (benchmark L16: +3V3 holds 73% ->
-  POWER_PLANE; ErdemA33 L3: four zones, largest ~37% -> SPLIT_POWER);
+  POWER_PLANE; ErdemA33 L3: four zones, largest ~37% -> SPLIT_POWER).
+  The 50% value is a MACHINE-CHECK DEFAULT ONLY (limitations chunk 1): it
+  decides what the machine infers, never what a human annotation says. A
+  human annotation overrides it -- the disagreement is reported as a
+  `RoleDisagreement`, the threshold value itself is unchanged;
 - a ground plane is continuous when its largest connected copper island
   holds >= 80% of its filled area, else `GROUND_PLANE_CUT`;
 - routing is significant when a layer's total track length reaches the
   board diagonal ("board-diagonal magnitude", §11.6.1).
+
+Human annotation (limitations chunk 1, DESIGN §12 config separation):
+`identify_layer_roles` accepts an optional `role_overrides`
+(`checkers.role_overrides.RoleOverrideFile`, JSON, stdlib only). An
+annotated layer's REPORTED role is the human role (ground truth); the
+machine inference still runs on every layer, and every disagreement is
+emitted as a structured `RoleDisagreement` carrying both sides' evidence.
+With no overrides passed, output is byte-identical to the Phase 2/3
+baseline: the `role_disagreements` key is omitted from `to_dict()` unless
+at least one disagreement exists, and no entry gains annotation fields.
 
 Connectivity note: `POURED` fill items are emitted per connected copper
 island (verified: the independent TEST-4L-LINHAI-FC "group" counts equal
@@ -43,34 +57,63 @@ digit after the volt marker (`D5V`, `4V5`, `F5V`, `3V3-BARO` on the Lin
 Hai boards) -- a known net-name fragility (ARCH-REVIEW E6/R4). The
 extension lives only in this read-only module and changes no checker;
 which pattern matched is recorded in each net entry's evidence.
+KiCad hierarchical nets add a second fragility (limitations item 8):
+names carry a leading `/` path (`/VIN`, `/+5V_SERVO`), which the
+anchored patterns never match -- on the ErdemA33 board that left the
+whole In2 power layer `UNKNOWN` until classification stripped the path
+prefix (`_base_net_name`). The file name is kept verbatim in the model;
+only classification sees the last path component.
+
+Trace-width evidence (DESIGN-DISPATCH-BY-LAYER.md §13, evidence only):
+`_layer_stats` also records per-net-class track-width statistics
+(`track_width_by_class`, keyed POWER / GROUND / SIGNAL) plus
+`max_power_trace_mm`, from `TrackSegment.width` (mil) on LINE/ARC
+records. Width is evidence only -- `_decide_role` never reads it, and
+no role can change because of it (a dedicated regression test re-runs
+the role table over all 10 runnable boards). Two deliberate limits:
+- Length share (`length_share_of_layer`) is the preferred metric, not
+  segment-count share: wide power traces are usually also long, so the
+  count share understates them (Lin Hai main L2: 12V is 42.9% by count
+  but 56.6% by length).
+- The overall (all-class) median width is NOT recorded as evidence: on
+  the Lin Hai board it is 0.13 mm on every layer, dominated by signal
+  traces, and has no discriminating power.
+- The >=1 mm / >=2 mm widths that appear in the Lin Hai main board
+  (4V5 2.0 mm, 12V 2.0 mm) are calibrated on that one board family
+  only. They are NOT cross-board universal thresholds and must never be
+  written into decision logic; this module records raw widths and lets
+  the reviewer apply thresholds, if any, per board family.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
 from layout_polish.checkers.copper_index import deduplicate_layer_regions
 from layout_polish.checkers.power_graph import GND_NET_RE, MIL_TO_MM, POWER_NET_RE
+from layout_polish.checkers.role_overrides import (
+    LAYER_ROLES,
+    RoleOverrideFile,
+    validate_override_layers,
+)
 from layout_polish.checkers.split_plane_audit import _classify_signal
 from layout_polish.optimizers.geometry2d import polygon_area, pour_path_bbox
 from layout_polish.parser.eprj3_loader import PcbModel
 from layout_polish.parser.stackup import Stackup
 
-# Calibrated thresholds (see module docstring).
+# Calibrated thresholds (see module docstring). POWER_SINGLE_NET_SHARE is a
+# MACHINE-CHECK DEFAULT ONLY (limitations chunk 1): a human role annotation
+# overrides whatever it infers; the value itself is unchanged.
 POUR_SIGNIFICANT_FRAC = 0.20
 POUR_DOMINANT_SHARE = 0.80
 POWER_SINGLE_NET_SHARE = 0.50
 CONNECTED_FRAC = 0.80
 POUR_PRESENT_FRAC = 0.05
 
-LAYER_ROLES = (
-    "SIGNAL", "GROUND_PLANE", "GROUND_PLANE_CUT", "POWER_PLANE", "SPLIT_POWER",
-    "MIXED_SIGNAL_POUR", "MIXED_GND_ROUTING", "MIXED_POWER_GND",
-    "UNUSED_DECLARED", "UNKNOWN",
-)
 NET_ROLES = ("GROUND", "POWER", "HIGH_SPEED", "SWITCHING", "ANALOG", "CLOCK", "GENERAL")
 
 # Voltage-rail names `POWER_NET_RE` misses: an optional 1-2 letter prefix
@@ -80,16 +123,30 @@ NET_ROLES = ("GROUND", "POWER", "HIGH_SPEED", "SWITCHING", "ANALOG", "CLOCK", "G
 _VOLTAGE_RAIL_RE = re.compile(r"^(?:[+-]?|[A-Z]{1,2})?\d+V\d*(?:$|[-_]|\d)", re.I)
 
 
+def _base_net_name(net_name: str) -> str:
+    """Net name without a KiCad hierarchical path prefix, for classification only.
+
+    KiCad nets from a hierarchical schematic carry a leading `/` path
+    (`/VIN`, `/+5V_SERVO`, `/USB_DM`); the file name is kept verbatim in
+    the model (ground truth compares against it), but the anchored
+    power/ground name patterns only match the last path component. EDA
+    net names contain no `/`, so this is a no-op for every EDA board.
+    """
+    return net_name.rsplit("/", 1)[-1]
+
+
 def _is_ground_net(net_name: str) -> bool:
-    return bool(GND_NET_RE.match(net_name))
+    return bool(GND_NET_RE.match(_base_net_name(net_name)))
 
 
 def _is_power_net(net_name: str) -> bool:
-    return bool(POWER_NET_RE.match(net_name) or _VOLTAGE_RAIL_RE.match(net_name))
+    base = _base_net_name(net_name)
+    return bool(POWER_NET_RE.match(base) or _VOLTAGE_RAIL_RE.match(base))
 
 
 def _power_evidence(net_name: str) -> str:
-    if POWER_NET_RE.match(net_name):
+    base = _base_net_name(net_name)
+    if POWER_NET_RE.match(base):
         return "power_graph.POWER_NET_RE name pattern"
     return "layer_roles voltage-rail name pattern (D5V/4V5/F5V style)"
 
@@ -121,6 +178,50 @@ class NetRoleEntry:
 
 
 @dataclass
+class RoleDisagreement:
+    """Machine inference vs human annotation on one layer (limitations chunk 1).
+
+    The human role is ground truth for the reported table; this finding
+    exists so a wrong human annotation stays visible instead of being
+    hidden by the override. Both sides carry their evidence: the human
+    side its assertion metadata, the machine side the numbers that produced
+    its role (pour fractions, routing significance, decision notes).
+    """
+
+    layer_id: int
+    human_role: str
+    machine_role: str
+    human_assertion: dict[str, Any]  # asserted_by / asserted_at / note (+ source)
+    machine_evidence: dict[str, Any]  # compact summary of the machine entry
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer_id": self.layer_id,
+            "human_role": self.human_role,
+            "machine_role": self.machine_role,
+            "human_assertion": self.human_assertion,
+            "machine_evidence": self.machine_evidence,
+        }
+
+
+def _machine_evidence_summary(entry: LayerRoleEntry) -> dict[str, Any]:
+    """Compact machine evidence for a disagreement finding (both sides visible)."""
+    evidence = entry.evidence
+    return {
+        "role": entry.role,
+        "confidence": entry.confidence,
+        "pour_area_frac_of_board": {
+            net: stats["area_frac_of_board"]
+            for net, stats in evidence.get("pour_by_net", {}).items()
+        },
+        "track_segments": evidence.get("track_segments"),
+        "track_length_mm": evidence.get("track_length_mm"),
+        "routing_significant": evidence.get("routing_significant"),
+        "notes": list(evidence.get("notes", [])),
+    }
+
+
+@dataclass
 class LayerRoleTable:
     board_title: str
     stackup_status: str  # Stackup.completeness: complete | incomplete | unknown
@@ -129,6 +230,9 @@ class LayerRoleTable:
     net_roles: dict[str, NetRoleEntry] = field(default_factory=dict)
     reference_map: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # Human-vs-machine disagreements (limitations chunk 1). Empty when no
+    # overrides were passed or every annotation agreed with the machine.
+    role_disagreements: list[RoleDisagreement] = field(default_factory=list)
 
     @property
     def declared_layer_count(self) -> int | None:
@@ -139,7 +243,7 @@ class LayerRoleTable:
         return entry.role if entry is not None else "UNKNOWN"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "board_title": self.board_title,
             "stackup_status": self.stackup_status,
             "declared_copper_layers": self.declared_copper_layers,
@@ -149,6 +253,12 @@ class LayerRoleTable:
             "reference_map": {str(lid): refs for lid, refs in sorted(self.reference_map.items())},
             "notes": list(self.notes),
         }
+        # Only present when at least one disagreement exists. With no
+        # overrides passed this key is absent, so the no-annotation output
+        # is byte-identical to the Phase 2/3 baseline.
+        if self.role_disagreements:
+            payload["role_disagreements"] = [d.to_dict() for d in self.role_disagreements]
+        return payload
 
 
 def _board_bbox(pcb: PcbModel) -> tuple[float, float, float, float] | None:
@@ -229,12 +339,41 @@ def _layer_stats(pcb: PcbModel, layer_id: int) -> dict[str, Any]:
     segments = 0
     total_length_mil = 0.0
     by_track_net: dict[str, int] = {}
+    # §13 trace-width evidence: widths + lengths per net class. This is
+    # evidence only -- `_decide_role` must never read these fields.
+    _widths_by_class: dict[str, list[float]] = {}
+    _length_by_class: dict[str, float] = {}
     for seg in pcb.tracks:
         if seg.layer_id != layer_id or not seg.net_name:
             continue
         segments += 1
         total_length_mil += seg.length
         by_track_net[seg.net_name] = by_track_net.get(seg.net_name, 0) + 1
+        if _is_power_net(seg.net_name):
+            net_class = "POWER"
+        elif _is_ground_net(seg.net_name):
+            net_class = "GROUND"
+        else:
+            net_class = "SIGNAL"
+        _widths_by_class.setdefault(net_class, []).append(seg.width * MIL_TO_MM)
+        _length_by_class[net_class] = _length_by_class.get(net_class, 0.0) + seg.length
+    track_width_by_class: dict[str, dict[str, Any]] = {}
+    for net_class in ("POWER", "GROUND", "SIGNAL"):
+        widths = _widths_by_class.get(net_class)
+        if not widths:
+            continue  # class absent on this layer: no evidence, not a zero
+        class_length_mil = _length_by_class[net_class]
+        track_width_by_class[net_class] = {
+            "n_segments": len(widths),
+            "median_mm": round(statistics.median(widths), 3),
+            "max_mm": round(max(widths), 3),
+            "length_mm": round(class_length_mil * MIL_TO_MM, 1),
+            # Preferred metric (§13.7.5): length share, not count share.
+            "length_share_of_layer": (
+                round(class_length_mil / total_length_mil, 4) if total_length_mil > 0 else 0.0
+            ),
+        }
+    power_widths = _widths_by_class.get("POWER")
     return {
         "pours": pours,
         "fill_source": (
@@ -247,6 +386,8 @@ def _layer_stats(pcb: PcbModel, layer_id: int) -> dict[str, Any]:
         "track_length_mm": total_length_mil * MIL_TO_MM,
         "track_nets": len(by_track_net),
         "top_track_nets": [[n, c] for n, c in sorted(by_track_net.items(), key=lambda kv: (-kv[1], kv[0]))[:5]],
+        "track_width_by_class": track_width_by_class,
+        "max_power_trace_mm": round(max(power_widths), 3) if power_widths else None,
     }
 
 
@@ -258,7 +399,15 @@ def _decide_role(
     board_area_mil2: float,
     diagonal_mil: float,
 ) -> tuple[str, list[str]]:
-    """Decide one layer's role from its pour + track evidence. Returns (role, notes)."""
+    """Decide one layer's role from its pour + track evidence. Returns (role, notes).
+
+    Decision inputs are pour net/area/connectivity + routing significance
+    ONLY. The §13 trace-width evidence (`track_width_by_class`,
+    `max_power_trace_mm`) is present in `stats` but is NEVER read here:
+    width is evidence for the reviewer, not a decision input (a wide
+    power trace can run on a ground layer, and a whole power board can
+    route at 0.254 mm -- see DESIGN §13.4/§13.5).
+    """
     notes: list[str] = []
     pours = stats["pours"]
     total_pour = sum(net["area_mil2"] for net in pours.values())
@@ -367,6 +516,91 @@ def _reference_map(
     return ref_map
 
 
+def _apply_role_overrides(
+    layers: dict[int, LayerRoleEntry],
+    role_overrides: RoleOverrideFile,
+    stackup: Stackup,
+    notes: list[str],
+) -> list[RoleDisagreement]:
+    """Apply human annotations as ground truth over machine-inferred roles.
+
+    The machine inference has already run and its evidence is untouched:
+    each annotated entry keeps its full machine evidence, gains a
+    `human_annotation` record and a `machine_role` field, and reports the
+    human role with confidence `"human-annotated"`. Every disagreement
+    (human role != machine role, including machine `UNKNOWN`) is returned
+    as a structured finding with evidence on both sides. The reference map
+    is built after this runs, so it reads the reported (human) roles.
+    """
+    # Defense in depth: the file was validated at load time, but it may
+    # have been loaded against another board's stackup. Re-check here.
+    validate_override_layers(
+        role_overrides.overrides, stackup,
+        source_desc=f"file {role_overrides.source_path}" if role_overrides.source_path else "in-memory overrides",
+    )
+    if not role_overrides.stackup_validated:
+        notes.append(
+            "role overrides were NOT validated against a declared stackup "
+            "(stackup unknown); layer existence was checked against the "
+            "copper layer id range (1, 2, 15..46) only"
+        )
+    disagreements: list[RoleDisagreement] = []
+    for lid in sorted(role_overrides.overrides):
+        override = role_overrides.overrides[lid]
+        human_assertion: dict[str, Any] = {
+            "asserted_by": override.asserted_by,
+            "asserted_at": override.asserted_at,
+            "note": override.note,
+            "source": role_overrides.source_path,
+        }
+        entry = layers.get(lid)
+        if entry is not None:
+            machine_role = entry.role
+            machine_evidence = _machine_evidence_summary(entry)
+            entry.role = override.role
+            entry.confidence = "human-annotated"
+            entry.evidence["human_annotation"] = human_assertion
+            entry.evidence["machine_role"] = machine_role
+        else:
+            # Declared (validated) layer with no pour/track data: the
+            # machine has no evidence at all, so its role is UNKNOWN and
+            # the annotation is the only role this layer gets.
+            machine_role = "UNKNOWN"
+            machine_evidence = {
+                "role": "UNKNOWN",
+                "confidence": "unknown",
+                "pour_area_frac_of_board": {},
+                "track_segments": 0,
+                "track_length_mm": 0.0,
+                "routing_significant": False,
+                "notes": ["no pour/track data on this layer; machine inference had no evidence"],
+            }
+            layers[lid] = LayerRoleEntry(
+                layer_id=lid, role=override.role, confidence="human-annotated",
+                evidence={
+                    "human_annotation": human_assertion,
+                    "machine_role": machine_role,
+                    "machine_evidence": machine_evidence,
+                    "declared_in_stackup": True,
+                    "notes": ["layer has no pour/track data; role is the human annotation only"],
+                },
+                sources=["HUMAN_ANNOTATION"],
+            )
+        if override.role != machine_role:
+            disagreements.append(
+                RoleDisagreement(
+                    layer_id=lid, human_role=override.role, machine_role=machine_role,
+                    human_assertion=human_assertion, machine_evidence=machine_evidence,
+                )
+            )
+            notes.append(
+                f"layer {lid}: human annotation {override.role} disagrees with "
+                f"machine inference {machine_role}; human role is reported, "
+                "machine evidence is kept in the entry and the disagreement finding"
+            )
+    return disagreements
+
+
 def identify_layer_roles(
     pcb: PcbModel,
     *,
@@ -374,6 +608,7 @@ def identify_layer_roles(
     analog_nets: set[str] | None = None,
     switching_nets: set[str] | None = None,
     clock_nets: set[str] | None = None,
+    role_overrides: RoleOverrideFile | None = None,
 ) -> LayerRoleTable:
     """Build the read-only layer-role table for one PCB.
 
@@ -381,6 +616,12 @@ def identify_layer_roles(
     `check_ground_system`); when they are not provided, signal nets fall
     back to GENERAL with an explicit note. GND/POWER net roles come from
     the `power_graph` name patterns, matching the existing checkers.
+
+    `role_overrides` (optional, limitations chunk 1): human annotations
+    loaded by `role_overrides.load_role_overrides`. An annotated layer's
+    reported role is the human role; machine inference still runs and any
+    disagreement is emitted in `table.role_disagreements`. With
+    `role_overrides=None` the output is identical to the Phase 2/3 baseline.
     """
     stackup = pcb.stackup if isinstance(pcb.stackup, Stackup) else Stackup()
     notes: list[str] = []
@@ -437,6 +678,9 @@ def identify_layer_roles(
             "track_length_mm": round(stats["track_length_mm"], 1),
             "track_nets": stats["track_nets"],
             "top_track_nets": stats["top_track_nets"],
+            # §13 trace-width evidence (read-only; never a decision input).
+            "track_width_by_class": stats["track_width_by_class"],
+            "max_power_trace_mm": stats["max_power_trace_mm"],
             "board_area_mil2": round(board_area, 1),
             "board_diagonal_mm": round(diagonal * MIL_TO_MM, 1),
             "routing_significant": bool(
@@ -456,6 +700,13 @@ def identify_layer_roles(
             confidence="unknown" if role == "UNKNOWN" else "derived",
             evidence=evidence, sources=["LAYER_PHYS", "LAYER", "POUR", "POURED", "LINE", "ARC"],
         )
+
+    # Human annotations (limitations chunk 1): applied AFTER the machine
+    # inference above, BEFORE the reference map below, so the map reads the
+    # reported (human) roles. Machine evidence is untouched.
+    disagreements: list[RoleDisagreement] = []
+    if role_overrides is not None and len(role_overrides) > 0:
+        disagreements = _apply_role_overrides(layers, role_overrides, stackup, notes)
 
     all_nets = sorted(
         set(pcb.nets)
@@ -490,5 +741,5 @@ def identify_layer_roles(
     return LayerRoleTable(
         board_title=pcb.title, stackup_status=stackup.completeness,
         declared_copper_layers=declared, layers=layers, net_roles=net_roles,
-        reference_map=ref_map, notes=notes,
+        reference_map=ref_map, notes=notes, role_disagreements=disagreements,
     )

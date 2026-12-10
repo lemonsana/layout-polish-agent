@@ -187,6 +187,88 @@ class TestStackupParsing(unittest.TestCase):
         self.assertEqual(core.permittivity_raw, 4.5)
 
 
+def _jlc_stackup(copper_ids, template_code):
+    """Synthetic JLCPCB-style stackup for `copper_ids` (zIndex order).
+
+    One dielectric (phys id 361+n, "7628 RC49% 8.6mil", 8.283 mil) between
+    each pair of copper layers; outer copper 1.378 mil ("外层铜厚1oz"),
+    inner copper 0.598 mil ("内层铜厚"). `template_code` is the declared
+    JLCPCB template code (None = no template declared). Record insertion
+    order is reversed so the test proves physical order comes from zIndex,
+    not from record order. Thickness totals: 6 layers 46.563 mil, 8 layers
+    64.325 mil, 10 layers 82.087 mil.
+    """
+    phys: dict[int, dict] = {}
+    layers: dict[int, dict] = {}
+    z = 10
+    n_diel = 0
+    for i, lid in enumerate(copper_ids):
+        if i > 0:
+            did = 361 + n_diel
+            n_diel += 1
+            phys[did] = {"material": "7628 RC49% 8.6mil", "thickness": 8.283,
+                         "zIndex": z, "permittivity": 0, "lossTangent": 0}
+            layers[did] = {"layerType": "SUBSTRATE"}
+            z += 1
+        thick = 1.378 if lid in (1, 2) else 0.598
+        material = "外层铜厚1oz" if lid in (1, 2) else "内层铜厚"
+        phys[lid] = {"material": material, "thickness": thick,
+                     "zIndex": z, "permittivity": 0, "lossTangent": 0}
+        ltype = "TOP" if lid == 1 else ("BOTTOM" if lid == 2 else "SIGNAL")
+        layers[lid] = {"layerType": ltype,
+                       "layerName": "Top Layer" if lid == 1 else (
+                           "Bottom Layer" if lid == 2 else f"Inner{i}"),
+                       "use": True}
+        z += 1
+    phys = dict(reversed(list(phys.items())))
+    preference = {"preferenceConfig": template_code} if template_code else None
+    return build_stackup(phys, preference, layers)
+
+
+class TestSixEightLayerStackups(unittest.TestCase):
+    """Item 7: JLCPCB 6/8-layer templates (RESEARCH.md §4.2/§4.3).
+
+    The stackup parser records the template code verbatim and orders
+    copper by zIndex; template *matching* (M6a) is later work, not done
+    here. These are synthetic records — no real 6/8-layer board has been
+    engine-tested yet.
+    """
+
+    def test_six_layer_jlc06161h_3313(self) -> None:
+        stackup = _jlc_stackup([1, 15, 16, 17, 18, 2], "JLC06161H-3313")
+        self.assertEqual(stackup.copper_layers, [1, 15, 16, 17, 18, 2])
+        self.assertEqual(stackup.template_code, "JLC06161H-3313")
+        self.assertEqual(stackup.template_status, "declared")
+        self.assertEqual(stackup.completeness, "complete")
+        self.assertIsNone(stackup.dielectric_constant)
+        self.assertAlmostEqual(stackup.total_thickness_mil or 0.0, 46.563, delta=0.01)
+        by_id = {layer.phys_id: layer for layer in stackup.layers}
+        self.assertEqual(by_id[361].material, "7628 RC49% 8.6mil")
+        self.assertEqual(by_id[361].kind, "dielectric")
+
+    def test_eight_layer_jlc08161h_3313(self) -> None:
+        stackup = _jlc_stackup([1, 15, 16, 17, 18, 19, 20, 2], "JLC08161H-3313")
+        self.assertEqual(stackup.copper_layers, [1, 15, 16, 17, 18, 19, 20, 2])
+        self.assertEqual(stackup.template_code, "JLC08161H-3313")
+        self.assertEqual(stackup.template_status, "declared")
+        self.assertEqual(stackup.completeness, "complete")
+        self.assertIsNone(stackup.dielectric_constant)
+        self.assertAlmostEqual(stackup.total_thickness_mil or 0.0, 64.325, delta=0.01)
+
+    def test_ten_layer_stackup_parses_but_has_no_template(self) -> None:
+        """The parser is neutral about layer count: a 10-layer stackup
+        parses fine (10 copper layers, complete). The *support* decision
+        — 10 layers is above the 8-layer cap — lives in cross_layer, not
+        here, and no template code is invented for it."""
+        stackup = _jlc_stackup([1, 15, 16, 17, 18, 19, 20, 21, 22, 2], None)
+        self.assertEqual(
+            stackup.copper_layers, [1, 15, 16, 17, 18, 19, 20, 21, 22, 2])
+        self.assertEqual(stackup.completeness, "complete")
+        self.assertIsNone(stackup.template_code)
+        self.assertEqual(stackup.template_status, "absent")
+        self.assertAlmostEqual(stackup.total_thickness_mil or 0.0, 82.087, delta=0.01)
+
+
 @unittest.skipUnless(_linhai_available(), "Lin Hai .epro2 evidence file not present")
 class TestStackupLinhai(unittest.TestCase):
     @classmethod
