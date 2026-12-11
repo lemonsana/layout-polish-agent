@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish import services
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.agent.eval_matrix import add_eval_arguments, run_eval_from_args
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -71,6 +72,11 @@ def cmd_tapeout_check(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    try:
         report = services.build_audit_report(
             args.project,
             max_decouple_mm=args.max_decouple_mm,
@@ -79,6 +85,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             vendor=args.vendor,
             timeout=args.timeout,
+            constraint_sheets=store,
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -90,6 +97,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 def cmd_findings(args: argparse.Namespace) -> int:
     """List M1-M5 findings with stable finding_ids (read-only selection source)."""
+    try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     payload = services.list_findings(
         args.project,
         max_decouple_mm=args.max_decouple_mm,
@@ -97,6 +109,7 @@ def cmd_findings(args: argparse.Namespace) -> int:
         max_skew_mm=args.max_skew_mm,
         board_margin_mil=args.board_margin_mil,
         timeout=args.timeout,
+        constraint_sheets=store,
     )
     _emit(payload, args.out)
     return 0
@@ -110,6 +123,11 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
     skip_ids: list[str] | None = None
     if args.skip:
         skip_ids = [item.strip() for raw in args.skip for item in raw.split(",") if item.strip()]
+    try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     try:
         payload = services.run_selective_fix(
             args.project,
@@ -126,6 +144,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             timeout=args.timeout,
             validate=not args.no_validate,
+            constraint_sheets=store,
         )
     except ValueError as exc:
         _emit({"ok": False, "error": str(exc)})
@@ -444,6 +463,28 @@ def cmd_bridge(args: argparse.Namespace) -> int:
     return 1
 
 
+def _resolve_constraint_sheets(value: str | None) -> ConstraintSheetStore | None:
+    """Resolve ``--constraint-sheets``: None = off, ``bundled`` = shipped sheets, else a directory path.
+
+    A bad path fails loudly (``ConstraintSheetError``, a ``ValueError``) with
+    the path in the message — never silently ignored.
+    """
+    if value is None:
+        return None
+    if value == "bundled":
+        return ConstraintSheetStore.load_bundled()
+    return ConstraintSheetStore.load_dir(value)
+
+
+def _add_constraint_sheets_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--constraint-sheets",
+        default=None,
+        metavar="bundled|PATH",
+        help="可选：数据手册约束单（bundled 用内置单子，或传单子目录路径；默认关闭，不出 DS 告警）",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="layout-polish", description="LayoutPolish Agent — JLCEDA Pro PCB 体检与丝印美化助手")
     p.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
@@ -485,6 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_aud.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    _add_constraint_sheets_arg(p_aud)
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 
@@ -495,6 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
     p_fin.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_fin.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    _add_constraint_sheets_arg(p_fin)
     p_fin.add_argument("--out", default=None, help="将 JSON 发现清单保存到文件")
     p_fin.set_defaults(func=cmd_findings)
 
@@ -513,6 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--dry-run", action="store_true", help="仅预演并输出逐项预检/执行计划，不修改磁盘文件")
     p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_sf.set_defaults(func=cmd_selective_fix)
 

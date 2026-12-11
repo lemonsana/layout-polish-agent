@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
@@ -131,6 +132,28 @@ def _silk_pose(pcb: PcbModel, designator: str) -> dict[str, Any]:
     return {}
 
 
+def _schematic_model_maps(
+    schematic: Any,
+    constraint_sheets: ConstraintSheetStore | None,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Build (component_models, schematic_values) from a schematic.
+
+    Returns (None, None) when no constraint store is passed, so the
+    datasheet check stays fully off. Mirrors
+    :func:`layout_polish.services._schematic_model_maps` (kept local to
+    avoid a services import cycle); keep the two in sync.
+    """
+    if constraint_sheets is None or schematic is None:
+        return None, None
+    comp_models = {
+        des: sc.display_model for des, sc in schematic.components.items()
+    }
+    sch_values = {
+        des: sc.value for des, sc in schematic.components.items() if sc.value
+    }
+    return comp_models, sch_values
+
+
 def collect_findings(
     pcb: PcbModel,
     schematic: Any = None,
@@ -140,14 +163,19 @@ def collect_findings(
     max_skew_mm: float = 2.0,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> FindingCollection:
     """Run the existing M1-M5 checkers and map every result to a Finding.
 
     No checker is modified and no threshold is changed; this only reuses
     their outputs. M4 / non-via M3 / non-via M5 results are collected as
     advice-only findings (``fixable=False``) so the UI can show them as
-    "仅建议" and they can never enter an execution queue.
+    "仅建议" and they can never enter an execution queue. Datasheet
+    (``DS_*``) findings are advice-only for the same reason: no fixer
+    exists for them. ``constraint_sheets=None`` (default) keeps the
+    datasheet check off and the output byte-identical to before.
     """
+    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
     findings: list[Finding] = []
     seen: set[str] = set()
 
@@ -246,7 +274,14 @@ def collect_findings(
         ))
 
     # --- M3: decoupling ---
-    decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+    decouple = audit_decoupling(
+        pcb,
+        max_dist_mm=max_decouple_mm,
+        max_gnd_via_dist_mm=max_gnd_via_mm,
+        constraint_sheets=constraint_sheets,
+        component_models=comp_models,
+        schematic_values=sch_values,
+    )
     for issue in decouple.issues:
         fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
         _add(Finding(
@@ -288,7 +323,13 @@ def collect_findings(
         ))
 
     # --- M5: ground system ---
-    ground = check_ground_system(pcb, schematic, diff_pair_nets=diff_nets, timeout=timeout)
+    ground = check_ground_system(
+        pcb,
+        schematic,
+        diff_pair_nets=diff_nets,
+        timeout=timeout,
+        constraint_sheets=constraint_sheets,
+    )
     for issue in ground.issues:
         fixable = issue.code in M5_VIA_ISSUE_CODES
         anchor = issue.designator or issue.net_name or ""

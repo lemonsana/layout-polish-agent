@@ -83,6 +83,7 @@ def build_audit_report(
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
@@ -96,6 +97,7 @@ def build_audit_report(
         timeout=timeout,
         pcb_index=pcb_index,
         pcb_title=pcb_title,
+        constraint_sheets=constraint_sheets,
     )
 
 
@@ -294,11 +296,14 @@ def list_findings(
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> dict[str, Any]:
     """List every M1-M5 finding with a stable finding_id (read-only).
 
     This is the selection source for :func:`run_selective_fix`: users pick
-    finding_ids from this output, never from free text.
+    finding_ids from this output, never from free text. ``constraint_sheets``
+    (default None = off) adds advice-only ``DS_*`` findings for chips whose
+    model matches a sheet; it never changes the existing findings.
     """
     name, pcbs, schematic = resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
@@ -312,6 +317,7 @@ def list_findings(
             max_skew_mm=max_skew_mm,
             board_margin_mil=board_margin_mil,
             timeout=timeout,
+            constraint_sheets=constraint_sheets,
         ).to_dict()
         for pcb in pcbs
     ]
@@ -762,6 +768,7 @@ def run_selective_fix(
     board_margin_mil: float = 8.0,
     timeout: int = 35,
     baseline: FindingCollection | list[FindingCollection] | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -818,6 +825,7 @@ def run_selective_fix(
         "max_skew_mm": max_skew_mm,
         "board_margin_mil": board_margin_mil,
         "timeout": timeout,
+        "constraint_sheets": constraint_sheets,
     }
     # Optional pre-collected baseline (the UI flow: list findings -> user
     # picks -> execute against THAT baseline). A list must align with the
