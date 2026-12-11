@@ -11,8 +11,8 @@ on top:
   - G3 BOM value vs schematic value     FAIL (R/C/L only)
   - G4 BOM MPN vs schematic part_number FAIL
   - G5 DNP part present in CPL          FAIL
-  - G6 PCB part missing from CPL        WARN v1, FAIL under --strict (batch 2)
-  - G7 BOM footprint vs sch footprint   WARN (batch 2)
+  - G6 PCB part missing from CPL        WARN v1, FAIL under --strict
+  - G7 BOM footprint vs sch footprint   WARN
 
 The defining difference from tapeout-check: when no external BOM file
 exists, tapeout-check passes on self-consistency (``.epcb2``-exported
@@ -32,6 +32,7 @@ never fails the gate (one part legitimately has several LCSC numbers).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -360,6 +361,117 @@ def _check_dnp_in_cpl(
     return {"status": STATUS_PASS, "dnp_count": len(dnp_des), "dnp_in_cpl": []}
 
 
+# Mounting holes / test points legitimately absent from CPL.
+_CPL_EXEMPT_PREFIX_RE = re.compile(r"^(MH|TP|H)\d", re.IGNORECASE)
+
+
+def _check_cpl_completeness(
+    pcb: PcbModel, cpl_des: set[str] | None, *, strict: bool
+) -> dict[str, Any]:
+    """G6: PCB parts missing from CPL would not be populated.
+
+    WARN in v1 (test points, mounting holes and hand-soldered parts
+    are legitimately absent); --strict promotes unexplained absences
+    to FAIL. Likely-intentional absences (MH/TP/H prefix, no pads)
+    are listed separately and never fail even under --strict.
+    """
+    if cpl_des is None:
+        return {"status": STATUS_UNMEASURED, "reason": "未发现 CPL 文件，无法核对贴片完整性"}
+    missing: list[str] = []
+    likely_intentional: list[str] = []
+    for comp in pcb.components.values():
+        des = (comp.designator or "").strip()
+        if not des or des in cpl_des:
+            continue
+        if _CPL_EXEMPT_PREFIX_RE.match(des) or not comp.pads:
+            likely_intentional.append(des)
+        else:
+            missing.append(des)
+    missing.sort()
+    likely_intentional.sort()
+    if not missing and not likely_intentional:
+        return {"status": STATUS_PASS, "missing_from_cpl": [], "likely_intentional": []}
+    if strict and missing:
+        return {
+            "status": STATUS_FAIL,
+            "missing_from_cpl": missing,
+            "likely_intentional": likely_intentional,
+            "reason": f"{len(missing)} 个 PCB 器件缺失于 CPL 不会被贴片（如 {', '.join(missing[:5])}）",
+        }
+    return {
+        "status": STATUS_WARN,
+        "missing_from_cpl": missing,
+        "likely_intentional": likely_intentional,
+        "reason": (
+            f"{len(missing)} 个 PCB 器件缺失于 CPL（如 {', '.join(missing[:5])}）；"
+            f"另有 {len(likely_intentional)} 个疑似故意不贴（安装孔/测试点/无焊盘）"
+        ),
+    }
+
+
+def _normalize_footprint(name: str) -> str:
+    return re.sub(r"[\s\-_]+", "", (name or "").strip().upper())
+
+
+def _footprints_agree(bom_fp: str, sch_fp: str) -> bool:
+    """Normalized footprint comparison; C0603 vs 0603 agree.
+
+    Vendor spellings differ (0603 / C0603 / CAP-0603), so this is a
+    WARN-level heuristic, never a FAIL.
+    """
+    a, b = _normalize_footprint(bom_fp), _normalize_footprint(sch_fp)
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    # One side carries a package-family prefix the other lacks.
+    return (a.endswith(b) and a[: -len(b)].isalpha()) or (
+        b.endswith(a) and b[: -len(a)].isalpha()
+    )
+
+
+def _check_bom_footprint(
+    rows: list[_BomRow],
+    cols: dict[str, str | None],
+    schematic: SchematicModel | None,
+    dnp_des: set[str],
+) -> dict[str, Any]:
+    """G7: BOM footprint column vs schematic footprint name (WARN)."""
+    if cols["footprint"] is None:
+        return {"status": STATUS_UNMEASURED, "reason": "BOM 缺少封装列"}
+    if schematic is None:
+        return {"status": STATUS_UNMEASURED, "reason": "未加载原理图，无法核对封装"}
+    mismatches: list[dict[str, Any]] = []
+    compared = 0
+    for row in rows:
+        if row.dnp or not row.footprint:
+            continue
+        for des in row.designators:
+            if des in dnp_des:
+                continue
+            sch_comp = schematic.components.get(des)
+            sch_fp = (sch_comp.footprint_name or "").strip() if sch_comp else ""
+            if not sch_fp:
+                continue
+            compared += 1
+            if not _footprints_agree(row.footprint, sch_fp):
+                mismatches.append(
+                    {"designator": des, "bom_footprint": row.footprint, "sch_footprint": sch_fp}
+                )
+    if mismatches:
+        return {
+            "status": STATUS_WARN,
+            "compared": compared,
+            "mismatches": mismatches[:15],
+            "reason": (
+                f"BOM 封装与原理图封装名不符 {len(mismatches)} 处（如 {mismatches[0]['designator']} "
+                f"BOM {mismatches[0]['bom_footprint']} vs 原理图 {mismatches[0]['sch_footprint']}；"
+                "封装命名写法不一，仅警告）"
+            ),
+        }
+    return {"status": STATUS_PASS, "compared": compared, "mismatches": []}
+
+
 def _lcsc_warnings(rows: list[_BomRow], cols: dict[str, str | None]) -> list[str]:
     """Informational only: same MPN carrying several LCSC numbers."""
     if cols["lcsc"] is None or cols["mpn"] is None:
@@ -384,6 +496,7 @@ def audit_bom_gate(
     bom_path: str | Path | None = None,
     cpl_path: str | Path | None = None,
     require_bom: bool = False,
+    strict: bool = False,
     cpl_pos_tol_mm: float = 1.5,
     rot_tol_deg: float = 5.0,
 ) -> BomGateReport:
@@ -449,13 +562,26 @@ def audit_bom_gate(
         warnings.extend(_lcsc_warnings(rows, cols))
 
     checks["dnp_in_cpl"] = _check_dnp_in_cpl(dnp_des, cpl_des)
+    checks["cpl_completeness"] = _check_cpl_completeness(pcb, cpl_des, strict=strict)
+    if external_bom and rows:
+        checks["bom_footprint"] = _check_bom_footprint(rows, cols, schematic, dnp_des)
+    else:
+        checks["bom_footprint"] = {
+            "status": STATUS_UNMEASURED,
+            "reason": "无外部 BOM，无法核对封装列",
+        }
 
     for key, check in checks.items():
         if check.get("status") == STATUS_WARN and check.get("reason"):
             warnings.append(f"{key}: {check['reason']}")
 
     failed = [k for k, v in checks.items() if v.get("status") == STATUS_FAIL]
-    unmeasured = [k for k, v in checks.items() if v.get("status") == STATUS_UNMEASURED]
+    # Advisory WARN-level G7 does not drag the gate to UNMEASURED when
+    # its input column is absent.
+    unmeasured = [
+        k for k, v in checks.items()
+        if v.get("status") == STATUS_UNMEASURED and k != "bom_footprint"
+    ]
     if failed:
         status = STATUS_FAIL
         first_failure = str(checks[failed[0]].get("reason") or f"{failed[0]} 校验失败")

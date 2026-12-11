@@ -350,13 +350,70 @@ def _check_values(schematic: SchematicModel) -> tuple[list[SchematicFinding], di
     return findings, {"values_checked": checked}
 
 
+def _check_power_pins(
+    schematic: SchematicModel,
+) -> tuple[list[SchematicFinding], dict[str, Any]]:
+    """S5: Power-typed pins must land on a power/ground net.
+
+    Pin-type coverage is poor in real exports (measured: Undefined
+    dominates, usb_hub has zero Power-typed pins), so only pins the
+    symbol actually typed as Power are judged; the rest are counted
+    as cannot-judge in stats, never guessed.
+    """
+    findings: list[SchematicFinding] = []
+    checked = 0
+    cannot_judge = 0
+    for des in sorted(schematic.components):
+        comp = schematic.components[des]
+        for pin in sorted(comp.pins.values(), key=lambda p: (p.pin_number, p.pin_name)):
+            if pin.pin_type != "Power":
+                cannot_judge += 1
+                continue
+            if not pin.net_name:
+                continue  # floating is S1's report, not S5's
+            net = schematic.nets.get(pin.net_name)
+            if net is None or net.is_unnamed:
+                # An unnamed net carries no power/ground intent to
+                # judge against (measured: current_0_20ma U4 VCC sits
+                # on N$5); count as cannot-judge, never guess.
+                cannot_judge += 1
+                continue
+            checked += 1
+            if net.is_power or net.is_ground:
+                continue
+            if pin.net_name == pin.pin_name:
+                # Dedicated net named after the pin (measured: STM32
+                # VCAP_1/VCAP_2 regulator-cap pins are Power-typed and
+                # correctly land on VCAP_1/VCAP_2 nets, not a rail).
+                continue
+            findings.append(
+                SchematicFinding(
+                    code="SCH_POWER_PIN_NET",
+                    severity=SEVERITY_WARN,
+                    title="电源型引脚落在非电源网络",
+                    detail=(
+                        f"{des} 引脚 {pin.pin_number}（{pin.pin_name or '无名'}）是 Power 型引脚，"
+                        f"却连接在非电源/非地网络 {pin.net_name} 上"
+                    ),
+                    recommendation="确认电源脚是否接错网络，或符号引脚类型标注是否错误",
+                    designator=des,
+                    pin_number=pin.pin_number,
+                    pin_name=pin.pin_name,
+                    net_name=pin.net_name,
+                    x=pin.x,
+                    y=pin.y,
+                )
+            )
+    return findings, {"power_pins_checked": checked, "power_pin_cannot_judge": cannot_judge}
+
+
 def audit_schematic(
     schematic: SchematicModel | None,
     pcb: PcbModel | None = None,
     *,
     project_name: str = "",
 ) -> SchematicAuditReport:
-    """Run schematic-level checks S1/S2/S3/S4/S7 (S5 lands with batch 2).
+    """Run schematic-level checks S1/S2/S3/S4/S5/S7.
 
     ``pcb`` is required for S3/S4; without it those two checks are
     UNMEASURED (recorded in stats) and the overall status reflects that
@@ -377,12 +434,15 @@ def audit_schematic(
     findings: list[SchematicFinding] = []
     findings.extend(_check_floating_pins(schematic))
     findings.extend(_check_dangling_nets(schematic))
+    power_findings, power_stats = _check_power_pins(schematic)
+    findings.extend(power_findings)
     value_findings, value_stats = _check_values(schematic)
     findings.extend(value_findings)
 
     stats: dict[str, Any] = {
         "sch_components": len(schematic.components),
         "sch_nets": len(schematic.nets),
+        **power_stats,
         **value_stats,
     }
     unmeasured_checks: list[str] = []

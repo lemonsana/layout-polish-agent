@@ -209,5 +209,39 @@ class TestSchematicCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(buf2.getvalue())["status"], "UNMEASURED")
 
 
+class TestPowerPinNet(unittest.TestCase):
+    def test_s5_baseline_samples_no_findings(self) -> None:
+        for board in NET_COMPARED:
+            res = services.run_schematic_check(SAMPLES_DIR / board)
+            self.assertEqual(
+                [f for f in res["findings"] if f["code"] == "SCH_POWER_PIN_NET"],
+                [],
+                msg=board,
+            )
+        # usb_hub has zero Power-typed pins: S5 checks nothing there.
+        res = services.run_schematic_check(SAMPLES_DIR / "usb_hub_board")
+        self.assertEqual(res["stats"]["power_pins_checked"], 0)
+        self.assertGreater(res["stats"]["power_pin_cannot_judge"], 0)
+
+    def test_s5_power_pin_on_signal_net_warns(self) -> None:
+        sch, pcb = _load("stm32f405_board")
+        sch = copy.deepcopy(sch)
+        power_pin = next(
+            p
+            for c in sch.components.values()
+            for p in c.pins.values()
+            if p.pin_type == "Power" and p.net_name
+        )
+        signal_net = next(
+            n.name for n in sch.nets.values() if not n.is_power and not n.is_ground and not n.is_unnamed
+        )
+        power_pin.net_name = signal_net
+        report = audit_schematic(sch, pcb, project_name="mutant")
+        s5 = [f for f in report.findings if f.code == "SCH_POWER_PIN_NET"]
+        self.assertEqual(len(s5), 1)
+        self.assertEqual(s5[0].severity, "WARN")
+        self.assertEqual(s5[0].net_name, signal_net)
+
+
 if __name__ == "__main__":
     unittest.main()

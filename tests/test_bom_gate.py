@@ -219,5 +219,37 @@ class TestBomGate(unittest.TestCase):
             self.assertEqual(json.loads(buf3.getvalue())["status"], "FAIL")
 
 
+class TestBomGateBatch2(unittest.TestCase):
+    def _run(self, td: Path, bom_rows=None, cpl_rows=None, **kwargs):
+        bom = _write_csv(td / "bom.csv", BOM_FIELDS, bom_rows) if bom_rows is not None else None
+        cpl = _write_csv(td / "cpl.csv", CPL_FIELDS, cpl_rows) if cpl_rows is not None else None
+        return services.run_bom_gate(BOARD, bom_path=bom, cpl_path=cpl, **kwargs)
+
+    def test_g6_missing_from_cpl_warns_and_strict_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cpl = [r for r in _cpl_rows() if r["Designator"] != "R1"]
+            res = self._run(Path(td), _bom_rows(), cpl)
+            self.assertEqual(res["checks"]["cpl_completeness"]["status"], "WARN")
+            self.assertEqual(res["checks"]["cpl_completeness"]["missing_from_cpl"], ["R1"])
+            self.assertEqual(res["status"], "PASS")  # WARN does not block in v1
+            res_strict = self._run(Path(td), _bom_rows(), cpl, strict=True)
+            self.assertEqual(res_strict["checks"]["cpl_completeness"]["status"], "FAIL")
+            self.assertEqual(res_strict["status"], "FAIL")
+            self.assertEqual(res_strict["exit_code"], 1)
+
+    def test_g7_footprint_mismatch_warns_prefix_forms_agree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rows = _bom_rows()
+            r1 = next(r for r in rows if r["Designator"] == "R1")
+            sch_fp = r1["Footprint"]
+            r1["Footprint"] = "C" + sch_fp  # C0603-style prefix form agrees
+            res = self._run(Path(td), rows, _cpl_rows())
+            self.assertEqual(res["checks"]["bom_footprint"]["status"], "PASS", msg=str(res["checks"]["bom_footprint"]))
+            r1["Footprint"] = "SOT-23"  # genuinely different package
+            res2 = self._run(Path(td), rows, _cpl_rows())
+            self.assertEqual(res2["checks"]["bom_footprint"]["status"], "WARN")
+            self.assertEqual(res2["status"], "PASS")  # WARN never blocks
+
+
 if __name__ == "__main__":
     unittest.main()

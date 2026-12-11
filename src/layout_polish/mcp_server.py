@@ -345,6 +345,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "cpl_path": {"type": "string", "description": "Optional CPL pick-and-place CSV/TSV/JSON file path."},
                 **board_sel,
                 "require_bom": {"type": "boolean", "default": False, "description": "Upgrade missing external BOM from UNMEASURED to FAIL."},
+                "strict": {"type": "boolean", "default": False, "description": "Upgrade PCB parts missing from CPL (G6) from WARN to FAIL."},
                 "cpl_pos_tol_mm": {"type": "number", "default": 1.5, "description": "Max allowed CPL-to-pad offset in mm (default: 1.5)."},
                 "rot_tol_deg": {"type": "number", "default": 5.0, "description": "Max allowed CPL rotation mismatch in deg (default: 5.0)."},
             },

@@ -1738,6 +1738,7 @@ def run_bom_gate(
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     require_bom: bool = False,
+    strict: bool = False,
     cpl_pos_tol_mm: float = 1.5,
     rot_tol_deg: float = 5.0,
 ) -> dict[str, Any]:
@@ -1762,6 +1763,7 @@ def run_bom_gate(
         bom_path=bom_path,
         cpl_path=cpl_path,
         require_bom=require_bom,
+        strict=strict,
         cpl_pos_tol_mm=cpl_pos_tol_mm,
         rot_tol_deg=rot_tol_deg,
     )

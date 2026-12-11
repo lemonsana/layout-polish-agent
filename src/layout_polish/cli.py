@@ -116,6 +116,7 @@ def cmd_bom_gate(args: argparse.Namespace) -> int:
         pcb_index=args.pcb_index,
         pcb_title=args.pcb_title,
         require_bom=args.require_bom,
+        strict=args.strict,
         cpl_pos_tol_mm=args.cpl_pos_tol_mm,
         rot_tol_deg=args.rot_tol_deg,
     )
@@ -792,6 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
     p_gate.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
     p_gate.add_argument("--require-bom", action="store_true", help="缺外部 BOM 时从 UNMEASURED 升级为 FAIL（CI 场景）")
+    p_gate.add_argument("--strict", action="store_true", help="PCB 器件缺失于 CPL 从 WARN 升级为 FAIL（安装孔/测试点除外）")
     p_gate.add_argument("--cpl-pos-tol-mm", type=float, default=1.5, help="CPL 坐标距器件焊盘包络允许最大偏差（mm，默认 1.5）")
     p_gate.add_argument("--rot-tol-deg", type=float, default=5.0, help="CPL 旋转角度允许偏差（度，默认 5.0）")
     p_gate.add_argument("--out", default=None, help="将 BOM 门禁 JSON 保存到文件")
