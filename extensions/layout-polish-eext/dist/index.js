@@ -2986,7 +2986,7 @@ var edaEsbuildExportName = (function () {
 				"• M3：IC 去耦电容 BFS 防串接拓扑与 GND 过孔距离检测\n" +
 				"• M4：隐式差分对识别（含运放去误报）与 Skew/耦合度精确核算\n" +
 				"• M5：DCDC/LDO 电源回流平面、2D 跨分割与模拟/功率混排检测 + SVG/HTML 红线前后对比报告\n" +
-				"• T6：支持 12 家 OpenAI 兼容大模型配置与横向兼容评测\n\n" +
+				"• T6：支持 10 家 OpenAI 兼容大模型配置与横向兼容评测\n\n" +
 				"快捷键：Alt + Shift + L 打开/收起工作台\n" +
 				"按需桥接命令：python -m layout_polish.cli bridge start / bridge stop\n" +
 				"权限提醒：扩展管理器需勾选「允许外部交互」"

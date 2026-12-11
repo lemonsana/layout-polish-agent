@@ -78,6 +78,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_check_update(args: argparse.Namespace) -> int:
+    from layout_polish.update_check import check_for_update
+
+    out = check_for_update()
+    _emit(out)
+    return 0 if out["status"] in ("up_to_date", "update_available", "ahead_of_latest") else 1
+
+
 def cmd_unpack(args: argparse.Namespace) -> int:
     manifest, san_manifest = unpack_epro2_with_manifest(
         epro2_path=args.epro2,
@@ -809,6 +817,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="检测本机嘉立创 EDA CLI 桥接连接状态")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_upd = sub.add_parser("check-update", help="检查 GitHub Release 新版（仅比对版本，手动升级，见 docs/UPGRADE.md）")
+    p_upd.set_defaults(func=cmd_check_update)
 
     p_unp = sub.add_parser("unpack", help="将 .epro2 工程归档解包为标准 .eprj3 目录")
     p_unp.add_argument("epro2", help=".epro2 文件路径")

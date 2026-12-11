@@ -1,0 +1,35 @@
+{
+  "build_commands": {
+    "manifest": "python scripts/check_frontend_freshness.py --write",
+    "plugin_iframe": "python scripts/build_eext.py --out-dir /tmp/eext --no-refresh-logo",
+    "studio_web_dist": "cd studio && npm run build"
+  },
+  "files": {
+    "extensions/layout-polish-eext/dist/index.js": "0bdfaf78c4866007383dd2f5fae6805cf261a92451b5590afbcd30303a5669d2",
+    "extensions/layout-polish-eext/extension.json": "8380c1a05296b61f71e0be47620638d2b68590ff95b1aba07618d09c2fa06d12",
+    "extensions/layout-polish-eext/iframe/index.html": "3ca57bdc3a3f8189ca4c50e1a1902dda089ccb6e1a7a58d8ecef13215340ea94",
+    "src/layout_polish/server/static/app.js": "2706288030b152a0cfd0e60c0b48533fa91bef84fff268a2ecb6bc337b938861",
+    "src/layout_polish/server/static/index.html": "d609334039d1de91272370d5c6542de55fc66fc86bff1b89616e373dbd9c9474",
+    "src/layout_polish/server/static/renderers.js": "d283e129ef1e4bf4aa3894c7728025f0726563110223b19501d8dbac280a8f36",
+    "src/layout_polish/server/static/style.css": "cffd36834738149eba00f848783946320e13c95ba8817aa0b39ea34dd8d073cf",
+    "src/layout_polish/studio/web_dist/assets/index-MsYOLcsW.js": "95f5413bb8628fba8b9ccaf2fa35ab81a595c5e4c6d821f18c0b269c3018985f",
+    "src/layout_polish/studio/web_dist/assets/index-oFuMVXcf.css": "a7d4116be6babd7d3ad214ee547eea0203951410215446a5e8524243b4ee51f0",
+    "src/layout_polish/studio/web_dist/index.html": "09b7c7dfa2901963a10f0d43c80dce23cadaa5af8ed6bf0b5109477441059168",
+    "studio/index.html": "a097a02db1fd6c535261007e07d45ed2e2c7dca70f54a2506cc49a55fbe343de",
+    "studio/package.json": "2146465f6e92936a853ae6511820a4a97339db840d02a8038d7d4d5aa18cf956",
+    "studio/postcss.config.js": "e32657baf631d7c5f4dc67b4b2ee0ec8e7d5b3c41860e09cddce7c0377cd80bc",
+    "studio/src/App.tsx": "bb9d1a3d1514affe6b70db5319af38a0147c5a8a502f46eeae6a16361ffc8b67",
+    "studio/src/api/client.ts": "0b2ce99a311bddefe20374a7b2c702b24ae1750dfbafc5d09d00dbbb1b42b5f2",
+    "studio/src/components/ContextDrawer.tsx": "b82eab4e7be95504108187aac28fe7b788120bc7b04a28cc8c6ae85b9e97fd4d",
+    "studio/src/components/ErrorBoundary.tsx": "cbf92b4c6cc180877620375988f5bfbd13105747fd6b24babf5f7272b2ca1d04",
+    "studio/src/components/FloatingRail.tsx": "6ce1b74de05363f263717ca8479ffaed72c3e3a387621fc5e8516077b7c5a728",
+    "studio/src/components/PcbViewport.tsx": "a1738422241bc4ce11e7e9879ccfacb0bf49a68a75b75d819b5ade9203ebc2d2",
+    "studio/src/components/SettingsModal.tsx": "fd34649896b1bf32f7e359791bbfe403c3e2384c5d490eccc896554dba9ae52d",
+    "studio/src/index.css": "e74d1b9ca3c5244b3f2e11fc542075af92e6b97ee5931b8a138264f03a6b8afb",
+    "studio/src/main.tsx": "18eae8aa6caf2316caa89c6e18a84589d4cd049ddedd40c00d4cebbf8e357c36",
+    "studio/src/types/studio.ts": "caf4046b6dd83e231d369f2fb24f7b23c9781879d6fda1f1184176b8b544fdba",
+    "studio/tailwind.config.js": "498d3511657f438f2623d2b46edcd29b48c90a8b0a98cdfbfd6145b9e98d951d",
+    "studio/tsconfig.json": "53c996bdc1655947a07817c51b2fe0e425f58142b92185e76b4c93d242ea2c8d",
+    "studio/vite.config.ts": "2082fe8f43d4a1e608ab0f7f647f96b057d8b39366a814cf10e105773b645005"
+  }
+}

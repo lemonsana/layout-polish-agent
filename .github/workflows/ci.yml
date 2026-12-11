@@ -20,6 +20,8 @@ jobs:
         run: python scripts/check_evidence.py
       - name: Offline test suite (external-evidence and live-EDA tests skip with reasons)
         run: python -m unittest discover -s tests
+      - name: Frontend freshness (web_dist + plugin copies)
+        run: python scripts/check_frontend_freshness.py
       - name: Wheel package-data and clean-venv install smoke
         run: python scripts/check_wheel.py
       - name: Demo on the 3 sanitized sample boards
