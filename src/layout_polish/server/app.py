@@ -137,6 +137,7 @@ class BridgeBackend:
         self.recent_paths: list[str] = []
         self._write_lock = threading.Lock()
         self._report_registry: dict[str, Path] = {}
+        self._used_token_nonces: set[str] = set()
         self.live_snapshots = LiveSnapshotManager(
             base_dir=live_snapshot_dir,
             max_upload_bytes=max_live_upload_bytes,
@@ -434,6 +435,30 @@ class BridgeBackend:
                 raise ValueError("canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
             if self._live_link_has_create_vias(canvas_ops):
                 raise ValueError("不支持实时创建过孔（create_vias）：请改用离线写回或手动布线")
+            # P0-6: bridge token alone is NOT canvas write permission. The
+            # ops must reference a server-registered preview batch whose
+            # payload hash matches, and carry the execution token issued
+            # for that exact batch/board/snapshot.
+            from layout_polish.execution_token import verify_token as _verify
+            submitted_hash = canvas_ops_payload_hash(canvas_ops)
+            batch_entry = self.live_state_store.get_batch(batch_id)
+            if batch_entry is None:
+                raise ValueError("AUTHORIZATION_STALE: canvas_ops.batch_id 未在服务端登记（非预演签发），拒绝入队")
+            if str(batch_entry.get("pcb_uuid") or "") != pcb_uuid:
+                raise ValueError("AUTHORIZATION_STALE: 登记批次的 pcb_uuid 与请求不一致，拒绝入队")
+            if str(batch_entry.get("payload_hash") or "") != submitted_hash:
+                raise ValueError("AUTHORIZATION_STALE: canvas_ops 与登记批次 payload_hash 不一致，拒绝入队")
+            if batch_entry.get("state") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED", "ROLLBACK_VERIFIED"):
+                raise ValueError("AUTHORIZATION_TOKEN_REPLAYED: 该批次已执行，拒绝重放")
+            token = str(payload.get("execution_token")
+                        or canvas_ops.get("execution_token") or "")
+            ok_tok, code_tok = _verify(token, {
+                "kind": "live-link-apply", "pcb_uuid": pcb_uuid,
+                "batch_id": batch_id, "ops_hash": submitted_hash,
+                "snapshot_id": str(payload.get("snapshot_id") or ""),
+            })
+            if not ok_tok:
+                raise ValueError(f"{code_tok}: mailbox apply 缺少或持有无效的执行令牌，拒绝入队")
         else:  # locate
             for axis in ("x", "y"):
                 val = payload.get(axis)
@@ -845,6 +870,7 @@ class BridgeBackend:
             raise ValueError("请先选择工程（点击输入框下方的文件夹图标，或输入 @ 选择）")
         bin_ = self.lceda_bin
         opts = dict(kwargs)
+        _yolo = bool(opts.pop("yolo_authorized", False))
         extra_notices = notices if notices is not None else []
         live_snap = self._resolve_live_snapshot(project)
         target_project: str | Path | None = live_snap.manifest_path if live_snap is not None else project
@@ -932,6 +958,10 @@ class BridgeBackend:
 
         # Live Canvas mode NEVER mutates temporary snapshot files on disk; edits apply in JLCEDA Pro via `canvas_ops`.
         effective_disk_dry = True if live_snap is not None else dry_run
+        if (not effective_disk_dry and live_snap is None
+                and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix")
+                and not _yolo):
+            opts["require_execution_token"] = True
 
         if command == "findings":
             return services.list_findings(target_project, **opts)  # type: ignore[arg-type]
@@ -1058,6 +1088,13 @@ class BridgeBackend:
                     project_id=live_snap.project_name,
                     snapshot_id=live_snap.snapshot_id,
                 )
+                from layout_polish.execution_token import issue_token as _issue
+                bops["execution_token"] = _issue({
+                    "kind": "live-link-apply", "pcb_uuid": live_snap.active_pcb_uuid,
+                    "batch_id": str(bops["batch_id"]),
+                    "ops_hash": str(bops["payload_hash"]),
+                    "snapshot_id": live_snap.snapshot_id,
+                })
             ops = b.get("canvas_ops")
             if not isinstance(ops, dict):
                 continue
@@ -1078,6 +1115,13 @@ class BridgeBackend:
                 project_id=live_snap.project_name,
                 snapshot_id=live_snap.snapshot_id,
             )
+            from layout_polish.execution_token import issue_token as _issue
+            ops["execution_token"] = _issue({
+                "kind": "live-link-apply", "pcb_uuid": live_snap.active_pcb_uuid,
+                "batch_id": str(ops["batch_id"]),
+                "ops_hash": str(ops["payload_hash"]),
+                "snapshot_id": live_snap.snapshot_id,
+            })
         return pending
 
     def _respond(
@@ -1289,6 +1333,7 @@ class BridgeBackend:
             raise ValueError("消息为空")
         model_id = str(payload.get("model") or RULES_MODEL_ID)
         dry_run = not bool(payload.get("yolo", False))
+        _yolo_chat = bool(payload.get("yolo", False))
         notices: list[str] = []
 
         if message.startswith("/"):
@@ -1316,6 +1361,8 @@ class BridgeBackend:
             return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
         pcb_idx_raw = payload.get("pcb_index")
         pcb_idx = int(pcb_idx_raw) if pcb_idx_raw is not None else None
+        if _yolo_chat and not dry_run:
+            intent.options["yolo_authorized"] = True
         return self._respond(
             intent,
             payload.get("project"),
@@ -1520,6 +1567,8 @@ class BridgeBackend:
             # generated (before -> after, grouped by op type). No second
             # board state is read and nothing is inferred; see diff_view.
             "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
+            "execution_token": res.get("execution_token"),
+            "ops_hash": res.get("ops_hash"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
@@ -1546,6 +1595,29 @@ class BridgeBackend:
             raw_opts.setdefault("pcb_index", pcb_index)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
         notices: list[str] = []
+        token = payload.get("execution_token") or raw_opts.get("execution_token")
+        if not token:
+            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_MISSING",
+                    "error": "未改盘：Studio 写回必须携带预演签发的 execution_token，请先预演确认。",
+                    "command": command, "project": resolved}
+        # Recompute the preview on current state and compare ops hash with
+        # the approved token before any write (P0-1).
+        from layout_polish.execution_token import ops_hash as _ops_hash
+        from layout_polish.execution_token import verify_token as _verify_token
+        preview_res = self.execute(command, resolved, dict(raw_opts),
+                                   dry_run=True, model_id=model_id, notices=[])
+        ok_tok, code_tok = _verify_token(str(token), {"ops_hash": _ops_hash(preview_res)})
+        if not ok_tok:
+            return {"ok": False, "error_code": code_tok,
+                    "error": f"未改盘：批准的预演与当前重算不一致（{code_tok}），请重新预演。",
+                    "command": command, "project": resolved}
+        from layout_polish.execution_token import token_nonce as _nonce
+        if _nonce(str(token)) in self._used_token_nonces:
+            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
+                    "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演。",
+                    "command": command, "project": resolved}
+        raw_opts["execution_token"] = str(token)
+        raw_opts["require_execution_token"] = True
 
         t0 = time.perf_counter()
         res = self.execute(
@@ -1556,6 +1628,7 @@ class BridgeBackend:
             model_id=model_id,
             notices=notices,
         )
+        self._used_token_nonces.add(_nonce(str(token)))
         self._annotate_writeback_warnings(
             command,
             resolved,

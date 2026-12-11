@@ -375,6 +375,15 @@ export function App() {
         options,
         model: selectedModel,
         pcb_index: pcbIndex,
+        execution_token:
+          (lastPreview as unknown as {
+            execution_token?: string;
+            result?: { execution_token?: string };
+          } | null)?.execution_token ??
+          (lastPreview as unknown as {
+            result?: { execution_token?: string };
+          } | null)?.result?.execution_token ??
+          null,
       });
       setLastApply(res);
       setGeometry(res.geometry);

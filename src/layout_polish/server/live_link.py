@@ -33,6 +33,7 @@ MAX_PUSHES = 20
 MAX_REQUESTS = 128
 MAX_NON_DONE_PER_PCB = 32
 CLAIM_TIMEOUT_S = 120.0
+REQUEST_TTL_S = 600.0
 
 
 def _empty_state() -> dict[str, Any]:
@@ -307,6 +308,7 @@ class LiveLinkStore:
                 "note": str(note or ""),
                 "status": "queued",
                 "queued_at": time.time(),
+                "expires_at": time.time() + REQUEST_TTL_S,
                 "delivered_at": None,
                 "result": None,
             }
@@ -343,6 +345,11 @@ class LiveLinkStore:
                 if rec is None or rec.get("pcb_uuid") != uuid:
                     continue
                 status = rec.get("status")
+                expires_at = rec.get("expires_at")
+                if status in ("queued", "delivered") and isinstance(expires_at, (int, float)) and now > float(expires_at):
+                    rec["status"] = "void"
+                    rec["void_reason"] = "expired"
+                    continue
                 if status == "queued":
                     rec["status"] = "delivered"
                     rec["delivered_at"] = now

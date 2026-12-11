@@ -41,6 +41,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.execution_token import fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
@@ -58,6 +59,37 @@ from layout_polish.selective import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
+                require_execution_token):
+    """P0-1 binding + gate. Returns (binding, refusal_dict_or_None)."""
+    clean_opts = {k: v for k, v in dict(binding_opts).items()
+                  if k not in ("validate", "dry_run", "execution_token",
+                               "require_execution_token")}
+    binding = {
+        "kind": command,
+        "fingerprint": fingerprint_paths([p.pcb_path for p in pcbs]),
+        "boards": [p.title for p in pcbs],
+        "opts": clean_opts,
+    }
+    if dry_run:
+        return binding, None
+    if require_execution_token or execution_token:
+        ok, code = verify_token(execution_token, binding)
+        if not ok:
+            return binding, {
+                "ok": False, "error_code": code,
+                "error": f"未改盘：执行令牌校验失败（{code}）——批准的预演与当前工程/参数不一致，请重新预演确认。",
+                "board_count": 0, "boards": [],
+            }
+    return binding, None
+
+
+def _attach_execution_token(result, binding):
+    result["execution_token"] = issue_token({**binding, "ops_hash": ops_hash(result)})
+    result["ops_hash"] = ops_hash(result)
+    return result
 
 
 def resolve_pcbs(target: str | Path) -> tuple[str, list[PcbModel]]:
@@ -261,6 +293,14 @@ def run_pin_labels(
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _binding, _refusal = _token_gate(
+        "pin-labels", pcbs, {"vendor": vendor, "designators": designators, **opts},
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -277,7 +317,7 @@ def run_pin_labels(
         ).to_dict()
         rep["schematic_pairing"] = pairing
         reports.append(rep)
-    return {
+    result = {
         "project": name,
         "vendor": vendor,
         "has_schematic": schematic is not None,
@@ -285,6 +325,7 @@ def run_pin_labels(
         "board_count": len(reports),
         "boards": reports,
     }
+    return _attach_execution_token(result, _binding) if dry_run else result
 
 
 def run_silkscreen(
@@ -300,8 +341,17 @@ def run_silkscreen(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _binding, _refusal = _token_gate(
+        "silkscreen", pcbs, dict(opts), dry_run=dry_run,
+        execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    return _attach_execution_token(result, _binding) if dry_run else result
 
 
 def run_chamfer(
@@ -317,8 +367,17 @@ def run_chamfer(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _binding, _refusal = _token_gate(
+        "chamfer", pcbs, dict(opts), dry_run=dry_run,
+        execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    return _attach_execution_token(result, _binding) if dry_run else result
 
 
 def run_gnd_vias(
@@ -334,6 +393,14 @@ def run_gnd_vias(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _binding, _refusal = _token_gate(
+        "gnd-vias", pcbs, dict(opts),
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -348,7 +415,8 @@ def run_gnd_vias(
                              lceda_bin=lceda_bin, **opts).to_dict()
         rep["schematic_pairing"] = pairing
         reports.append(rep)
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    return _attach_execution_token(result, _binding) if dry_run else result
 
 
 def list_findings(
@@ -417,19 +485,19 @@ _OPTIMIZER_OPTS: dict[str, frozenset[str]] = {
     "chamfer": frozenset({
         "chamfer_mil", "min_chamfer_mil", "min_remaining_mil", "min_clearance_mil",
         "board_margin_mil", "keepout_margin_mil", "min_seg_mil", "include_acute",
-        "validate", "allow_preexisting_errors", "backup_dir",
+        "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
     "silkscreen": frozenset({
         "pad_margin_mil", "silk_margin_mil", "board_margin_mil", "mounting_hole_margin_mil",
         "use_solder_mask_expansion", "min_font_size_mil", "min_stroke_mil",
         "target_font_size_mil", "target_stroke_mil", "allow_adaptive_font_shrink",
         "preferred_angle_deg", "max_search_radius_mil", "sa_iterations", "seed",
-        "repack_all", "validate", "allow_preexisting_errors", "backup_dir",
+        "repack_all", "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
     "gnd-vias": frozenset({
         "max_gnd_via_mm", "max_offset_mm", "via_diameter_mil", "hole_diameter_mil",
         "fanout_width_mil", "min_clearance_mil", "board_margin_mil",
-        "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir",
+        "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
 }
 
@@ -752,8 +820,13 @@ def _run_selective_board(
             continue
         cmd, action = applied_action_by_finding.get(fid, (finding.fix_command or "", {}))
         if cmd and action and _expected_state_found(cmd, action, verify_pcb):
-            _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",
-                    batch=finding.fix_command)
+            if format_validation != "lceda-pro":
+                _record(fid, "APPLIED_UNVERIFIED_FORMAT",
+                        "修复后重新检查原问题已解决，但未做官方 format validate，不计入 verified",
+                        batch=finding.fix_command)
+            else:
+                _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",
+                        batch=finding.fix_command)
         else:
             _record(fid, "APPLIED_UNVERIFIED", "原问题已消失，但目标对象状态与预期修复动作对不上，未敢认定成功",
                     batch=finding.fix_command)
@@ -770,7 +843,7 @@ def _run_selective_board(
         if touched:
             board["regressions"].append({"finding_id": fid, "title": new_finding.title, "detail": new_finding.detail})
             for s in executable:
-                if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") == "APPLIED_VERIFIED":
+                if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT"):
                     results[s]["status"] = "APPLIED_UNVERIFIED"
                     results[s]["detail"] += f"；注意：修复引入了同目标新问题 {fid}"
     for fid in sorted(baseline_ids - verify_ids):
@@ -810,7 +883,8 @@ def _run_selective_board(
 
     board["results"] = [results[fid] for fid in sorted(results)]
     board["ok"] = not board["authorization_violation"] and all(
-        r["status"] in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for r in board["results"]
+        r["status"] in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT", "SKIPPED", "BLOCKED")
+        for r in board["results"]
         if r["finding_id"] in selection.selected
     )
     if registry_key:
@@ -841,6 +915,9 @@ def run_selective_fix(
     timeout: int = 35,
     baseline: FindingCollection | list[FindingCollection] | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
+    allow_unvalidated_write: bool = False,
+    execution_token: str | None = None,
+    require_execution_token: bool = False,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -869,25 +946,43 @@ def run_selective_fix(
         raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
     if request_id is None:
         request_id = uuid.uuid4().hex
-    # Format validation needs the lceda-pro binary. When the caller did not
-    # say otherwise, probe for the binary: present -> validate as usual;
-    # absent (e.g. Linux offline) -> skip ONLY the official validation step
-    # (snapshot backup + atomic LF writeback still apply) and say so loudly.
-    # This mirrors the existing offline test practice (validate=False when
-    # LIVE_CLI is None); it never fabricates a validation result.
+    # P0-3 fail-closed: a disk write without the official format gate is
+    # only allowed on explicit opt-in (allow_unvalidated_write), and its
+    # per-item status is then downgraded to APPLIED_UNVERIFIED_FORMAT.
+    # Missing lceda-pro must never silently degrade to an unvalidated write.
     validation_note = ""
-    if "validate" not in opts:
-        try:
-            from layout_polish.bridge.lceda_cli import LcedaCli
+    allow_unvalidated_write = bool(
+        allow_unvalidated_write or opts.pop("allow_unvalidated_write", False))
+    if not dry_run and not live:
+        validate_requested = bool(opts.get("validate", True))
+        validator_available = False
+        if validate_requested:
+            try:
+                from layout_polish.bridge.lceda_cli import LcedaCli
 
-            LcedaCli(executable=lceda_bin)  # raises FileNotFoundError when missing
-            opts["validate"] = True
-        except Exception:
+                LcedaCli(executable=lceda_bin)  # raises when missing
+                validator_available = True
+            except Exception:
+                validator_available = False
+        if not validator_available:
+            if not allow_unvalidated_write:
+                return {
+                    "ok": False,
+                    "error_code": "FORMAT_VALIDATOR_UNAVAILABLE",
+                    "error": "未改盘：未找到 lceda-pro，无法完成官方 format validate；"
+                             "默认拒绝无校验写盘。显式 allow_unvalidated_write"
+                             "（CLI: --allow-unvalidated-write）才可继续，结果将降级为未验证。",
+                    "dry_run": dry_run, "live": live, "request_id": request_id,
+                    "board_count": 0, "boards": [],
+                    "notices": ["FORMAT_VALIDATOR_UNAVAILABLE: zero writes"],
+                }
             opts["validate"] = False
             validation_note = (
-                "离线环境：未找到 lceda-pro，跳过官方格式校验"
-                "（写回仍经快照备份 + 原子 LF 落盘）；真机格式校验待用户电脑开机后补做"
+                "显式允许无校验写盘（allow_unvalidated_write）：未做官方 format validate，"
+                "逐项状态降级为 APPLIED_UNVERIFIED_FORMAT，不计入 verified"
             )
+        else:
+            opts["validate"] = True
     name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
@@ -912,6 +1007,23 @@ def run_selective_fix(
         baselines = list(baseline)
     else:
         baselines = [None] * len(pcbs)
+    _sel_binding, _sel_refusal = _token_gate(
+        "selective-fix", pcbs,
+        {
+            "finding_ids": sorted(_split_ids(finding_ids)),
+            "select_all_fixable": bool(select_all_fixable),
+            "skip_ids": sorted(_split_ids(skip_ids)),
+            "pcb_index": pcb_index, "pcb_title": pcb_title,
+            "audit_opts": {k: v for k, v in audit_opts.items()
+                           if k != "constraint_sheets"},
+            "optimizer_opts": {k: v for k, v in opts.items() if k != "validate"},
+            "allow_unvalidated_write": bool(allow_unvalidated_write),
+        },
+        dry_run=dry_run or live, execution_token=execution_token,
+        require_execution_token=require_execution_token and not live)
+    if _sel_refusal is not None:
+        return {"project": name, "dry_run": dry_run, "live": live,
+                "request_id": request_id, **_sel_refusal}
     boards = [
         _run_selective_board(
             pcb,
@@ -931,13 +1043,13 @@ def run_selective_fix(
             lceda_bin=lceda_bin,
             audit_opts=audit_opts,
             optimizer_opts=opts,
-            format_validation="lceda-pro" if opts.get("validate", True) else "skipped-offline-no-lceda-pro",
+            format_validation="lceda-pro" if opts.get("validate", True) else "unvalidated-explicit-opt-in",
             validation_note=validation_note,
             baseline_override=baselines[idx],
         )
         for idx, pcb in enumerate(pcbs)
     ]
-    return {
+    result = {
         "project": name,
         "dry_run": dry_run,
         "live": live,
@@ -946,6 +1058,7 @@ def run_selective_fix(
         "boards": boards,
         "notices": [validation_note] if validation_note else [],
     }
+    return _attach_execution_token(result, _sel_binding) if (dry_run or live) else result
 
 
 def _resolve_multilayer_config_arg(

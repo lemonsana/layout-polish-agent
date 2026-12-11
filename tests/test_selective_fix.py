@@ -118,7 +118,7 @@ class TestFindingIdentity(SelectiveFixTestBase):
         board = self.copy_board("usb_hub_board")
         before = _hash_tree(board)
         with self.assertRaises(ValueError):
-            services.run_selective_fix(board, finding_ids=["M9:NOPE"])
+            services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=["M9:NOPE"])
         self.assertEqual(_hash_tree(board), before)
 
 
@@ -130,11 +130,11 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         m2 = [f for f in by_id.values() if f.module == "M2" and f.fixable]
         self.assertEqual(len(m2), 1)
         target = m2[0].finding_id
-        res = services.run_selective_fix(board, finding_ids=[target], request_id="t01")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[target], request_id="t01")
         b = res["boards"][0]
         self.assertTrue(b["ok"], b)
         self.assertFalse(b["authorization_violation"])
-        self.assertEqual(self.statuses(b)[target], "APPLIED_VERIFIED")
+        self.assertEqual(self.statuses(b)[target], "APPLIED_UNVERIFIED_FORMAT")
         after = self.findings_map(board)
         branch = [f for f in by_id.values() if f.module == "M2" and not f.fixable]
         for f in branch:
@@ -158,13 +158,13 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         poses_before = {d: self.pose_of(board, d) for d in (des1, des2)}
         unselected = [f for f in m1 if f.before_state["designator"] not in (des1, des2)][:2]
         unselected_poses = {f.before_state["designator"]: self.pose_of(board, f.before_state["designator"]) for f in unselected}
-        res = services.run_selective_fix(board, finding_ids=[f.finding_id for f in pick], request_id="t02")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[f.finding_id for f in pick], request_id="t02")
         b = res["boards"][0]
         self.assertTrue(b["ok"], b)
         self.assertFalse(b["authorization_violation"])
         st = self.statuses(b)
         for f in pick:
-            self.assertEqual(st[f.finding_id], "APPLIED_VERIFIED", f)
+            self.assertEqual(st[f.finding_id], "APPLIED_UNVERIFIED_FORMAT", f)
         for des, pose in poses_before.items():
             self.assertNotEqual(self.pose_of(board, des), pose, f"selected {des} did not move")
         for des, pose in unselected_poses.items():
@@ -179,12 +179,12 @@ class TestSelectiveExecution(SelectiveFixTestBase):
             self.assertIn(fid, by_id)
         _proj, pcb_before, _fc = self.load_collection(board)
         vias_before = len(pcb_before.vias)
-        res = services.run_selective_fix(board, finding_ids=pair, request_id="t03")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=pair, request_id="t03")
         b = res["boards"][0]
         self.assertTrue(b["ok"], b)
         st = self.statuses(b)
         for fid in pair:
-            self.assertEqual(st[fid], "APPLIED_VERIFIED", b)
+            self.assertEqual(st[fid], "APPLIED_UNVERIFIED_FORMAT", b)
         groups = [g for g in b["dependency_groups"] if g["kind"] == "SHARED_GND_VIA_TARGET"]
         self.assertTrue(any(set(pair) <= set(g["finding_ids"]) for g in groups), b["dependency_groups"])
         _proj, pcb_after, _fc = self.load_collection(board)
@@ -259,7 +259,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         writer.update_record("LINE", m2.target_ids[0], update)
         writer.commit(validate=False)
         hash_after_edit = _hash_tree(board)
-        res = services.run_selective_fix(board, finding_ids=[m2.finding_id], baseline=base, request_id="t05")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[m2.finding_id], baseline=base, request_id="t05")
         b = res["boards"][0]
         self.assertFalse(b["ok"])
         self.assertEqual(self.statuses(b)[m2.finding_id], "BLOCKED")
@@ -286,7 +286,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         writer.delete_record("LINE", line_a)
         writer.commit(validate=False)
         hash_after_edit = _hash_tree(board)
-        res = services.run_selective_fix(board, finding_ids=[m2.finding_id], baseline=base, request_id="t06")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[m2.finding_id], baseline=base, request_id="t06")
         b = res["boards"][0]
         self.assertEqual(self.statuses(b)[m2.finding_id], "BLOCKED")
         self.assertTrue(b["precheck"]["pcb_changed"])
@@ -299,7 +299,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
         before = _hash_tree(board)
         with patch("layout_polish.services.place_gnd_vias", side_effect=RuntimeError("injected failure")):
-            res = services.run_selective_fix(board, finding_ids=[via.finding_id], request_id="t07")
+            res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[via.finding_id], request_id="t07")
         b = res["boards"][0]
         self.assertFalse(b["ok"])
         self.assertEqual(self.statuses(b)[via.finding_id], "FAILED")
@@ -314,13 +314,13 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
         with patch("layout_polish.services.place_gnd_vias", side_effect=RuntimeError("injected failure")):
             res = services.run_selective_fix(
-                board, finding_ids=[m2.finding_id, m1.finding_id, via.finding_id], request_id="t08"
+                board, validate=False, allow_unvalidated_write=True, finding_ids=[m2.finding_id, m1.finding_id, via.finding_id], request_id="t08"
             )
         b = res["boards"][0]
         self.assertFalse(b["ok"])
         st = self.statuses(b)
-        self.assertEqual(st[m2.finding_id], "APPLIED_VERIFIED")
-        self.assertEqual(st[m1.finding_id], "APPLIED_VERIFIED")
+        self.assertEqual(st[m2.finding_id], "APPLIED_UNVERIFIED_FORMAT")
+        self.assertEqual(st[m1.finding_id], "APPLIED_UNVERIFIED_FORMAT")
         self.assertEqual(st[via.finding_id], "FAILED")
         self.assertFalse(b["authorization_violation"])
 
@@ -332,13 +332,13 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         m1 = [f for f in by_id.values() if f.module == "M1" and f.fixable][0]
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
         res = services.run_selective_fix(
-            board, finding_ids=[m2.finding_id, m1.finding_id, via.finding_id],
+            board, validate=False, allow_unvalidated_write=True, finding_ids=[m2.finding_id, m1.finding_id, via.finding_id],
             cancel_after=1, request_id="t09",
         )
         b = res["boards"][0]
         self.assertTrue(b.get("cancelled"))
         st = self.statuses(b)
-        self.assertEqual(st[m2.finding_id], "APPLIED_VERIFIED")  # chamfer runs first
+        self.assertEqual(st[m2.finding_id], "APPLIED_UNVERIFIED_FORMAT")  # chamfer runs first
         self.assertEqual(st[via.finding_id], "SKIPPED")
         self.assertEqual(st[m1.finding_id], "SKIPPED")
         self.assertIn("取消", b["results"][0]["detail"] + "".join(r["detail"] for r in b["results"]))
@@ -348,9 +348,9 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         board = self.copy_board("usb_hub_board")
         by_id = self.findings_map(board)
         m1 = [f for f in by_id.values() if f.module == "M1" and f.fixable][0]
-        first = services.run_selective_fix(board, finding_ids=[m1.finding_id], request_id="t10-dup")
+        first = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[m1.finding_id], request_id="t10-dup")
         hash_after_first = _hash_tree(board)
-        second = services.run_selective_fix(board, finding_ids=[m1.finding_id], request_id="t10-dup")
+        second = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[m1.finding_id], request_id="t10-dup")
         self.assertTrue(second["boards"][0]["replayed"])
         self.assertEqual(_hash_tree(board), hash_after_first)
         self.assertEqual(
@@ -365,11 +365,11 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         keep, skip = m1[0], m1[1]
         pose_before = self.pose_of(board, skip.before_state["designator"])
         res = services.run_selective_fix(
-            board, finding_ids=[keep.finding_id], skip_ids=[skip.finding_id], request_id="t11"
+            board, validate=False, allow_unvalidated_write=True, finding_ids=[keep.finding_id], skip_ids=[skip.finding_id], request_id="t11"
         )
         b = res["boards"][0]
         st = self.statuses(b)
-        self.assertEqual(st[keep.finding_id], "APPLIED_VERIFIED")
+        self.assertEqual(st[keep.finding_id], "APPLIED_UNVERIFIED_FORMAT")
         self.assertEqual(st[skip.finding_id], "SKIPPED")
         self.assertEqual(self.pose_of(board, skip.before_state["designator"]), pose_before)
         self.assertIn(skip.finding_id, self.findings_map(board))
@@ -381,7 +381,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         fixable = {f.finding_id for f in by_id.values() if f.fixable}
         unfixable = {f.finding_id for f in by_id.values() if not f.fixable}
         self.assertTrue(any(f.startswith("M4:") for f in unfixable))
-        res = services.run_selective_fix(board, select_all_fixable=True, request_id="t12")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, select_all_fixable=True, request_id="t12")
         b = res["boards"][0]
         st = self.statuses(b)
         self.assertEqual(set(b["selected"]), fixable)
@@ -401,7 +401,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         by_id = self.findings_map(board)
         m4 = [f for f in by_id.values() if f.module == "M4"][0]
         before = _hash_tree(board)
-        res = services.run_selective_fix(board, finding_ids=[m4.finding_id], request_id="t13")
+        res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[m4.finding_id], request_id="t13")
         b = res["boards"][0]
         self.assertEqual(self.statuses(b)[m4.finding_id], "BLOCKED")
         self.assertEqual(_hash_tree(board), before)

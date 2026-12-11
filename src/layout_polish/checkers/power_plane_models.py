@@ -30,6 +30,10 @@ class GroundIssue:
     # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
     constraint_type: str = ""
     fix_permission: str = ""
+    # Alert semantics (P0-7; Batch B generalizes): "D" = insufficient
+    # information / intent unknown, never a deterministic violation.
+    alert_class: str = ""
+    requires_human_review: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -57,6 +61,10 @@ class GroundIssue:
             out["constraint_type"] = self.constraint_type
         if self.fix_permission:
             out["fix_permission"] = self.fix_permission
+        if self.alert_class:
+            out["alert_class"] = self.alert_class
+        if self.requires_human_review:
+            out["requires_human_review"] = True
         return out
 
 

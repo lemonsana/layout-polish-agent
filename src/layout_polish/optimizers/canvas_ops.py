@@ -62,7 +62,7 @@ def canvas_ops_payload_hash(ops: dict[str, Any]) -> str:
     sha256 hex. The Bridge recomputes this after stamping ``pcb_uuid`` /
     ``batch_id``, so builders stamp a preliminary value here.
     """
-    clean = {k: v for k, v in ops.items() if k not in ("batch_id", "payload_hash")}
+    clean = {k: v for k, v in ops.items() if k not in ("batch_id", "payload_hash", "execution_token")}
     canonical = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

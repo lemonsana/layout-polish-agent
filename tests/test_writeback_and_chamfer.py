@@ -479,10 +479,29 @@ class TestM2SafeChamfer(unittest.TestCase):
             argv = ["chamfer", str(dst), "--out", str(out_json)]
             if LIVE_CLI is None:
                 argv.append("--no-validate")
+            pcb_bytes_before = (dst / "pcb" / "PCB1.epcb2").read_bytes()
 
+            # P0-1: real write-back without a preview execution token is
+            # refused (exit 1, zero writes).
             buf = io.StringIO()
             with redirect_stdout(buf):
                 code = cli_main(argv)
+            self.assertEqual(code, 1)
+            refused = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            # Preview issues the token; executing with it proceeds.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--dry-run"])
+            self.assertEqual(code, 0)
+            preview = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--execution-token", preview["execution_token"]])
             self.assertEqual(code, 0)
 
             payload = json.loads(out_json.read_text(encoding="utf-8"))

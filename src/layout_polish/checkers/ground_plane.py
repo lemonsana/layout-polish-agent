@@ -33,6 +33,7 @@ GND_CLASS_PATTERNS = {
     "DGND": re.compile(r"^(DGND|GNDD|VSSD|D_GND|DIGITAL_GND)$", re.I),
     "PGND": re.compile(r"^(PGND|GNDP|P_GND|POWER_GND)$", re.I),
     "PE": re.compile(r"^(PE|FG|CHASSIS|SHIELD|EARTH|EGND)$", re.I),
+    "ISO": re.compile(r"^(ISO_?GND|GND_?ISO|ISOGND|GND_(PRI|SEC)|PRI_GND|SEC_GND)$", re.I),
     "GND": re.compile(r"^(GND|VSS|0V)$", re.I),
 }
 
@@ -132,6 +133,33 @@ def _find_ground_components(all_gnd_names: set[str], edges: set[tuple[str, str]]
     return comps
 
 
+_ISOLATION_KEYWORDS = (
+    "optocoupler", "opto-isolator", "isolated", "isolation", "galvanic",
+    "光耦", "隔离", "变压器", "transformer",
+)
+
+
+def _isolation_intent_evidence(pcb, ground_nets, disconnected):
+    """Deterministic evidence that unbridged grounds may be intentional
+    isolation (P0-7): PE/earth/chassis or ISO-class nets in a disconnected
+    cluster, an isolation device touching two grounds, or a copper keepout
+    (possible isolation barrier). Returns a reason string or ""."""
+    pe_iso = {n for cls in ("PE", "ISO") for n in ground_nets.get(cls, [])}
+    hit = sorted(pe_iso & disconnected)
+    if hit:
+        return f"未汇接地网包含 PE/隔离类地网 {hit}"
+    for comp in pcb.components.values():
+        touched = {p.net_name for p in comp.pads}
+        if len(touched & disconnected) < 1:
+            continue
+        text = " ".join(str(v) for v in (comp.attrs or {}).values()).lower()
+        if any(k in text for k in _ISOLATION_KEYWORDS):
+            return f"器件 {comp.designator} 带隔离语义（光耦/隔离电源/变压器）"
+    if getattr(pcb, "keepout_regions", None):
+        return "板上有铜皮禁布区，可能是隔离带（证据不足以判定）"
+    return ""
+
+
 def check_ground_system(
     pcb: PcbModel,
     schematic: SchematicModel | None = None,
@@ -197,33 +225,54 @@ def check_ground_system(
 
     if len(all_gnd_names) > 1:
         gnd_clusters = _find_ground_components(all_gnd_names, connected_pairs)
-        if not connected_pairs:
-            msg = f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
-            warnings.append(msg)
-            issues.append(
-                GroundIssue(
+        disconnected = set(all_gnd_names) if not connected_pairs else (
+            set().union(*[c for c in gnd_clusters[1:]]) if len(gnd_clusters) > 1 else set()
+        )
+        if disconnected:
+            # P0-7: never order a conductive bridge across a possible
+            # isolation boundary. PE/ISO grounds, isolation devices or a
+            # possible barrier keepout downgrade this to a D-class
+            # human-review item with NO bridge instruction; only plain
+            # same-domain grounds (AGND/DGND/PGND/GND) keep the ERROR.
+            iso_reason = _isolation_intent_evidence(pcb, ground_nets, disconnected)
+            if iso_reason:
+                msg = (f"多地网络 {sorted(all_gnd_names)} 未发现导电单点汇接；{iso_reason}，"
+                       "可能是合法隔离结构，无法判定是否应汇接。")
+                warnings.append(msg)
+                issues.append(GroundIssue(
+                    code="GROUND_ISOLATION_INTENT_UNKNOWN",
+                    severity="WARN",
+                    category="MULTI_GROUND",
+                    title="多地未汇接：隔离意图未知，需人工确认",
+                    detail=msg,
+                    recommendation="请硬件工程师确认地系统类型（隔离/PE/机壳/同域分区）；"
+                                   "确认是同域分区前，不要跨隔离边界补 0Ω/磁珠桥接。",
+                    alert_class="D",
+                    requires_human_review=True,
+                ))
+            elif not connected_pairs:
+                msg = f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
+                warnings.append(msg)
+                issues.append(GroundIssue(
                     code="MISSING_SINGLE_POINT_BRIDGE",
                     severity="ERROR",
                     category="MULTI_GROUND",
                     title="多地系统缺少单点汇接器件",
                     detail=msg,
                     recommendation=f"在 {sorted(all_gnd_names)} 分界处就近放置 0Ω 电阻、磁珠或 Net-Tie 实现单点接地。",
-                )
-            )
-        elif len(gnd_clusters) > 1:
-            isolated = [sorted(c) for c in gnd_clusters]
-            msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
-            warnings.append(msg)
-            issues.append(
-                GroundIssue(
+                ))
+            else:
+                isolated = [sorted(c) for c in gnd_clusters]
+                msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
+                warnings.append(msg)
+                issues.append(GroundIssue(
                     code="MISSING_SINGLE_POINT_BRIDGE",
                     severity="ERROR",
                     category="MULTI_GROUND",
                     title="部分地网络未与主地单点汇接",
                     detail=msg,
                     recommendation="补充 0Ω 电阻或磁珠将孤立地网单点连接至系统主地。",
-                )
-            )
+                ))
         for pair, comps in bridge_objs_by_pair.items():
             if len(comps) >= 2:
                 max_sep = max(

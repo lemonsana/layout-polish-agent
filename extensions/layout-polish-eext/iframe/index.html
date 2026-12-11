@@ -6555,6 +6555,21 @@ body.win-gesture {
             });
             continue;
           }
+          // P0-6: mailbox apply needs local human confirmation (unless
+          // YOLO standing authorization); token alone never writes canvas.
+          if (!state.yolo && typeof window.confirm === "function") {
+            const ops = req.canvas_ops;
+            const summary = "Studio 请求应用到当前画布：" + (req.command || ops.command || "apply") +
+              "，共 " + (ops.total_ops || 0) + " 项操作，ops hash " +
+              String(ops.payload_hash || "").slice(0, 12) + "…。确认执行？";
+            if (!window.confirm(summary)) {
+              await postLiveLinkResult({
+                request_id: req.request_id, ok: false, state: "FAILED", verified: false,
+                error: "用户在插件端拒绝确认，画布未修改", batch_id: req.canvas_ops.batch_id,
+              });
+              continue;
+            }
+          }
           let outcome;
           try {
             const res = await LiveCanvasBridge.applyCanvasOps(req.canvas_ops, {});
@@ -7727,6 +7742,7 @@ body.win-gesture {
         renderMessages();
       }
       const mergedOpts = Object.assign({}, paramsForCommand(cmd), customOptions || {});
+      if (!dryRun && state.yolo) mergedOpts.yolo_authorized = true;
       const res = await apiRequest("/api/run", "POST", {
         command: cmd,
         project: projectArg,
@@ -7932,7 +7948,9 @@ body.win-gesture {
         command: meta.command,
         project: meta.project || (state.project ? state.project.path : null),
         model: state.model,
-        options: meta.options || {},
+        options: Object.assign({}, meta.options || {}, {
+          execution_token: (meta.result && meta.result.execution_token) || meta.execution_token || null,
+        }),
         dry_run: false,
       });
       meta.pending_write = false;

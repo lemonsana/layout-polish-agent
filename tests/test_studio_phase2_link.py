@@ -93,7 +93,11 @@ class _LiveLinkHttpBase(unittest.TestCase):
         return code, body
 
     def _canvas_ops(self, batch_id: str | None = None) -> dict:
-        return {
+        # Simulate the preview stamp (P0-6): register the batch server-side
+        # and attach the execution token issued for it.
+        from layout_polish.execution_token import issue_token
+        from layout_polish.optimizers.canvas_ops import canvas_ops_payload_hash
+        ops = {
             "command": "silkscreen",
             "schema_version": "live-canvas-ops-v1",
             "batch_id": batch_id or _hex32(),
@@ -105,6 +109,16 @@ class _LiveLinkHttpBase(unittest.TestCase):
             "modify_lines": [],
             "create_vias": [],
         }
+        ops["payload_hash"] = canvas_ops_payload_hash(ops)
+        self.backend.live_state_store.register_batch(
+            ops["batch_id"], self.pcb_uuid, ops["payload_hash"],
+            snapshot_id=self.snap["snapshot_id"])
+        ops["execution_token"] = issue_token({
+            "kind": "live-link-apply", "pcb_uuid": self.pcb_uuid,
+            "batch_id": ops["batch_id"], "ops_hash": ops["payload_hash"],
+            "snapshot_id": self.snap["snapshot_id"],
+        })
+        return ops
 
     def _apply_payload(self, request_id: str | None = None, **overrides) -> dict:
         payload = {

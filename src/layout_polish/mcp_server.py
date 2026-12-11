@@ -135,6 +135,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         "validate": {"type": "boolean", "default": True, "description": "Run lceda-pro format validate gate after writeback."},
         "backup_dir": {"type": "string", "description": "Optional custom backup snapshot directory."},
         "lceda_bin": p_lceda,
+        "execution_token": {"type": "string", "description": "Token issued by the dry-run preview; required for real writes (binds fingerprint/params/ops)."},
+        "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow write without lceda-pro format validate (downgraded result)."},
     }
     audit_thresh = {
         "max_decouple_mm": {"type": "number", "default": 5.0},
@@ -369,6 +371,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "skip_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids the user actively skips."},
                 "request_id": {"type": "string", "description": "Idempotency key; resubmitting it returns the first result."},
                 "cancel_after": {"type": "integer", "description": "Cancel after N batches (rest are SKIPPED)."},
+                "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow disk write without lceda-pro format validate (default: refuse; result downgraded to APPLIED_UNVERIFIED_FORMAT)."},
             },
             required=("project",),
         ),
@@ -438,6 +441,9 @@ class McpServer:
         """Validate ``arguments`` and invoke the corresponding ``services`` function."""
         _validate_args_against_schema(name, arguments)
         args = {k: v for k, v in arguments.items() if v is not None}
+        if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
+                    "add_ground_vias", "run_selective_fix") and not bool(args.get("dry_run", True)):
+            args["require_execution_token"] = True
 
         if name == "audit_pcb":
             return services.build_audit_report(args.pop("project"), **args)

@@ -71,6 +71,8 @@ class Finding:
     # findings stay advice-only (fixable=False) by design.
     constraint_type: str = ""
     fix_permission: str = ""
+    alert_class: str = ""
+    requires_human_review: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -91,6 +93,10 @@ class Finding:
             out["constraint_type"] = self.constraint_type
         if self.fix_permission:
             out["fix_permission"] = self.fix_permission
+        if self.alert_class:
+            out["alert_class"] = self.alert_class
+        if self.requires_human_review:
+            out["requires_human_review"] = True
         return out
 
 
@@ -362,6 +368,8 @@ def collect_findings(
             pcb_title=pcb.title,
             constraint_type=issue.constraint_type,
             fix_permission=issue.fix_permission,
+            alert_class=issue.alert_class,
+            requires_human_review=issue.requires_human_review,
         ))
     for cross in ground.split_crossings:
         _add(Finding(

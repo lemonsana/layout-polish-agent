@@ -167,6 +167,7 @@ class StudioApiClient {
     options: Record<string, unknown>;
     model?: string;
     pcb_index?: number;
+    execution_token?: string | null;
   }): Promise<ApplyResponse> {
     return this.request("/api/studio/apply", {
       method: "POST",

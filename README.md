@@ -98,7 +98,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **18 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
 - **ECO Diff 视图**：见上节，修复会话的操作日志渲染，`POST /api/studio/diff`。
-- **安全底线**：任何写回先建可回滚快照，写回后调 `lceda-pro format validate` 校验；缺 CLI 时自动回滚并返回结构化错误，不悄悄写坏你的板子。
+- **安全底线**：任何写回先建可回滚快照，写回后调 `lceda-pro format validate` 校验；缺 CLI 时默认拒绝写盘并返回结构化错误（`FORMAT_VALIDATOR_UNAVAILABLE`，零写入）；只有显式 `--allow-unvalidated-write` 才允许无校验写盘，且逐项状态降级为 `APPLIED_UNVERIFIED_FORMAT` 不计入 verified，不悄悄写坏你的板子。
 
 ---
 

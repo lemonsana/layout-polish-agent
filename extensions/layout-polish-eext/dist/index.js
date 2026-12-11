@@ -2566,6 +2566,17 @@ var edaEsbuildExportName = (function () {
 						await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "link 请求缺少 canvas_ops" });
 						continue;
 					}
+					// P0-6: local human confirmation before mailbox apply
+					// (when a confirm dialog exists); token alone never writes.
+					if (typeof confirm === "function") {
+						var opsSummary = "Studio 请求应用到当前画布：" + (req.command || req.canvas_ops.command || "apply") +
+							"，共 " + (req.canvas_ops.total_ops || 0) + " 项操作，ops hash " +
+							String(req.canvas_ops.payload_hash || "").slice(0, 12) + "…。确认执行？";
+						if (!confirm(opsSummary)) {
+							await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "用户在插件端拒绝确认，画布未修改", batch_id: req.canvas_ops.batch_id });
+							continue;
+						}
+					}
 					var outcome;
 					try {
 						var res = await liveApplyCanvasOps(req.canvas_ops);

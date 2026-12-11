@@ -129,6 +129,28 @@ class TestMissingLcedaGracefulErrors(unittest.TestCase):
                 thread = threading.Thread(target=httpd.serve_forever, daemon=True)
                 thread.start()
                 try:
+                    # P0-1: Studio apply requires a preview execution
+                    # token; obtain one via /api/studio/preview first
+                    # (dry-run, no validate, unaffected by missing CLI).
+                    status_p, raw_p = _http_req(
+                        base_url,
+                        "/api/studio/preview",
+                        method="POST",
+                        payload={
+                            "project": str(board_copy),
+                            "command": "silkscreen",
+                            "options": {},
+                            "model": "rules",
+                            "pcb_index": 0,
+                        },
+                        headers={TOKEN_HEADER: token},
+                    )
+                    self.assertEqual(status_p, 200)
+                    preview_body = json.loads(raw_p.decode("utf-8"))
+                    self.assertTrue(preview_body["ok"])
+                    self.assertEqual(
+                        hashlib.sha256(pcb_file.read_bytes()).hexdigest(), orig_sha)
+
                     status, raw = _http_req(
                         base_url,
                         "/api/studio/apply",
@@ -139,6 +161,7 @@ class TestMissingLcedaGracefulErrors(unittest.TestCase):
                             "options": {},
                             "model": "rules",
                             "pcb_index": 0,
+                            "execution_token": preview_body["execution_token"],
                         },
                         headers={TOKEN_HEADER: token},
                     )

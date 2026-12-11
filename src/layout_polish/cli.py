@@ -198,6 +198,9 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             timeout=args.timeout,
             validate=not args.no_validate,
+            allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
             constraint_sheets=store,
         )
     except ValueError as exc:
@@ -206,6 +209,8 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if payload.get("error_code"):
+        return 1
     boards = payload.get("boards") or []
     return 0 if all(bool(b.get("ok")) for b in boards) else 1
 
@@ -436,11 +441,13 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_gnd_vias(args: argparse.Namespace) -> int:
@@ -458,11 +465,13 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_silkscreen(args: argparse.Namespace) -> int:
@@ -485,11 +494,13 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_pin_labels(args: argparse.Namespace) -> int:
@@ -513,6 +524,8 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -521,7 +534,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_test_model(args: argparse.Namespace) -> int:
@@ -740,6 +753,13 @@ def _add_constraint_sheets_arg(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_execution_token_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--execution-token", default=None,
+        help="预演（--dry-run）签发的执行令牌；真实写回必须携带，绑定工程指纹/参数/ops，"
+             "不一致整批拒绝（AUTHORIZATION_STALE）")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="layout-polish", description="LayoutPolish Agent — JLCEDA Pro PCB 体检与丝印美化助手")
     p.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
@@ -835,7 +855,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--request-id", default=None, help="幂等请求 ID；重复提交同一 ID 直接返回首次结果，不重新执行")
     p_sf.add_argument("--cancel-after", type=int, default=None, help="执行 N 个批次后取消（剩余项记 SKIPPED）")
     p_sf.add_argument("--dry-run", action="store_true", help="仅预演并输出逐项预检/执行计划，不修改磁盘文件")
-    p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁（等价显式允许无校验写盘，结果降级未验证）")
+    _add_execution_token_arg(p_sf)
+    p_sf.add_argument("--allow-unvalidated-write", action="store_true", help="无 lceda-pro 时显式允许无校验写盘（默认拒绝；结果降级 APPLIED_UNVERIFIED_FORMAT）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
@@ -950,6 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--right-angle-only", action="store_true", help="仅修复直角拐点（82°..95°），跳过锐角")
     p_ch.add_argument("--dry-run", action="store_true", help="仅预演分析并输出前后对比，不修改磁盘文件")
     p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_ch)
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
@@ -965,6 +988,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gv.add_argument("--caps-only", action="store_true", help="仅处理 M3 去耦电容，跳过 M5 电源模块芯片地脚")
     p_gv.add_argument("--dry-run", action="store_true", help="仅预演计算并输出前后对比，不修改磁盘文件")
     p_gv.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_gv)
     p_gv.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_gv.add_argument("--out", default=None, help="将 JSON 补孔报告保存到文件")
     p_gv.set_defaults(func=cmd_gnd_vias)
@@ -984,6 +1008,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--seed", type=int, default=42, help="模拟退火确定性随机种子（默认 42）")
     p_sk.add_argument("--dry-run", action="store_true", help="仅预演求解并输出前后对比，不修改磁盘文件")
     p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_sk)
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
@@ -1002,6 +1027,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
     p_pl.add_argument("--dry-run", action="store_true", help="仅预演语义推理与无碰撞选位，不修改磁盘文件")
     p_pl.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_pl)
     p_pl.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_pl.add_argument("--out", default=None, help="将 JSON 标脚报告保存到文件")
     p_pl.set_defaults(func=cmd_pin_labels)

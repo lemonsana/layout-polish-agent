@@ -8,6 +8,7 @@ format validate` (zero new ERRORs), and rolls back automatically on failure.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import secrets
@@ -70,6 +71,8 @@ class WriteBackResult:
     preexisting_error_count: int = 0
     rolled_back: bool = False
     active_eda_sessions: list[dict[str, Any]] = field(default_factory=list)
+    file_sha256_before: str = ""
+    file_sha256_after: str = ""
     rebuild_pour_recommended: bool = False
     warnings: list[str] = field(default_factory=list)
 
@@ -90,6 +93,8 @@ class WriteBackResult:
             "active_eda_sessions": list(self.active_eda_sessions),
             "rebuild_pour_recommended": self.rebuild_pour_recommended,
             "warnings": list(self.warnings),
+            "file_sha256_before": self.file_sha256_before,
+            "file_sha256_after": self.file_sha256_after,
         }
 
 
@@ -169,6 +174,7 @@ class Epcb2Writer:
             raise FileNotFoundError(f"未找到 .epcb2 文件: {self.pcb_path}")
 
         self._original_bytes = self.pcb_path.read_bytes()
+        self._original_sha256 = hashlib.sha256(self._original_bytes).hexdigest()
         self._blocks: list[_RawDocBlock] = []
         self._pcb_block_idx = -1
         self._dochead_outer: dict[str, Any] = {}
@@ -437,14 +443,58 @@ class Epcb2Writer:
         lceda_bin: str | None = None,
         force: bool = False,
         check_open_sessions: bool = True,
+        allow_active_session: bool = False,
         rebuild_pour_hint: bool | None = None,
     ) -> WriteBackResult:
         """Snapshot, write LF `.epcb2` atomically, validate with `lceda-pro`, and rollback on error."""
         if not self.has_changes and not force:
             return WriteBackResult(str(self.pcb_path), None, False, final_ticket=self._max_ticket)
 
+        # P0-4 TOCTOU: the file must still be byte-identical to what this
+        # writer parsed; an external save since then must never be
+        # overwritten. Content hash only -- an mtime-only touch passes.
+        current_sha = hashlib.sha256(self.pcb_path.read_bytes()).hexdigest()
+        if current_sha != self._original_sha256:
+            raise Epcb2ValidationError(
+                f"未改盘：{self.pcb_path} 在计算期间已被外部修改"
+                f"（sha256 {self._original_sha256[:12]}… -> {current_sha[:12]}…），拒绝覆盖外部版本。",
+                pcb_path=self.pcb_path, rolled_back=False, code="FILE_CHANGED",
+                hint="请重新加载工程、重新预演后再确认写回。",
+            )
+        # P0-4: active EDA session is a pre-write gate, not a post-write
+        # warning (best-effort detection; [] when offline/no CLI).
+        pre_sessions: list[dict[str, Any]] = []
+        if check_open_sessions:
+            pre_sessions = detect_open_eda_sessions(
+                self.pcb_path, cli=cli, lceda_bin=lceda_bin)
+            if pre_sessions and not allow_active_session:
+                raise Epcb2ValidationError(
+                    f"未改盘：目标工程正在嘉立创 EDA 中打开（{len(pre_sessions)} 个活动会话），"
+                    "默认拒绝磁盘写回以免内存旧状态覆盖。",
+                    pcb_path=self.pcb_path, rolled_back=False,
+                    code="ACTIVE_EDA_SESSION",
+                    hint="请关闭 EDA 中的该工程后重试，或显式 allow_active_session 覆盖（须进入授权令牌）。",
+                )
+
         snapshot_path = self.create_snapshot(backup_dir=backup_dir)
         payload_bytes = self.render_text(bump_dochead=True).encode("utf-8")
+        written_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+        def _rollback() -> None:
+            # P0-4: only roll back over the exact bytes this process wrote.
+            # If an external writer changed the file after us, restoring the
+            # snapshot would overwrite THEIR version -> STATE_UNKNOWN.
+            now_sha = hashlib.sha256(self.pcb_path.read_bytes()).hexdigest()
+            if now_sha != written_sha:
+                raise Epcb2ValidationError(
+                    f"状态未知：写回后文件又被外部修改（sha256 {now_sha[:12]}…），"
+                    f"拒绝自动回滚覆盖外部版本；快照保留在 {snapshot_path}，请人工对账。",
+                    pcb_path=self.pcb_path, snapshot_path=snapshot_path,
+                    rolled_back=False, code="STATE_UNKNOWN",
+                    hint="对比当前文件与快照后人工决定保留哪一版。",
+                )
+            restore_snapshot(snapshot_path, self.pcb_path)
+
         try:
             _atomic_write_bytes(self.pcb_path, payload_bytes)
             summary: dict[str, Any] | None = None
@@ -457,7 +507,7 @@ class Epcb2Writer:
                         lceda_client, snapshot_path, lenient=lenient, allow_preexisting_errors=allow_preexisting_errors
                     )
                 except FileNotFoundError as exc:
-                    restore_snapshot(snapshot_path, self.pcb_path)
+                    _rollback()
                     raise Epcb2ValidationError(
                         f"未改盘（已回滚至快照 {snapshot_path}）：未找到 lceda-pro 可执行文件，无法完成官方格式校验 ({exc})。",
                         pcb_path=self.pcb_path,
@@ -470,7 +520,7 @@ class Epcb2Writer:
                         ),
                     ) from exc
                 if not ok:
-                    restore_snapshot(snapshot_path, self.pcb_path)
+                    _rollback()
                     raise Epcb2ValidationError(
                         f".epcb2 写回格式校验未通过，已自动回滚至快照 {snapshot_path}（新增错误 {len(new_probs)} 条）",
                         pcb_path=self.pcb_path,
@@ -479,13 +529,7 @@ class Epcb2Writer:
                         rolled_back=True,
                     )
 
-            active_sessions: list[dict[str, Any]] = []
-            if check_open_sessions:
-                active_sessions = detect_open_eda_sessions(
-                    self.pcb_path,
-                    cli=lceda_client,
-                    lceda_bin=lceda_bin,
-                )
+            active_sessions = pre_sessions
 
             rebuild_pour = (
                 bool(rebuild_pour_hint)
@@ -499,6 +543,7 @@ class Epcb2Writer:
                 warnings.append(REBUILD_POUR_WARNING)
 
             self._original_bytes = payload_bytes
+            self._original_sha256 = written_sha
             res = WriteBackResult(
                 pcb_path=str(self.pcb_path),
                 snapshot_path=str(snapshot_path),
@@ -515,6 +560,8 @@ class Epcb2Writer:
                 active_eda_sessions=active_sessions,
                 rebuild_pour_recommended=rebuild_pour,
                 warnings=warnings,
+                file_sha256_before=current_sha,
+                file_sha256_after=written_sha,
             )
             self._updated_count = self._added_count = self._deleted_count = 0
             self._mutated_types.clear()
@@ -522,7 +569,7 @@ class Epcb2Writer:
         except Epcb2ValidationError:
             raise
         except Exception as exc:
-            restore_snapshot(snapshot_path, self.pcb_path)
+            _rollback()
             raise Epcb2ValidationError(
                 f".epcb2 写回或校验过程异常，已自动回滚至快照 {snapshot_path}: {exc}",
                 pcb_path=self.pcb_path,

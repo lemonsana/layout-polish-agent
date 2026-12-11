@@ -648,6 +648,7 @@ def chamfer_pcb(
     dry_run: bool = False,
     validate: bool = True,
     allow_preexisting_errors: bool = True,
+    allow_active_session: bool = False,
     backup_dir: str | Path | None = None,
     cli: LcedaCli | None = None,
     lceda_bin: str | None = None,
@@ -861,6 +862,7 @@ def chamfer_pcb(
             validate=validate,
             lenient=True,
             allow_preexisting_errors=allow_preexisting_errors,
+            allow_active_session=allow_active_session,
             cli=cli,
             lceda_bin=lceda_bin,
         )

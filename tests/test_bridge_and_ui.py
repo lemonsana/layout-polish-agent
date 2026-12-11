@@ -30,7 +30,7 @@ from layout_polish.bridge import lceda_cli  # noqa: E402
 from layout_polish.bridge.lceda_cli import CliResult, LcedaCli, match_active_sessions  # noqa: E402
 from layout_polish.cli import main as cli_main  # noqa: E402
 from layout_polish.optimizers.silkscreen import audit_silkscreen  # noqa: E402
-from layout_polish.parser.epcb2_writer import Epcb2Writer  # noqa: E402
+from layout_polish.parser.epcb2_writer import Epcb2ValidationError, Epcb2Writer  # noqa: E402
 from layout_polish.parser.eprj3_loader import load_eprj3_project  # noqa: E402
 from layout_polish.server.app import (  # noqa: E402
     CLIENT_HEADER,
@@ -540,8 +540,11 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         self.assertEqual(pl0["result"]["boards"][0]["summary"]["placed_count"], 8)
         self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before_sha)
 
-        # 3) Pin-labels writeback
-        code_pl1, _, raw_pl1 = _http_request(
+        # 3) Pin-labels writeback. P0-1: /api/run real write-back without
+        # a preview execution token is refused with zero writes; the
+        # authorized flow is dry-run preview (issues token) -> execute
+        # carrying the token in options.
+        code_n, _, raw_n = _http_request(
             self.base_url,
             "/api/run",
             method="POST",
@@ -554,14 +557,53 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             },
             headers=self._auth_headers(),
         )
+        self.assertEqual(code_n, 200)
+        refused = json.loads(raw_n)
+        self.assertEqual(refused["result"]["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+        self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before_sha)
+
+        code_p, _, raw_p = _http_request(
+            self.base_url,
+            "/api/run",
+            method="POST",
+            payload={
+                "command": "pin-labels",
+                "project": str(board_dir),
+                "model": "rules",
+                "options": {"validate": LIVE_EDA},
+                "dry_run": True,
+            },
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(code_p, 200)
+        pl_preview = json.loads(raw_p)
+        self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before_sha)
+
+        code_pl1, _, raw_pl1 = _http_request(
+            self.base_url,
+            "/api/run",
+            method="POST",
+            payload={
+                "command": "pin-labels",
+                "project": str(board_dir),
+                "model": "rules",
+                "options": {
+                    "validate": LIVE_EDA,
+                    "execution_token": pl_preview["result"]["execution_token"],
+                },
+                "dry_run": False,
+            },
+            headers=self._auth_headers(),
+        )
         self.assertEqual(code_pl1, 200)
         pl1 = json.loads(raw_pl1)
         self.assertFalse(pl1["dry_run"])
         self.assertTrue(pl1["result"]["boards"][0]["writeback"]["changed"])
         self.assertNotEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before_sha)
 
-        # 4) Silkscreen writeback -> capture snapshot_path (.epcb2.bak)
-        code_sk, _, raw_sk = _http_request(
+        # 4) Silkscreen writeback -> capture snapshot_path (.epcb2.bak).
+        # P0-1: preview first to obtain the execution token.
+        code_sp, _, raw_sp = _http_request(
             self.base_url,
             "/api/run",
             method="POST",
@@ -569,6 +611,24 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                 "command": "silkscreen",
                 "project": str(board_dir),
                 "options": {"validate": LIVE_EDA},
+                "dry_run": True,
+            },
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(code_sp, 200)
+        sk_preview = json.loads(raw_sp)
+
+        code_sk, _, raw_sk = _http_request(
+            self.base_url,
+            "/api/run",
+            method="POST",
+            payload={
+                "command": "silkscreen",
+                "project": str(board_dir),
+                "options": {
+                    "validate": LIVE_EDA,
+                    "execution_token": sk_preview["result"]["execution_token"],
+                },
                 "dry_run": False,
             },
             headers=self._auth_headers(),
@@ -739,7 +799,14 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         w_silk = Epcb2Writer(pcb_file)
         attr_id = w_silk.list_records("ATTR")[0][1]
         w_silk.update_record("ATTR", attr_id, {"angle": 0})
-        res_silk = w_silk.commit(validate=False, cli=_OpenSessionCliStub())  # type: ignore[arg-type]
+        # P0-4: active session blocks by default (zero write); explicit
+        # allow_active_session proceeds and still warns.
+        before = pcb_file.read_bytes()
+        with self.assertRaises(Epcb2ValidationError) as ctx:
+            w_silk.commit(validate=False, cli=_OpenSessionCliStub())  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "ACTIVE_EDA_SESSION")
+        self.assertEqual(pcb_file.read_bytes(), before)
+        res_silk = w_silk.commit(validate=False, cli=_OpenSessionCliStub(), allow_active_session=True)  # type: ignore[arg-type]
         self.assertEqual(len(res_silk.active_eda_sessions), 1)
         self.assertEqual(res_silk.active_eda_sessions[0]["sessionId"], "sess-live-1")
         self.assertFalse(res_silk.rebuild_pour_recommended)
@@ -750,7 +817,7 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         w_line = Epcb2Writer(pcb_file)
         line_id = w_line.list_records("LINE")[0][1]
         w_line.update_record("LINE", line_id, {"width": 10.0})
-        res_line = w_line.commit(validate=False, cli=_OpenSessionCliStub())  # type: ignore[arg-type]
+        res_line = w_line.commit(validate=False, cli=_OpenSessionCliStub(), allow_active_session=True)  # type: ignore[arg-type]
         self.assertEqual(len(res_line.active_eda_sessions), 1)
         self.assertTrue(res_line.rebuild_pour_recommended)
         self.assertTrue(any("Ctrl+S" in w for w in res_line.warnings))
@@ -783,13 +850,40 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                 self.base_url,
                 "/api/run",
                 method="POST",
-                payload={"command": "chamfer", "project": str(chamfer_dir), "dry_run": True},
+                payload={
+                    "command": "chamfer",
+                    "project": str(chamfer_dir),
+                    # Same options as the execute below: the P0-1 token
+                    # binds parameters, so preview must match execution.
+                    "options": {"validate": False, "allow_active_session": True},
+                    "dry_run": True,
+                },
                 headers=self._auth_headers(),
             )
         self.assertEqual(c_prev, 200)
         prev = json.loads(raw_prev)
         self.assertEqual(len(prev["result"]["active_eda_sessions"]), 1)
         self.assertTrue(any("Ctrl+S" in n for n in prev["notices"]))
+
+        # P0-1: execute without the preview token is refused, zero writes.
+        chamfer_pcb_bytes = (chamfer_dir / "pcb" / "PCB1.epcb2").read_bytes()
+        with mock.patch("layout_polish.parser.epcb2_writer.detect_open_eda_sessions", return_value=matched_live):
+            c_n, _, raw_n = _http_request(
+                self.base_url,
+                "/api/run",
+                method="POST",
+                payload={
+                    "command": "chamfer",
+                    "project": str(chamfer_dir),
+                    "options": {"validate": False, "allow_active_session": True},
+                    "dry_run": False,
+                },
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(c_n, 200)
+        refused = json.loads(raw_n)
+        self.assertEqual(refused["result"]["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+        self.assertEqual((chamfer_dir / "pcb" / "PCB1.epcb2").read_bytes(), chamfer_pcb_bytes)
 
         with mock.patch("layout_polish.parser.epcb2_writer.detect_open_eda_sessions", return_value=matched_live):
             c_wb, _, raw_wb = _http_request(
@@ -799,7 +893,11 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                 payload={
                     "command": "chamfer",
                     "project": str(chamfer_dir),
-                    "options": {"validate": False},
+                    "options": {
+                        "validate": False,
+                        "allow_active_session": True,
+                        "execution_token": prev["result"]["execution_token"],
+                    },
                     "dry_run": False,
                 },
                 headers=self._auth_headers(),
