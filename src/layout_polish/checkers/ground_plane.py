@@ -24,6 +24,7 @@ from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel
 
 if TYPE_CHECKING:
     from layout_polish.agent.llm_client import ModelEndpoint
+    from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
     from layout_polish.parser.esch2_loader import SchematicModel
 
 GND_CLASS_PATTERNS = {
@@ -137,8 +138,15 @@ def check_ground_system(
     diff_pair_nets: set[str] | None = None,
     endpoint: ModelEndpoint | None = None,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> GroundAuditSummary:
-    """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing."""
+    """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing.
+
+    When ``constraint_sheets`` is given, power modules whose model matches a
+    sheet are additionally checked against its datasheet constraints (the
+    M5 subset).  Default ``None`` = the sheet check is off and the output
+    is byte-identical to before.
+    """
     ground_nets: dict[str, list[str]] = {}
     all_gnd_names: set[str] = set()
 
@@ -265,12 +273,21 @@ def check_ground_system(
             high_speed_nets.add(net)
 
     # 4. Audit DCDC/LDO power modules
+    # Schematic values (capacitor/inductor values live only in the schematic;
+    # PCB components carry no "Value" attrs) feed the datasheet value checks.
+    schematic_values: dict[str, str] | None = None
+    if constraint_sheets is not None and schematic is not None:
+        schematic_values = {
+            des: sc.value for des, sc in schematic.components.items() if sc.value
+        }
     power_reports = audit_power_modules(
         pcb,
         semantics.power_modules,
         gnd_indices_by_layer,
         active_layers,
         all_gnd_names,
+        constraint_sheets=constraint_sheets,
+        schematic_values=schematic_values,
     )
     for pr in power_reports:
         issues.extend(pr.issues)

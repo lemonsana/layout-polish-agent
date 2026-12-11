@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 
 from layout_polish.agent.domain_semantics import PowerModuleCandidate
+from layout_polish.checkers.constraint_checks_m5 import apply_module_sheet
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.copper_index import CopperLayerIndex, find_reference_layer
 from layout_polish.checkers.power_graph import MIL_TO_MM
 from layout_polish.checkers.power_plane_models import (
@@ -292,8 +294,17 @@ def audit_power_modules(
     gnd_indices_by_layer: dict[int, CopperLayerIndex],
     active_layers: list[int],
     all_gnd_names: set[str],
+    constraint_sheets: ConstraintSheetStore | None = None,
+    schematic_values: dict[str, str] | None = None,
 ) -> list[PowerModuleReport]:
-    """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity."""
+    """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity.
+
+    When ``constraint_sheets`` is given, every module whose model matches a
+    sheet is additionally checked against its datasheet constraints
+    (OUTPUT cap value, inductor value, bootstrap cap, catch diode, FB
+    clearance, loop area, thermal vias, tab copper area).  Default ``None``
+    = the sheet check is off and the output is byte-identical to before.
+    """
     comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
     gnd_layers = set(gnd_indices_by_layer.keys())
     reports: list[PowerModuleReport] = []
@@ -349,6 +360,17 @@ def audit_power_modules(
             comp_by_des, issues, mod, ic, ic_gnd_pads, target_gnd, all_gnd_names, ref_layer, ref_idx, same_idx, is_dcdc
         )
 
+        # Datasheet-constraint sheet (M5 subset), gated on the store.
+        sheet_mpn: str | None = None
+        ds_measurements: list[dict[str, Any]] = []
+        if constraint_sheets is not None:
+            sheet = constraint_sheets.get(mod.model)
+            if sheet is not None:
+                sheet_mpn, ds_measurements = apply_module_sheet(
+                    pcb, mod, ic, sheet, issues,
+                    values_by_des=schematic_values, gnd_names=all_gnd_names,
+                )
+
         status = "ERROR" if any(i.severity == "ERROR" for i in issues) else ("WARN" if issues else "OK")
         reports.append(
             PowerModuleReport(
@@ -362,6 +384,7 @@ def audit_power_modules(
                 input_to_ic_gnd_mm=in_to_ic_mm, ic_to_output_gnd_mm=ic_to_out_mm,
                 return_path_continuous=return_ok, ref_layer_intruding_nets=sorted(intruding),
                 status=status, issues=issues,
+                constraint_sheet_mpn=sheet_mpn, datasheet_measurements=ds_measurements,
             )
         )
     return reports

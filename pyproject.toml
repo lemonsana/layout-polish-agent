@@ -24,3 +24,6 @@ layout-polish-studio = "layout_polish.studio.launcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"layout_polish.checkers" = ["data/constraint_sheets/*.json"]

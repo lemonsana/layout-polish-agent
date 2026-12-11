@@ -28,6 +28,7 @@ from layout_polish.agent.intent import (
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
 from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
@@ -109,6 +110,7 @@ def build_audit_report_for_project(
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -135,7 +137,15 @@ def build_audit_report_for_project(
     for pcb in target_pcbs:
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
-        decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+        comp_models, sch_values = _schematic_model_maps(proj.schematic, constraint_sheets)
+        decouple = audit_decoupling(
+            pcb,
+            max_dist_mm=max_decouple_mm,
+            max_gnd_via_dist_mm=max_gnd_via_mm,
+            constraint_sheets=constraint_sheets,
+            component_models=comp_models,
+            schematic_values=sch_values,
+        )
         diff_audit = audit_diff_pairs(
             pcb,
             schematic=proj.schematic,
@@ -150,6 +160,7 @@ def build_audit_report_for_project(
             diff_pair_nets=diff_nets,
             endpoint=endpoint,
             timeout=timeout,
+            constraint_sheets=constraint_sheets,
         )
         board_summary = {
             "pcb_title": pcb.title,
@@ -853,6 +864,30 @@ def run_selective_fix(
     }
 
 
+def _schematic_model_maps(
+    schematic: SchematicModel | None,
+    constraint_sheets: ConstraintSheetStore | None,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Build (component_models, schematic_values) from a schematic.
+
+    Returns (None, None) when no constraint store is passed, so the
+    datasheet check stays fully off.  Models come from the schematic
+    (``display_model``: part_number -> device_title -> symbol_title ->
+    value); PCB components carry no model attrs.  Values are the schematic
+    ``value`` strings ("10uF", "22uH") feeding the cap/inductor value
+    checks.
+    """
+    if constraint_sheets is None or schematic is None:
+        return None, None
+    comp_models = {
+        des: sc.display_model for des, sc in schematic.components.items()
+    }
+    sch_values = {
+        des: sc.value for des, sc in schematic.components.items() if sc.value
+    }
+    return comp_models, sch_values
+
+
 def _audit_single_snapshot(
     pcb: PcbModel,
     schematic: SchematicModel | None,
@@ -863,10 +898,19 @@ def _audit_single_snapshot(
     board_margin_mil: float = 8.0,
     endpoint: Any = None,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> BoardAuditSnapshot:
     silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
     angles = check_right_angles(pcb)
-    decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
+    decouple = audit_decoupling(
+        pcb,
+        max_dist_mm=max_decouple_mm,
+        max_gnd_via_dist_mm=max_gnd_via_mm,
+        constraint_sheets=constraint_sheets,
+        component_models=comp_models,
+        schematic_values=sch_values,
+    )
     diff_audit = audit_diff_pairs(
         pcb,
         schematic=schematic,
@@ -881,6 +925,7 @@ def _audit_single_snapshot(
         diff_pair_nets=diff_nets,
         endpoint=endpoint,
         timeout=timeout,
+        constraint_sheets=constraint_sheets,
     )
     return BoardAuditSnapshot(
         pcb=pcb,

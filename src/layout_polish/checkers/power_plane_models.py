@@ -15,7 +15,7 @@ BBox = tuple[float, float, float, float]
 class GroundIssue:
     code: str
     severity: str  # "ERROR" | "WARN"
-    category: str  # "POWER_PLANE" | "SPLIT_CROSSING" | "MULTI_GROUND" | "DOMAIN_MIXING"
+    category: str  # "POWER_PLANE" | "SPLIT_CROSSING" | "MULTI_GROUND" | "DOMAIN_MIXING" | "DATASHEET"
     title: str
     detail: str
     recommendation: str
@@ -24,6 +24,9 @@ class GroundIssue:
     layer_id: int | None = None
     net_name: str = ""
     designator: str = ""
+    # Datasheet-constraint provenance (DS_* findings only; "" otherwise).
+    constraint_id: str = ""
+    datasheet_ref: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -43,6 +46,10 @@ class GroundIssue:
             out["net"] = self.net_name
         if self.designator:
             out["designator"] = self.designator
+        if self.constraint_id:
+            out["constraint_id"] = self.constraint_id
+        if self.datasheet_ref:
+            out["datasheet_ref"] = self.datasheet_ref
         return out
 
 
@@ -75,9 +82,12 @@ class PowerModuleReport:
     ref_layer_intruding_nets: list[str]
     status: str  # "OK" | "WARN" | "ERROR"
     issues: list[GroundIssue] = field(default_factory=list)
+    # Datasheet-constraint sheet applied to this module (None = no sheet).
+    constraint_sheet_mpn: str | None = None
+    datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "designator": self.designator,
             "model": self.model,
             "module_type": self.module_type,
@@ -114,6 +124,13 @@ class PowerModuleReport:
             "status": self.status,
             "issues": [i.to_dict() for i in self.issues],
         }
+        # Only present when a constraint sheet was applied, so boards without
+        # a matching sheet serialize byte-identically to before.
+        if self.constraint_sheet_mpn is not None:
+            out["constraint_sheet_mpn"] = self.constraint_sheet_mpn
+        if self.datasheet_measurements:
+            out["datasheet_measurements"] = list(self.datasheet_measurements)
+        return out
 
 
 @dataclass
