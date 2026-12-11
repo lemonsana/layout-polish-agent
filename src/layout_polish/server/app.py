@@ -1382,7 +1382,11 @@ class BridgeBackend:
             raise ValueError(f"pcb_index 超出范围：{sel_idx}（有效范围 0..{len(proj.pcbs) - 1}）")
         pcb = proj.pcbs[sel_idx]
 
-        snap = services._audit_single_snapshot(pcb, proj.schematic, endpoint=endpoint)
+        # Per-board schematic (same pairing as the audit report): the merged
+        # schematic misresolves chips on multi-board projects (Lin Hai
+        # main-board connector U4 as an ME6210 LDO). Falls back to merged
+        # when the board does not pair; single-board projects unchanged.
+        snap = services._audit_single_snapshot(pcb, services._board_schematic(proj, pcb), endpoint=endpoint)
         geom = serialize_pcb_geometry(
             pcb,
             silk_audit=snap.silk,
@@ -1397,7 +1401,9 @@ class BridgeBackend:
         if compare_snapshot and live_snap is None:
             snap_file = self.studio_workspace.resolve_snapshot(resolved, compare_snapshot)
             cmp_pcb = load_pcb_file(snap_file)
-            cmp_snap = services._audit_single_snapshot(cmp_pcb, proj.schematic, endpoint=endpoint)
+            # The snapshot PCB pairs by its own designator set, same as a
+            # project PCB; it is never assumed to be proj.pcbs[sel_idx].
+            cmp_snap = services._audit_single_snapshot(cmp_pcb, services._board_schematic(proj, cmp_pcb), endpoint=endpoint)
             compare_geom = serialize_pcb_geometry(
                 cmp_pcb,
                 silk_audit=cmp_snap.silk,

@@ -65,12 +65,26 @@ def resolve_pcbs(target: str | Path) -> tuple[str, list[PcbModel]]:
 
 def resolve_project_models(target: str | Path) -> tuple[str, list[PcbModel], SchematicModel | None]:
     """Accept `.eprj3` directory / `.eprj3` file / `.epcb2` (or `.epcb2.bak`) and return `(name, pcbs, schematic)`."""
+    name, _proj, pcbs, schematic = _resolve_project_models(target)
+    return name, pcbs, schematic
+
+
+def _resolve_project_models(
+    target: str | Path,
+) -> tuple[str, Eprj3Project | None, list[PcbModel], SchematicModel | None]:
+    """Like :func:`resolve_project_models` but also returns the loaded project.
+
+    Callers that audit per board need the project object to resolve each
+    board's own schematic sheet (:func:`_board_schematic`) instead of the
+    merged one. A single ``.epcb2`` target has no project (``None``) and no
+    schematic.
+    """
     path = Path(target)
     lower_name = path.name.lower()
     if path.is_file() and (lower_name.endswith(".epcb2") or lower_name.endswith(".epcb2.bak")):
-        return path.stem, [load_pcb_file(path)], None
+        return path.stem, None, [load_pcb_file(path)], None
     proj = load_eprj3_project(path)
-    return proj.name, proj.pcbs, proj.schematic
+    return proj.name, proj, proj.pcbs, proj.schematic
 
 
 def build_audit_report(
@@ -314,13 +328,20 @@ def list_findings(
     (default None = off) adds advice-only ``DS_*`` findings for chips whose
     model matches a sheet; it never changes the existing findings.
     """
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     boards = [
         collect_findings(
             pcb,
-            schematic,
+            # Per-board schematic: designators repeat across boards and the
+            # merged schematic keeps only the first sheet's component, so
+            # the merged one misresolves chips on every board but the first
+            # (Lin Hai: main-board connector U4 read as an ME6210 LDO, U5
+            # as an NDP23511KC DCDC). Falls back to the merged schematic
+            # when the board does not pair, so single-board projects are
+            # byte-identical.
+            _board_schematic(proj, pcb) if proj is not None else schematic,
             max_decouple_mm=max_decouple_mm,
             max_gnd_via_mm=max_gnd_via_mm,
             max_skew_mm=max_skew_mm,
@@ -825,7 +846,7 @@ def run_selective_fix(
                 "离线环境：未找到 lceda-pro，跳过官方格式校验"
                 "（写回仍经快照备份 + 原子 LF 落盘）；真机格式校验待用户电脑开机后补做"
             )
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     audit_opts = {
@@ -852,7 +873,11 @@ def run_selective_fix(
     boards = [
         _run_selective_board(
             pcb,
-            schematic,
+            # Same per-board schematic as list_findings: the baseline,
+            # fresh and verify collect_findings calls inside all share
+            # this one schematic, so they agree by construction and the
+            # precheck never sees a stale-baseline false BLOCKED.
+            _board_schematic(proj, pcb) if proj is not None else schematic,
             finding_ids=_split_ids(finding_ids),
             select_all_fixable_flag=select_all_fixable,
             skip_ids=_split_ids(skip_ids),
