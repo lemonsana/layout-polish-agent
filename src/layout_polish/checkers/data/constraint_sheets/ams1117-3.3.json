@@ -1,1 +1,243 @@
-{"category": "ldo","constraints": [{"check": {"pin": "2","type": "tab_not_grounded"},"id": "AMS1117-PIN-TAB-NOT-GND","kind": "tab_not_grounded","requirement": "SOT-223 TAB IS OUTPUT (VOUT). The tab is the output terminal — grounding it shorts the output. (The same trap is called out in the competitor's SOP: the AMS1117 heat tab is VOUT; connecting it to GND is a direct short.)","source": {"pages": "1","section": "PIN CONNECTIONS — SOT-223 Top View ('TAB IS OUTPUT')"},"station": "pin_functions"},{"check": {"type": "pin_net_match"},"id": "AMS1117-PIN-MAP","kind": "pin_net_match","requirement": "Pin assignment (SOT-223): 1=GND/ADJ, 2=VOUT, 3=VIN. Each numbered pad must sit on the net its pin function implies (VIN on the input rail, VOUT on the output rail, GND/ADJ on a ground net).","source": {"pages": "1","section": "PIN CONNECTIONS — SOT-223 Top View"},"station": "pin_functions"},{"check": null,"id": "AMS1117-ABS-VIN","kind": "reference_only","requirement": "Absolute maximum ratings: input voltage 15V; operating junction −40°C to +125°C; storage −65°C to +150°C; θJA SO-8 160°C/W, TO-252 80°C/W, SOT-223 90°C/W (46 to >90°C/W depending on mounting and copper area); θJC 15°C/W. Board files carry no net voltages, so these are reference data, not checkable verdicts.","source": {"pages": "2","section": "ABSOLUTE MAXIMUM RATINGS"},"station": "abs_max"},{"check": null,"id": "AMS1117-REC-OP","kind": "reference_only","requirement": "AMS1117-3.3 output 3.267/3.300/3.333V at 0 ≤ IOUT ≤ 1A, 4.75V ≤ VIN ≤ 12V; dropout 1.1V typ / 1.3V max at IOUT=1A; current limit 900/1100/1500mA at (VIN−VOUT)=5V; minimum load current 5/10mA (adjustable version only, Note 5: the device is guaranteed to regulate if the output current is greater than 10mA). Board files carry no net voltages or load currents, so these are reference data, not checkable verdicts.","source": {"pages": "2–3","section": "ELECTRICAL CHARACTERISTICS"},"station": "recommended_op"},{"check": {"basis": "requirement","min_uF": 22.0,"net_role": "output","type": "cap_value_min"},"id": "AMS1117-APP-OUTCAP","kind": "cap_value_min","requirement": "The circuit design requires an output capacitor as part of the device frequency compensation. 'The addition of 22µF solid tantalum on the output will ensure stability for all operating conditions.' Without ADJ bypass, smaller capacitors can be used with equally good results; with ADJ bypassed, 22µF tantalum covers all cases. Figure 1 shows COUT 22µF and CADJ 10µF.","source": {"pages": "4","section": "APPLICATION HINTS — Stability; Figure 1"},"station": "typical_application","variant_note": "A different revision (2020 REV 1.0, LCSC 'AMS1117(M)') states 'a minimum of 10µF tantalum capacitor is required at the output'. Canonical value here is the AMS original 22µF; the variant is recorded, not silently merged — a board with 10–22µF output capacitance satisfies the 2020 revision but not the AMS original's ensure-stability value."},{"check": null,"id": "AMS1117-APP-INCAP","kind": "reference_only","requirement": "No input-capacitor requirement is stated in the AMS original datasheet: the text contains no 'input capacitor' mention, and Figure 1 shows only COUT 22µF and CADJ 10µF. Do not invent an input-cap rule for this part.","source": {"pages": "4–5","section": "APPLICATION HINTS (full text searched)"},"station": "typical_application"},{"check": null,"id": "AMS1117-THERMAL","kind": "reference_only","requirement": "PD = (VIN − VOUT) × IOUT; TJ = TA(MAX) + PD × θJA; maximum junction temperature must not exceed 125°C under continuous normal load; thermal protection shuts down at 165°C (sense point); θJA as low as 45°C/W requires ≥2500 sq.mm copper top+back. Load current is not in the board file, so TJ cannot be computed — the formula is recorded, not a verdict.","source": {"pages": "4–5","section": "THERMAL CONSIDERATIONS; APPLICATION HINTS"},"station": "recommended_op"},{"check": {"type": "tab_copper_area"},"id": "AMS1117-LAYOUT-TABCOPPER","kind": "tab_copper_area","requirement": "The heat dissipation capability of the PC board and its copper traces is used as a heat sink for the device; the total thermal resistance from junction to ambient can be as low as 45°C/W with a reasonable sized PC board with at least one layer of copper to spread the heat. No numeric copper area is stated as a minimum — this is a measurement (VOUT-tab pour coverage), not a pass/fail threshold.","source": {"pages": "4–5","section": "THERMAL CONSIDERATIONS"},"station": "layout"}],"datasheet": {"revision": "AMS DS1117 (undated original; www.advanced-monolithic.com)","title": "AMS1117 — 1A Low Dropout Voltage Regulator","url": "https://www.microele.com/index.php?controller=attachment&id_attachment=135","vendor_site": "https://www.advanced-monolithic.com"},"lcsc": null,"manufacturer": "Advanced Monolithic Systems","match_names": ["AMS1117-3.3","AMS1117CD-3.3","AMS1117CS-3.3","AMS1117-3V3"],"mpn": "AMS1117-3.3","notes": ["LCSC part number for AMS1117-3.3 is deliberately omitted: it was not verified against the board's BOM, and the sheet must not guess identifiers.","The 22µF vs 10µF output-capacitor discrepancy between the AMS original and the 2020 REV 1.0 is a real variant conflict; the checker uses 22µF (AMS original) and the report must surface the variant whenever the check runs."],"pin_maps": [{"package": "SOT-223","pins": [{"name": "GND/ADJ","note": "Ground (fixed versions) / adjust terminal.","num": "1","role": "power_ground"},{"is_tab": true,"name": "VOUT","note": "Output. The SOT-223 TAB IS OUTPUT — the tab is the VOUT terminal, not ground.","num": "2","role": "power_output"},{"name": "VIN","note": "Input.","num": "3","role": "power_input"}]}],"schema_version": 1,"thermal_pad": null}
+{
+  "category": "ldo",
+  "constraints": [
+    {
+      "check": {
+        "pin": "2",
+        "type": "tab_not_grounded"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-PIN-TAB-NOT-GND",
+      "kind": "tab_not_grounded",
+      "original_evidence": "SOT-223 TAB IS OUTPUT (VOUT).",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "SOT-223 TAB IS OUTPUT (VOUT). The tab is the output terminal — grounding it shorts the output. (The same trap is called out in the competitor's SOP: the AMS1117 heat tab is VOUT; connecting it to GND is a direct short.)",
+      "source": {
+        "pages": "1",
+        "section": "PIN CONNECTIONS — SOT-223 Top View ('TAB IS OUTPUT')"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "pin_net_match"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-PIN-MAP",
+      "kind": "pin_net_match",
+      "original_evidence": "Pin assignment (SOT-223): 1=GND/ADJ, 2=VOUT, 3=VIN.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Pin assignment (SOT-223): 1=GND/ADJ, 2=VOUT, 3=VIN. Each numbered pad must sit on the net its pin function implies (VIN on the input rail, VOUT on the output rail, GND/ADJ on a ground net).",
+      "source": {
+        "pages": "1",
+        "section": "PIN CONNECTIONS — SOT-223 Top View"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-ABS-VIN",
+      "kind": "reference_only",
+      "original_evidence": "input voltage 15V; operating junction −40°C to +125°C; storage −65°C to +150°C; θJA SO-8 160°C/W, TO-252 80°C/W, SOT-223 90°C/W (46 to >90°C/W depending on mounting and copper area); θJC 15°C/W",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Absolute maximum ratings: input voltage 15V; operating junction −40°C to +125°C; storage −65°C to +150°C; θJA SO-8 160°C/W, TO-252 80°C/W, SOT-223 90°C/W (46 to >90°C/W depending on mounting and copper area); θJC 15°C/W. Board files carry no net voltages, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "2",
+        "section": "ABSOLUTE MAXIMUM RATINGS"
+      },
+      "station": "abs_max",
+      "user_confirmed": false,
+      "verification_capability": "needs_simulation"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-REC-OP",
+      "kind": "reference_only",
+      "original_evidence": "AMS1117-3.3 output 3.267/3.300/3.333V at 0 ≤ IOUT ≤ 1A, 4.75V ≤ VIN ≤ 12V; dropout 1.1V typ / 1.3V max at IOUT=1A",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "AMS1117-3.3 output 3.267/3.300/3.333V at 0 ≤ IOUT ≤ 1A, 4.75V ≤ VIN ≤ 12V; dropout 1.1V typ / 1.3V max at IOUT=1A; current limit 900/1100/1500mA at (VIN−VOUT)=5V; minimum load current 5/10mA (adjustable version only, Note 5: the device is guaranteed to regulate if the output current is greater than 10mA). Board files carry no net voltages or load currents, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "2–3",
+        "section": "ELECTRICAL CHARACTERISTICS"
+      },
+      "station": "recommended_op",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": {
+        "basis": "requirement",
+        "min_uF": 22.0,
+        "net_role": "output",
+        "type": "cap_value_min"
+      },
+      "confidence": "high",
+      "conflicting_values": [
+        {
+          "revision": "2020 REV 1.0 (LCSC AMS1117(M))",
+          "source": "LCSC AMS1117(M) datasheet, 2020 REV 1.0",
+          "value": "10µF tantalum minimum at output"
+        }
+      ],
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-APP-OUTCAP",
+      "kind": "cap_value_min",
+      "original_evidence": "The addition of 22µF solid tantalum on the output will ensure stability for all operating conditions.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "The circuit design requires an output capacitor as part of the device frequency compensation. 'The addition of 22µF solid tantalum on the output will ensure stability for all operating conditions.' Without ADJ bypass, smaller capacitors can be used with equally good results; with ADJ bypassed, 22µF tantalum covers all cases. Figure 1 shows COUT 22µF and CADJ 10µF.",
+      "source": {
+        "pages": "4",
+        "section": "APPLICATION HINTS — Stability; Figure 1"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "variant_note": "A different revision (2020 REV 1.0, LCSC 'AMS1117(M)') states 'a minimum of 10µF tantalum capacitor is required at the output'. Canonical value here is the AMS original 22µF; the variant is recorded, not silently merged — a board with 10–22µF output capacitance satisfies the 2020 revision but not the AMS original's ensure-stability value.",
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "medium",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-APP-INCAP",
+      "kind": "reference_only",
+      "original_evidence": null,
+      "provenance": "B",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "No input-capacitor requirement is stated in the AMS original datasheet: the text contains no 'input capacitor' mention, and Figure 1 shows only COUT 22µF and CADJ 10µF. Do not invent an input-cap rule for this part.",
+      "source": {
+        "pages": "4–5",
+        "section": "APPLICATION HINTS (full text searched)"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-THERMAL",
+      "kind": "reference_only",
+      "original_evidence": "PD = (VIN − VOUT) × IOUT; TJ = TA(MAX) + PD × θJA; maximum junction temperature must not exceed 125°C under continuous normal load",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "PD = (VIN − VOUT) × IOUT; TJ = TA(MAX) + PD × θJA; maximum junction temperature must not exceed 125°C under continuous normal load; thermal protection shuts down at 165°C (sense point); θJA as low as 45°C/W requires ≥2500 sq.mm copper top+back. Load current is not in the board file, so TJ cannot be computed — the formula is recorded, not a verdict.",
+      "source": {
+        "pages": "4–5",
+        "section": "THERMAL CONSIDERATIONS; APPLICATION HINTS"
+      },
+      "station": "recommended_op",
+      "user_confirmed": false,
+      "verification_capability": "needs_simulation"
+    },
+    {
+      "check": {
+        "type": "tab_copper_area"
+      },
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "AMS1117-LAYOUT-TABCOPPER",
+      "kind": "tab_copper_area",
+      "original_evidence": "The heat dissipation capability of the PC board and its copper traces is used as a heat sink for the device; the total thermal resistance from junction to ambient can be as low as 45°C/W with a reasonable sized PC board with at least one layer of copper to spread the heat.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "The heat dissipation capability of the PC board and its copper traces is used as a heat sink for the device; the total thermal resistance from junction to ambient can be as low as 45°C/W with a reasonable sized PC board with at least one layer of copper to spread the heat. No numeric copper area is stated as a minimum — this is a measurement (VOUT-tab pour coverage), not a pass/fail threshold.",
+      "source": {
+        "pages": "4–5",
+        "section": "THERMAL CONSIDERATIONS"
+      },
+      "station": "layout",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    }
+  ],
+  "datasheet": {
+    "revision": "AMS DS1117 (undated original; www.advanced-monolithic.com)",
+    "title": "AMS1117 — 1A Low Dropout Voltage Regulator",
+    "url": "https://www.microele.com/index.php?controller=attachment&id_attachment=135",
+    "vendor_site": "https://www.advanced-monolithic.com"
+  },
+  "lcsc": null,
+  "manufacturer": "Advanced Monolithic Systems",
+  "match_names": [
+    "AMS1117-3.3",
+    "AMS1117CD-3.3",
+    "AMS1117CS-3.3",
+    "AMS1117-3V3"
+  ],
+  "model_pattern": null,
+  "mpn": "AMS1117-3.3",
+  "notes": [
+    "LCSC part number for AMS1117-3.3 is deliberately omitted: it was not verified against the board's BOM, and the sheet must not guess identifiers.",
+    "The 22µF vs 10µF output-capacitor discrepancy between the AMS original and the 2020 REV 1.0 is a real variant conflict; the checker uses 22µF (AMS original) and the report must surface the variant whenever the check runs.",
+    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed."
+  ],
+  "pin_maps": [
+    {
+      "package": "SOT-223",
+      "pins": [
+        {
+          "name": "GND/ADJ",
+          "note": "Ground (fixed versions) / adjust terminal.",
+          "num": "1",
+          "role": "power_ground"
+        },
+        {
+          "is_tab": true,
+          "name": "VOUT",
+          "note": "Output. The SOT-223 TAB IS OUTPUT — the tab is the VOUT terminal, not ground.",
+          "num": "2",
+          "role": "power_output"
+        },
+        {
+          "name": "VIN",
+          "note": "Input.",
+          "num": "3",
+          "role": "power_input"
+        }
+      ]
+    }
+  ],
+  "schema_version": 2,
+  "sheet_version": 1,
+  "thermal_pad": null
+}

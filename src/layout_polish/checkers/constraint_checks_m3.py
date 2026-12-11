@@ -12,12 +12,15 @@ from typing import Any
 
 from ..parser.eprj3_loader import ComponentItem, PcbModel
 from .constraint_checks import (
+    _capability_measurements,
+    _capability_verdict,
     _caps_on_net,
     _check_cap_value,
     _check_exposed_pad,
     _check_pin_net_match,
     _check_tab,
     _measurement,
+    _needs_note,
     _pads_by_num,
     _pin_net,
 )
@@ -41,8 +44,12 @@ def check_ic_constraints(
     findings: list[ConstraintFinding] = []
     measurements: list[dict[str, Any]] = []
 
-    pin_findings, fitting_package = _check_pin_net_match(comp, sheet, gnd_names)
+    pin_findings, fitting_package, pin_needs = _check_pin_net_match(
+        comp, sheet, gnd_names
+    )
     findings.extend(pin_findings)
+    if pin_needs is not None:
+        measurements.append(pin_needs)
     if fitting_package is not None:
         measurements.append({
             "kind": "pin_net_match",
@@ -53,7 +60,7 @@ def check_ic_constraints(
             "measured": {"package": fitting_package},
             "note": f"Pin assignment matches the {fitting_package} variant.",
         })
-    elif not pin_findings:
+    elif not pin_findings and pin_needs is None:
         measurements.append({
             "kind": "pin_net_match",
             "constraint_id": "pin_map",
@@ -69,7 +76,10 @@ def check_ic_constraints(
     if ep_measurement is not None:
         measurements.append(ep_measurement)
 
-    findings.extend(_check_tab(comp, sheet, gnd_names))
+    tab_findings, tab_measurement = _check_tab(comp, sheet, gnd_names)
+    findings.extend(tab_findings)
+    if tab_measurement is not None:
+        measurements.append(tab_measurement)
 
     pin_map = sheet.pin_map_for(fitting_package)
     vin_net = _pin_net(comp, pin_map, "power_input") if pin_map else None
@@ -86,6 +96,12 @@ def check_ic_constraints(
         measurements.append(_measure_input_cap_close(
             pcb, comp, sheet, constraint, vin_net
         ))
+
+    # Reference-only requirements that need a simulation or a bench
+    # measurement (temperature rise, ripple, EMI) are reported here, once
+    # per chip -- M5 does not repeat them (every sheet-matched chip
+    # passes through this M3 entry point).
+    measurements.extend(_capability_measurements(sheet, comp.designator))
     return findings, measurements
 
 
@@ -96,6 +112,12 @@ def _measure_input_cap_close(
     constraint: dict,
     vin_net: str | None,
 ) -> dict[str, Any]:
+    verdict = _capability_verdict(constraint)
+    if verdict is not None:
+        return _measurement(
+            "input_cap_close", constraint, sheet, comp.designator,
+            verdict, {"net": vin_net}, _needs_note(constraint, verdict),
+        )
     if vin_net is None:
         return _measurement(
             "input_cap_close", constraint, sheet, comp.designator,

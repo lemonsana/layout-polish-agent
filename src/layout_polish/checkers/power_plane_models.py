@@ -27,6 +27,9 @@ class GroundIssue:
     # Datasheet-constraint provenance (DS_* findings only; "" otherwise).
     constraint_id: str = ""
     datasheet_ref: str = ""
+    # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
+    constraint_type: str = ""
+    fix_permission: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -50,6 +53,10 @@ class GroundIssue:
             out["constraint_id"] = self.constraint_id
         if self.datasheet_ref:
             out["datasheet_ref"] = self.datasheet_ref
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
         return out
 
 

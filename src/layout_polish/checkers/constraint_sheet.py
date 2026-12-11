@@ -35,6 +35,36 @@ Traceability is mandatory: every constraint cites its datasheet source +
 section.  A constraint without a source section fails validation loudly
 (see the role_overrides.py precedent) -- never silently drop a citation.
 
+Schema v2 (see CONSTRAINT-SYSTEM-GAPS.md for the v1 -> v2 migration):
+every constraint also carries
+- ``provenance`` A/B/C: A = datasheet-verbatim, B = derived from several
+  datasheet conditions, C = AI engineering experience.  A and B are never
+  mixed, and C is NEVER presented as a datasheet requirement (a C
+  constraint may not carry ``original_evidence`` and may not be
+  MANDATORY);
+- ``original_evidence``: the verbatim datasheet quote grounding an A
+  constraint (required for A, forbidden for C);
+- ``constraint_type`` MANDATORY / RECOMMENDED / ADVISORY;
+- ``verification_capability``: ``pcb_2d`` (checkable from 2D board data),
+  ``needs_simulation`` (temperature rise, ripple, EMI -- simulation),
+  ``needs_measurement`` (bench measurement), ``not_verifiable`` (board
+  files carry no such data, e.g. net voltages / load currents);
+- ``confidence`` high / medium / low;
+- ``user_confirmed``: a human has confirmed this constraint;
+- ``fix_permission`` DETECT_ONLY / SUGGEST_FIX / AUTO_FIX_ALLOWED
+  (default DETECT_ONLY; DS findings stay advice-only regardless -- no
+  fixer exists for power/ground/return/high-speed changes);
+- ``enabled``: a disabled constraint is validated but never checked;
+- ``related_components`` / ``related_nets``: board-level relations, when
+  known (empty when unknown -- never guessed).
+Page numbers are enforced where available: ``source.pages`` is required
+unless the sheet honestly records ``"no_page": true`` with a section
+saying the document was searched and the item is absent.
+
+v1 sheets still load: ``from_dict`` migrates them with honest defaults
+(provenance A -- v1 requirements are verbatim datasheet excerpts;
+constraint_type derived from kind/basis; everything else defaulted).
+
 Severity discipline (the multilayer A/B/C discipline):
 - Deterministic MUST contradictions -> ERROR (exposed pad not GND, tab
   grounded, catch diode missing, bootstrap cap missing, pin-net mismatch).
@@ -45,6 +75,10 @@ Severity discipline (the multilayer A/B/C discipline):
   never violations (input-cap-to-VIN distance, FB clearance vs inductor,
   switching-loop bbox area, thermal vias under the exposed pad, tab copper
   area).
+- Unverifiable from 2D PCB data -> NEEDS_SIMULATION / NEEDS_MEASUREMENT,
+  never a violation and never CANNOT_JUDGE: a requirement whose
+  ``verification_capability`` says so is reported with that verdict
+  instead of being checked against the board.
 """
 
 from __future__ import annotations
@@ -56,11 +90,19 @@ from pathlib import Path
 
 __all__ = [
     "BUNDLED_SHEETS_DIR",
+    "SCHEMA_VERSION",
+    "PROVENANCE",
+    "CONSTRAINT_TYPES",
+    "VERIFICATION_CAPABILITIES",
+    "CONFIDENCE_LEVELS",
+    "FIX_PERMISSIONS",
     "ConstraintSheetError",
     "ConstraintSheet",
     "ConstraintSheetStore",
     "STATIONS",
     "CHECK_TYPES",
+    "find_version_conflict",
+    "migrate_v1_dict",
     "normalize_model",
     "parse_capacitance_uF",
     "parse_inductance_uH",
@@ -68,6 +110,25 @@ __all__ = [
 ]
 
 BUNDLED_SHEETS_DIR = Path(__file__).resolve().parent / "data" / "constraint_sheets"
+
+SCHEMA_VERSION = 2
+SCHEMA_VERSIONS_SUPPORTED = (1, 2)
+
+PROVENANCE = ("A", "B", "C")
+CONSTRAINT_TYPES = ("MANDATORY", "RECOMMENDED", "ADVISORY")
+VERIFICATION_CAPABILITIES = (
+    "pcb_2d",
+    "needs_simulation",
+    "needs_measurement",
+    "not_verifiable",
+)
+CONFIDENCE_LEVELS = ("high", "medium", "low")
+FIX_PERMISSIONS = ("DETECT_ONLY", "SUGGEST_FIX", "AUTO_FIX_ALLOWED")
+
+
+class ConstraintSheetError(ValueError):
+    """Raised when a constraint sheet fails validation (fail loudly)."""
+
 
 STATIONS = (
     "pin_functions",
@@ -172,9 +233,120 @@ def parse_nominal_voltage_v(text: str | None) -> float | None:
     return float(m.group(1))
 
 
+def _default_constraint_type(kind: str, check: dict | None) -> str:
+    """Honest v1 -> v2 ``constraint_type`` derivation.
+
+    Deterministic MUST contradictions are MANDATORY; numeric guidance
+    that is a stated requirement (``cap_value_min`` with
+    ``basis=requirement``) is MANDATORY; test-condition values and
+    typical-application tables are RECOMMENDED (a reminder, never a
+    violation of a stated minimum); measurements and reference data are
+    ADVISORY (they never produce a violation).
+    """
+    if kind == "reference_only":
+        return "ADVISORY"
+    if kind in (
+        "exposed_pad_gnd",
+        "tab_not_grounded",
+        "catch_diode_present",
+        "bootstrap_cap_present",
+        "pin_net_match",
+    ):
+        return "MANDATORY"
+    if kind == "cap_value_min" and (check or {}).get("basis") == "requirement":
+        return "MANDATORY"
+    if kind in ("cap_value_min", "inductor_value_range"):
+        return "RECOMMENDED"
+    return "ADVISORY"
+
+
+def _normalize_constraint_v2(c: dict, *, is_v1: bool, mpn: str) -> dict:
+    """Return a v2-shaped copy of one constraint dict.
+
+    v1 dicts get honest defaults (see module docstring); v2 dicts must
+    already carry the provenance fields -- a missing one is an error,
+    raised by :meth:`ConstraintSheet._validate`, not silently defaulted.
+    Management metadata (``enabled`` / ``user_confirmed`` /
+    ``fix_permission`` / ``related_*``) defaults in both versions.
+    """
+    out = dict(c)
+    out.setdefault("enabled", True)
+    out.setdefault("user_confirmed", False)
+    out.setdefault("fix_permission", "DETECT_ONLY")
+    out.setdefault("related_components", [])
+    out.setdefault("related_nets", [])
+    if is_v1:
+        # v1 requirements are verbatim datasheet excerpts, so provenance
+        # A is the honest default -- except a searched-and-absent record
+        # (no page number, section says the document was searched):
+        # that statement is derived from a search, not a quote, so it is
+        # B and carries no original_evidence.
+        raw_source = dict(c.get("source") or {})
+        searched_absent = not raw_source.get("pages") and "searched" in str(
+            raw_source.get("section", "")
+        ).lower()
+        out.setdefault("provenance", "B" if searched_absent else "A")
+        out.setdefault(
+            "constraint_type",
+            _default_constraint_type(c.get("kind", ""), c.get("check")),
+        )
+        out.setdefault("verification_capability", "pcb_2d")
+        out.setdefault("confidence", "medium" if searched_absent else "high")
+        if out.get("provenance") == "A":
+            out.setdefault("original_evidence", c.get("requirement"))
+        else:
+            out.setdefault("original_evidence", None)
+    # Pages: an empty/missing pages value is honest only when the sheet
+    # records "no page" (searched-and-absent).  v1 sheets with an empty
+    # pages string and a "searched" section are normalized to that form;
+    # anything else fails in _validate, loudly.
+    source = dict(out.get("source") or {})
+    if not source.get("pages"):
+        if "searched" in str(source.get("section", "")).lower():
+            source["no_page"] = True
+        out["source"] = source
+    return out
+
+
+def migrate_v1_dict(raw: dict) -> dict:
+    """Migrate a v1 sheet dict to v2 (pure function, input untouched).
+
+    Raises :class:`ConstraintSheetError` on a non-dict or a
+    non-v1 ``schema_version``.  The result passes
+    :meth:`ConstraintSheet.from_dict` unchanged; per-constraint honest
+    overrides (provenance B for searched-and-absent records,
+    ``needs_simulation`` for thermal requirements, ...) are the caller's
+    job -- this function only fills the defaults that are true for every
+    v1 sheet (see :func:`_normalize_constraint_v2`).
+    """
+    if not isinstance(raw, dict):
+        raise ConstraintSheetError("sheet is not a JSON object")
+    if raw.get("schema_version") != 1:
+        raise ConstraintSheetError(
+            f"migrate_v1_dict expects schema_version 1, got "
+            f"{raw.get('schema_version')!r}"
+        )
+    out = dict(raw)
+    out["schema_version"] = SCHEMA_VERSION
+    out["sheet_version"] = raw.get("sheet_version", 1)
+    out["constraints"] = [
+        _normalize_constraint_v2(c, is_v1=True, mpn=str(raw.get("mpn", "")))
+        for c in raw.get("constraints") or ()
+    ]
+    return out
+
+
 @dataclass(frozen=True)
 class ConstraintSheet:
-    """One chip's constraint sheet, validated at construction."""
+    """One chip's constraint sheet, validated at construction.
+
+    ``schema_version`` is always 2 in memory: v1 dicts are migrated by
+    :meth:`from_dict` (see :func:`migrate_v1_dict`). ``sheet_version`` is
+    the sheet's own revision counter (1 = first version); it is bumped by
+    every management edit, and two sheets claiming the same device with
+    different datasheet revisions are a loud version conflict, never a
+    silent mix (see :class:`ConstraintSheetStore`).
+    """
 
     mpn: str
     match_names: tuple[str, ...]
@@ -187,6 +359,7 @@ class ConstraintSheet:
     thermal_pad: dict | None
     constraints: tuple[dict, ...]
     notes: tuple[str, ...] = ()
+    sheet_version: int = 1
 
     def __post_init__(self) -> None:
         self._validate()
@@ -199,13 +372,22 @@ class ConstraintSheet:
         agent from a datasheet passes through exactly this gate, so a sheet
         without citations or with a bad check type is rejected here, loudly,
         before it can ever reach M3/M5.
+
+        Accepts ``schema_version`` 1 (migrated via :func:`migrate_v1_dict`)
+        and 2.  v2 sheets must declare the provenance fields explicitly;
+        v1 sheets get the honest defaults documented in
+        :func:`_normalize_constraint_v2`.
         """
         if not isinstance(raw, dict):
             raise ConstraintSheetError("sheet is not a JSON object")
-        if raw.get("schema_version") != 1:
+        version = raw.get("schema_version")
+        if version not in SCHEMA_VERSIONS_SUPPORTED:
             raise ConstraintSheetError(
-                f"unsupported schema_version {raw.get('schema_version')!r} (want 1)"
+                f"unsupported schema_version {version!r} "
+                f"(want {SCHEMA_VERSIONS_SUPPORTED})"
             )
+        if version == 1:
+            raw = migrate_v1_dict(raw)
         try:
             return cls(
                 mpn=raw["mpn"],
@@ -217,11 +399,19 @@ class ConstraintSheet:
                 datasheet=dict(raw.get("datasheet") or {}),
                 pin_maps=tuple(raw.get("pin_maps") or ()),
                 thermal_pad=raw.get("thermal_pad"),
-                constraints=tuple(raw.get("constraints") or ()),
+                constraints=tuple(
+                    _normalize_constraint_v2(c, is_v1=False, mpn=str(raw.get("mpn", "")))
+                    for c in raw.get("constraints") or ()
+                ),
                 notes=tuple(raw.get("notes") or ()),
+                sheet_version=int(raw.get("sheet_version", 1)),
             )
+        except ConstraintSheetError:
+            raise
         except KeyError as exc:
             raise ConstraintSheetError(f"missing required field {exc}") from exc
+        except (TypeError, ValueError) as exc:
+            raise ConstraintSheetError(f"invalid sheet field: {exc}") from exc
 
     # -- validation (fail loudly; every constraint must cite a source) ----
     def _validate(self) -> None:
@@ -239,6 +429,8 @@ class ConstraintSheet:
         for key in ("title", "revision", "url"):
             if not self.datasheet.get(key):
                 raise ConstraintSheetError(f"{self.mpn}: datasheet.{key} missing")
+        if not isinstance(self.sheet_version, int) or self.sheet_version < 1:
+            raise ConstraintSheetError(f"{self.mpn}: sheet_version must be an int >= 1")
         if not self.pin_maps:
             raise ConstraintSheetError(f"{self.mpn}: no pin_maps")
         for pin_map in self.pin_maps:
@@ -277,6 +469,103 @@ class ConstraintSheet:
                 raise ConstraintSheetError(
                     f"{self.mpn} {cid}: missing source section (traceability)"
                 )
+            # Page numbers are enforced where available: a constraint
+            # without pages must honestly record "no_page" (the document
+            # was searched and the item is absent -- the section must say
+            # so); a page number without a source is never invented.
+            if not source.get("pages"):
+                if not source.get("no_page") or "searched" not in str(
+                    source.get("section", "")
+                ).lower():
+                    raise ConstraintSheetError(
+                        f"{self.mpn} {cid}: missing source.pages (page number "
+                        "required unless the sheet honestly records "
+                        '"no_page": true with a searched-and-absent section)'
+                    )
+            # -- schema v2 provenance / type / capability / evidence ------
+            provenance = c.get("provenance")
+            if provenance not in PROVENANCE:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: provenance must be one of {PROVENANCE}, "
+                    f"got {provenance!r}"
+                )
+            ctype = c.get("constraint_type")
+            if ctype not in CONSTRAINT_TYPES:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: constraint_type must be one of "
+                    f"{CONSTRAINT_TYPES}, got {ctype!r}"
+                )
+            if kind == "reference_only" and ctype != "ADVISORY":
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: reference_only constraints are "
+                    f"ADVISORY, got {ctype}"
+                )
+            if c.get("verification_capability") not in VERIFICATION_CAPABILITIES:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: unknown verification_capability "
+                    f"{c.get('verification_capability')!r}"
+                )
+            if c.get("confidence") not in CONFIDENCE_LEVELS:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: confidence must be one of "
+                    f"{CONFIDENCE_LEVELS}, got {c.get('confidence')!r}"
+                )
+            if c.get("fix_permission") not in FIX_PERMISSIONS:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: fix_permission must be one of "
+                    f"{FIX_PERMISSIONS}, got {c.get('fix_permission')!r}"
+                )
+            if not isinstance(c.get("enabled"), bool):
+                raise ConstraintSheetError(f"{self.mpn} {cid}: enabled must be bool")
+            if not isinstance(c.get("user_confirmed"), bool):
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: user_confirmed must be bool"
+                )
+            for rel_key in ("related_components", "related_nets"):
+                rel = c.get(rel_key)
+                if not isinstance(rel, list) or not all(
+                    isinstance(v, str) for v in rel
+                ):
+                    raise ConstraintSheetError(
+                        f"{self.mpn} {cid}: {rel_key} must be a list of strings"
+                    )
+            # Provenance A is a verbatim datasheet quote: the quote must
+            # be present as original_evidence.  Provenance C is AI
+            # engineering experience: it must NEVER carry a datasheet
+            # quote (that would present experience as a datasheet
+            # requirement) and must never be MANDATORY.
+            evidence = c.get("original_evidence")
+            if provenance == "A" and not evidence:
+                raise ConstraintSheetError(
+                    f"{self.mpn} {cid}: provenance A requires "
+                    "original_evidence (the verbatim datasheet quote)"
+                )
+            if provenance == "C":
+                if evidence:
+                    raise ConstraintSheetError(
+                        f"{self.mpn} {cid}: provenance C must never carry "
+                        "original_evidence (experience is not a datasheet quote)"
+                    )
+                if ctype == "MANDATORY":
+                    raise ConstraintSheetError(
+                        f"{self.mpn} {cid}: provenance C must never be "
+                        "MANDATORY (experience is not a datasheet requirement)"
+                    )
+            conflicting = c.get("conflicting_values")
+            if conflicting is not None:
+                if not isinstance(conflicting, list) or not conflicting:
+                    raise ConstraintSheetError(
+                        f"{self.mpn} {cid}: conflicting_values must be a "
+                        "non-empty list when present"
+                    )
+                for entry in conflicting:
+                    if not isinstance(entry, dict) or not all(
+                        entry.get(k) for k in ("revision", "value", "source")
+                    ):
+                        raise ConstraintSheetError(
+                            f"{self.mpn} {cid}: each conflicting_values entry "
+                            "needs revision + value + source"
+                        )
             check = c.get("check")
             if kind == "reference_only":
                 if check is not None:
@@ -324,8 +613,45 @@ class ConstraintSheet:
                 return c
         return None
 
-    def checks_of_kind(self, kind: str) -> list[dict]:
-        return [c for c in self.constraints if c.get("kind") == kind]
+    def checks_of_kind(self, kind: str, *, enabled_only: bool = True) -> list[dict]:
+        """Constraints of one check kind.
+
+        Disabled constraints (``enabled: false``, set by the management
+        CLI) are validated but never checked -- they are skipped here by
+        default.  Pass ``enabled_only=False`` to see them (management
+        listing, conflict detection).
+        """
+        return [
+            c
+            for c in self.constraints
+            if c.get("kind") == kind and (not enabled_only or c.get("enabled", True))
+        ]
+
+    def enabled_constraints(self) -> list[dict]:
+        """All constraints the checkers may run (disabled ones excluded)."""
+        return [c for c in self.constraints if c.get("enabled", True)]
+
+    def to_dict(self) -> dict:
+        """Round-trip the sheet to its v2 JSON form (sorted keys on write).
+
+        Constraints are already v2-normalized in memory (``from_dict``
+        migrates v1), so this is a faithful dump, not a lossy summary.
+        """
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "sheet_version": self.sheet_version,
+            "mpn": self.mpn,
+            "match_names": list(self.match_names),
+            "model_pattern": self.model_pattern,
+            "lcsc": self.lcsc,
+            "manufacturer": self.manufacturer,
+            "category": self.category,
+            "datasheet": dict(self.datasheet),
+            "pin_maps": [dict(p) for p in self.pin_maps],
+            "thermal_pad": dict(self.thermal_pad) if self.thermal_pad else None,
+            "constraints": [dict(c) for c in self.constraints],
+            "notes": list(self.notes),
+        }
 
     def pin_map_for(self, package: str | None) -> dict | None:
         """Return the pin map for a package, or the only map when one exists."""
@@ -349,11 +675,81 @@ class ConstraintSheet:
         return False
 
 
+def _device_identities(sheet: ConstraintSheet) -> set[str]:
+    """Normalized model names that identify this sheet's device."""
+    names = {normalize_model(sheet.mpn)}
+    names.update(normalize_model(n) for n in sheet.match_names)
+    return {n for n in names if n}
+
+
+def _identities_overlap(a: ConstraintSheet, b: ConstraintSheet) -> bool:
+    """True when two sheets claim the same device.
+
+    Overlap is checked on normalized MPN / match_names, plus cross
+    model_pattern matching (a pattern that matches the other's names or
+    MPN claims the same device).
+    """
+    if _device_identities(a) & _device_identities(b):
+        return True
+    for sheet, other in ((a, b), (b, a)):
+        if not sheet.model_pattern:
+            continue
+        try:
+            pattern = re.compile(sheet.model_pattern)
+        except re.error:
+            continue
+        for name in _device_identities(other):
+            if pattern.fullmatch(name) is not None:
+                return True
+    return False
+
+
+def find_version_conflict(
+    sheets: list[ConstraintSheet], candidate: ConstraintSheet
+) -> ConstraintSheet | None:
+    """Return the sheet in ``sheets`` that version-conflicts with ``candidate``.
+
+    A conflict is: same device (see :func:`_identities_overlap`) with a
+    different datasheet revision.  Two versions of the same device must
+    never be silently mixed -- the caller refuses loudly.  Same device,
+    same revision is not a conflict (a harmless duplicate; first wins).
+    """
+    for sheet in sheets:
+        if sheet is candidate:
+            continue
+        if not _identities_overlap(sheet, candidate):
+            continue
+        if normalize_model(sheet.datasheet.get("revision", "")) != normalize_model(
+            candidate.datasheet.get("revision", "")
+        ):
+            return sheet
+    return None
+
+
 @dataclass
 class ConstraintSheetStore:
-    """All bundled (or user-supplied) constraint sheets, by chip."""
+    """All bundled (or user-supplied) constraint sheets, by chip.
+
+    Construction refuses a version conflict loudly: two sheets claiming
+    the same device with different datasheet revisions are never loaded
+    together (see :func:`find_version_conflict`).
+    """
 
     sheets: list[ConstraintSheet] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        for idx, sheet in enumerate(self.sheets):
+            other = find_version_conflict(self.sheets[:idx], sheet)
+            if other is not None:
+                raise ConstraintSheetError(
+                    "constraint sheet version conflict: two sheets claim "
+                    f"the same device with different datasheet revisions: "
+                    f"{other.mpn} {other.datasheet.get('revision', '')} "
+                    f"(sheet v{other.sheet_version}) vs {sheet.mpn} "
+                    f"{sheet.datasheet.get('revision', '')} "
+                    f"(sheet v{sheet.sheet_version}). Refusing to load "
+                    "both -- pick one revision and remove the other."
+                )
 
     @classmethod
     def load_bundled(cls) -> ConstraintSheetStore:
@@ -368,12 +764,23 @@ class ConstraintSheetStore:
         sheets: list[ConstraintSheet] = []
         for path in sorted(directory.glob("*.json")):
             sheets.append(_load_sheet_file(path))
-        return cls(sheets=sheets)
+        try:
+            return cls(sheets=sheets)
+        except ConstraintSheetError as exc:
+            raise ConstraintSheetError(f"{directory}: {exc}") from exc
 
     def get(self, model: str | None) -> ConstraintSheet | None:
         """Return the sheet matching a model string, or None (no constraint)."""
         for sheet in self.sheets:
             if sheet.matches(model):
+                return sheet
+        return None
+
+    def get_by_mpn(self, mpn: str) -> ConstraintSheet | None:
+        """Return the sheet whose MPN matches (normalized), or None."""
+        norm = normalize_model(mpn)
+        for sheet in self.sheets:
+            if normalize_model(sheet.mpn) == norm:
                 return sheet
         return None
 

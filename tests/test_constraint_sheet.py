@@ -284,7 +284,11 @@ class TestConstraintSheetStore(unittest.TestCase):
             "thermal_pad": None,
             "constraints": ({"id": "T-1", "station": "pin_functions", "kind": "reference_only",
                              "requirement": "ref", "source": {"section": "Pinout", "pages": "1"},
-                             "check": None},),
+                             "check": None, "provenance": "A", "constraint_type": "ADVISORY",
+                             "verification_capability": "pcb_2d", "confidence": "high",
+                             "original_evidence": "ref", "fix_permission": "DETECT_ONLY",
+                             "enabled": True, "user_confirmed": False,
+                             "related_components": [], "related_nets": []},),
             "notes": (),
         }
 

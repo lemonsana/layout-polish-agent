@@ -60,6 +60,9 @@ class DecouplingIssue:
     # Datasheet-constraint provenance (DS_* findings only; "" otherwise).
     constraint_id: str = ""
     datasheet_ref: str = ""
+    # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
+    constraint_type: str = ""
+    fix_permission: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -92,6 +95,10 @@ class DecouplingIssue:
             out["constraint_id"] = self.constraint_id
         if self.datasheet_ref:
             out["datasheet_ref"] = self.datasheet_ref
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
         return out
 
 
@@ -893,6 +900,8 @@ def _apply_constraint_sheets_m3(
                     detail=f"{f.detail} 建议：{f.recommendation}",
                     constraint_id=f.constraint_id,
                     datasheet_ref=f.datasheet_ref,
+                    constraint_type=f.constraint_type,
+                    fix_permission=f.fix_permission,
                 )
             )
     return issues, measurements, chips

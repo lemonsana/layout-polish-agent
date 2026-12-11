@@ -16,13 +16,16 @@ from ..parser.eprj3_loader import ComponentItem, PcbModel
 from .constraint_checks import (
     ConstraintFinding,
     _bbox_union,
+    _capability_verdict,
     _caps_on_net,
     _check_cap_value,
     _comp_bbox,
+    _finding_meta,
     _is_cap,
     _is_diode,
     _is_gnd,
     _measurement,
+    _needs_note,
     _pin_net,
     _tab_pad,
     _thermal_pad,
@@ -38,6 +41,28 @@ from .power_graph import MIL_TO_MM
 from .power_plane_models import GroundIssue
 
 __all__ = ["apply_module_sheet", "check_power_module_constraints"]
+
+
+def _needs(
+    kind: str,
+    constraint: dict,
+    sheet: ConstraintSheet,
+    designator: str,
+    measured: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """NEEDS_SIMULATION / NEEDS_MEASUREMENT measurement for a constraint
+    whose verification_capability says the requirement cannot be judged
+    from 2D PCB data; None when the board data can judge it.  Callers use
+    this to short-circuit both the check and its measurement so the two
+    never disagree (no finding, verdict NEEDS_*)."""
+    verdict = _capability_verdict(constraint)
+    if verdict is None:
+        return None
+    return _measurement(
+        kind, constraint, sheet, designator, verdict,
+        measured or {}, _needs_note(constraint, verdict),
+    )
+
 
 # ------------------------------------------------------------ M5 entry point
 
@@ -77,6 +102,8 @@ def apply_module_sheet(
                 designator=f.designator,
                 constraint_id=f.constraint_id,
                 datasheet_ref=f.datasheet_ref,
+                constraint_type=f.constraint_type,
+                fix_permission=f.fix_permission,
             )
         )
     return sheet.mpn, measurements
@@ -144,6 +171,8 @@ def _check_inductor(
     constraint: dict,
     values_by_des: dict[str, str] | None,
 ) -> list[ConstraintFinding]:
+    if _capability_verdict(constraint) is not None:
+        return []
     if not mod.inductor:
         return []
     value = parse_inductance_uH((values_by_des or {}).get(mod.inductor))
@@ -182,6 +211,7 @@ def _check_inductor(
             y_mil=comp.y,
             layer_id=comp.layer_id,
             net_name=mod.vout_net or "",
+            **_finding_meta(constraint),
         )
     ]
 
@@ -194,6 +224,12 @@ def _measure_inductor(
     constraint: dict,
     values_by_des: dict[str, str] | None,
 ) -> dict[str, Any]:
+    needs = _needs(
+        "inductor_value_range", constraint, sheet, comp.designator,
+        {"inductor": mod.inductor},
+    )
+    if needs is not None:
+        return needs
     if not mod.inductor:
         return _measurement(
             "inductor_value_range", constraint, sheet, comp.designator,
@@ -224,6 +260,12 @@ def _check_bootstrap(
     constraint: dict,
     values_by_des: dict[str, str] | None,
 ) -> tuple[list[ConstraintFinding], dict[str, Any]]:
+    needs = _needs(
+        "bootstrap_cap_present", constraint, sheet, comp.designator,
+        {"sw_net": mod.sw_net},
+    )
+    if needs is not None:
+        return [], needs
     bst_net = None
     for pin_map in sheet.pin_maps:
         bst_net = _pin_net(comp, pin_map, "bootstrap")
@@ -265,6 +307,7 @@ def _check_bootstrap(
             y_mil=comp.y,
             layer_id=comp.layer_id,
             net_name=bst_net,
+            **_finding_meta(constraint),
         )
     ], _measurement(
         "bootstrap_cap_present", constraint, sheet, comp.designator,
@@ -280,6 +323,12 @@ def _check_catch_diode(
     sheet: ConstraintSheet,
     constraint: dict,
 ) -> tuple[list[ConstraintFinding], dict[str, Any]]:
+    needs = _needs(
+        "catch_diode_present", constraint, sheet, comp.designator,
+        {"sw_net": mod.sw_net},
+    )
+    if needs is not None:
+        return [], needs
     if not mod.sw_net:
         return [], _measurement(
             "catch_diode_present", constraint, sheet, comp.designator,
@@ -315,6 +364,7 @@ def _check_catch_diode(
             y_mil=comp.y,
             layer_id=comp.layer_id,
             net_name=mod.sw_net,
+            **_finding_meta(constraint),
         )
     ], _measurement(
         "catch_diode_present", constraint, sheet, comp.designator,
@@ -330,6 +380,12 @@ def _measure_fb_clearance(
     sheet: ConstraintSheet,
     constraint: dict,
 ) -> dict[str, Any]:
+    needs = _needs(
+        "fb_clearance", constraint, sheet, comp.designator,
+        {"fb_net": mod.fb_net, "inductor": mod.inductor},
+    )
+    if needs is not None:
+        return needs
     if not mod.fb_net or not mod.inductor:
         return _measurement(
             "fb_clearance", constraint, sheet, comp.designator,
@@ -384,6 +440,12 @@ def _measure_loop_area(
     sheet: ConstraintSheet,
     constraint: dict,
 ) -> dict[str, Any]:
+    needs = _needs(
+        "loop_area", constraint, sheet, comp.designator,
+        {"vin_net": mod.vin_net, "sw_net": mod.sw_net},
+    )
+    if needs is not None:
+        return needs
     boxes = [pad_world_aabb(p) for p in comp.pads]
     parts = ["IC"]
     missing: list[str] = []
@@ -436,6 +498,9 @@ def _measure_thermal_vias(
     constraint: dict,
     gnd_names: set[str] | None,
 ) -> dict[str, Any]:
+    needs = _needs("thermal_vias", constraint, sheet, comp.designator)
+    if needs is not None:
+        return needs
     pad = _thermal_pad(comp, sheet)
     if pad is None:
         return _measurement(
@@ -467,6 +532,9 @@ def _measure_tab_copper(
     sheet: ConstraintSheet,
     constraint: dict,
 ) -> dict[str, Any]:
+    needs = _needs("tab_copper_area", constraint, sheet, comp.designator)
+    if needs is not None:
+        return needs
     pad = _tab_pad(comp, sheet)
     if pad is None:
         return _measurement(

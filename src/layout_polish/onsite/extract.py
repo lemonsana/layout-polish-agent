@@ -133,7 +133,7 @@ def write_sheet(sheet_dict: dict, out_dir: str | Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / sheet_filename(sheet.mpn)
     payload = dict(sheet_dict)
-    payload.setdefault("schema_version", 1)
+    payload.setdefault("schema_version", 2)
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",

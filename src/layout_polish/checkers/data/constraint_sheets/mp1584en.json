@@ -1,1 +1,394 @@
-{"category":"buck","constraints":[{"check":{"type":"exposed_pad_gnd"},"id":"MP1584EN-PIN-EP-GND","kind":"exposed_pad_gnd","requirement":"Exposed pad (GND) must connect to the GND plane for optimal thermal performance; the GND pin should be connected as close as possible to the output capacitor to shorten the high-current switch paths.","source":{"pages":"4","section":"PIN FUNCTIONS — GND / Exposed Pad"},"station":"pin_functions"},{"check":{"type":"bootstrap_cap_present","typical_value_uF":0.1},"id":"MP1584EN-PIN-BST-CAP","kind":"bootstrap_cap_present","requirement":"Connect a bypass capacitor between BST (pin 8) and SW (pin 1). Typical application circuits use C4 = 100nF.","source":{"pages":"4, 15","section":"PIN FUNCTIONS — BST; Typical Application Circuits, Figures 3–4"},"station":"pin_functions"},{"check":{"type":"catch_diode_present"},"id":"MP1584EN-PIN-SW-DIODE","kind":"catch_diode_present","requirement":"A low forward drop Schottky diode to ground is required on SW (pin 1). The diode must be close to the SW pins to reduce switching spikes; its reverse voltage rating must exceed the maximum input voltage and its current rating must exceed the maximum load current.","source":{"pages":"4, 11","section":"PIN FUNCTIONS — SW; Output Rectifier Diode"},"station":"pin_functions"},{"check":{"type":"input_cap_close","typical_input_cap_uF":10.0},"id":"MP1584EN-PIN-VIN-CAP","kind":"input_cap_close","requirement":"A decoupling capacitor to ground must be placed close to the VIN pin (pin 7) to minimize switching spikes. No numeric distance is stated in the datasheet — this is a measurement, not a pass/fail threshold.","source":{"pages":"4, 16","section":"PIN FUNCTIONS — VIN; PCB Layout Guide (guide 2)"},"station":"pin_functions"},{"check":{"type":"pin_net_match"},"id":"MP1584EN-PIN-MAP","kind":"pin_net_match","requirement":"Pin assignment (SOIC8E): 1=SW, 2=EN, 3=COMP, 4=FB, 5=GND, 6=FREQ, 7=VIN, 8=BST. Each numbered pad must sit on the net its pin function implies (VIN on the input rail, SW on the switching node, FB on the feedback divider, GND on a ground net).","source":{"pages":"2, 4","section":"PACKAGE REFERENCE / PIN FUNCTIONS"},"station":"pin_functions"},{"check":null,"id":"MP1584EN-ABS-VIN","kind":"reference_only","requirement":"Absolute maximum ratings: VIN −0.3V to +30V; VSW −0.3V to VIN+0.3V; BST to SW −0.3V to +6V; all other pins −0.3V to +6V; operating junction −20°C to +125°C; storage −65°C to +150°C; θJA 50°C/W, θJC 10°C/W (SOIC8E, JESD51-7 4-layer PCB); PD(MAX) 2.5W at TA=+25°C. Board files carry no net voltages, so these are reference data, not checkable verdicts.","source":{"pages":"2","section":"ABSOLUTE MAXIMUM RATINGS"},"station":"abs_max"},{"check":null,"id":"MP1584EN-REC-OP","kind":"reference_only","requirement":"Recommended operating conditions: VIN 4.5–28V; VOUT 0.8–25V. Electrical characteristics: VFB 0.776/0.800/0.824V; EN up threshold 1.35/1.50/1.65V (hysteresis 300mV); current limit 4.0/4.7A; UVLO 2.7/3.0/3.3V; thermal shutdown 150°C (hysteresis 15°C). Board files carry no net voltages, so these are reference data, not checkable verdicts.","source":{"pages":"2–3","section":"RECOMMENDED OPERATING CONDITIONS / ELECTRICAL CHARACTERISTICS"},"station":"recommended_op"},{"check":{"type":"inductor_value_range","vout_table":[{"c2_uF":47.0,"l_max_uH":4.7,"l_min_uH":4.7,"vout_v":1.8},{"c2_uF":22.0,"l_max_uH":6.8,"l_min_uH":4.7,"vout_v":2.5},{"c2_uF":22.0,"l_max_uH":10.0,"l_min_uH":6.8,"vout_v":3.3},{"c2_uF":22.0,"l_max_uH":22.0,"l_min_uH":15.0,"vout_v":5.0},{"c2_uF":22.0,"l_max_uH":33.0,"l_min_uH":22.0,"vout_v":12.0}]},"id":"MP1584EN-APP-INDUCTOR","kind":"inductor_value_range","requirement":"Table 3 typical L/C2 combinations: VOUT 1.8V → L 4.7µH, C2 47µF; 2.5V → L 4.7–6.8µH, C2 22µF; 3.3V → L 6.8–10µH, C2 22µF; 5V → L 15–22µH, C2 22µF; 12V → L 22–33µH, C2 22µF. These are typical combinations, not min/max limits; the check flags values outside the union range 4.7–33µH, and reports which row the value matches when the output voltage is known.","source":{"pages":"13","section":"Table 3 — Compensation Values for Typical Output Voltage/Capacitor Combinations"},"station":"typical_application"},{"check":null,"id":"MP1584EN-APP-CAPS","kind":"reference_only","requirement":"Typical Performance Characteristics test setup: VIN=12V, VOUT=5V, C1 (input) = 10µF, C2 (output) = 22µF, L1 = 10µH, fSW=500kHz. Input Capacitor section: use low-ESR capacitors (ceramic preferred; tantalum or low-ESR electrolytic may suffice); if electrolytic/tantalum, place a small high-quality ceramic capacitor (e.g. 0.1µF) as close to the IC as possible; choose the input capacitor with RMS current rating greater than half of the maximum load current. No numeric minimum input or output capacitance is stated — the 10µF/22µF values are typical-application values, shown for comparison only, never as pass/fail thresholds.","source":{"pages":"5, 11–12","section":"TYPICAL PERFORMANCE CHARACTERISTICS; Input Capacitor; Output Capacitor"},"station":"typical_application"},{"check":{"type":"loop_area"},"id":"MP1584EN-LAYOUT-LOOP","kind":"loop_area","requirement":"Keep the path of switching current short and minimize the loop area formed by Input cap, the high-side MOSFET and external switching diode. (PCB Layout Guide, rule 1.) No numeric area is stated — this is a measurement, not a pass/fail threshold.","source":{"pages":"16","section":"PCB LAYOUT GUIDE (rule 1)"},"station":"layout"},{"check":{"type":"fb_clearance"},"id":"MP1584EN-LAYOUT-FB","kind":"fb_clearance","requirement":"Try to run the feedback trace as far from the inductor and noisy power traces as possible (often on the side of the PCB opposite the inductor, with a ground plane separating the two). Route SW away from sensitive analog areas such as FB. Ensure all feedback connections are short and direct. (PCB Layout Guide, rules 3–4.) No numeric clearance is stated — this is a measurement, not a pass/fail threshold.","source":{"pages":"14, 16","section":"PCB LAYOUT GUIDE (rules 3–4); High Frequency Operation"},"station":"layout"},{"check":{"type":"thermal_vias"},"id":"MP1584EN-LAYOUT-THERMAL-VIAS","kind":"thermal_vias","requirement":"A grid of thermal vias can be created right under the exposed pad to improve thermal conduction; recommended small (15mil barrel diameter) so the hole is essentially filled during plating; pitch (distance between centers) typically 40mil. No minimum via count is stated — this is a measurement, not a pass/fail threshold.","source":{"pages":"14","section":"PCB LAYOUT GUIDE (thermal vias)"},"station":"layout"}],"datasheet":{"mirror_url":"https://docs.rs-online.com/d066/A700000013716630.pdf","revision":"Rev. 1.0, 8/8/2011","title":"MP1584 — 3A, 1.5MHz, 28V Step-Down Converter","url":"https://www.monolithicpower.com/en/document/viewdocument/id/204/"},"lcsc":"C110939","manufacturer":"Monolithic Power Systems","match_names":["MP1584EN","MP1584EN-LF-Z","MP1584EN-Z","MP1584EN-LF","MP1584"],"mpn":"MP1584EN","notes":["The MP1584 datasheet states no numeric minimum for input/output capacitance and no numeric placement distance; wherever this sheet reports a measurement instead of a verdict, that is deliberate (see the multilayer A/B/C discipline: no deterministic violation without a numeric datasheet basis).","Inductor Table 3 values are typical combinations per output voltage; the checker uses the row matching the board's output-net voltage when the net name carries one (e.g. '5V'), otherwise the union range 4.7–33µH."],"pin_maps":[{"package":"SOIC8E","pins":[{"name":"SW","note":"Output from the high-side switch; connects to inductor and Schottky diode.","num":"1","role":"switch_node"},{"name":"EN","note":"Enable input; pulling below threshold shuts the chip down; floating enables it.","num":"2","role":"enable"},{"name":"COMP","note":"Error amplifier output; loop compensation applied here.","num":"3","role":"compensation"},{"name":"FB","note":"Error amplifier input; output set by divider to the internal +0.8V reference.","num":"4","role":"feedback"},{"name":"GND","note":"Ground; exposed pad. Connect as close as possible to the output capacitor; connect exposed pad to GND plane.","num":"5","role":"power_ground"},{"name":"FREQ","note":"Switching frequency program input; resistor to ground sets frequency.","num":"6","role":"frequency"},{"name":"VIN","note":"Input supply; a decoupling capacitor to ground must be placed close to this pin.","num":"7","role":"power_input"},{"name":"BST","note":"Positive supply for the internal floating high-side MOSFET driver; connect a bypass capacitor between this pin and SW.","num":"8","role":"bootstrap"}]}],"schema_version":1,"thermal_pad":{"name":"GND","note":"Exposed pad under the package; must connect to the GND plane for optimal thermal performance.","num":"EP","role":"thermal_pad"}}
+{
+  "category": "buck",
+  "constraints": [
+    {
+      "check": {
+        "type": "exposed_pad_gnd"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-PIN-EP-GND",
+      "kind": "exposed_pad_gnd",
+      "original_evidence": "Exposed pad (GND) must connect to the GND plane for optimal thermal performance",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Exposed pad (GND) must connect to the GND plane for optimal thermal performance; the GND pin should be connected as close as possible to the output capacitor to shorten the high-current switch paths.",
+      "source": {
+        "pages": "4",
+        "section": "PIN FUNCTIONS — GND / Exposed Pad"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "bootstrap_cap_present",
+        "typical_value_uF": 0.1
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-PIN-BST-CAP",
+      "kind": "bootstrap_cap_present",
+      "original_evidence": "Connect a bypass capacitor between BST (pin 8) and SW (pin 1).",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Connect a bypass capacitor between BST (pin 8) and SW (pin 1). Typical application circuits use C4 = 100nF.",
+      "source": {
+        "pages": "4, 15",
+        "section": "PIN FUNCTIONS — BST; Typical Application Circuits, Figures 3–4"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "catch_diode_present"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-PIN-SW-DIODE",
+      "kind": "catch_diode_present",
+      "original_evidence": "A low forward drop Schottky diode to ground is required on SW (pin 1).",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "A low forward drop Schottky diode to ground is required on SW (pin 1). The diode must be close to the SW pins to reduce switching spikes; its reverse voltage rating must exceed the maximum input voltage and its current rating must exceed the maximum load current.",
+      "source": {
+        "pages": "4, 11",
+        "section": "PIN FUNCTIONS — SW; Output Rectifier Diode"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "input_cap_close",
+        "typical_input_cap_uF": 10.0
+      },
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-PIN-VIN-CAP",
+      "kind": "input_cap_close",
+      "original_evidence": "A decoupling capacitor to ground must be placed close to the VIN pin (pin 7) to minimize switching spikes.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "A decoupling capacitor to ground must be placed close to the VIN pin (pin 7) to minimize switching spikes. No numeric distance is stated in the datasheet — this is a measurement, not a pass/fail threshold.",
+      "source": {
+        "pages": "4, 16",
+        "section": "PIN FUNCTIONS — VIN; PCB Layout Guide (guide 2)"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "pin_net_match"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-PIN-MAP",
+      "kind": "pin_net_match",
+      "original_evidence": "Pin assignment (SOIC8E): 1=SW, 2=EN, 3=COMP, 4=FB, 5=GND, 6=FREQ, 7=VIN, 8=BST.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Pin assignment (SOIC8E): 1=SW, 2=EN, 3=COMP, 4=FB, 5=GND, 6=FREQ, 7=VIN, 8=BST. Each numbered pad must sit on the net its pin function implies (VIN on the input rail, SW on the switching node, FB on the feedback divider, GND on a ground net).",
+      "source": {
+        "pages": "2, 4",
+        "section": "PACKAGE REFERENCE / PIN FUNCTIONS"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-ABS-VIN",
+      "kind": "reference_only",
+      "original_evidence": "VIN −0.3V to +30V; VSW −0.3V to VIN+0.3V; BST to SW −0.3V to +6V; all other pins −0.3V to +6V; operating junction −20°C to +125°C; storage −65°C to +150°C; θJA 50°C/W, θJC 10°C/W (SOIC8E, JESD51-7 4-layer PCB); PD(MAX) 2.5W at TA=+25°C.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Absolute maximum ratings: VIN −0.3V to +30V; VSW −0.3V to VIN+0.3V; BST to SW −0.3V to +6V; all other pins −0.3V to +6V; operating junction −20°C to +125°C; storage −65°C to +150°C; θJA 50°C/W, θJC 10°C/W (SOIC8E, JESD51-7 4-layer PCB); PD(MAX) 2.5W at TA=+25°C. Board files carry no net voltages, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "2",
+        "section": "ABSOLUTE MAXIMUM RATINGS"
+      },
+      "station": "abs_max",
+      "user_confirmed": false,
+      "verification_capability": "needs_simulation"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-REC-OP",
+      "kind": "reference_only",
+      "original_evidence": "VIN 4.5–28V; VOUT 0.8–25V. Electrical characteristics: VFB 0.776/0.800/0.824V; EN up threshold 1.35/1.50/1.65V (hysteresis 300mV); current limit 4.0/4.7A; UVLO 2.7/3.0/3.3V; thermal shutdown 150°C (hysteresis 15°C)",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Recommended operating conditions: VIN 4.5–28V; VOUT 0.8–25V. Electrical characteristics: VFB 0.776/0.800/0.824V; EN up threshold 1.35/1.50/1.65V (hysteresis 300mV); current limit 4.0/4.7A; UVLO 2.7/3.0/3.3V; thermal shutdown 150°C (hysteresis 15°C). Board files carry no net voltages, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "2–3",
+        "section": "RECOMMENDED OPERATING CONDITIONS / ELECTRICAL CHARACTERISTICS"
+      },
+      "station": "recommended_op",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": {
+        "type": "inductor_value_range",
+        "vout_table": [
+          {
+            "c2_uF": 47.0,
+            "l_max_uH": 4.7,
+            "l_min_uH": 4.7,
+            "vout_v": 1.8
+          },
+          {
+            "c2_uF": 22.0,
+            "l_max_uH": 6.8,
+            "l_min_uH": 4.7,
+            "vout_v": 2.5
+          },
+          {
+            "c2_uF": 22.0,
+            "l_max_uH": 10.0,
+            "l_min_uH": 6.8,
+            "vout_v": 3.3
+          },
+          {
+            "c2_uF": 22.0,
+            "l_max_uH": 22.0,
+            "l_min_uH": 15.0,
+            "vout_v": 5.0
+          },
+          {
+            "c2_uF": 22.0,
+            "l_max_uH": 33.0,
+            "l_min_uH": 22.0,
+            "vout_v": 12.0
+          }
+        ]
+      },
+      "confidence": "high",
+      "constraint_type": "RECOMMENDED",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-APP-INDUCTOR",
+      "kind": "inductor_value_range",
+      "original_evidence": "Table 3 typical L/C2 combinations: VOUT 1.8V → L 4.7µH, C2 47µF; 2.5V → L 4.7–6.8µH, C2 22µF; 3.3V → L 6.8–10µH, C2 22µF; 5V → L 15–22µH, C2 22µF; 12V → L 22–33µH, C2 22µF.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Table 3 typical L/C2 combinations: VOUT 1.8V → L 4.7µH, C2 47µF; 2.5V → L 4.7–6.8µH, C2 22µF; 3.3V → L 6.8–10µH, C2 22µF; 5V → L 15–22µH, C2 22µF; 12V → L 22–33µH, C2 22µF. These are typical combinations, not min/max limits; the check flags values outside the union range 4.7–33µH, and reports which row the value matches when the output voltage is known.",
+      "source": {
+        "pages": "13",
+        "section": "Table 3 — Compensation Values for Typical Output Voltage/Capacitor Combinations"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-APP-CAPS",
+      "kind": "reference_only",
+      "original_evidence": "use low-ESR capacitors (ceramic preferred; tantalum or low-ESR electrolytic may suffice); if electrolytic/tantalum, place a small high-quality ceramic capacitor (e.g. 0.1µF) as close to the IC as possible; choose the input capacitor with RMS current rating greater than half of the maximum load current",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Typical Performance Characteristics test setup: VIN=12V, VOUT=5V, C1 (input) = 10µF, C2 (output) = 22µF, L1 = 10µH, fSW=500kHz. Input Capacitor section: use low-ESR capacitors (ceramic preferred; tantalum or low-ESR electrolytic may suffice); if electrolytic/tantalum, place a small high-quality ceramic capacitor (e.g. 0.1µF) as close to the IC as possible; choose the input capacitor with RMS current rating greater than half of the maximum load current. No numeric minimum input or output capacitance is stated — the 10µF/22µF values are typical-application values, shown for comparison only, never as pass/fail thresholds.",
+      "source": {
+        "pages": "5, 11–12",
+        "section": "TYPICAL PERFORMANCE CHARACTERISTICS; Input Capacitor; Output Capacitor"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": {
+        "type": "loop_area"
+      },
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-LAYOUT-LOOP",
+      "kind": "loop_area",
+      "original_evidence": "Keep the path of switching current short and minimize the loop area formed by Input cap, the high-side MOSFET and external switching diode.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Keep the path of switching current short and minimize the loop area formed by Input cap, the high-side MOSFET and external switching diode. (PCB Layout Guide, rule 1.) No numeric area is stated — this is a measurement, not a pass/fail threshold.",
+      "source": {
+        "pages": "16",
+        "section": "PCB LAYOUT GUIDE (rule 1)"
+      },
+      "station": "layout",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "fb_clearance"
+      },
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-LAYOUT-FB",
+      "kind": "fb_clearance",
+      "original_evidence": "Try to run the feedback trace as far from the inductor and noisy power traces as possible",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Try to run the feedback trace as far from the inductor and noisy power traces as possible (often on the side of the PCB opposite the inductor, with a ground plane separating the two). Route SW away from sensitive analog areas such as FB. Ensure all feedback connections are short and direct. (PCB Layout Guide, rules 3–4.) No numeric clearance is stated — this is a measurement, not a pass/fail threshold.",
+      "source": {
+        "pages": "14, 16",
+        "section": "PCB LAYOUT GUIDE (rules 3–4); High Frequency Operation"
+      },
+      "station": "layout",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "type": "thermal_vias"
+      },
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "MP1584EN-LAYOUT-THERMAL-VIAS",
+      "kind": "thermal_vias",
+      "original_evidence": "A grid of thermal vias can be created right under the exposed pad to improve thermal conduction; recommended small (15mil barrel diameter) so the hole is essentially filled during plating; pitch (distance between centers) typically 40mil",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "A grid of thermal vias can be created right under the exposed pad to improve thermal conduction; recommended small (15mil barrel diameter) so the hole is essentially filled during plating; pitch (distance between centers) typically 40mil. No minimum via count is stated — this is a measurement, not a pass/fail threshold.",
+      "source": {
+        "pages": "14",
+        "section": "PCB LAYOUT GUIDE (thermal vias)"
+      },
+      "station": "layout",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    }
+  ],
+  "datasheet": {
+    "mirror_url": "https://docs.rs-online.com/d066/A700000013716630.pdf",
+    "revision": "Rev. 1.0, 8/8/2011",
+    "title": "MP1584 — 3A, 1.5MHz, 28V Step-Down Converter",
+    "url": "https://www.monolithicpower.com/en/document/viewdocument/id/204/"
+  },
+  "lcsc": "C110939",
+  "manufacturer": "Monolithic Power Systems",
+  "match_names": [
+    "MP1584EN",
+    "MP1584EN-LF-Z",
+    "MP1584EN-Z",
+    "MP1584EN-LF",
+    "MP1584"
+  ],
+  "model_pattern": null,
+  "mpn": "MP1584EN",
+  "notes": [
+    "The MP1584 datasheet states no numeric minimum for input/output capacitance and no numeric placement distance; wherever this sheet reports a measurement instead of a verdict, that is deliberate (see the multilayer A/B/C discipline: no deterministic violation without a numeric datasheet basis).",
+    "Inductor Table 3 values are typical combinations per output voltage; the checker uses the row matching the board's output-net voltage when the net name carries one (e.g. '5V'), otherwise the union range 4.7–33µH.",
+    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed."
+  ],
+  "pin_maps": [
+    {
+      "package": "SOIC8E",
+      "pins": [
+        {
+          "name": "SW",
+          "note": "Output from the high-side switch; connects to inductor and Schottky diode.",
+          "num": "1",
+          "role": "switch_node"
+        },
+        {
+          "name": "EN",
+          "note": "Enable input; pulling below threshold shuts the chip down; floating enables it.",
+          "num": "2",
+          "role": "enable"
+        },
+        {
+          "name": "COMP",
+          "note": "Error amplifier output; loop compensation applied here.",
+          "num": "3",
+          "role": "compensation"
+        },
+        {
+          "name": "FB",
+          "note": "Error amplifier input; output set by divider to the internal +0.8V reference.",
+          "num": "4",
+          "role": "feedback"
+        },
+        {
+          "name": "GND",
+          "note": "Ground; exposed pad. Connect as close as possible to the output capacitor; connect exposed pad to GND plane.",
+          "num": "5",
+          "role": "power_ground"
+        },
+        {
+          "name": "FREQ",
+          "note": "Switching frequency program input; resistor to ground sets frequency.",
+          "num": "6",
+          "role": "frequency"
+        },
+        {
+          "name": "VIN",
+          "note": "Input supply; a decoupling capacitor to ground must be placed close to this pin.",
+          "num": "7",
+          "role": "power_input"
+        },
+        {
+          "name": "BST",
+          "note": "Positive supply for the internal floating high-side MOSFET driver; connect a bypass capacitor between this pin and SW.",
+          "num": "8",
+          "role": "bootstrap"
+        }
+      ]
+    }
+  ],
+  "schema_version": 2,
+  "sheet_version": 1,
+  "thermal_pad": {
+    "name": "GND",
+    "note": "Exposed pad under the package; must connect to the GND plane for optimal thermal performance.",
+    "num": "EP",
+    "role": "thermal_pad"
+  }
+}

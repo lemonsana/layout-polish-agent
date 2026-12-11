@@ -1,7 +1,7 @@
 # Onsite Constraint-Sheet Extraction SOP
 
 **Scope.** This SOP turns a chip's datasheet into a LayoutPolish constraint
-sheet (`schema_version: 1`, see `src/layout_polish/checkers/constraint_sheet.py`)
+sheet (`schema_version: 2`, see `src/layout_polish/checkers/constraint_sheet.py`)
 that M3/M5 can consume. It is the **extract** stage of the onsite pipeline
 (`identify → fetch → extract → validate → wire`).
 
@@ -106,16 +106,54 @@ or an explicit note saying the station was searched and is absent.
 2. **Never present a test-condition value as a minimum** (see station 4).
 3. **Every constraint cites its source** — `source.section` (datasheet
    section name/number) and `source.pages` when known. A sheet without
-   citations is rejected by the store; that is by design.
-4. **No value without a unit.** Bare numbers are not guessed.
-5. **LCSC number is null when unverified.** Never guess an LCSC number;
+   citations is rejected by the store; that is by design. When the
+   datasheet genuinely has no page for the item (a searched-and-absent
+   record), write `"no_page": true` in `source` and say "searched" in
+   the section -- never invent a page number.
+4. **Every constraint carries its schema v2 fields** (the store rejects
+   a sheet that omits them):
+   - `provenance`: `A` = datasheet-verbatim (the requirement is a
+     verbatim quote -- then `original_evidence` MUST carry that quote);
+     `B` = derived from several datasheet conditions (e.g. a pin map
+     assembled from a 64-row table, or a searched-and-absent record);
+     `C` = AI engineering experience -- never presented as a datasheet
+     requirement (no `original_evidence`, never MANDATORY). A and B are
+     never mixed on one constraint.
+   - `constraint_type`: `MANDATORY` (a deterministic MUST -- a board
+     that breaks it is wrong), `RECOMMENDED` (a test-condition value or
+     a typical-application table -- a reminder, never a violation of a
+     stated minimum), `ADVISORY` (measurements and reference data --
+     never a violation). `reference_only` constraints are ADVISORY.
+   - `verification_capability`: `pcb_2d` (the board data can judge it),
+     `needs_simulation` (temperature rise, ripple, EMI -- only a
+     simulation can settle it), `needs_measurement` (only a bench
+     measurement can), `not_verifiable` (board files carry no such data,
+     e.g. net voltages / load currents). A thermal requirement (junction
+     temperature under load) is `needs_simulation`, not `pcb_2d`.
+   - `confidence`: `high` (verbatim) / `medium` (derived) / `low`.
+   - `fix_permission`: `DETECT_ONLY` unless the constraint is genuinely
+     safe to suggest a fix for; DS findings stay advice-only regardless.
+   - `enabled`: `true` unless the constraint is deliberately switched
+     off; `user_confirmed`: `false` unless a human confirmed it.
+   - `original_evidence`: the verbatim datasheet quote for provenance
+     A (a contiguous substring of `requirement`); absent for B and C.
+   - If two datasheet revisions disagree, record the other side in
+     `conflicting_values` (`revision` + `value` + `source`), not in a
+     free-text note alone.
+5. **No value without a unit.** Bare numbers are not guessed.
+6. **LCSC number is null when unverified.** Never guess an LCSC number;
    `lcsc: null` is a valid, honest value.
-6. **Package is the board's package.** If the board uses LQFP-64, the pin
+7. **Package is the board's package.** If the board uses LQFP-64, the pin
    map is LQFP-64, not the datasheet's first table column.
-7. **Variant conflicts are recorded, not resolved silently.** If two
+8. **Variant conflicts are recorded, not resolved silently.** If two
    revisions of the datasheet disagree (e.g. AMS1117 2020 REV 1.0 vs the
-   AMS original), the sheet uses one, names the other in `variant_note`,
-   and says which one it used.
+   AMS original), the sheet uses one, names the other in
+   `conflicting_values` (revision + value + source), and says which one
+   it used. A variant disagreement is a conflict the tooling surfaces
+   (`constraint-sheets conflicts`); it is never merged away.
+9. **Never mark a C constraint as a datasheet requirement.** Provenance
+   C is engineering experience: no `original_evidence`, never MANDATORY,
+   and the requirement text must say it is experience, not a quote.
 
 ## 3. Check-kind mapping
 

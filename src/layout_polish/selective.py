@@ -64,9 +64,16 @@ class Finding:
     fix_command: str | None = None  # silkscreen | chamfer | gnd-vias | None
     before_state: dict[str, Any] = field(default_factory=dict)
     pcb_title: str = ""
+    # Schema v2 datasheet provenance (DS_* findings only; "" otherwise).
+    # fix_permission is advisory metadata from the constraint sheet: even
+    # AUTO_FIX_ALLOWED never makes a DS finding fixable here, because no
+    # fixer exists for power/ground/return/high-speed changes -- DS
+    # findings stay advice-only (fixable=False) by design.
+    constraint_type: str = ""
+    fix_permission: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "finding_id": self.finding_id,
             "module": self.module,
             "rule": self.rule,
@@ -80,6 +87,11 @@ class Finding:
             "before_state": dict(self.before_state),
             "pcb_title": self.pcb_title,
         }
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
+        return out
 
 
 @dataclass
@@ -299,6 +311,8 @@ def collect_findings(
                 "fix_designator": issue.nearest_cap or "",
             },
             pcb_title=pcb.title,
+            constraint_type=issue.constraint_type,
+            fix_permission=issue.fix_permission,
         ))
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
@@ -346,6 +360,8 @@ def collect_findings(
                 "net": issue.net_name, "fix_designator": issue.designator or "",
             },
             pcb_title=pcb.title,
+            constraint_type=issue.constraint_type,
+            fix_permission=issue.fix_permission,
         ))
     for cross in ground.split_crossings:
         _add(Finding(

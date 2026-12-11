@@ -5,10 +5,33 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from layout_polish import services
+from layout_polish.checkers.constraint_conflict import (
+    UserConstraint,
+    apply_resolutions,
+    detect_conflicts,
+    load_resolution_log,
+    load_user_constraints,
+    resolve_conflict,
+    save_user_constraints,
+)
+from layout_polish.checkers.constraint_manage import (
+    delete_constraint,
+    edit_constraint,
+    export_sheet,
+    find_sheet_path,
+    import_sheet,
+    list_sheets,
+    load_sheet_dict,
+    parse_updates,
+    save_sheet_dict,
+    set_constraint_enabled,
+    show_sheet,
+)
 from layout_polish.checkers.constraint_sheet import ConstraintSheetError, ConstraintSheetStore
 from layout_polish.onsite.extract import scaffold_work_order
 from layout_polish.onsite.fetch import fetch_datasheet
@@ -225,6 +248,136 @@ def cmd_constraint_sheets(args: argparse.Namespace) -> int:
         if action == "write":
             applied = apply_sheet(args.sheet, args.out_dir)
             _emit({"ok": True, **applied})
+            return 0
+        if action == "sheets":
+            # List the sheets in a store (identity, revision, version,
+            # constraint counts) -- read-only.
+            store = _resolve_constraint_sheets(args.store)
+            _emit({"ok": True, "store": args.store, "sheets": list_sheets(store)}, args.out)
+            return 0
+        if action == "show":
+            store = _resolve_constraint_sheets(args.store)
+            _emit({"ok": True, "sheet": show_sheet(store, args.mpn)}, args.out)
+            return 0
+        if action in ("edit", "delete", "enable", "disable"):
+            # Mutations act on a store DIRECTORY (a user copy or a
+            # generated-sheets dir), never on the bundled store in place.
+            # The file is rewritten only after the edit validates.
+            if args.store in (None, "bundled"):
+                raise ValueError(
+                    "edit/delete/enable/disable need a store directory "
+                    "(--store PATH); the bundled store is read-only here. "
+                    "Copy the sheets to a directory first, or edit the "
+                    "bundled JSON in the repo and commit it."
+                )
+            store_dir = Path(args.store)
+            path = find_sheet_path(store_dir, args.mpn)
+            raw = load_sheet_dict(path)
+            if action == "edit":
+                updates = parse_updates(list(args.set or []))
+                if args.confirm:
+                    updates["user_confirmed"] = True
+                new_raw = edit_constraint(raw, args.constraint_id, updates)
+            elif action == "delete":
+                new_raw = delete_constraint(raw, args.constraint_id)
+            else:
+                new_raw = set_constraint_enabled(
+                    raw, args.constraint_id, action == "enable"
+                )
+            save_sheet_dict(new_raw, path)
+            _emit({
+                "ok": True,
+                "action": action,
+                "mpn": args.mpn,
+                "constraint_id": args.constraint_id,
+                "sheet_version": new_raw.get("sheet_version"),
+                "path": str(path),
+            }, args.out)
+            return 0
+        if action == "import":
+            applied = import_sheet(args.sheet, args.out_dir)
+            _emit({"ok": True, **applied})
+            return 0
+        if action == "export":
+            store = _resolve_constraint_sheets(args.store)
+            applied = export_sheet(store, args.mpn, args.out)
+            _emit({"ok": True, **applied})
+            return 0
+        if action == "conflicts":
+            store = _resolve_constraint_sheets(args.store)
+            user = (
+                load_user_constraints(args.user_constraints)
+                if args.user_constraints
+                else []
+            )
+            conflicts = detect_conflicts(store, user)
+            if args.log:
+                apply_resolutions(conflicts, load_resolution_log(args.log))
+            _emit({
+                "ok": True,
+                "conflicts": [c.to_dict() for c in conflicts],
+                "total": len(conflicts),
+                "unresolved": sum(1 for c in conflicts if c.resolution is None),
+            }, args.out)
+            return 0
+        if action == "resolve":
+            kind = ""
+            if args.store:
+                store = _resolve_constraint_sheets(args.store)
+                user = (
+                    load_user_constraints(args.user_constraints)
+                    if args.user_constraints
+                    else []
+                )
+                for c in detect_conflicts(store, user):
+                    if c.conflict_id == args.conflict_id:
+                        kind = c.kind
+                        break
+            entry = resolve_conflict(
+                args.log,
+                args.conflict_id,
+                args.decision,
+                args.reason,
+                args.by or "",
+                confirm=args.confirm,
+                conflict_kind=kind,
+            )
+            _emit({"ok": True, "resolution": entry})
+            return 0
+        if action == "user-add":
+            constraints = load_user_constraints(args.file)
+            if any(c.id == args.id for c in constraints):
+                raise ValueError(f"user constraint {args.id!r} already exists in {args.file}")
+            uc = UserConstraint(
+                id=args.id,
+                target_mpn=args.target_mpn,
+                target_designator=args.target_designator,
+                kind=args.kind,
+                parameter=args.parameter,
+                value=parse_updates([f"value={args.value}"])["value"]
+                if args.value is not None
+                else None,
+                reason=args.reason or "",
+                confirmed=args.confirm,
+                confirmed_by=args.by or "",
+                confirmed_at=(
+                    datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    if args.confirm
+                    else ""
+                ),
+            )
+            constraints.append(uc)
+            save_user_constraints(args.file, constraints)
+            _emit({"ok": True, "user_constraint": uc.to_dict()})
+            return 0
+        if action == "user-list":
+            constraints = load_user_constraints(args.file)
+            _emit({
+                "ok": True,
+                "file": args.file,
+                "user_constraints": [c.to_dict() for c in constraints],
+                "total": len(constraints),
+            }, args.out)
             return 0
     except (ValueError, OSError, ConstraintSheetError) as exc:
         _emit({"ok": False, "error": str(exc)})
@@ -671,6 +824,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_cs_write = p_cs_sub.add_parser("write", help="校验一张已写好的单子并接线到输出目录（校验失败则大声拒绝，不写文件）")
     p_cs_write.add_argument("--sheet", required=True, help="单子 JSON 文件路径")
     p_cs_write.add_argument("--out-dir", required=True, help="单子输出目录")
+    p_cs_sheets = p_cs_sub.add_parser("sheets", help="列出单子库里的单子（型号/数据手册版本/单子版本/约束数），只读")
+    p_cs_sheets.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_sheets.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_show = p_cs_sub.add_parser("show", help="打印一张单子的完整 v2 JSON，只读")
+    p_cs_show.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_show.add_argument("--mpn", required=True, help="型号，如 AMS1117-3.3")
+    p_cs_show.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_edit = p_cs_sub.add_parser("edit", help="改一张单子里的单条约束（改完校验通过才写盘，单子版本 +1；只作用于目录型单子库，不改 bundled）")
+    p_cs_edit.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_edit.add_argument("--mpn", required=True, help="型号，如 AMS1117-3.3")
+    p_cs_edit.add_argument("--constraint-id", required=True, help="约束 ID，如 AMS1117-APP-OUTCAP")
+    p_cs_edit.add_argument("--set", action="append", default=None, metavar="FIELD=VALUE", help="要改的字段，可重复（如 --set check.min_uF=10 --set confidence=medium）")
+    p_cs_edit.add_argument("--confirm", action="store_true", help="同时把该约束标记为人工已确认（user_confirmed=true）")
+    p_cs_edit.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_del = p_cs_sub.add_parser("delete", help="从一张单子里删除单条约束（校验通过才写盘，单子版本 +1）")
+    p_cs_del.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_del.add_argument("--mpn", required=True, help="型号")
+    p_cs_del.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_del.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_en = p_cs_sub.add_parser("enable", help="启用一条约束（被禁用的约束仍被校验，但审计时跳过）")
+    p_cs_en.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_en.add_argument("--mpn", required=True, help="型号")
+    p_cs_en.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_en.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_dis = p_cs_sub.add_parser("disable", help="禁用一条约束（审计时跳过，但仍被校验；重新启用用 enable）")
+    p_cs_dis.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_dis.add_argument("--mpn", required=True, help="型号")
+    p_cs_dis.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_dis.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_imp = p_cs_sub.add_parser("import", help="把一张单子校验后导入单子目录（同器件不同数据手册版本会大声拒绝，不写盘）")
+    p_cs_imp.add_argument("--sheet", required=True, help="单子 JSON 文件路径")
+    p_cs_imp.add_argument("--out-dir", required=True, help="单子输出目录")
+    p_cs_exp = p_cs_sub.add_parser("export", help="把一张单子从单子库导出为独立 JSON 文件")
+    p_cs_exp.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_exp.add_argument("--mpn", required=True, help="型号")
+    p_cs_exp.add_argument("--out", required=True, help="导出文件路径")
+    p_cs_con = p_cs_sub.add_parser("conflicts", help="列出单子库里的冲突（版本内记录的变体分歧、用户约束与数据手册/通用规则的冲突），双面证据，只读")
+    p_cs_con.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_con.add_argument("--user-constraints", default=None, help="可选：用户约束 JSON 文件路径")
+    p_cs_con.add_argument("--log", default=None, help="可选：冲突处理记录 JSON 路径（已处理的冲突会标出胜方）")
+    p_cs_con.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_res = p_cs_sub.add_parser("resolve", help="记录一次冲突处理决定（写入处理记录 JSON；覆盖 MANDATORY 约束必须 --confirm + --reason）")
+    p_cs_res.add_argument("--log", required=True, help="冲突处理记录 JSON 路径")
+    p_cs_res.add_argument("--conflict-id", required=True, help="冲突 ID（见 conflicts 输出）")
+    p_cs_res.add_argument("--decision", required=True, choices=["datasheet", "user", "generic", "variant"], help="胜方")
+    p_cs_res.add_argument("--reason", required=True, help="处理理由（记入记录，不可为空）")
+    p_cs_res.add_argument("--by", default=None, help="可选：决定人")
+    p_cs_res.add_argument("--confirm", action="store_true", help="人工确认（用户侧胜出时必需）")
+    p_cs_res.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：用于查冲突种类的单子来源")
+    p_cs_res.add_argument("--user-constraints", default=None, help="可选：配合 --store 查冲突种类的用户约束文件")
+    p_cs_ua = p_cs_sub.add_parser("user-add", help="向用户约束文件追加一条用户约束")
+    p_cs_ua.add_argument("--file", required=True, help="用户约束 JSON 文件路径")
+    p_cs_ua.add_argument("--id", required=True, help="用户约束 ID")
+    p_cs_ua.add_argument("--target-mpn", default=None, help="针对的芯片型号（device_override）")
+    p_cs_ua.add_argument("--target-designator", default=None, help="可选：针对的位号")
+    p_cs_ua.add_argument("--kind", default="device_override", choices=["device_override", "generic_override"], help="约束种类（默认 device_override）")
+    p_cs_ua.add_argument("--parameter", required=True, help="覆盖对象：约束 ID（device_override）或通用规则键（generic_override，如 m3_max_decouple_mm）")
+    p_cs_ua.add_argument("--value", required=True, help="覆盖值（数字/布尔按 JSON 解析，其余按字符串）")
+    p_cs_ua.add_argument("--reason", default=None, help="可选：理由")
+    p_cs_ua.add_argument("--by", default=None, help="可选：提出人")
+    p_cs_ua.add_argument("--confirm", action="store_true", help="人工确认该约束")
+    p_cs_ul = p_cs_sub.add_parser("user-list", help="列出用户约束文件里的约束，只读")
+    p_cs_ul.add_argument("--file", required=True, help="用户约束 JSON 文件路径")
+    p_cs_ul.add_argument("--out", default=None, help="将 JSON 保存到文件")
     p_cs.set_defaults(func=cmd_constraint_sheets)
 
     p_ch = sub.add_parser("chamfer", help="对 .eprj3/.epcb2 执行 M2 安全 45° 自动倒角修复并安全写回")

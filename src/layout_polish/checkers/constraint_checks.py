@@ -14,6 +14,23 @@ Severity discipline (the multilayer A/B/C discipline):
   switching-loop bbox area, thermal vias under the exposed pad, tab copper
   area.  A measurement carries verdict MEASURED or CANNOT_JUDGE, never a
   pass/fail.
+- Unverifiable from 2D PCB data -> NEEDS_SIMULATION / NEEDS_MEASUREMENT,
+  never a violation and never CANNOT_JUDGE: when a constraint's
+  ``verification_capability`` is ``needs_simulation`` or
+  ``needs_measurement`` (temperature rise, ripple, EMI), the check
+  short-circuits to that verdict instead of judging the board.  The two
+  verdicts are distinct from CANNOT_JUDGE (data missing) -- they say the
+  data exists in principle but the question needs a simulation or a bench
+  measurement, not a 2D board read.
+- Every finding carries the constraint's ``constraint_type`` (MANDATORY /
+  RECOMMENDED / ADVISORY) and ``fix_permission`` (DETECT_ONLY /
+  SUGGEST_FIX / AUTO_FIX_ALLOWED).  The type never changes the severity
+  (a MANDATORY cap reminder stays WARN -- see constraint_sheet.py); it
+  decides conflicts (item 4: MANDATORY datasheet constraints win over
+  user overrides unless a human confirms with a recorded reason).
+  ``fix_permission`` is advisory metadata: DS findings stay advice-only
+  regardless, because no fixer exists for power/ground/return/high-speed
+  changes -- AUTO_FIX_ALLOWED on a constraint never auto-fixes a board.
 
 Split of responsibilities (so M3 and M5 never double-report the same rule):
 - M3 (``constraint_checks_m3.check_ic_constraints``): pin-net match,
@@ -44,6 +61,10 @@ from .power_graph import GND_NET_RE, MIL_TO_MM
 
 __all__ = [
     "ConstraintFinding",
+    "NEEDS_SIMULATION",
+    "NEEDS_MEASUREMENT",
+    "_capability_measurements",
+    "_capability_verdict",
     "_check_cap_value",
     "_check_exposed_pad",
     "_check_pin_net_match",
@@ -81,6 +102,11 @@ class ConstraintFinding:
     y_mil: float | None = None
     layer_id: int | None = None
     net_name: str = ""
+    # Schema v2 provenance, carried from the constraint that produced this
+    # finding (never a default guessed here -- the checkers pass the
+    # constraint's own values through).
+    constraint_type: str = "ADVISORY"  # MANDATORY | RECOMMENDED | ADVISORY
+    fix_permission: str = "DETECT_ONLY"  # DETECT_ONLY | SUGGEST_FIX | AUTO_FIX_ALLOWED
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -94,6 +120,8 @@ class ConstraintFinding:
             "designator": self.designator,
             "net_name": self.net_name,
             "pin_num": self.pin_num,
+            "constraint_type": self.constraint_type,
+            "fix_permission": self.fix_permission,
         }
         if self.x_mil is not None:
             out["x_mil"] = self.x_mil
@@ -228,20 +256,106 @@ def _measurement(
     }
 
 
+NEEDS_SIMULATION = "NEEDS_SIMULATION"
+NEEDS_MEASUREMENT = "NEEDS_MEASUREMENT"
+
+
+def _capability_verdict(constraint: dict) -> str | None:
+    """NEEDS_SIMULATION / NEEDS_MEASUREMENT when the constraint's
+    ``verification_capability`` says the requirement cannot be judged from
+    2D PCB data; None when the board data can judge it (``pcb_2d``) or
+    when the requirement is reference data (``not_verifiable`` -- those
+    constraints have no check and produce no verdict at all)."""
+    capability = constraint.get("verification_capability", "pcb_2d")
+    if capability == "needs_simulation":
+        return NEEDS_SIMULATION
+    if capability == "needs_measurement":
+        return NEEDS_MEASUREMENT
+    return None
+
+
+def _needs_note(constraint: dict, verdict: str) -> str:
+    """Explanation attached to a NEEDS_* measurement (never a violation)."""
+    what = (
+        "仿真（如热仿真、纹波仿真）"
+        if verdict == NEEDS_SIMULATION
+        else "实测（如上电实测纹波、温升、EMI 扫描）"
+    )
+    return (
+        f"该要求无法仅凭二维 PCB 数据验证，需要{what}才能判定——"
+        "因此不作违规判定，也不记为 CANNOT_JUDGE（数据缺失）。"
+        f"数据手册原文见 {constraint.get('id', '')}。"
+    )
+
+
+def _capability_measurements(
+    sheet: ConstraintSheet, designator: str
+) -> list[dict[str, Any]]:
+    """NEEDS_* records for reference-only constraints that need a
+    simulation or a bench measurement.
+
+    Checked constraints short-circuit inside their own check helpers;
+    reference_only constraints never reach a check, so without this they
+    would vanish silently.  Emitted by the M3 per-chip entry point only
+    (every sheet-matched chip passes through M3), so M5 never duplicates
+    them.  ``not_verifiable`` reference constraints are deliberately
+    absent: they are reference data (voltages, load currents), not
+    something a simulation or a measurement on this board would settle.
+    """
+    out: list[dict[str, Any]] = []
+    for constraint in sheet.constraints:
+        if constraint.get("kind") != "reference_only":
+            continue
+        if not constraint.get("enabled", True):
+            continue
+        verdict = _capability_verdict(constraint)
+        if verdict is None:
+            continue
+        out.append(
+            _measurement(
+                "verification_capability",
+                constraint,
+                sheet,
+                designator,
+                verdict,
+                {"verification_capability": constraint.get("verification_capability")},
+                _needs_note(constraint, verdict),
+            )
+        )
+    return out
+
+
+def _finding_meta(constraint: dict) -> dict[str, str]:
+    """Schema v2 fields every ConstraintFinding carries."""
+    return {
+        "constraint_type": str(constraint.get("constraint_type", "ADVISORY")),
+        "fix_permission": str(constraint.get("fix_permission", "DETECT_ONLY")),
+    }
+
+
 # ------------------------------------------------------- shared rule checks
 
 def _check_pin_net_match(
     comp: ComponentItem, sheet: ConstraintSheet, gnd_names: set[str] | None
-) -> tuple[list[ConstraintFinding], str | None]:
+) -> tuple[list[ConstraintFinding], str | None, dict[str, Any] | None]:
     """Pin-net match over every documented package variant.
 
     A variant fits when every pin's pad sits on a net of the right role
-    (power_ground pins on GND; every other pin NOT on GND).  Returns the
-    fitting package name, or findings for the best-fitting variant.
+    (power_ground pins on GND; every other pin NOT on GND).  Returns
+    (findings, fitting package name, NEEDS_* measurement or None).  When
+    the constraint's verification_capability says the requirement needs
+    a simulation or a bench measurement, no board judgement is made at
+    all -- the NEEDS_* measurement is returned instead of a finding.
     """
     constraint = next(iter(sheet.checks_of_kind("pin_net_match")), None)
     if constraint is None:
-        return [], None
+        return [], None, None
+    verdict = _capability_verdict(constraint)
+    if verdict is not None:
+        return [], None, _measurement(
+            "pin_net_match", constraint, sheet, comp.designator,
+            verdict, {}, _needs_note(constraint, verdict),
+        )
     pads = _pads_by_num(comp)
     best: tuple[int, dict, list[ConstraintFinding]] | None = None
     any_matched = False
@@ -281,18 +395,19 @@ def _check_pin_net_match(
                         y_mil=pad.y,
                         layer_id=pad.layer_id,
                         net_name=pad.net_name,
+                        **_finding_meta(constraint),
                     )
                 )
         if matched:
             any_matched = True
         if not failures and matched:
-            return [], str(pin_map.get("package"))
+            return [], str(pin_map.get("package")), None
         if matched and (best is None or len(failures) < best[0]):
             best = (len(failures), pin_map, failures)
     if best is None:
         # No variant had even one identifiable pin: cannot judge at all.
-        return [], None
-    return best[2], None
+        return [], None, None
+    return best[2], None, None
 
 
 def _check_exposed_pad(
@@ -301,6 +416,12 @@ def _check_exposed_pad(
     constraint = next(iter(sheet.checks_of_kind("exposed_pad_gnd")), None)
     if constraint is None or sheet.thermal_pad is None:
         return [], None
+    verdict = _capability_verdict(constraint)
+    if verdict is not None:
+        return [], _measurement(
+            "exposed_pad_gnd", constraint, sheet, comp.designator,
+            verdict, {}, _needs_note(constraint, verdict),
+        )
     pad = _thermal_pad(comp, sheet)
     if pad is None:
         return [], _measurement(
@@ -332,21 +453,28 @@ def _check_exposed_pad(
             y_mil=pad.y,
             layer_id=pad.layer_id,
             net_name=pad.net_name,
+            **_finding_meta(constraint),
         )
     ], None
 
 
 def _check_tab(
     comp: ComponentItem, sheet: ConstraintSheet, gnd_names: set[str] | None
-) -> list[ConstraintFinding]:
+) -> tuple[list[ConstraintFinding], dict[str, Any] | None]:
     constraint = next(iter(sheet.checks_of_kind("tab_not_grounded")), None)
     if constraint is None:
-        return []
+        return [], None
+    verdict = _capability_verdict(constraint)
+    if verdict is not None:
+        return [], _measurement(
+            "tab_not_grounded", constraint, sheet, comp.designator,
+            verdict, {}, _needs_note(constraint, verdict),
+        )
     pad = _tab_pad(comp, sheet)
     if pad is None:
-        return []
+        return [], None
     if not _is_gnd(pad.net_name, gnd_names):
-        return []
+        return [], None
     tab_num = ""
     for pin_map in sheet.pin_maps:
         for pin in pin_map.get("pins", []):
@@ -373,8 +501,9 @@ def _check_tab(
             y_mil=pad.y,
             layer_id=pad.layer_id,
             net_name=pad.net_name,
+            **_finding_meta(constraint),
         )
-    ]
+    ], None
 
 
 def _check_cap_value(
@@ -388,6 +517,16 @@ def _check_cap_value(
     net_role = constraint["check"]["net_role"]
     min_uF = float(constraint["check"]["min_uF"])
     basis = constraint["check"]["basis"]
+    verdict = _capability_verdict(constraint)
+    if verdict is not None:
+        # Unverifiable from 2D PCB data (e.g. a ripple requirement that
+        # only a simulation or a bench measurement can settle): downgrade
+        # to NEEDS_* -- never a violation, never CANNOT_JUDGE.
+        return [], _measurement(
+            f"cap_value_{net_role}", constraint, sheet, comp.designator,
+            verdict, {"net": net, "min_uF": min_uF},
+            _needs_note(constraint, verdict),
+        )
     if net is None:
         return [], _measurement(
             f"cap_value_{net_role}", constraint, sheet, comp.designator,
@@ -450,6 +589,7 @@ def _check_cap_value(
         y_mil=comp.y,
         layer_id=comp.layer_id,
         net_name=net,
+        **_finding_meta(constraint),
     )
     note = "低于数据手册值；见对应告警。"
     if unknown:
