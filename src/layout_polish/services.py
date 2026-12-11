@@ -38,6 +38,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
@@ -139,7 +140,15 @@ def build_audit_report_for_project(
     for pcb in target_pcbs:
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
-        comp_models, sch_values = _schematic_model_maps(proj.schematic, constraint_sheets)
+        # Per-board schematic (onsite pipeline pairing): multi-board
+        # projects repeat designators across boards (main-board U1 is
+        # AT7456E, top-board U1 is ME6210), and the merged schematic keeps
+        # only the first sheet's component -- so model resolution, and the
+        # M3/M5 datasheet checks built on it, would use the wrong chip.
+        # _board_schematic falls back to the merged schematic when the
+        # board does not pair, so single-board projects are byte-identical.
+        board_sch = _board_schematic(proj, pcb)
+        comp_models, sch_values = _schematic_model_maps(board_sch, constraint_sheets)
         decouple = audit_decoupling(
             pcb,
             max_dist_mm=max_decouple_mm,
@@ -150,7 +159,7 @@ def build_audit_report_for_project(
         )
         diff_audit = audit_diff_pairs(
             pcb,
-            schematic=proj.schematic,
+            schematic=board_sch,
             warn_skew_mm=max_skew_mm,
             endpoint=endpoint,
             timeout=timeout,
@@ -158,7 +167,7 @@ def build_audit_report_for_project(
         diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
         gnd = check_ground_system(
             pcb,
-            proj.schematic,
+            board_sch,
             diff_pair_nets=diff_nets,
             endpoint=endpoint,
             timeout=timeout,
@@ -870,6 +879,24 @@ def run_selective_fix(
         "boards": boards,
         "notices": [validation_note] if validation_note else [],
     }
+
+
+def _board_schematic(proj: Eprj3Project, pcb: PcbModel) -> SchematicModel | None:
+    """The schematic sheet for one PCB: its paired sheet when the project
+    pairs by designator set, else the merged project schematic.
+
+    Multi-board projects repeat designators across boards, and the merged
+    schematic keeps only the first sheet's component per designator, so
+    model resolution (and the M3/M5 datasheet checks built on it) would use
+    the wrong chip -- e.g. on Lin Hai the main board's connector U4 was
+    read as an ME6210 LDO and the power board's buck U1 as an LDO. Pairing
+    per board fixes that. Single-board and unpaired projects fall back to
+    the merged schematic and are byte-identical.
+    """
+    if proj.schematic is None:
+        return None
+    sheet, _pairing = pair_schematic(pcb, list(proj.schematics or []))
+    return sheet if sheet is not None else proj.schematic
 
 
 def _schematic_model_maps(

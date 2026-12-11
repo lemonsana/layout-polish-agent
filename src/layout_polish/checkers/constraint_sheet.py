@@ -191,6 +191,38 @@ class ConstraintSheet:
     def __post_init__(self) -> None:
         self._validate()
 
+    @classmethod
+    def from_dict(cls, raw: dict) -> "ConstraintSheet":
+        """Construct from a parsed JSON dict (same validation as from_file).
+
+        Used by the onsite pipeline's extract stage: a sheet written by an
+        agent from a datasheet passes through exactly this gate, so a sheet
+        without citations or with a bad check type is rejected here, loudly,
+        before it can ever reach M3/M5.
+        """
+        if not isinstance(raw, dict):
+            raise ConstraintSheetError("sheet is not a JSON object")
+        if raw.get("schema_version") != 1:
+            raise ConstraintSheetError(
+                f"unsupported schema_version {raw.get('schema_version')!r} (want 1)"
+            )
+        try:
+            return cls(
+                mpn=raw["mpn"],
+                match_names=tuple(raw.get("match_names") or ()),
+                model_pattern=raw.get("model_pattern"),
+                lcsc=raw.get("lcsc"),
+                manufacturer=raw.get("manufacturer", ""),
+                category=raw.get("category", ""),
+                datasheet=dict(raw.get("datasheet") or {}),
+                pin_maps=tuple(raw.get("pin_maps") or ()),
+                thermal_pad=raw.get("thermal_pad"),
+                constraints=tuple(raw.get("constraints") or ()),
+                notes=tuple(raw.get("notes") or ()),
+            )
+        except KeyError as exc:
+            raise ConstraintSheetError(f"missing required field {exc}") from exc
+
     # -- validation (fail loudly; every constraint must cite a source) ----
     def _validate(self) -> None:
         if not self.mpn or not isinstance(self.mpn, str):
@@ -364,25 +396,7 @@ def _load_sheet_file(path: Path) -> ConstraintSheet:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConstraintSheetError(f"{path}: cannot read sheet: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise ConstraintSheetError(f"{path}: sheet is not a JSON object")
-    if raw.get("schema_version") != 1:
-        raise ConstraintSheetError(
-            f"{path}: unsupported schema_version {raw.get('schema_version')!r} (want 1)"
-        )
     try:
-        return ConstraintSheet(
-            mpn=raw["mpn"],
-            match_names=tuple(raw.get("match_names") or ()),
-            model_pattern=raw.get("model_pattern"),
-            lcsc=raw.get("lcsc"),
-            manufacturer=raw.get("manufacturer", ""),
-            category=raw.get("category", ""),
-            datasheet=dict(raw.get("datasheet") or {}),
-            pin_maps=tuple(raw.get("pin_maps") or ()),
-            thermal_pad=raw.get("thermal_pad"),
-            constraints=tuple(raw.get("constraints") or ()),
-            notes=tuple(raw.get("notes") or ()),
-        )
-    except KeyError as exc:
-        raise ConstraintSheetError(f"{path}: missing required field {exc}") from exc
+        return ConstraintSheet.from_dict(raw)
+    except ConstraintSheetError as exc:
+        raise ConstraintSheetError(f"{path}: {exc}") from exc

@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish import services
-from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.constraint_sheet import ConstraintSheetError, ConstraintSheetStore
+from layout_polish.onsite.extract import scaffold_work_order
+from layout_polish.onsite.fetch import fetch_datasheet
+from layout_polish.onsite.identify import BoardInventory, identify_pcb, identify_project
+from layout_polish.onsite.pipeline import apply_sheet, run_onsite
+from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.agent.eval_matrix import add_eval_arguments, run_eval_from_args
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -154,6 +159,77 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
     _emit(payload, args.out)
     boards = payload.get("boards") or []
     return 0 if all(bool(b.get("ok")) for b in boards) else 1
+
+
+def cmd_constraint_sheets(args: argparse.Namespace) -> int:
+    """Onsite constraint-sheet pipeline: list / plan / fetch / scaffold / write.
+
+    Default-off by design: ``list`` and ``plan`` only read the board and
+    (for ``plan``) download datasheets; nothing is written to the repo and
+    no sheet is produced without an agent completing the extraction per
+    SOP.md. Bad paths and invalid sheets fail loudly (exit 1).
+    """
+    action = args.cs_action
+    try:
+        if action == "list":
+            store = _resolve_constraint_sheets(args.store) if args.store else None
+            path = Path(args.project)
+            if path.is_file() and path.name.lower().endswith((".epcb2", ".epcb2.bak")):
+                board = identify_pcb(load_pcb_file(path), store=store)
+                inventory = BoardInventory(
+                    project_name=path.stem, boards=[board]
+                )
+            else:
+                if path.suffix.lower() == ".epro2":
+                    raise ValueError(
+                        f"{args.project}: .epro2 must be unpacked first "
+                        "(layout-polish unpack)"
+                    )
+                inventory = identify_project(
+                    load_eprj3_project(path), store=store
+                )
+            _emit(inventory.to_dict(), args.out)
+            return 0
+        if action == "plan":
+            store = _resolve_constraint_sheets(args.store) if args.store else None
+            project = load_eprj3_project(args.project)
+            plan = run_onsite(
+                project,
+                store=store,
+                work_dir=args.work_dir,
+                out_dir=args.out_dir,
+                do_fetch=not args.no_fetch,
+            )
+            _emit(plan, args.out)
+            return 0
+        if action == "fetch":
+            result = fetch_datasheet(
+                args.mpn, lcsc=args.lcsc, work_dir=args.work_dir
+            )
+            _emit(result.to_dict(), args.out)
+            return 0 if result.status == "downloaded" else 1
+        if action == "scaffold":
+            order = scaffold_work_order(
+                args.mpn,
+                datasheet_title=args.datasheet_title,
+                datasheet_revision=args.datasheet_revision,
+                datasheet_url=args.datasheet_url,
+                pdf_path=args.pdf,
+                text_path=args.text,
+                board=args.board or "",
+                designators=list(args.designator or []),
+                package=args.package,
+            )
+            _emit(order.to_dict(), args.out)
+            return 0
+        if action == "write":
+            applied = apply_sheet(args.sheet, args.out_dir)
+            _emit({"ok": True, **applied})
+            return 0
+    except (ValueError, OSError, ConstraintSheetError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    return 1
 
 
 def _emit_validation_error(exc: Epcb2ValidationError) -> int:
@@ -559,6 +635,43 @@ def build_parser() -> argparse.ArgumentParser:
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_sf.set_defaults(func=cmd_selective_fix)
+
+    p_cs = sub.add_parser(
+        "constraint-sheets",
+        help="现场约束单流水线：识别板上芯片 → 拉取数据手册 → 脚手架提取单 → 校验并接线（默认关闭，不改 M1-M5）",
+    )
+    p_cs_sub = p_cs.add_subparsers(dest="cs_action", required=True)
+    p_cs_list = p_cs_sub.add_parser("list", help="列出工程每块板的芯片（位号/型号/封装/已有单子情况），只读")
+    p_cs_list.add_argument("project", help=".eprj3 目录或单个 .epcb2 文件路径（.epro2 需先 unpack）")
+    p_cs_list.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：用哪组单子判断已有覆盖（默认不查单子）")
+    p_cs_list.add_argument("--out", default=None, help="将 JSON 库存保存到文件")
+    p_cs_plan = p_cs_sub.add_parser("plan", help="对缺失单子的每个型号拉取数据手册并生成提取工作单（不写单子本身）")
+    p_cs_plan.add_argument("project", help=".eprj3 目录路径")
+    p_cs_plan.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：已有单子来源（默认 bundled）")
+    p_cs_plan.add_argument("--work-dir", required=True, help="数据手册与工作单的缓存目录（不在仓库内）")
+    p_cs_plan.add_argument("--out-dir", required=True, help="生成的单子输出目录（供 --constraint-sheets 使用）")
+    p_cs_plan.add_argument("--no-fetch", action="store_true", help="只识别不拉取数据手册")
+    p_cs_plan.add_argument("--out", default=None, help="将 JSON 计划保存到文件")
+    p_cs_fetch = p_cs_sub.add_parser("fetch", help="拉取单个型号的数据手册 PDF（+ pdftotext 文本）")
+    p_cs_fetch.add_argument("--mpn", required=True, help="型号，如 STM32F405RGT6")
+    p_cs_fetch.add_argument("--lcsc", default=None, help="可选：LCSC 编号，如 C123456")
+    p_cs_fetch.add_argument("--work-dir", required=True, help="缓存目录")
+    p_cs_fetch.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_scaf = p_cs_sub.add_parser("scaffold", help="为单个芯片生成提取工作单（按 SOP.md 五站法）")
+    p_cs_scaf.add_argument("--mpn", required=True, help="型号")
+    p_cs_scaf.add_argument("--datasheet-title", required=True, help="数据手册标题")
+    p_cs_scaf.add_argument("--datasheet-revision", required=True, help="数据手册版本，如 DS8626 Rev 12")
+    p_cs_scaf.add_argument("--datasheet-url", required=True, help="数据手册 URL")
+    p_cs_scaf.add_argument("--pdf", default=None, help="可选：已下载 PDF 路径")
+    p_cs_scaf.add_argument("--text", default=None, help="可选：已提取文本路径")
+    p_cs_scaf.add_argument("--board", default=None, help="可选：板卡标题")
+    p_cs_scaf.add_argument("--designator", action="append", default=None, help="可选：位号，可重复传参")
+    p_cs_scaf.add_argument("--package", default=None, help="可选：封装，如 LQFP-64")
+    p_cs_scaf.add_argument("--out", default=None, help="将 JSON 工作单保存到文件")
+    p_cs_write = p_cs_sub.add_parser("write", help="校验一张已写好的单子并接线到输出目录（校验失败则大声拒绝，不写文件）")
+    p_cs_write.add_argument("--sheet", required=True, help="单子 JSON 文件路径")
+    p_cs_write.add_argument("--out-dir", required=True, help="单子输出目录")
+    p_cs.set_defaults(func=cmd_constraint_sheets)
 
     p_ch = sub.add_parser("chamfer", help="对 .eprj3/.epcb2 执行 M2 安全 45° 自动倒角修复并安全写回")
     p_ch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
