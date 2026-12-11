@@ -61,6 +61,14 @@
 - BSD 板回流验证（摩托车盲区监测板，MP1584EN + AMS1117-3.3，真机实测）：M5“完整回流”的主张在这块板上**不成立**——LDO 回流确实断开（2.04 mm 地缺口），buck 电感压在参考平面分割线上（66.7%）；顺带定位并修复了 3 个引擎缺陷（带续流二极管的 buck 被误判成 boost、约束单型号匹配漏了真实 BOM 后缀、雷达模组焊盘在源文件里就偏了 7200 mil，不是解析器 bug）。修复后重审：PCB1_1 0 条 DS 发现，15 项 DS 实测全部通过，这次是真的 0，不是检查没跑起来。
 - 6/8 层 KiCad 真板引擎运行（2026-12-11，用户批准后首次运行）：6 层 STM32H7 板角色表与模板一致（SIG/GND/SIG/SIG/PWR/SIG），309 个换层事件，缝合 A 85 / B 224 / C 0；8 层 Zynq 板 1 层 UNKNOWN、3 层 UNUSED_DECLARED，471 个换层事件，缝合 A 0 / B 405 / C 66。数字已钉进 `tests/test_kicad_6l8l.py` 的精确断言，解析器改动让数字漂移会响亮失败。8 层板角色识别不如 6 层干净是如实记录：系统按规则报 unknown 而不是强行归类。
 
+### 新增：原理图级检查 + BOM 门禁（投板前最后一道门）
+
+以前原理图只是体检的数据来源，从没被当作检查对象；BOM 只核对位号和数量。这一批把两块补上：
+
+- **原理图级检查 `schematic-check`**（MCP `schematic_check`）：悬空引脚（S1）、悬空网络（S2）、原理图引脚号与 PCB 焊盘号集合不一致（S3）、引脚网名与焊盘网名不一致（S4，别名感知——`PB2` 与 `BOOT1` 这种同网异名不误报）、电源型引脚落在非电源网络（S5）、阻容感值写错格式（S7）。S3/S4 是 ERROR，其余 WARN。实测：3 套样本 0 发现，S4 具名比对 244+164+213 次 0 不一致；林海飞控 5 板 0 发现（S4 比对 482 次）；BSD 板查出雷达模组 U7 在原理图里整排引脚未接线——正是这类脱节最容易废板。
+- **BOM 门禁 `bom-gate`**（MCP `bom_gate`）：在 `tapeout-check` 三方对照（G1 位号、G2 数量）之上加硬门禁——BOM 值与原理图值不一致（G3）、BOM 型号与原理图型号不一致（G4）、不贴件（DNP）出现在 CPL 里（G5）直接 FAIL；PCB 器件缺失于 CPL（G6）先 WARN、`--strict` 升级 FAIL；BOM 封装名与原理图不符（G7）WARN。**缺外部 BOM 判 `UNMEASURED`（退出码 2），绝不靠“自己和自己对得上”冒充 PASS**；CI 场景加 `--require-bom` 升级为 FAIL。
+- 三态退出码与 `tapeout-check` 一致：`PASS=0 / FAIL=1 / UNMEASURED=2`，WARN 不阻塞。变异测试逐项验证判级：删位号、改数量、改值、改型号、DNP 进 CPL 各自触发对应 FAIL。
+
 ### 两种使用形态：独立软件 × 嘉立创内嵌插件
 
 同一个引擎，两种用法，按你的习惯选：
@@ -87,7 +95,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **可视化红线报告 `report`**：零依赖 SVG/HTML 诊断报告，可双击打开；支持 `--compare-after` 生成整改前后对比视图。
 - **多厂商大模型横向评测 `eval-models`**：12 家 OpenAI 兼容厂商预设，同一提交、同一 3 套真实工程、8 项结构化任务横评，已实测 Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL。
 - **`.epro2` 规范解包**：云端导出的 `.epro2` 一键转为标准 `.eprj3` 目录，严格遵循官方 Y 轴翻转规范，默认自动脱敏。
-- **16 个 MCP 工具**：体检、丝印、倒角、签核、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
+- **18 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
 - **ECO Diff 视图**：见上节，修复会话的操作日志渲染，`POST /api/studio/diff`。
 - **安全底线**：任何写回先建可回滚快照，写回后调 `lceda-pro format validate` 校验；缺 CLI 时自动回滚并返回结构化错误，不悄悄写坏你的板子。
@@ -209,6 +217,12 @@ python -m layout_polish.cli validate samples/stm32f405_board
 python -m layout_polish.cli tapeout-check samples/stm32f405_board
 # 指定外部 BOM / CPL 核对坐标、板框与旋转角：
 # python -m layout_polish.cli tapeout-check path/to/proj --bom bom.csv --cpl cpl.csv
+
+# 3.2 原理图级检查（悬空脚/悬空网/引脚号集合/网名一致性/电源脚/值格式）
+python -m layout_polish.cli schematic-check samples/stm32f405_board
+
+# 3.3 BOM 门禁（值/型号/DNP 硬 FAIL；缺外部 BOM 判 UNMEASURED，--require-bom 升级 FAIL，--strict 让 CPL 缺件也 FAIL）
+python -m layout_polish.cli bom-gate samples/stm32f405_board --bom bom.csv --cpl cpl.csv
 
 # 4. 对 .eprj3 工程运行 4+1 中后期体检与丝印冲突扫描（自动结合 .esch2 原理图语义；可选 --vendor llm 启用大模型语义增强）
 python -m layout_polish.cli audit samples/stm32f405_board
