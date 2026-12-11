@@ -66,5 +66,70 @@ class P02SkewThresholdTests(unittest.TestCase):
         self.assertEqual(by["USB_HS_D+"].status, "OK")
 
 
+class P05PerBoardDirectTests(unittest.TestCase):
+    def _fake_project(self, paired: bool):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        def comp(des, pads):
+            return SimpleNamespace(designator=des, pads=[object()] * pads)
+        def sch_comp(des, pins, model):
+            return SimpleNamespace(designator=des, pins=[object()] * pins,
+                                   display_model=model)
+        board_a = PcbModel(pcb_path=Path("/tmp/a.epcb2"), title="A")
+        board_a.components = {"u1": comp("U1", 8), "r1": comp("R1", 2)}
+        board_b = PcbModel(pcb_path=Path("/tmp/b.epcb2"), title="B")
+        board_b.components = {"u1": comp("U1", 3), "c1": comp("C1", 2)}
+        sch_a = SimpleNamespace(components={"U1": sch_comp("U1", 8, "CHIP-A"),
+                                            "R1": sch_comp("R1", 2, "10k")})
+        sch_b = SimpleNamespace(components={"U1": sch_comp("U1", 3, "CHIP-B"),
+                                            "C1": sch_comp("C1", 2, "10uF")})
+        merged = SimpleNamespace(components={**sch_b.components, **sch_a.components})
+        proj = SimpleNamespace(pcbs=[board_a, board_b], schematic=merged,
+                               schematics=[sch_a, sch_b] if paired else [sch_a])
+        return proj, board_a, board_b, sch_a, sch_b, merged, mock
+
+    def test_direct_entries_use_own_sheet(self) -> None:
+        proj, a, b, sch_a, sch_b, merged, mock = self._fake_project(paired=True)
+        seen = []
+        fake_rep = mock.Mock()
+        fake_rep.to_dict.return_value = {"ok": True}
+        def capture_pin(pcb, sch, **kw):
+            seen.append((pcb.title, sch)); return fake_rep
+        def capture_gnd(pcb, schematic=None, **kw):
+            seen.append((pcb.title, schematic)); return fake_rep
+        with mock.patch.object(services, "_resolve_project_models",
+                               return_value=("proj", proj, [a, b], merged)), \
+             mock.patch.object(services, "generate_pin_labels", side_effect=capture_pin), \
+             mock.patch.object(services, "place_gnd_vias", side_effect=capture_gnd):
+            out1 = services.run_pin_labels("x", dry_run=True)
+            out2 = services.run_gnd_vias("x", dry_run=True)
+        self.assertEqual(seen, [("A", sch_a), ("B", sch_b), ("A", sch_a), ("B", sch_b)])
+        for out in (out1, out2):
+            self.assertEqual([r["schematic_pairing"] for r in out["boards"]],
+                             ["paired", "paired"])
+
+    def test_unpaired_multiboard_write_blocked_dry_run_flagged(self) -> None:
+        proj, a, b, sch_a, sch_b, merged, mock = self._fake_project(paired=False)
+        fake_rep = mock.Mock()
+        fake_rep.to_dict.return_value = {"ok": True}
+        with mock.patch.object(services, "_resolve_project_models",
+                               return_value=("proj", proj, [a, b], merged)), \
+             mock.patch.object(services, "generate_pin_labels",
+                               return_value=fake_rep) as gen, \
+             mock.patch.object(services, "place_gnd_vias",
+                               return_value=fake_rep) as gnd:
+            out = services.run_pin_labels("x", dry_run=False)
+            out_g = services.run_gnd_vias("x", dry_run=False)
+            dry = services.run_gnd_vias("x", dry_run=True)
+        # Only board A (paired) reached the optimizers on write; B blocked.
+        self.assertEqual(gen.call_count, 1)
+        self.assertEqual(out["boards"][1]["error_code"], "SCHEMATIC_PAIRING_UNVERIFIED")
+        self.assertEqual(out_g["boards"][1]["status"], "BLOCKED")
+        self.assertEqual(dry["boards"][1]["schematic_pairing"],
+                         "unpaired-merged-fallback")
+
+
+
 if __name__ == "__main__":
     unittest.main()

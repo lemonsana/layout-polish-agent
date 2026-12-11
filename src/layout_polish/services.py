@@ -225,6 +225,24 @@ def build_audit_report_for_project(
     return report
 
 
+def _board_schematic_status(proj, pcb):
+    """(schematic, pairing_status) for one board.
+
+    pairing_status: "none" (no schematic), "paired" (own sheet),
+    "single-board" (merged == the only sheet), or
+    "unpaired-merged-fallback" (multi-board, no paired sheet: model
+    resolution would come from another board's components -- P0-5).
+    """
+    if proj is None or proj.schematic is None:
+        return None, "none"
+    sheet, _pairing = pair_schematic(pcb, list(proj.schematics or []))
+    if sheet is not None:
+        return sheet, "paired"
+    if len(proj.pcbs) <= 1:
+        return proj.schematic, "single-board"
+    return proj.schematic, "unpaired-merged-fallback"
+
+
 def run_pin_labels(
     target: str | Path,
     *,
@@ -236,25 +254,29 @@ def run_pin_labels(
     **opts: Any,
 ) -> dict[str, Any]:
     """M1 `.esch2` + AI semantic header/interface pin silkscreen labeling & safe writeback."""
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
     dry_run = bool(opts.pop("dry_run", False))
-    reports = [
-        generate_pin_labels(
-            pcb,
-            schematic,
-            designators=designators,
-            endpoint=endpoint,
-            dry_run=dry_run,
-            lceda_bin=lceda_bin,
-            **opts,
+    reports = []
+    for pcb in pcbs:
+        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+        if pairing == "unpaired-merged-fallback" and not dry_run:
+            reports.append({
+                "pcb_title": pcb.title, "schematic_pairing": pairing,
+                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图写标脚（dry-run 可预览）",
+            })
+            continue
+        rep = generate_pin_labels(
+            pcb, board_sch, designators=designators, endpoint=endpoint,
+            dry_run=dry_run, lceda_bin=lceda_bin, **opts,
         ).to_dict()
-        for pcb in pcbs
-    ]
+        rep["schematic_pairing"] = pairing
+        reports.append(rep)
     return {
         "project": name,
         "vendor": vendor,
@@ -308,14 +330,24 @@ def run_gnd_vias(
     **opts: Any,
 ) -> dict[str, Any]:
     """M3/M5 collision-safe capacitor & power-module GND via placement (`dry_run=True` previews)."""
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
-    reports = [
-        place_gnd_vias(pcb, schematic=schematic, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict()
-        for pcb in pcbs
-    ]
+    reports = []
+    for pcb in pcbs:
+        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+        if pairing == "unpaired-merged-fallback" and not dry_run:
+            reports.append({
+                "pcb_title": pcb.title, "schematic_pairing": pairing,
+                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图加地过孔（dry-run 可预览）",
+            })
+            continue
+        rep = place_gnd_vias(pcb, schematic=board_sch, dry_run=dry_run,
+                             lceda_bin=lceda_bin, **opts).to_dict()
+        rep["schematic_pairing"] = pairing
+        reports.append(rep)
     return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
 
 
