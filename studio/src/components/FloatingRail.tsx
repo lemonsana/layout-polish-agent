@@ -163,7 +163,7 @@ export const FloatingRail: React.FC<FloatingRailProps> = ({
         <button
           type="button"
           onClick={onOpenSettings}
-          title="12 家大模型配置与嘉立创 CLI 检测"
+          title="10 家大模型配置与嘉立创 CLI 检测"
           className="flex h-9 w-9 items-center justify-center rounded-xl text-zinc-600 transition hover:bg-black/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-zinc-100"
         >
           <Gauge className="h-[18px] w-[18px] stroke-[1.75]" />

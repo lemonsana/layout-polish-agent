@@ -44,15 +44,59 @@ class LLMConfigError(ValueError):
     """Raised when required LLM environment variables are missing or malformed."""
 
 
+ALLOW_CWD_ENV_VAR = "LAYOUT_POLISH_ALLOW_CWD_ENV"
+ALLOW_INSECURE_HTTP_VAR = "LAYOUT_POLISH_ALLOW_INSECURE_HTTP"
+CONFIG_DIR_VAR = "LAYOUT_POLISH_CONFIG_DIR"
+
+
+def config_dir() -> Path:
+    """Trusted per-user config directory (P2-5)."""
+    override = os.environ.get(CONFIG_DIR_VAR, "").strip()
+    return Path(override).expanduser() if override else Path.home() / ".layout_polish"
+
+
 def default_env_file() -> Path:
-    """Return the local project `.env` path (gitignored)."""
-    return _REPO_ROOT / ".env"
+    """Trusted `.env` location.
+
+    In a dev checkout (pyproject + src layout) the repo-root `.env`
+    stays the location; installed builds use the per-user config dir.
+    The current working directory is never trusted by default.
+    """
+    if (_REPO_ROOT / "pyproject.toml").is_file() and (_REPO_ROOT / "src").is_dir():
+        return _REPO_ROOT / ".env"
+    return config_dir() / ".env"
+
+
+def env_file_security(env_path: Path | None = None) -> dict[str, Any]:
+    """Config source + permission state for doctor (never key values)."""
+    target = Path(env_path) if env_path is not None else default_env_file()
+    info: dict[str, Any] = {
+        "config_source": str(target),
+        "exists": target.is_file(),
+        "cwd_env_trusted": os.environ.get(ALLOW_CWD_ENV_VAR, "").strip().lower()
+        in ("1", "true", "yes"),
+        "plaintext_warning": ".env 为明文存储；请勿提交到 Git 或共享",
+    }
+    if target.is_file() and os.name != "nt":
+        mode = target.stat().st_mode & 0o777
+        info["permissions_octal"] = oct(mode)
+        info["permissions_ok"] = mode & 0o077 == 0
+        if not info["permissions_ok"]:
+            info["warning"] = "`.env` 权限过宽（组/其他可读），保存配置时会自动收紧为 0600"
+    return info
 
 
 def load_local_env(env_path: Path | None = None, *, override: bool = False) -> dict[str, str]:
     """Load simple KEY=VALUE lines from local `.env` into ``os.environ`` (stdlib only)."""
     loaded: dict[str, str] = {}
-    candidates = [env_path] if env_path is not None else [default_env_file(), Path.cwd() / ".env"]
+    if env_path is not None:
+        candidates = [env_path]
+    else:
+        candidates = [default_env_file()]
+        # P2-5: cwd `.env` can redirect the endpoint (and receive the
+        # key) -- only load it on explicit opt-in.
+        if os.environ.get(ALLOW_CWD_ENV_VAR, "").strip().lower() in ("1", "true", "yes"):
+            candidates.append(Path.cwd() / ".env")
     seen: set[str] = set()
     for p in candidates:
         if p is None:
@@ -105,6 +149,11 @@ def save_env_key(env_var: str, value: str, env_path: Path | None = None) -> Path
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
     if clean_val:
         os.environ[clean_key] = clean_val
     else:
@@ -200,6 +249,11 @@ DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
     ModelEndpoint("Ollama-Local", "qwen2.5:14b", "http://127.0.0.1:11434/v1"),
     ModelEndpoint("vLLM-Local", "Qwen/Qwen2.5-14B-Instruct", "http://127.0.0.1:8000/v1"),
 ]
+
+# Single fact source for preset count (P1-19): docs/UI are checked
+# against this, never the other way round.
+PRESET_COUNT = len(DEFAULT_VENDOR_PRESETS)
+PRESET_NAMES = tuple(p.vendor for p in DEFAULT_VENDOR_PRESETS)
 
 VENDOR_ALIASES: dict[str, str] = {
     "gemini": "Google-Gemini",
@@ -298,6 +352,19 @@ def validate_endpoint(endpoint: ModelEndpoint, *, require_api_key: bool = True) 
         raise LLMConfigError(
             f"{ENV_LLM_BASE_URL} 格式异常（当前值：{base_url!r}），"
             f"必须是以 http:// 或 https:// 开头的完整接口地址，例如 {DEFAULT_LLM_BASE_URL}"
+        )
+
+    # P2-6: plaintext HTTP to a non-loopback endpoint would expose the
+    # API key and payloads.  Refused unless the explicit insecure
+    # switch is set; even then the egress manifest confirmation (which
+    # shows transport=plaintext_http) and audit log still apply.
+    if (parsed.scheme == "http" and not is_local_base_url(base_url)
+            and os.environ.get(ALLOW_INSECURE_HTTP_VAR, "").strip().lower()
+            not in ("1", "true", "yes")):
+        raise LLMConfigError(
+            f"拒绝非本地明文 HTTP endpoint（{base_url}）：API Key 与工程派生数据会明文传输。"
+            f"请改用 HTTPS；确需例外时设置 {ALLOW_INSECURE_HTTP_VAR}=1，"
+            "且仍须通过出境清单确认并记入审计日志"
         )
 
     if not model or any(c in model for c in "\r\n"):

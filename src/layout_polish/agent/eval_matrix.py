@@ -13,6 +13,8 @@ from typing import Any
 from layout_polish.agent.eval_tasks import FIXED_SAMPLE_BOARDS, EvalTaskCase, build_fixed_eval_suite
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
+    PRESET_COUNT,
+    PRESET_NAMES,
     ENV_LLM_API_KEY,
     ModelEndpoint,
     call_chat_completion,
@@ -235,6 +237,9 @@ def render_markdown_report(log: dict[str, Any]) -> str:
         f"- **评测时间（UTC）**：`{log.get('generated_at_utc', '')}`",
         f"- **Git 基线版本**：{commit_txt}（分支 `{git_info.get('branch', 'main')}`）",
         f"- **评测模式**：`{log.get('mode', 'live')}`",
+        f"- **预设总数（代码事实源）**：{(log.get('baseline') or {}).get('preset_count', PRESET_COUNT)} 家；"
+        f"本次目标模式 `{(log.get('baseline') or {}).get('target_mode', 'single_current_endpoint')}`"
+        "（缺省只测当前 .env 单 endpoint，显式 --vendors 才逐预设跑）",
         f"- **复现命令**：`{log.get('reproduce_command', 'python scripts/eval_models.py')}`",
         f"- **实测统计**：覆盖 **{summary.get('total_vendors', 0)}** 家 OpenAI 兼容厂商预设；"
         f"本机实测 **{summary.get('tested_vendors', 0)}** 家（全过 PASS **{summary.get('passed_vendors', 0)}** 家、"
@@ -308,7 +313,7 @@ def render_markdown_report(log: dict[str, Any]) -> str:
 
     skipped = [vr for vr in (log.get("vendors") or []) if vr["status"].startswith("SKIPPED")]
     if skipped:
-        lines.extend(["## 4. 待配环境变量清单（复测即可补全 10+ 家矩阵）", ""])
+        lines.extend(["## 4. 待配环境变量清单（未实测，不计入兼容结论）", ""])
         for vr in skipped:
             lines.append(f"- **{vr['vendor']}**（默认模型 `{vr['model']}`，`{vr['base_url']}`）：{vr['pending_env'] or vr['api_key_env']}")
         lines.append("")
@@ -409,6 +414,16 @@ def run_multi_model_eval(
             }
             for c in cases
         ],
+        "baseline": {
+            "preset_count": PRESET_COUNT,
+            "preset_names": list(PRESET_NAMES),
+            "target_mode": "explicit_presets" if vendors else "single_current_endpoint",
+            "task_set_version": "t6-eval-v1",
+            "per_vendor_method": (
+                "each vendor runs the same fixed task suite with deterministic "
+                "validators; unconfigured vendors are SKIPPED, never counted "
+                "as measured; preset presence is not a compatibility result"),
+        },
         "summary": {
             "total_vendors": len(vendor_reports),
             "tested_vendors": tested_cnt,

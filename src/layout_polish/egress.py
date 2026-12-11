@@ -202,6 +202,9 @@ def build_manifest(
         "is_local": bool(dests) and all(is_loopback_url(d) for d in dests),
         "never_contains": ["api_key_value_in_body", "full_file_paths", "raw_project_files"],
     }
+    if manifest["transport"] == "plaintext_http":
+        manifest["transport_warning"] = (
+            "明文 HTTP：API Key 与数据在传输中可被窃听/篡改，仅在显式不安全开关下允许")
     if items is not None:
         manifest["items"] = [str(i) for i in items]
     return manifest

@@ -4260,7 +4260,7 @@
     openPopover("model", (box) => {
       const hd = document.createElement("div");
       hd.className = "pop-title";
-      hd.textContent = "推理引擎 / 12 家 OpenAI 兼容预设（确定性测量始终由本地引擎完成）";
+      hd.textContent = "推理引擎 / 10 家 OpenAI 兼容预设（确定性测量始终由本地引擎完成）";
       box.appendChild(hd);
       const neverBtn = document.createElement("button");
       neverBtn.type = "button";

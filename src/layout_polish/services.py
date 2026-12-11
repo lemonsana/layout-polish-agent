@@ -2586,6 +2586,22 @@ def run_bom_gate(
     return report.to_dict()
 
 
+def _doctor_config_info() -> dict[str, Any]:
+    """Config source + endpoint origin for doctor (P2-5; no key values)."""
+    from layout_polish.agent.llm_client import env_file_security, resolve_llm_endpoint
+    from layout_polish.egress import endpoint_origin
+
+    info = env_file_security()
+    try:
+        ep = resolve_llm_endpoint()
+        info["endpoint_origin"] = endpoint_origin(ep.base_url)
+        info["endpoint_is_local"] = ep.is_local
+        info["model"] = ep.model
+    except Exception:
+        info["endpoint_origin"] = ""
+    return info
+
+
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
     """Probe the local JLCEDA Pro CLI bridge (connection, run mode, sessions)."""
     try:
@@ -2604,6 +2620,7 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
             "compatibility": assess_cli_version(
                 parse_cli_version(doc_res.value) if doc_res.ok else None),
             "compatibility_matrix": compatibility_matrix(),
+            "config": _doctor_config_info(),
         }
     except FileNotFoundError as exc:
         return {
@@ -2617,6 +2634,7 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
             "sessions": None,
             "compatibility": None,
             "compatibility_matrix": compatibility_matrix(),
+            "config": _doctor_config_info(),
         }
 
 
