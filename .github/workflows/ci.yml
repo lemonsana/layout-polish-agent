@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      LAYOUT_POLISH_OFFLINE_ONLY: "1"
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Evidence pack hashes and schema
+        run: python scripts/check_evidence.py
+      - name: Offline test suite (external-evidence and live-EDA tests skip with reasons)
+        run: python -m unittest discover -s tests
+      - name: Demo on the 3 sanitized sample boards
+        run: python scripts/run_demo.py
