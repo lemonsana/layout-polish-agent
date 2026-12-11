@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, KeyRound, Loader2, Stethoscope, X } from "lucide-react";
 import { studioApi } from "../api/client";
+import { ExamplesPanel } from "./ExamplesPanel";
 import type { ModelVendor } from "../types/studio";
 
 interface SettingsModalProps {
@@ -217,6 +218,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {statusMsg && <span className="text-xs text-zinc-600 dark:text-zinc-300">{statusMsg}</span>}
             </div>
           </div>
+
+          <ExamplesPanel open={open} />
 
           <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
             <div className="flex items-center justify-between">

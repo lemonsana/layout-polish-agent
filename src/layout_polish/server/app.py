@@ -138,6 +138,7 @@ class BridgeBackend:
         max_live_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
         studio_workspace_dir: Path | None = None,
         audit_dir: Path | None = None,
+        examples_cache_dir: Path | None = None,
     ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
@@ -171,6 +172,8 @@ class BridgeBackend:
             snapshot_getter=self.live_snapshots.get,
         )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
+        self.examples_cache_dir = (
+            Path(examples_cache_dir) if examples_cache_dir is not None else None)
         # P1-7: persistent audit log. Explicit audit_dir wins; tests that
         # isolate live snapshots get an isolated audit dir beside them;
         # production defaults to the per-user data directory.
@@ -2034,6 +2037,37 @@ class BridgeBackend:
         """
         return {"ok": True, "diff_view": build_diff_view_from_payload(payload)}
 
+    def studio_examples(self) -> dict[str, Any]:
+        """GET /api/studio/examples — bundled three + six opt-in
+        downloadable boards with local status. Offline, no download."""
+        from layout_polish.examples_fetch import list_examples
+
+        return list_examples(cache_dir=self.examples_cache_dir)
+
+    def studio_examples_fetch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/examples/fetch — explicit opt-in download.
+
+        Requires ``confirm: true`` (the UI shows license/attribution/
+        size first); without it, zero requests are sent.  Hash mismatch
+        / network failure surface as honest errors, never success.
+        """
+        from layout_polish.examples_fetch import (
+            ExampleFetchError,
+            fetch_example,
+        )
+
+        slug = str(payload.get("slug", ""))
+        if payload.get("confirm") is not True:
+            return {"ok": False, "confirmation_required": True,
+                    "status": "not_downloaded", "slug": slug}
+        try:
+            return fetch_example(
+                slug, cache_dir=self.examples_cache_dir,
+                force=bool(payload.get("force")))
+        except ExampleFetchError as exc:
+            return {"ok": False, "error": str(exc), "code": exc.code,
+                    "status": "failed", "slug": slug}
+
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
@@ -2333,6 +2367,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/projects": self._backend.projects,
             "/api/eval-models": self._backend.get_eval_models,
             "/api/live/snapshots": self._backend.list_live_snapshots,
+            "/api/studio/examples": self._backend.studio_examples,
         }
         if path in auth_routes:
             if not self._token_ok():
@@ -2461,6 +2496,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
+            "/api/studio/examples/fetch": lambda: self._backend.studio_examples_fetch(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),
                 None

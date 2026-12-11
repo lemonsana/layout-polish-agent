@@ -590,3 +590,33 @@ export interface ChatMessage {
   meta?: string;
   pendingAction?: ChatPendingAction;
 }
+
+export interface BundledExample {
+  slug: string;
+  name: string;
+  path: string;
+  origin: string;
+}
+
+export interface DownloadableExample {
+  slug: string;
+  name: string;
+  layers: number;
+  license: string;
+  attribution: string;
+  source_url: string;
+  pinned_commit: string;
+  archive_bytes: number;
+  status: "not_downloaded" | "downloaded" | "stale" | "partial";
+  path: string;
+  engine_parse: string;
+  engine_headline: string;
+  notes: string;
+}
+
+export interface ExamplesListResponse {
+  ok: boolean;
+  cache_dir: string;
+  bundled: BundledExample[];
+  downloadable: DownloadableExample[];
+}

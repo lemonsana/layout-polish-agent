@@ -10,6 +10,7 @@ import type {
   ModelVendor,
   OptCommand,
   PreviewResponse,
+  ExamplesListResponse,
   ProjectEntry,
   SnapshotItem,
 } from "../types/studio";
@@ -391,6 +392,19 @@ class StudioApiClient {
         ...payload,
         kind: "locate",
       }),
+    });
+  }
+
+  // ---- 示例板：自绘三块打包，六块第三方可选下载（默认不下载） ----
+
+  async getExamples(): Promise<ExamplesListResponse> {
+    return this.request("/api/studio/examples");
+  }
+
+  async fetchExample(slug: string): Promise<{ ok: boolean; status: string; path: string }> {
+    return this.request("/api/studio/examples/fetch", {
+      method: "POST",
+      body: JSON.stringify({ slug, confirm: true }),
     });
   }
 
