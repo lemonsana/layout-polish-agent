@@ -119,7 +119,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         LDO and its 0.0% L15 ref-layer ERROR surface."""
         payload = services.list_findings(self.manifest)
         main = _board(payload, MAIN_TITLE)
-        self.assertEqual(main["total"], 73)  # Batch B P1-2 M5 dedupe
+        self.assertEqual(main["total"], 76)  # Batch B dedupe 73 + Batch E P2-2 FAR_CAP逐电容拆分 +3
         lows = _m5_low_ref(main)
         anchors = {f["finding_id"].split(":")[2] for f in lows}
         self.assertNotIn("U4", anchors)
@@ -337,7 +337,7 @@ class TestRunReportPairingLinhai(unittest.TestCase):
         by_title = {b["board_title"]: b for b in payload["boards"]}
         main = by_title[MAIN_TITLE]
         self.assertEqual(main["before_metrics"]["m5_power_modules"], 1)
-        self.assertEqual(main["before_metrics"]["m5_issues"], 18)
+        self.assertEqual(main["before_metrics"]["m5_issues"], 21)  # 18 + FAR_CAP逐电容拆分 +3 (P2-2)
         # The merged schematic would give 2 phantom modules and 17 issues.
         snap = services._audit_single_snapshot(
             self.by_title[MAIN_TITLE], self.project.schematic

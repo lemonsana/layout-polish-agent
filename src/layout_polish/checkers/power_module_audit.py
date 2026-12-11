@@ -1,7 +1,5 @@
 """M5 sub-engine: DCDC / LDO power-module GND return-plane & via auditing."""
-
 from __future__ import annotations
-
 import math
 from typing import Any
 
@@ -15,7 +13,6 @@ from layout_polish.checkers.power_plane_models import (
 from layout_polish.checkers.return_risk import attach_return_risks
 from layout_polish.optimizers.geometry2d import pad_world_aabb, point_to_segment_distance
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment, ViaItem
-
 def _power_issue(
     code: str, severity: str, title: str, detail: str, recommendation: str,
     *, x_mil: float | None = None, y_mil: float | None = None,
