@@ -16,10 +16,12 @@ headers as plain text):
   prepreg 0.1528 / core 0.2 / prepreg 0.0764 mm, FR4 (epsilon_r
   3.91/4.36), ENIG finish; total ~1.24 mm.
 
-These tests assert pipeline invariants only (parse succeeds, declared
-counts are 6/8, role tables + topology build, dispatch is multilayer)
--- no exact parse counts are pinned here, because the first engine run
-has not happened yet (see below).
+First engine run: 2026-12-11, after the user's plain-words approval
+(KICAD_6L8L_APPROVED=1). Both tests pass; exact first-run measurements
+are pinned below (roles per layer, event counts, stitching verdicts,
+parse counts) and recorded in PHASE4-REPORT.md §4.4. A future parser
+change that moves these numbers fails loudly here instead of drifting
+silently.
 
 APPROVAL GATE: the engine runs are blocked in this session by a system
 execution-risk notice on the fetched files. These tests skip unless
@@ -81,15 +83,30 @@ class TestKicadSixLayer(unittest.TestCase):
     def test_parse_roles_topology(self) -> None:
         pcb, report = parse_kicad_pcb_file(KICAD_6L_PCB)
         self.assertEqual(len(pcb.stackup.copper_layers), 6)
+        # First-run measurements (2026-12-11, PHASE4-REPORT.md §4.4).
+        self.assertEqual(report.converted["segments"], 3929)
+        self.assertEqual(report.converted["vias"], 247)
+        self.assertEqual(report.converted["footprints"], 90)
         table = identify_layer_roles(pcb)
         self.assertEqual(table.declared_layer_count, 6)
         self.assertEqual(len(table.layers), 6)
+        self.assertEqual(
+            {lid: table.layers[lid].role for lid in table.declared_copper_layers},
+            {1: "SIGNAL", 15: "GROUND_PLANE", 16: "SIGNAL",
+             17: "SIGNAL", 18: "POWER_PLANE", 2: "SIGNAL"},
+        )
         self.assertEqual(dispatch_for_board(pcb, role_table=table).route, "multilayer")
         topo = build_cross_layer_topology(pcb, config=None)
         self.assertEqual(topo.support_status, "supported")
         self.assertEqual(len(topo.ordered_copper_layers), 6)
+        self.assertEqual(topo.summary["n_layer_change_vias"], 217)
+        self.assertEqual(topo.summary["n_layer_change_events"], 309)
         stitching = assess_layer_change_stitching(pcb, topo, role_table=table)
         self.assertEqual(stitching.summary["n_events"], len(topo.events))
+        self.assertEqual(
+            stitching.summary,
+            {"n_events": 309, "n_verdict_A": 85, "n_verdict_B": 224, "n_verdict_C": 0},
+        )
         self.assertNotIn("电气安全", repr(topo.to_dict()))
 
 
@@ -101,15 +118,32 @@ class TestKicadEightLayer(unittest.TestCase):
     def test_parse_roles_topology(self) -> None:
         pcb, report = parse_kicad_pcb_file(KICAD_8L_PCB)
         self.assertEqual(len(pcb.stackup.copper_layers), 8)
+        # First-run measurements (2026-12-11, PHASE4-REPORT.md §4.4).
+        self.assertEqual(report.converted["segments"], 6304)
+        self.assertEqual(report.converted["vias"], 941)
+        self.assertEqual(report.converted["footprints"], 288)
         table = identify_layer_roles(pcb)
         self.assertEqual(table.declared_layer_count, 8)
         self.assertEqual(len(table.layers), 8)
+        self.assertEqual(
+            {lid: table.layers[lid].role for lid in table.declared_copper_layers},
+            {1: "MIXED_SIGNAL_POUR", 15: "UNUSED_DECLARED", 16: "UNKNOWN",
+             17: "MIXED_SIGNAL_POUR", 18: "UNUSED_DECLARED",
+             19: "MIXED_SIGNAL_POUR", 20: "UNUSED_DECLARED",
+             2: "MIXED_SIGNAL_POUR"},
+        )
         self.assertEqual(dispatch_for_board(pcb, role_table=table).route, "multilayer")
         topo = build_cross_layer_topology(pcb, config=None)
         self.assertEqual(topo.support_status, "supported")
         self.assertEqual(len(topo.ordered_copper_layers), 8)
+        self.assertEqual(topo.summary["n_layer_change_vias"], 454)
+        self.assertEqual(topo.summary["n_layer_change_events"], 471)
         stitching = assess_layer_change_stitching(pcb, topo, role_table=table)
         self.assertEqual(stitching.summary["n_events"], len(topo.events))
+        self.assertEqual(
+            stitching.summary,
+            {"n_events": 471, "n_verdict_A": 0, "n_verdict_B": 405, "n_verdict_C": 66},
+        )
         self.assertNotIn("电气安全", repr(topo.to_dict()))
 
 
