@@ -259,7 +259,7 @@ def _board_audit_summary(board: dict[str, Any], before: dict[str, Any]) -> dict[
         "rolled_back": bool(wb.get("rolled_back")) if wb else False,
         "field_diff": actions,
         "results": [
-            {k: r.get(k) for k in ("finding_id", "status", "batch",
+            {k: r.get(k) for k in ("finding_id", "legacy_finding_id", "status", "batch",
                                    "verification_scope", "not_verified")}
             for r in results if isinstance(r, dict)
         ],
@@ -1050,8 +1050,10 @@ def _action_finding_ids(command: str, action: dict[str, Any], findings: list[Fin
     if command == "chamfer":
         line_ids = action.get("line_ids") or []
         if len(line_ids) == 2:
-            fid = f"M2:{min(line_ids)}:{max(line_ids)}"
-            return [fid] if fid in selected else []
+            wanted = {str(line_ids[0]), str(line_ids[1])}
+            return [f.finding_id for f in findings
+                    if f.module == "M2" and set(f.target_ids) == wanted
+                    and f.finding_id in selected]
         return []
     designator = str(action.get("designator") or "")
     if not designator:
@@ -1163,7 +1165,9 @@ def _run_selective_board(
 
     def _record(fid: str, status: str, detail: str, batch: str | None = None) -> None:
         scope = verification_scope(status, format_validation=format_validation, live=live)
-        results[fid] = {"finding_id": fid, "status": status, "detail": detail,
+        results[fid] = {"finding_id": fid,
+                        "legacy_finding_id": by_id[fid].legacy_finding_id if fid in by_id else "",
+                        "status": status, "detail": detail,
                         "batch": batch, "verification_scope": scope,
                         "not_verified": scope["not_verified"]}
 
@@ -1298,8 +1302,12 @@ def _run_selective_board(
                 if command == "chamfer":
                     lids = skip.get("line_ids") or []
                     if len(lids) == 2:
-                        skipped_reasons[f"M2:{min(lids)}:{max(lids)}"] = (
-                            f"{skip.get('reason_code')}: {skip.get('detail')}")
+                        wanted = {str(lids[0]), str(lids[1])}
+                        for f in baseline.findings:
+                            if (f.module == "M2" and set(f.target_ids) == wanted
+                                    and f.finding_id in batch_ids):
+                                skipped_reasons[f.finding_id] = (
+                                    f"{skip.get('reason_code')}: {skip.get('detail')}")
                 else:
                     des = str(skip.get("designator") or "")
                     for f in findings_for_designator(baseline.findings, des, command):

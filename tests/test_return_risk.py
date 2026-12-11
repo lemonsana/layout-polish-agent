@@ -290,13 +290,17 @@ class TestReturnRiskBSD(unittest.TestCase):
         self.assertIn("split reference plane", rr["output_half"]["reason"])
 
     def test_pcb1_1_m5_issue_count_post_fix(self) -> None:
-        """7 WARNs, 0 ERRORs: the 6 from the BSD report plus
-        LONG_GND_RETURN_LOOP U4, visible only once the output half is
-        audited at all."""
+        """10 WARNs, 0 ERRORs: the 6 from the BSD report plus
+        LONG_GND_RETURN_LOOP U4, plus 3 from Batch E P2-2 splitting the
+        aggregate FAR_CAP_GND_VIA into one issue per far capacitor
+        (5 caps instead of 2 module aggregates)."""
         m5 = self.by_title["PCB1_1"]["M5_ground_system"]
         self.assertEqual(m5["error_count"], 0)
         codes = [i["code"] for i in m5["issues"]]
-        self.assertEqual(len(codes), 7)
+        self.assertEqual(len(codes), 10)
+        far = [i for i in m5["issues"] if i["code"] == "FAR_CAP_GND_VIA"]
+        self.assertEqual(len(far), 5)
+        self.assertTrue(all(len(i.get("related_caps") or []) == 1 for i in far))
         self.assertIn("LONG_GND_RETURN_LOOP", codes)
         self.assertEqual(
             [i for i in m5["issues"] if i["code"] == "LONG_GND_RETURN_LOOP"][0]["designator"], "U4",

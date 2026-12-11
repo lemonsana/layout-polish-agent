@@ -657,7 +657,8 @@ def chamfer_pcb(
     """Detect and safely 45°-chamfer PCB right-angle/acute trace corners, with snapshot writeback.
 
     ``only_finding_ids`` restricts the repair to the given M2 finding ids
-    (``M2:<line_id_a>:<line_id_b>``, sorted); ``None`` keeps the legacy
+    (``<board>|M2:<line_id_a>:<line_id_b>``, legacy board-less form also
+    accepted); ``None`` keeps the legacy
     whole-board behaviour. Unselected corners are left untouched and are
     NOT recorded as skipped -- the selective-fix layer reports them.
     """
@@ -679,8 +680,13 @@ def chamfer_pcb(
     for issue in before_issues:
         id_a, id_b = issue.line_ids
         if only_finding_ids is not None:
-            finding_id = f"M2:{min(id_a, id_b)}:{max(id_a, id_b)}"
-            if finding_id not in only_finding_ids:
+            # Accept board-domain ids (``<board>|M2:<a>:<b>``) and the
+            # legacy board-less form.
+            suffix = f"M2:{min(id_a, id_b)}:{max(id_a, id_b)}"
+            if not any(fid == suffix or fid.endswith("|" + suffix)
+                       or fid.startswith(suffix + "#")
+                       or ("|" + suffix + "#") in fid
+                       for fid in only_finding_ids):
                 continue
         seg_a, seg_b = live_tracks.get(id_a), live_tracks.get(id_b)
 

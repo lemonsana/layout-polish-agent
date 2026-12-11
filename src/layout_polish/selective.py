@@ -13,6 +13,8 @@ Statuses (per item, carried in the service result, not on the Finding itself):
 from __future__ import annotations
 
 import hashlib
+import json
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,6 +80,9 @@ class Finding:
     location: dict[str, Any] = field(default_factory=dict)
     limitations: list[str] = field(default_factory=list)
     requires_human_review: bool = False
+    # Pre-Batch-E id (coordinate-bearing / board-less), kept as a
+    # compatibility alias: selections may use it, audit records both.
+    legacy_finding_id: str = ""
 
     def __post_init__(self) -> None:
         evidence = dict(self.evidence)
@@ -138,6 +143,7 @@ class Finding:
             "location": dict(self.location),
             "limitations": list(self.limitations),
             "requires_human_review": self.requires_human_review,
+            "legacy_finding_id": self.legacy_finding_id,
         }
         if self.constraint_type:
             out["constraint_type"] = self.constraint_type
@@ -179,6 +185,76 @@ def pcb_fingerprint(pcb: PcbModel) -> str:
 
 def _fmt_coord(value: float | None) -> str:
     return f"{value:.2f}" if value is not None else "0.00"
+
+
+def board_domain(pcb: PcbModel) -> str:
+    """Stable board domain: ``<title>@<project-folder>``.
+
+    Title alone collides across projects (every sample board is
+    ``PCB1``); the project folder name separates them while staying
+    stable for copies of the same project.
+    """
+    path = Path(str(pcb.pcb_path))
+    title = (pcb.title or "").strip() or path.stem or "board"
+    hint = path.parent.parent.name if path.parent.name.lower() == "pcb" else path.parent.name
+    raw = f"{title}@{hint}" if hint else title
+    return urllib.parse.quote(raw, safe="-_.@")
+
+
+_M3_TITLES = {
+    "MISSING_CAP": "去耦电容缺失",
+    "TOO_FAR": "去耦电容距离偏大",
+    "UNROUTED": "去耦电容未布通",
+    "REVERSED_ORDER": "去耦拓扑顺序反转",
+    "DAISY_CHAIN": "去耦电容串联链",
+    "GND_VIA_TOO_FAR": "去耦电容地过孔偏远",
+    "MISSING_GND_VIA": "去耦电容缺少地过孔",
+}
+
+
+def _stable_collision_key(f: Finding) -> str:
+    """Order-independent tie-breaker for duplicate base ids.
+
+    Coordinates/distances are excluded from identity; they only break
+    ties between otherwise indistinguishable objects (e.g. one line
+    crossing the same split twice), sorted so traversal order and
+    small moves that preserve relative order keep the same suffix.
+    """
+    def scrub(obj):
+        if isinstance(obj, dict):
+            return {k: scrub(v) for k, v in sorted(obj.items())
+                    if k not in {"x", "y", "x_mil", "y_mil", "distance_mm",
+                                 "gnd_via_distance_mm", "angle", "font_size"}}
+        if isinstance(obj, (list, tuple)):
+            return [scrub(v) for v in obj]
+        return obj
+    stable = json.dumps(
+        {"targets": list(f.target_ids), "before": scrub(f.before_state),
+         "evidence": scrub(f.evidence)},
+        sort_keys=True, ensure_ascii=False, default=str)
+    loc = f.location or {}
+    return f"{stable}|{loc.get('x_mil') or 0:.3f}|{loc.get('y_mil') or 0:.3f}"
+
+
+def finalize_finding_ids(findings: list[Finding]) -> list[Finding]:
+    """Assign deterministic collision suffixes (never traversal order)."""
+    groups: dict[str, list[Finding]] = {}
+    for f in findings:
+        groups.setdefault(f.finding_id, []).append(f)
+    out: list[Finding] = []
+    for f in findings:
+        group = groups[f.finding_id]
+        if len(group) == 1:
+            out.append(f)
+            continue
+        ordered = sorted(group, key=_stable_collision_key)
+        idx = ordered.index(f)
+        if idx == 0:
+            out.append(f)
+        else:
+            out.append(Finding(**{**f.__dict__,
+                                  "finding_id": f"{f.finding_id}#{idx + 1}"}))
+    return out
 
 
 def _silk_pose(pcb: PcbModel, designator: str) -> dict[str, Any]:
@@ -242,17 +318,16 @@ def collect_findings(
     """
     comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
     findings: list[Finding] = []
-    seen: set[str] = set()
+    domain = board_domain(pcb)
 
     def _add(finding: Finding) -> None:
-        fid = finding.finding_id
-        if fid in seen:  # defensive: ids must stay unique even on odd boards
-            n = 2
-            while f"{fid}#{n}" in seen:
-                n += 1
-            fid = f"{fid}#{n}"
-            finding = Finding(**{**finding.__dict__, "finding_id": fid})
-        seen.add(fid)
+        # P2-1: identity = board domain + module/rule + stable object
+        # key.  The id producers below already exclude coordinates;
+        # the pre-Batch-E form is retained as legacy_finding_id.
+        legacy = finding.legacy_finding_id or finding.finding_id
+        finding = Finding(**{**finding.__dict__,
+                             "finding_id": f"{domain}|{finding.finding_id}",
+                             "legacy_finding_id": legacy})
         findings.append(finding)
 
     # --- M1: silkscreen audit (dicts, no dataclass) ---
@@ -261,7 +336,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:PAD_OVERLAP:{des}:{hit.get('pad', '')}", legacy_finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="PAD_OVERLAP",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印与焊盘重叠", detail=f"{des} 丝印压 {hit.get('pad', '')} 焊盘",
@@ -272,7 +347,7 @@ def collect_findings(
         des = str(hit["a"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:SILK_OVERLAP:{des}:{hit.get('b', '')}", legacy_finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="SILK_OVERLAP",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印互相重叠", detail=f"{hit.get('a')} 与 {hit.get('b')} 丝印重叠",
@@ -283,7 +358,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:NON_STANDARD_ANGLE:{des}", legacy_finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="NON_STANDARD_ANGLE",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°/180°/270° 正交朝向（C 类可读性建议）",
@@ -294,7 +369,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:UNDERSIZED_TEXT:{des}", legacy_finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="UNDERSIZED_TEXT",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印字号过小",
@@ -307,7 +382,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:OUT_OF_BOARD:{des}", legacy_finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="OUT_OF_BOARD",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印超出板框", detail=f"{des} 丝印超出板框（{hit.get('detail', '')}）",
@@ -360,7 +435,7 @@ def collect_findings(
             finding_id=f"M3:{issue.ic_designator}:{issue.ic_pad_num}:{issue.issue_type}:{issue.nearest_cap or '-'}",
             module="M3", rule=issue.issue_type,
             target_ids=(issue.ic_designator, issue.nearest_cap or ""),
-            title="去耦电容距离偏大" if issue.issue_type in M3_VIA_ISSUE_TYPES else "去耦拓扑问题",
+            title=_M3_TITLES.get(issue.issue_type, f"去耦问题（{issue.issue_type}）"),
             detail=issue.detail or f"{issue.ic_designator}.{issue.ic_pad_num} {issue.issue_type}",
             severity=issue.severity, fixable=fixable,
             unfixable_reason="" if fixable else "该类去耦问题无自动修复器，仅建议",
@@ -449,7 +524,10 @@ def collect_findings(
         fixable = issue.code in M5_VIA_ISSUE_CODES
         anchor = issue.designator or issue.net_name or ""
         _add(Finding(
-            finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
+            finding_id=(f"M5:{issue.code}:{anchor}"
+                        + (f":{issue.constraint_id}" if issue.constraint_id else "")
+                        + (f":{','.join(sorted(issue.related_caps))}" if issue.related_caps else "")),
+            legacy_finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
             module="M5", rule=issue.code,
             target_ids=(issue.designator,) if issue.designator else (issue.net_name,),
             title=issue.title, detail=issue.detail,
@@ -476,7 +554,8 @@ def collect_findings(
         ))
     for cross in ground.split_crossings:
         _add(Finding(
-            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
+            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}",
+            legacy_finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
             module="M5", rule=cross.kind,
             target_ids=(cross.line_id,),
             title="走线跨地分割", detail=cross.detail,
@@ -521,7 +600,7 @@ def collect_findings(
         ))
 
     return FindingCollection(
-        findings=findings,
+        findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,
         pcb_path=str(pcb.pcb_path),
         fingerprint=pcb_fingerprint(pcb),
@@ -556,8 +635,18 @@ def validate_selection(
     ids are returned and excluded from the selection.
     """
     by_id = {f.finding_id: f for f in findings}
-    selected = set(selected_ids or [])
-    skipped = set(skipped_ids or [])
+    # Legacy (pre-Batch-E) ids resolve when unambiguous.
+    legacy_map: dict[str, str] = {}
+    for f in findings:
+        if f.legacy_finding_id and f.legacy_finding_id not in by_id:
+            if f.legacy_finding_id in legacy_map:
+                legacy_map[f.legacy_finding_id] = ""  # ambiguous
+            else:
+                legacy_map[f.legacy_finding_id] = f.finding_id
+    def _resolve(ids) -> set[str]:
+        return {legacy_map.get(i) or i for i in (ids or [])}
+    selected = _resolve(selected_ids)
+    skipped = _resolve(skipped_ids)
     unknown = sorted(i for i in selected | skipped if i not in by_id)
     unfixable = sorted(i for i in selected if i in by_id and not by_id[i].fixable)
     selection = Selection(selected={i for i in selected if i in by_id and by_id[i].fixable},

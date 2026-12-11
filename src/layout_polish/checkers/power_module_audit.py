@@ -208,21 +208,25 @@ def _check_power_vias(
             if d_mm > cap_via_thr:
                 far_caps.append((cdes, d_mm, cg_pads[0]))
     cap_gnd_via_max = max(cap_dists) if cap_dists else None
-    if far_caps:
-        worst_c, worst_d, worst_pad = max(far_caps, key=lambda x: x[1])
-        cap_summary = "、".join(f"{cd}({d:.2f}mm)" for cd, d, _ in far_caps[:4])
+    # P2-2: one issue per far capacitor.  The old aggregate named the
+    # worst cap, so fixing it silently re-anchored the finding to the
+    # second-worst cap; per-cap issues keep identity and verification
+    # per object.  Return-risk consumes structured half/related_caps.
+    for cdes, d_mm, pad in sorted(far_caps, key=lambda x: x[0]):
+        half = ("both" if cdes in mod.input_caps and cdes in mod.output_caps
+                else "input" if cdes in mod.input_caps else "output")
         issues.append(
             _power_issue(
                 "FAR_CAP_GND_VIA", "WARN",
-                f"{mod.designator} 电源滤波电容地过孔偏远（最远 {worst_c} {worst_d:.2f}mm）",
-                f"{mod.designator} 关联电容 {cap_summary} 的 GND 焊盘距最近同网地过孔超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
-                f"在 {cap_summary} 的 GND 焊盘旁 1.5mm 内就近补打 {worst_pad.net_name} 过孔，使输入/输出电容地直接回流至地平面。",
-                x_mil=worst_pad.x, y_mil=worst_pad.y, layer_id=ic.layer_id, net_name=worst_pad.net_name, designator=worst_c,
-                half=("both" if {c for c, _d, _p in far_caps} & set(mod.input_caps)
-                      and {c for c, _d, _p in far_caps} & set(mod.output_caps)
-                      else "input" if {c for c, _d, _p in far_caps} & set(mod.input_caps) else "output"),
-                related_caps=[c for c, _d, _p in far_caps],
-                related_designators=[mod.designator, *[c for c, _d, _p in far_caps]],
+                f"{mod.designator} 滤波电容 {cdes} 地过孔偏远（{d_mm:.2f}mm）",
+                f"{mod.designator} 关联电容 {cdes} 的 GND 焊盘距最近同网地过孔 {d_mm:.2f}mm，"
+                f"超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
+                f"在 {cdes} 的 GND 焊盘旁 1.5mm 内就近补打 {pad.net_name} 过孔，"
+                "使该电容地直接回流至地平面。",
+                x_mil=pad.x, y_mil=pad.y, layer_id=ic.layer_id,
+                net_name=pad.net_name, designator=cdes,
+                half=half, related_caps=[cdes],
+                related_designators=[mod.designator, cdes],
             )
         )
     return ic_gnd_via_mm, vias_nearby, cap_gnd_via_max

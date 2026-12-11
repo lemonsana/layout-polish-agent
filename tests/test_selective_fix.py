@@ -107,7 +107,7 @@ class TestFindingIdentity(SelectiveFixTestBase):
         )
         self.assertEqual(len({f["finding_id"] for f in first["findings"]}), len(first["findings"]))
         for f in first["findings"]:
-            self.assertRegex(f["finding_id"], r"^(M[1-5]|RECOGNITION|DS):")  # Batch B D-class ids
+            self.assertRegex(f["finding_id"], r"^[^|]+\|(M[1-5]|RECOGNITION|DS):")  # board domain + module
             if f["fixable"]:
                 self.assertIn(f["fix_command"], ("silkscreen", "chamfer", "gnd-vias"))
             else:
@@ -174,9 +174,11 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         """Task item 3: M3+M5 findings sharing one GND pad -> one via fixes both."""
         board = self.copy_board("stm32f405_board")
         by_id = self.findings_map(board)
-        pair = ["M3:U3:1:GND_VIA_TOO_FAR:C1", "M5:FAR_CAP_GND_VIA:C1:1564.95:1132.82"]
-        for fid in pair:
-            self.assertIn(fid, by_id)
+        legacy_pair = ["M3:U3:1:GND_VIA_TOO_FAR:C1", "M5:FAR_CAP_GND_VIA:C1:1564.95:1132.82"]
+        legacy_map = {f.legacy_finding_id: f.finding_id for f in by_id.values()}
+        for fid in legacy_pair:
+            self.assertIn(fid, legacy_map)
+        pair = [legacy_map[fid] for fid in legacy_pair]
         _proj, pcb_before, _fc = self.load_collection(board)
         vias_before = len(pcb_before.vias)
         res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=pair, request_id="t03")
@@ -382,7 +384,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         by_id = self.findings_map(board)
         fixable = {f.finding_id for f in by_id.values() if f.fixable}
         unfixable = {f.finding_id for f in by_id.values() if not f.fixable}
-        self.assertTrue(any(f.startswith("M4:") for f in unfixable))
+        self.assertTrue(any("|M4:" in f for f in unfixable))
         res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, select_all_fixable=True, request_id="t12")
         b = res["boards"][0]
         st = self.statuses(b)
