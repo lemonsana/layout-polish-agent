@@ -86,6 +86,63 @@ def cmd_check_update(args: argparse.Namespace) -> int:
     return 0 if out["status"] in ("up_to_date", "update_available", "ahead_of_latest") else 1
 
 
+def cmd_examples(args: argparse.Namespace) -> int:
+    """Example boards: bundled three + six opt-in downloads (default off).
+
+    ``list``/``status`` are offline.  ``fetch`` shows license,
+    attribution and size first and requires explicit confirmation
+    (interactive prompt, or ``--yes``); without it, zero requests are
+    sent and the exit code is 2 (same convention as egress gates).
+    """
+    from layout_polish.examples_fetch import (
+        ExampleFetchError,
+        fetch_example,
+        list_examples,
+        load_manifest,
+    )
+
+    try:
+        if args.examples_action in ("list", "status"):
+            _emit(list_examples(cache_dir=args.cache_dir))
+            return 0
+        manifest = load_manifest()
+        entry = next(
+            (e for e in manifest["downloadable"] if e["slug"] == args.slug), None)
+        if entry is None:
+            _emit({"ok": False, "error": {"code": "unknown_example",
+                                          "message": f"未知示例板：{args.slug}"}})
+            return 1
+        size_mb = entry["archive_bytes"] / (1024 * 1024)
+        print(
+            f"示例板 {entry['name']}（{entry['layers']} 层）\n"
+            f"  许可：{entry['license']}（第三方板保留自身许可，不受仓库 MIT 覆盖）\n"
+            f"  署名：{entry['attribution']}\n"
+            f"  来源：{entry['source_url']} @ {entry['pinned_commit'][:12]}\n"
+            f"  下载体积：{size_mb:.1f} MB（SHA-256 校验后解压到本机缓存，永不执行）",
+            file=sys.stderr,
+        )
+        if not args.yes:
+            if sys.stdin.isatty():
+                answer = input("确认下载？[y/N] ").strip().lower()
+                if answer not in ("y", "yes"):
+                    _emit({"ok": False, "confirmation_required": True,
+                           "status": "cancelled", "slug": args.slug})
+                    return 2
+            else:
+                _emit({"ok": False, "confirmation_required": True,
+                       "status": "not_downloaded", "slug": args.slug,
+                       "hint": "非交互环境需显式传 --yes 才下载（默认不下载）"})
+                return 2
+        result = fetch_example(
+            args.slug, cache_dir=args.cache_dir, manifest=manifest,
+            force=bool(args.force))
+        _emit(result)
+        return 0
+    except ExampleFetchError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return 1
+
+
 def cmd_unpack(args: argparse.Namespace) -> int:
     manifest, san_manifest = unpack_epro2_with_manifest(
         epro2_path=args.epro2,
@@ -820,6 +877,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_upd = sub.add_parser("check-update", help="检查 GitHub Release 新版（仅比对版本，手动升级，见 docs/UPGRADE.md）")
     p_upd.set_defaults(func=cmd_check_update)
+
+    p_ex = sub.add_parser(
+        "examples",
+        help="示例板：自绘三块随软件打包；六块第三方板可选下载（默认不下载，下载前展示许可/署名/体积并需确认）")
+    p_ex_sub = p_ex.add_subparsers(dest="examples_action", required=True)
+    for _action, _help in (("list", "列出打包示例与可下载示例（离线）"),
+                           ("status", "查看可下载示例的本地下载状态（离线）")):
+        _p = p_ex_sub.add_parser(_action, help=_help)
+        _p.add_argument("--cache-dir", default=None,
+                        help="下载缓存目录（默认 ~/.layout_polish/examples）")
+    p_ex_fetch = p_ex_sub.add_parser(
+        "fetch", help="下载一块第三方示例板（显式确认 + SHA-256 校验，永不执行下载内容）")
+    p_ex_fetch.add_argument("slug", help="示例板 slug（见 examples list）")
+    p_ex_fetch.add_argument("--yes", action="store_true",
+                            help="已阅读许可/署名/体积并确认下载（非交互环境必需）")
+    p_ex_fetch.add_argument("--force", action="store_true",
+                            help="已下载也重新下载校验")
+    p_ex_fetch.add_argument("--cache-dir", default=None,
+                            help="下载缓存目录（默认 ~/.layout_polish/examples）")
+    p_ex.set_defaults(func=cmd_examples)
 
     p_unp = sub.add_parser("unpack", help="将 .epro2 工程归档解包为标准 .eprj3 目录")
     p_unp.add_argument("epro2", help=".epro2 文件路径")

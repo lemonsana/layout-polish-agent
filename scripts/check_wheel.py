@@ -20,6 +20,7 @@ REQUIRED_SUFFIXES = (
     "layout_polish/server/static/renderers.js",
     "layout_polish/server/static/style.css",
     "layout_polish/studio/web_dist/index.html",
+    "layout_polish/examples_manifest.json",
     "layout_polish/onsite/SOP.md",
     "layout_polish/checkers/data/constraint_sheets/mp1584en.json",
     "layout_polish/checkers/data/constraint_sheets/ams1117-3.3.json",

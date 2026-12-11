@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "generated": "2026-12-11",
+  "policy": "第三方示例板全部可选下载，默认不下载；仅作者自绘三块随软件打包。下载为用户显式动作，校验 SHA-256 后按 include/exclude 解压到本机缓存，永不执行下载内容。第三方板保留各自许可，不受仓库 MIT 覆盖。",
+  "bundled": [
+    {
+      "slug": "stm32f405_board",
+      "name": "STM32F405 主控开发板",
+      "path": "samples/stm32f405_board",
+      "origin": "作者自绘（2026-12-11 作者确认）"
+    },
+    {
+      "slug": "current_0_20ma_board",
+      "name": "0-20mA 模拟/数字混合板",
+      "path": "samples/current_0_20ma_board",
+      "origin": "作者自绘（2026-12-11 作者确认）"
+    },
+    {
+      "slug": "usb_hub_board",
+      "name": "多口 USB 集线器检测板",
+      "path": "samples/usb_hub_board",
+      "origin": "作者自绘（2026-12-11 作者确认）"
+    }
+  ],
+  "downloadable": [
+    {
+      "slug": "minif405-hd",
+      "name": "MiniF405-HD",
+      "layers": 4,
+      "license": "MIT",
+      "attribution": "Copyright (c) 2026 Yaswanth (yaswanth-yashu)",
+      "source_url": "https://github.com/yaswanth-yashu/MiniF405-HD",
+      "pinned_commit": "7810eb3b8489690a72babe8cd0bf5a288ca87241",
+      "archive_url": "https://codeload.github.com/yaswanth-yashu/MiniF405-HD/zip/7810eb3b8489690a72babe8cd0bf5a288ca87241",
+      "archive_sha256": "4db4540192f9db611348f896bc5e1cd88beeb945e49445431d98f742bfa8d298",
+      "archive_bytes": 16764846,
+      "extracted_bytes": 2037227,
+      "default_download": false,
+      "status": "AI 辅助设计，未打板/未飞行验证",
+      "engine_parse": "ok",
+      "engine_headline": "multilayer 路由；105 器件；184 换层事件；缝合 A120/B64/C0；层角色 MSP/GND/GND/SIG",
+      "include": [
+        "LICENSE",
+        "README.md",
+        "hardware/"
+      ],
+      "exclude": [],
+      "notes": "仅取 hardware/ 设计文件与许可/说明；fab/docs/media/scripts/firmware 不下载解压。"
+    },
+    {
+      "slug": "glasgow-revc3",
+      "name": "Glasgow Interface Explorer revC3",
+      "layers": 4,
+      "license": "Apache-2.0 OR 0BSD",
+      "attribution": "GlasgowEmbedded contributors",
+      "source_url": "https://github.com/GlasgowEmbedded/glasgow",
+      "pinned_commit": "84391ebacc2536179a6c550e08d19dc9e46137c6",
+      "archive_url": "https://codeload.github.com/GlasgowEmbedded/glasgow/zip/84391ebacc2536179a6c550e08d19dc9e46137c6",
+      "archive_sha256": "5c547e7dc9c0172af7a5ec69ce81d47c60d8037c25cc612322dff5c04059a07c",
+      "archive_bytes": 53699770,
+      "extracted_bytes": 5165898,
+      "default_download": false,
+      "status": "量产在售产品（Crowd Supply / 1BitSquared）",
+      "engine_parse": "ok",
+      "engine_headline": "multilayer 路由；272 器件；287 换层事件；缝合 A0/B257/C30；层角色 SIG/UNKNOWN/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR",
+      "include": [
+        "LICENSE-Apache-2.0.txt",
+        "LICENSE-0BSD.txt",
+        "hardware/boards/glasgow/revC3/",
+        "hardware/symbols/",
+        "hardware/footprints/"
+      ],
+      "exclude": [
+        "hardware/boards/glasgow/revC3/output/"
+      ],
+      "notes": "仅取 revC3 板 + symbols/footprints；不取 software/firmware/docs 与 revC3/output 渲染/Gerber。商标：保留署名、不暗示官方背书，改版不得称 Glasgow。"
+    },
+    {
+      "slug": "antmicro-sodimm",
+      "name": "Antmicro STM32H7 HDMI Board SODIMM",
+      "layers": 6,
+      "license": "Apache-2.0",
+      "attribution": "Antmicro",
+      "source_url": "https://github.com/antmicro/stm32h7-hdmi-board-sodimm",
+      "pinned_commit": "27e3ac9968983f236155c288ded30beb1a2d24a1",
+      "archive_url": "https://codeload.github.com/antmicro/stm32h7-hdmi-board-sodimm/zip/27e3ac9968983f236155c288ded30beb1a2d24a1",
+      "archive_sha256": "a7a7093014b2d0b5f8c2994df837f0c3e61806c925feddb354ed383633a70e13",
+      "archive_bytes": 2581955,
+      "extracted_bytes": 11101371,
+      "default_download": false,
+      "status": "Antmicro 开源硬件模块（制造/在售状态未在许可审计中确认）",
+      "engine_parse": "ok",
+      "engine_headline": "multilayer 路由；90 器件；309 换层事件；缝合 A85/B224/C0",
+      "include": [
+        "LICENSE",
+        "README.md",
+        "*.kicad_sch",
+        "*.kicad_pcb",
+        "*.kicad_pro",
+        "*.kicad_dru"
+      ],
+      "exclude": [],
+      "notes": "仅取根目录 KiCad 设计文件与许可/说明；img/ 不解压。"
+    },
+    {
+      "slug": "ss-handheld",
+      "name": "SS Handheld Console (hardware)",
+      "layers": 6,
+      "license": "CERN-OHL-P-2.0",
+      "attribution": "badaboombox / SS Handheld Console contributors",
+      "source_url": "https://github.com/badaboombox/SS-Handheld-Console",
+      "pinned_commit": "bc5a7680fc4aecce9d24401bb0c2146928367f57",
+      "archive_url": "https://codeload.github.com/badaboombox/SS-Handheld-Console/zip/bc5a7680fc4aecce9d24401bb0c2146928367f57",
+      "archive_sha256": "e65ac6a65e0dad07fe217384a4d44ff189f0d9af907d04ee3eefd6601906d4a0",
+      "archive_bytes": 5173282,
+      "extracted_bytes": 8479018,
+      "default_download": false,
+      "status": "审计时未打板/未验证（v0.1，等待实物板）",
+      "engine_parse": "ok",
+      "engine_headline": "multilayer 路由；248 器件；221 换层事件；缝合 A0/B125/C96；层角色 SIG/UNUSED_DECLARED/SIG/UNUSED_DECLARED/UNKNOWN/SIG",
+      "include": [
+        "LICENSING.md",
+        "README.md",
+        "hardware/"
+      ],
+      "exclude": [
+        "hardware/renders/"
+      ],
+      "notes": "仅取 hardware/（CERN-OHL-P-2.0）；rtl/ 与 sim/ 为 GPL-3.0-or-later，绝不解压。hardware/renders/ 不解压。"
+    },
+    {
+      "slug": "zynqpcb",
+      "name": "zynqPCB",
+      "layers": 8,
+      "license": "MIT",
+      "attribution": "Copyright (c) 2021 Julian Loiacono",
+      "source_url": "https://github.com/juliancoy/zynqPCB",
+      "pinned_commit": "5cb7c703f831d22c567289728a168692498f59f9",
+      "archive_url": "https://codeload.github.com/juliancoy/zynqPCB/zip/5cb7c703f831d22c567289728a168692498f59f9",
+      "archive_sha256": "f67d9eb4b0015865955114c22fc92e20f4d58c31d64c292287dd1c60acc586fd",
+      "archive_bytes": 53553675,
+      "extracted_bytes": 8964833,
+      "default_download": false,
+      "status": "已打板（有实物照片）；多数接口未测试",
+      "engine_parse": "failed",
+      "engine_headline": "引擎当前无法解析：KiCad 5 时代文件 + 自定义层名（无 .Cu 命名），KicadPcbError: no copper layers found（解析器缺口，如实标注）",
+      "include": [
+        "LICENSE",
+        "README.md",
+        "DFTBoard.kicad_pcb",
+        "DFTBoard.pro",
+        "DFTBoard-cache.lib",
+        "DFTBoard-rescue.lib",
+        "*.sch",
+        "fp-lib-table",
+        "sym-lib-table",
+        "pagelayout_default.kicad_wks",
+        "schematic.pdf"
+      ],
+      "exclude": [],
+      "notes": "仅取 MIT 覆盖的根目录设计文件；lib/ 与 footprints/ 为无许可混合库，不解压（fp-lib-table 指向的外部库需另行核查）。"
+    },
+    {
+      "slug": "jetson-nano-baseboard",
+      "name": "Antmicro Jetson Nano Baseboard",
+      "layers": 8,
+      "license": "Apache-2.0",
+      "attribution": "Antmicro",
+      "source_url": "https://github.com/antmicro/jetson-nano-baseboard",
+      "pinned_commit": "d8d0b2d71ab4cc4bcdb204a09f78be40d4c8cda3",
+      "archive_url": "https://codeload.github.com/antmicro/jetson-nano-baseboard/zip/d8d0b2d71ab4cc4bcdb204a09f78be40d4c8cda3",
+      "archive_sha256": "c08f2a9e16479ca62b41fd7e464a077757e36846a1963ae00c5ea169e54c8fb5",
+      "archive_bytes": 9392954,
+      "extracted_bytes": 30869860,
+      "default_download": false,
+      "status": "已制造、硬件验证、在售",
+      "engine_parse": "ok",
+      "engine_headline": "multilayer 路由；391 器件；433 换层事件；缝合 A0/B315/C118；3 个内层角色 UNKNOWN",
+      "include": [
+        "LICENSE",
+        "README.md",
+        "*.kicad_sch",
+        "*.kicad_pcb",
+        "*.kicad_pro"
+      ],
+      "exclude": [],
+      "notes": "当前 KiCad 版叠层已实测 F.Cu+In1..In6.Cu+B.Cu 共 8 铜层。linux-patches/ 与 img/ 不解压。.kicad_pcb 约 26.9MB。"
+    }
+  ]
+}
