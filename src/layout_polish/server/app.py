@@ -64,6 +64,7 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
+from layout_polish.diff_view import build_diff_view_from_payload, build_ops_diff_view
 from layout_polish.parser.epcb2_writer import (
     ACTIVE_SESSION_WARNING,
     REBUILD_POUR_WARNING,
@@ -1197,6 +1198,8 @@ class BridgeBackend:
                     "before_geometry": before_geom,
                     "after_geometry": after_geom,
                     "diff_meta": diff_meta,
+                    # Provenance diff view (same builder as /api/studio/preview).
+                    "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
                     "has_changes": bool(has_canvas_ops),
                     "elapsed_ms": resp["elapsed_ms"],
                     "notices": list(resp["notices"]),
@@ -1507,6 +1510,10 @@ class BridgeBackend:
             "before_geometry": before_geom,
             "after_geometry": after_geom,
             "diff_meta": diff_meta,
+            # Provenance diff view: renders exactly the ops this preview
+            # generated (before -> after, grouped by op type). No second
+            # board state is read and nothing is inferred; see diff_view.
+            "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
@@ -1553,6 +1560,11 @@ class BridgeBackend:
         boards = res.get("boards") or []
         board_res = boards[0] if boards else {}
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+        # Provenance diff view for what this apply actually wrote back.
+        # Disk apply returns the same canvas_ops shape as preview; an
+        # empty payload renders an empty view with its coverage intact.
+        apply_ops = board_res.get("canvas_ops") or {}
+        diff_view = build_ops_diff_view(apply_ops, command=command, mode="applied")
 
         return {
             "ok": True,
@@ -1561,6 +1573,7 @@ class BridgeBackend:
             "pcb_index": geom_bundle["pcb_index"],
             "result": res,
             "summary": board_res.get("summary") or {},
+            "diff_view": diff_view,
             "geometry": geom_bundle["geometry"],
             "audit": geom_bundle["audit"],
             "snapshots": geom_bundle["snapshots"],
@@ -1568,6 +1581,17 @@ class BridgeBackend:
             "notices": notices,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
         }
+
+    def studio_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Provenance diff view for records the caller already holds.
+
+        POST /api/studio/diff — renders a diff view from a ``canvas_ops``
+        payload or selective-fix records (findings / results / op
+        batches). Pure rendering: no board is read, no audit runs,
+        nothing is inferred. Empty or ambiguous payloads raise
+        ValueError (HTTP 400); see ``diff_view.build_diff_view_from_payload``.
+        """
+        return {"ok": True, "diff_view": build_diff_view_from_payload(payload)}
 
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
@@ -1993,6 +2017,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/import-epro2": lambda: self._backend.studio_import_epro2(payload),
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
+            "/api/studio/diff": lambda: self._backend.studio_diff(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),
                 None

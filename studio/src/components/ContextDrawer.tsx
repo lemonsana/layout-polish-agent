@@ -26,6 +26,7 @@ import type {
   BoardAudit,
   ChatMessage,
   ChatPendingAction,
+  DiffView,
   LayerVisibility,
   LiveLinkState,
   LivePush,
@@ -117,6 +118,115 @@ const LAYER_ITEMS: Array<{
   { key: "silkscreen", label: "丝印位号与标脚", color: "#FFCC00" },
   { key: "overlays", label: "M1–M5 红线标注", color: "#fb7185" },
 ];
+
+const DIFF_STATUS_STYLE: Record<string, string> = {
+  APPLIED_VERIFIED: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+  APPLIED_UNVERIFIED: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+  APPLIED: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+  PREVIEW: "bg-black/[0.06] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300",
+  FAILED: "bg-red-500/15 text-red-600 dark:text-red-400",
+  BLOCKED: "bg-amber-500/15 text-amber-600 dark:text-amber-300",
+  SKIPPED: "bg-black/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400",
+  MIXED: "bg-amber-500/15 text-amber-600 dark:text-amber-300",
+  UNKNOWN: "bg-black/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400",
+};
+
+const DIFF_KIND_LABEL: Record<string, string> = {
+  moved: "移动",
+  modified: "修改",
+  added: "新增",
+};
+
+/** Provenance diff view (ECO Diff 视图): renders exactly the ops the
+ * repair pipeline logged. Before/after values come from the log itself;
+ * nothing is inferred from two board states. The coverage note is
+ * rendered from the view's own `coverage` field, not hard-coded here. */
+function DiffViewPanel({ view }: { view: DiffView }) {
+  const s = view.summary;
+  return (
+    <div className="space-y-2 rounded-xl border border-black/[0.08] bg-black/[0.03] p-3 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]">
+      <div className="flex items-center justify-between font-medium text-zinc-900 dark:text-zinc-100">
+        <span>
+          Diff 视图
+          {view.mode === "preview" ? " · 预演" : view.mode === "applied" ? " · 已写回" : " · 选择性修复"}
+        </span>
+        <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+          {s.total_ops} 条操作
+        </span>
+      </div>
+      <div className="grid grid-cols-4 gap-1 text-center text-[11px] text-zinc-600 dark:text-zinc-400">
+        <div>移动 {s.moved}</div>
+        <div>修改 {s.modified}</div>
+        <div>新增 {s.added}</div>
+        <div>删除 {s.removed}</div>
+      </div>
+      {view.groups.map((g, gi) => (
+        <div key={gi} className="space-y-1 rounded-lg bg-black/[0.04] p-2 dark:bg-black/35">
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate font-medium text-zinc-800 dark:text-zinc-200">
+              {g.kind === "finding"
+                ? `${g.module ?? ""} ${g.rule ?? ""} · ${g.title ?? ""}`
+                : g.kind === "command"
+                  ? `${g.label ?? g.command ?? ""}（批次）`
+                  : (g.title ?? "未知 finding")}
+            </span>
+            <span
+              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                DIFF_STATUS_STYLE[g.status] ?? DIFF_STATUS_STYLE.UNKNOWN
+              }`}
+            >
+              {g.status}
+            </span>
+          </div>
+          {g.finding_id && (
+            <div className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+              {g.finding_id}
+            </div>
+          )}
+          {g.entries.length === 0 ? (
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              无操作记录{g.status_detail ? ` — ${g.status_detail}` : ""}
+            </div>
+          ) : (
+            g.entries.map((e, ei) => (
+              <div
+                key={ei}
+                className="flex items-start gap-1.5 text-[11px] text-zinc-700 dark:text-zinc-300"
+              >
+                <span className="shrink-0 rounded bg-black/[0.06] px-1 py-0.5 font-medium dark:bg-white/[0.08]">
+                  {DIFF_KIND_LABEL[e.kind] ?? e.kind}
+                </span>
+                <span className="min-w-0 flex-1 break-words">{e.detail}</span>
+                {e.status !== "PREVIEW" && e.status !== "APPLIED" && (
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                      DIFF_STATUS_STYLE[e.status] ?? DIFF_STATUS_STYLE.UNKNOWN
+                    }`}
+                  >
+                    {e.status}
+                  </span>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      ))}
+      {view.unrendered_keys.length > 0 && (
+        <div className="text-[11px] text-amber-700 dark:text-amber-300">
+          日志中有未渲染的操作类型：{view.unrendered_keys.join(", ")}
+        </div>
+      )}
+      {view.unrenderable.length > 0 && (
+        <div className="text-[11px] text-amber-700 dark:text-amber-300">
+          {view.unrenderable.length} 条操作无法解析，已保留在记录中
+        </div>
+      )}
+      <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+        {view.coverage.covers}。{view.coverage.not_covered}
+      </p>
+    </div>
+  );
+}
 
 export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   open,
@@ -758,6 +868,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </span>
                 </div>
               )}
+              {lastPreview.diff_view && <DiffViewPanel view={lastPreview.diff_view} />}
             </div>
           )}
 
@@ -776,6 +887,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   <span>{w}</span>
                 </div>
               ))}
+              {lastApply.diff_view && <DiffViewPanel view={lastApply.diff_view} />}
             </div>
           )}
         </div>

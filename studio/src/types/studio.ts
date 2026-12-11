@@ -352,9 +352,73 @@ export interface PreviewResponse {
   before_geometry: StudioGeometry;
   after_geometry: StudioGeometry;
   diff_meta: DiffMeta;
+  /** Provenance diff view: exactly the ops this preview generated.
+   * Rendered from the repair log, never inferred from two board states. */
+  diff_view?: DiffView;
   has_changes?: boolean;
   elapsed_ms: number;
   notices: string[];
+}
+
+/** Provenance diff view (ECO Diff 视图, schema layout-polish-diff-view-v1).
+ * One entry per op the repair pipeline itself logged; before/after
+ * values come from the op's own fields. Coverage is stated in the
+ * payload: ONLY changes made through LayoutPolish repairs in this
+ * session are shown. Manual edits in EDA are NOT shown here. */
+export interface DiffViewEntry {
+  kind: "moved" | "modified" | "added";
+  op: string;
+  object: string;
+  target_id: string;
+  command: string;
+  finding_id: string | null;
+  status: string;
+  status_detail: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  detail: string;
+}
+
+export interface DiffViewGroup {
+  kind: "finding" | "command" | "orphan";
+  finding_id?: string | null;
+  module?: string;
+  rule?: string;
+  title?: string;
+  detail?: string;
+  command?: string;
+  label?: string;
+  finding_ids?: string[];
+  status: string;
+  status_detail: string;
+  entries: DiffViewEntry[];
+}
+
+export interface DiffView {
+  schema: string;
+  source: "provenance";
+  mode: "preview" | "applied" | "selective";
+  command: string | null;
+  title: string;
+  summary: {
+    moved: number;
+    modified: number;
+    added: number;
+    removed: number;
+    total_ops: number;
+    findings_total: number;
+    by_status: Record<string, number>;
+  };
+  groups: DiffViewGroup[];
+  unrenderable: unknown[];
+  unrendered_keys: string[];
+  coverage: {
+    source: string;
+    covers: string;
+    not_covered: string;
+    inferred: boolean;
+    removed_note: string;
+  };
 }
 
 /** One canvas pushed from JLCEDA Pro via POST /api/live/link/pushes. */
@@ -431,6 +495,8 @@ export interface ApplyResponse {
   project: string;
   pcb_index: number;
   summary: Record<string, unknown>;
+  /** Provenance diff view for what this apply actually wrote back. */
+  diff_view?: DiffView;
   geometry: StudioGeometry;
   audit: BoardAudit;
   snapshots: SnapshotItem[];
