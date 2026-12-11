@@ -316,15 +316,46 @@ def _detect_power_modules(
                     ),
                     None,
                 )
-                if catch is not None or "升压" in low or "boost" in low or (ind_other and ind_other == vin_net):
+                # Phase 4 (BSD defect 1): a diode on SW alone does not make
+                # a boost. Its other end decides: GND -> buck freewheeling
+                # diode (the buck's catch diode; vout is the inductor's
+                # other end, never the diode's). A power net -> boost
+                # rectifier (vout is the diode's other end). Any other net
+                # leaves the diode's role to the remaining boost signals
+                # (description, inductor VIN->SW): if the module is a boost
+                # on those grounds, the diode is its rectifier -- a boost
+                # output is often an anonymous $1N net, so the diode's other
+                # end is the output net whatever it is named -- and vout
+                # comes from the diode. If no boost signal fires, the module
+                # is a buck and an unclassified diode is not recorded (the
+                # ambiguity is not guessed). Before this fix any SW diode
+                # forced BOOST and set vout_net to the diode's other end --
+                # for the BSD buck that was GND, so output_caps was empty and
+                # the output half was never audited (verdict C "for the
+                # wrong reason").
+                catch_other = ""
+                if catch is not None:
+                    catch_other = next(
+                        (p.net_name for p in catch.pads if p.net_name and p.net_name != sw_net),
+                        "",
+                    )
+                catch_freewheeling = bool(catch is not None and catch_other and GND_NET_RE.match(catch_other))
+                catch_rectifier = bool(catch is not None and catch_other and POWER_NET_RE.match(catch_other))
+                boost_by_other = bool(
+                    "升压" in low or "boost" in low or (ind_other and ind_other == vin_net)
+                )
+                if catch_rectifier or boost_by_other:
                     topology = "BOOST"
-                    if catch is not None:
+                    if catch is not None and not catch_freewheeling:
                         diode_des = catch.designator
                         anchor_pts.append((catch.x, catch.y))
                         if not vout_net:
-                            vout_net = next((p.net_name for p in catch.pads if p.net_name and p.net_name != sw_net), "")
+                            vout_net = catch_other
                 else:
                     topology = "BUCK"
+                    if catch_freewheeling:
+                        diode_des = catch.designator
+                        anchor_pts.append((catch.x, catch.y))
                     if not vout_net:
                         vout_net = ind_other
             elif "升压" in low or "boost" in low:

@@ -32,6 +32,7 @@ from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
+from layout_polish.checkers.multilayer_config import MultilayerConfig, load_multilayer_config
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.optimizers.chamfer import chamfer_pcb
@@ -99,6 +100,7 @@ def build_audit_report(
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
@@ -113,6 +115,7 @@ def build_audit_report(
         pcb_index=pcb_index,
         pcb_title=pcb_title,
         constraint_sheets=constraint_sheets,
+        multilayer_config=multilayer_config,
     )
 
 
@@ -128,6 +131,7 @@ def build_audit_report_for_project(
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -138,6 +142,7 @@ def build_audit_report_for_project(
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
+    mcfg = _resolve_multilayer_config_arg(multilayer_config)
     target_pcbs = (
         [p for _idx, p in _select_pcbs_for_report(proj.pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
         if proj.pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip()))
@@ -170,6 +175,7 @@ def build_audit_report_for_project(
             constraint_sheets=constraint_sheets,
             component_models=comp_models,
             schematic_values=sch_values,
+            multilayer_config=mcfg,
         )
         diff_audit = audit_diff_pairs(
             pcb,
@@ -177,6 +183,7 @@ def build_audit_report_for_project(
             warn_skew_mm=max_skew_mm,
             endpoint=endpoint,
             timeout=timeout,
+            multilayer_config=mcfg,
         )
         diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
         gnd = check_ground_system(
@@ -186,6 +193,7 @@ def build_audit_report_for_project(
             endpoint=endpoint,
             timeout=timeout,
             constraint_sheets=constraint_sheets,
+            multilayer_config=mcfg,
         )
         board_summary = {
             "pcb_title": pcb.title,
@@ -906,6 +914,24 @@ def run_selective_fix(
     }
 
 
+def _resolve_multilayer_config_arg(
+    value: MultilayerConfig | str | Path | None,
+) -> MultilayerConfig | None:
+    """Normalise the ``multilayer_config`` argument of the service entries.
+
+    ``None`` = defaults; a ``MultilayerConfig`` is used as-is; a path is
+    loaded from JSON (``load_multilayer_config`` raises
+    ``MultilayerConfigError`` on a missing/invalid file, so a bad config
+    fails loudly instead of silently degrading the audit).
+    """
+    if value is None or isinstance(value, MultilayerConfig):
+        return value
+    if isinstance(value, (str, Path)):
+        config, _status = load_multilayer_config(value)
+        return config
+    raise TypeError(f"multilayer_config must be a MultilayerConfig, a path or None, got {type(value).__name__}")
+
+
 def _board_schematic(proj: Eprj3Project, pcb: PcbModel) -> SchematicModel | None:
     """The schematic sheet for one PCB: its paired sheet when the project
     pairs by designator set, else the merged project schematic.
@@ -959,7 +985,9 @@ def _audit_single_snapshot(
     endpoint: Any = None,
     timeout: int = 35,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> BoardAuditSnapshot:
+    mcfg = _resolve_multilayer_config_arg(multilayer_config)
     silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
     angles = check_right_angles(pcb)
     comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
@@ -970,6 +998,7 @@ def _audit_single_snapshot(
         constraint_sheets=constraint_sheets,
         component_models=comp_models,
         schematic_values=sch_values,
+        multilayer_config=mcfg,
     )
     diff_audit = audit_diff_pairs(
         pcb,
@@ -977,6 +1006,7 @@ def _audit_single_snapshot(
         warn_skew_mm=max_skew_mm,
         endpoint=endpoint,
         timeout=timeout,
+        multilayer_config=mcfg,
     )
     diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
     gnd = check_ground_system(
@@ -986,6 +1016,7 @@ def _audit_single_snapshot(
         endpoint=endpoint,
         timeout=timeout,
         constraint_sheets=constraint_sheets,
+        multilayer_config=mcfg,
     )
     return BoardAuditSnapshot(
         pcb=pcb,
@@ -1158,13 +1189,14 @@ def run_report(
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     all_boards: bool | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> dict[str, Any]:
     """Generate standalone SVG/HTML diagnostic/comparison report(s) with multi-PCB support."""
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
 
-    proj_name, before_pcbs, before_sch = resolve_project_models(target)
+    proj_name, before_proj, before_pcbs, before_sch = _resolve_project_models(target)
     if not before_pcbs:
         raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
 
@@ -1175,10 +1207,11 @@ def run_report(
         all_boards=all_boards,
     )
 
+    after_proj: Eprj3Project | None = None
     after_pcbs: list[PcbModel] | None = None
     after_sch: SchematicModel | None = None
     if compare_after is not None:
-        after_name, after_pcbs, after_sch = resolve_project_models(compare_after)
+        after_name, after_proj, after_pcbs, after_sch = _resolve_project_models(compare_after)
         if not after_pcbs:
             raise FileNotFoundError(f"对比目标 {compare_after} 中未找到 PCB 文件")
         if before_sch is None and after_sch is not None:
@@ -1193,19 +1226,27 @@ def run_report(
         "board_margin_mil": board_margin_mil,
         "endpoint": endpoint,
         "timeout": timeout,
+        "multilayer_config": multilayer_config,
     }
 
     if len(selected) == 1:
         b_idx, before_pcb = selected[0]
-        before_snap = _audit_single_snapshot(before_pcb, before_sch, **audit_kw)
+        # Per-board schematic (same pattern as build_audit_report_for_project):
+        # the merged schematic misresolves repeated designators across boards
+        # (Lin Hai main-board connector U4 read as an ME6210 LDO). Single-board
+        # and unpaired projects fall back to the merged schematic and are
+        # byte-identical. The compare-after board pairs against its own project.
+        before_board_sch = _board_schematic(before_proj, before_pcb) if before_proj is not None else before_sch
+        before_snap = _audit_single_snapshot(before_pcb, before_board_sch, **audit_kw)
         after_snap: BoardAuditSnapshot | None = None
         if after_pcbs is not None:
             after_pcb = _match_after_pcb(b_idx, before_pcb, after_pcbs)
-            after_snap = _audit_single_snapshot(
-                after_pcb,
-                after_sch if after_sch is not None else before_sch,
-                **audit_kw,
+            after_board_sch = (
+                _board_schematic(after_proj, after_pcb)
+                if after_proj is not None
+                else (after_sch if after_sch is not None else before_sch)
             )
+            after_snap = _audit_single_snapshot(after_pcb, after_board_sch, **audit_kw)
         res = generate_html_report(project_name=proj_name, before=before_snap, out_path=out_path, after=after_snap)
         payload = res.to_dict()
         payload["pcb_count"] = len(before_pcbs)
@@ -1219,15 +1260,17 @@ def run_report(
     suffix = out_path.suffix or ".html"
     stem = out_path.stem or "layout_polish_report"
     for b_idx, before_pcb in selected:
-        before_snap = _audit_single_snapshot(before_pcb, before_sch, **audit_kw)
+        before_board_sch = _board_schematic(before_proj, before_pcb) if before_proj is not None else before_sch
+        before_snap = _audit_single_snapshot(before_pcb, before_board_sch, **audit_kw)
         after_snap = None
         if after_pcbs is not None:
             after_pcb = _match_after_pcb(b_idx, before_pcb, after_pcbs)
-            after_snap = _audit_single_snapshot(
-                after_pcb,
-                after_sch if after_sch is not None else before_sch,
-                **audit_kw,
+            after_board_sch = (
+                _board_schematic(after_proj, after_pcb)
+                if after_proj is not None
+                else (after_sch if after_sch is not None else before_sch)
             )
+            after_snap = _audit_single_snapshot(after_pcb, after_board_sch, **audit_kw)
         slug = _slugify_board_name(before_pcb.title, f"pcb{b_idx + 1}")
         board_out = out_path.parent / f"{stem}_board{b_idx + 1}_{slug}{suffix}"
         res = generate_html_report(project_name=proj_name, before=before_snap, out_path=board_out, after=after_snap)

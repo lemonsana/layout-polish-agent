@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from layout_polish.agent.domain_semantics import PowerModuleCandidate
 from layout_polish.checkers.constraint_checks_m5 import apply_module_sheet
@@ -15,6 +16,7 @@ from layout_polish.checkers.power_plane_models import (
     PowerModuleReport,
     _comp_pads_bbox,
 )
+from layout_polish.checkers.return_risk import attach_return_risks
 from layout_polish.optimizers.geometry2d import pad_world_aabb, point_to_segment_distance
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment, ViaItem
 
@@ -296,6 +298,8 @@ def audit_power_modules(
     all_gnd_names: set[str],
     constraint_sheets: ConstraintSheetStore | None = None,
     schematic_values: dict[str, str] | None = None,
+    role_table: Any | None = None,
+    multilayer_config: Any | None = None,
 ) -> list[PowerModuleReport]:
     """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity.
 
@@ -304,6 +308,10 @@ def audit_power_modules(
     (OUTPUT cap value, inductor value, bootstrap cap, catch diode, FB
     clearance, loop area, thermal vias, tab copper area).  Default ``None``
     = the sheet check is off and the output is byte-identical to before.
+
+    Phase 4: on known multilayer boards each report also carries the A/B/C
+    return-risk assessment (``return_risk``); on 2-layer boards nothing is
+    attached. ``role_table`` / ``multilayer_config`` avoid rebuilding them.
     """
     comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
     gnd_layers = set(gnd_indices_by_layer.keys())
@@ -387,4 +395,5 @@ def audit_power_modules(
                 constraint_sheet_mpn=sheet_mpn, datasheet_measurements=ds_measurements,
             )
         )
+    attach_return_risks(reports, pcb, role_table=role_table, config=multilayer_config)
     return reports

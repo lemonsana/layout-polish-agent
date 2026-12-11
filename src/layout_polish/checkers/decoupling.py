@@ -22,6 +22,7 @@ from typing import Any
 
 from layout_polish.checkers.constraint_checks_m3 import check_ic_constraints
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import (
     GND_NET_RE,
     IC_DESIGNATOR_RE,
@@ -113,6 +114,9 @@ class DecouplingAuditSummary:
     # Datasheet-constraint results (empty when no store was passed).
     datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
     datasheet_checked_chips: list[str] = field(default_factory=list)
+    # Multilayer dispatch note (Phase 4 hook; empty on the legacy 2-layer
+    # route, so 2-layer output is byte-identical).
+    dispatch_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -129,6 +133,9 @@ class DecouplingAuditSummary:
             out["datasheet_measurements"] = list(self.datasheet_measurements)
         if self.datasheet_checked_chips:
             out["datasheet_checked_chips"] = list(self.datasheet_checked_chips)
+        # Only present off the legacy 2-layer route (see field comment).
+        if self.dispatch_notes:
+            out["dispatch_notes"] = list(self.dispatch_notes)
         return out
 
 
@@ -759,6 +766,8 @@ def audit_decoupling(
     constraint_sheets: ConstraintSheetStore | None = None,
     component_models: dict[str, str] | None = None,
     schematic_values: dict[str, str] | None = None,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> DecouplingAuditSummary:
     """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via).
 
@@ -767,7 +776,18 @@ def audit_decoupling(
     (pin-net match, exposed-pad GND, tab not grounded, INPUT cap value,
     input-cap-close measurement).  Default ``None`` = the sheet check is
     off and the output is byte-identical to before.
+
+    Phase 4 hook: the multilayer dispatch runs at this entry (keyed by
+    the role table, never by inferred layer count). On the legacy 2-layer
+    route the dispatch records nothing and the audit is unchanged; on
+    multilayer / unsupported / unknown routes a dispatch note is attached
+    (`dispatch_notes`). No multilayer-specific M3 branch exists yet -- the
+    hook is the routing decision, recorded for the branches to come.
     """
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
+        pcb, config=multilayer_config, role_table=role_table
+    )
+    _dnote = dispatch_note(_mdispatch)
     caps_by_net, all_caps = _collect_decoupling_caps(pcb)
 
     # 2. Identify all power nets touched by ICs or decoupling caps and build their copper graphs
@@ -844,6 +864,7 @@ def audit_decoupling(
         cap_gnd_via_distances_mm=cap_gnd_via_distances_mm,
         datasheet_measurements=ds_measurements,
         datasheet_checked_chips=ds_chips,
+        dispatch_notes=[_dnote] if _dnote is not None else [],
     )
 
 

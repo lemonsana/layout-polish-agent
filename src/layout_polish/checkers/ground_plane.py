@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
 from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import MIL_TO_MM
 from layout_polish.checkers.power_plane import (
     DomainMixingIssue,
@@ -139,14 +140,19 @@ def check_ground_system(
     endpoint: ModelEndpoint | None = None,
     timeout: int = 35,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> GroundAuditSummary:
     """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing.
 
-    When ``constraint_sheets`` is given, power modules whose model matches a
-    sheet are additionally checked against its datasheet constraints (the
-    M5 subset).  Default ``None`` = the sheet check is off and the output
-    is byte-identical to before.
+    ``constraint_sheets`` / ``multilayer_config`` / ``role_table`` all
+    default to None (sheet check off, dispatch on defaults); the output
+    stays byte-identical unless a sheet matches or the board is a known
+    multilayer board (Phase 4 return-risk assessment then attaches).
     """
+    # Phase 4 hook: dispatch keyed by the role table (never by inferred
+    # layer count); the table is built once here and handed to M5.
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(pcb, config=multilayer_config, role_table=role_table)
     ground_nets: dict[str, list[str]] = {}
     all_gnd_names: set[str] = set()
 
@@ -281,13 +287,9 @@ def check_ground_system(
             des: sc.value for des, sc in schematic.components.items() if sc.value
         }
     power_reports = audit_power_modules(
-        pcb,
-        semantics.power_modules,
-        gnd_indices_by_layer,
-        active_layers,
-        all_gnd_names,
-        constraint_sheets=constraint_sheets,
-        schematic_values=schematic_values,
+        pcb, semantics.power_modules, gnd_indices_by_layer, active_layers, all_gnd_names,
+        constraint_sheets=constraint_sheets, schematic_values=schematic_values,
+        role_table=_mtable, multilayer_config=_mcfg,
     )
     for pr in power_reports:
         issues.extend(pr.issues)
@@ -393,5 +395,5 @@ def check_ground_system(
         issues=issues,
         domain_zones=domain_zones,
         semantic_source=semantics.source,
-        notices=semantics.notices,
+        notices=list(semantics.notices) + ([n] if (n := dispatch_note(_mdispatch)) else []),
     )

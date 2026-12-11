@@ -92,6 +92,11 @@ class PowerModuleReport:
     # Datasheet-constraint sheet applied to this module (None = no sheet).
     constraint_sheet_mpn: str | None = None
     datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
+    # M5 return-risk assessment (Phase 4 item 1): the A/B/C verdict dict,
+    # or None when the board is not a known multilayer board (2-layer
+    # boards keep byte-identical output). Stored as a plain dict so this
+    # models module does not import the assessment module.
+    return_risk: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -137,6 +142,10 @@ class PowerModuleReport:
             out["constraint_sheet_mpn"] = self.constraint_sheet_mpn
         if self.datasheet_measurements:
             out["datasheet_measurements"] = list(self.datasheet_measurements)
+        # Only present on known multilayer boards (return-risk assessment
+        # attached); 2-layer boards serialize byte-identically to before.
+        if self.return_risk is not None:
+            out["return_risk"] = dict(self.return_risk)
         return out
 
 

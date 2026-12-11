@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.common import is_power_or_gnd_net as _is_power_or_gnd_net, pt_key as _pt_key_2d, seg_param as _seg_param_coords
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.optimizers.geometry2d import (
     point_to_segment_distance,
     segment_intersection_point,
@@ -854,8 +855,22 @@ def audit_diff_pairs(
     aggregate_series: bool = False,
     endpoint: ModelEndpoint | None = None,
     timeout: int = 35,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> DiffPairAuditResult:
-    """Audit differential pairs for copper-graph main-path length skew & parallel coupling."""
+    """Audit differential pairs for copper-graph main-path length skew & parallel coupling.
+
+    Phase 4 hook: the multilayer dispatch runs at this entry (keyed by
+    the role table, never by inferred layer count). On the legacy 2-layer
+    route the dispatch records nothing and the audit is unchanged; on
+    multilayer / unsupported / unknown routes a dispatch note is appended
+    to `notices`. No multilayer-specific M4 branch exists yet -- the hook
+    is the routing decision, recorded for the branches to come.
+    """
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
+        pcb, config=multilayer_config, role_table=role_table
+    )
+    _dnote = dispatch_note(_mdispatch)
     segs_by_net = _collect_copper_segments_by_net(pcb)
     rule_pairs = _find_diff_pairs_by_rules(pcb.nets)
 
@@ -1017,7 +1032,7 @@ def audit_diff_pairs(
         pairs=reports,
         excluded_analog_pairs=list(sem.excluded_analog_pairs) if sem else [],
         semantic_source=sem.source if sem else "rules",
-        notices=list(sem.notices) if sem else [],
+        notices=(list(sem.notices) if sem else []) + ([_dnote] if _dnote is not None else []),
         end_to_end_chains=end_to_end_chains,
     )
 

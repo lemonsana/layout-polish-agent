@@ -288,5 +288,80 @@ class TestPerBoardPairingZeroDifference(unittest.TestCase):
             tmp.cleanup()
 
 
+class TestRunReportPairing(unittest.TestCase):
+    """run_report (item 6) uses the same per-board pairing as
+    list_findings: the HTML report's M5 modules for the Lin Hai main
+    board must be the real U3 LDO, not the phantom U4/U5 from the merged
+    schematic; single-board reports are byte-identical to before."""
+
+    def test_single_board_samples_metrics_unchanged(self) -> None:
+        for name in SAMPLES:
+            with self.subTest(board=name):
+                proj = load_eprj3_project(ROOT / "samples" / name)
+                self.assertEqual(len(proj.pcbs), 1)
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "report.html"
+                    payload = services.run_report(str(ROOT / "samples" / name), out=out)
+                    self.assertTrue(out.is_file())
+                    self.assertFalse(payload["multi_board"])
+                    snap = services._audit_single_snapshot(proj.pcbs[0], proj.schematic)
+                    self.assertEqual(payload["before_metrics"], snap.metrics())
+                    # Determinism of the audit itself: a second run reports
+                    # identical metrics. (The HTML file embeds a generation
+                    # timestamp, so its bytes differ run to run -- that is
+                    # pre-existing behaviour, not an audit change.)
+                    out2 = Path(tmp) / "report2.html"
+                    payload2 = services.run_report(str(ROOT / "samples" / name), out=out2)
+                    self.assertEqual(payload["before_metrics"], payload2["before_metrics"])
+
+
+@unittest.skipUnless(_linhai_available(), "Lin Hai .epro2 evidence file not present")
+class TestRunReportPairingLinhai(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._manifest = unpack_epro2_to_eprj3(LINHAI_EPRO2, Path(cls._tmp.name), sanitize=True)
+        cls.project = load_eprj3_project(cls._manifest)
+        cls.by_title = {p.title: p for p in cls.project.pcbs}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_main_board_report_has_real_u3_not_phantoms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = services.run_report(
+                str(self._manifest), out=str(Path(tmp) / "index.html"), all_boards=True
+            )
+        by_title = {b["board_title"]: b for b in payload["boards"]}
+        main = by_title[MAIN_TITLE]
+        self.assertEqual(main["before_metrics"]["m5_power_modules"], 1)
+        self.assertEqual(main["before_metrics"]["m5_issues"], 18)
+        # The merged schematic would give 2 phantom modules and 17 issues.
+        snap = services._audit_single_snapshot(
+            self.by_title[MAIN_TITLE], self.project.schematic
+        )
+        self.assertEqual(snap.metrics()["m5_power_modules"], 2)
+        self.assertEqual(snap.metrics()["m5_issues"], 17)
+        self.assertEqual(
+            [m.designator for m in snap.ground.power_modules], ["U4", "U5"]
+        )
+        paired = services._audit_single_snapshot(
+            self.by_title[MAIN_TITLE],
+            services._board_schematic(self.project, self.by_title[MAIN_TITLE]),
+        )
+        self.assertEqual([m.designator for m in paired.ground.power_modules], ["U3"])
+
+    def test_power_board_report_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = services.run_report(
+                str(self._manifest), out=str(Path(tmp) / "index.html"), all_boards=True
+            )
+        by_title = {b["board_title"]: b for b in payload["boards"]}
+        power = by_title[POWER_TITLE]
+        self.assertEqual(power["before_metrics"]["m5_power_modules"], 5)
+        self.assertEqual(power["before_metrics"]["m5_issues"], 7)
+
+
 if __name__ == "__main__":
     unittest.main()

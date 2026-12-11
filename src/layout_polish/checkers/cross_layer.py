@@ -148,6 +148,7 @@ from typing import Any
 
 from layout_polish.checkers.copper_index import CopperLayerIndex
 from layout_polish.checkers.layer_roles import LayerRoleTable, identify_layer_roles
+from layout_polish.checkers.multilayer_config import MultilayerConfig
 from layout_polish.parser.eprj3_loader import PcbModel, ViaItem
 
 __all__ = [
@@ -188,7 +189,10 @@ SUPPORTED_COPPER_LAYER_COUNTS = frozenset({2, 4, 6, 8})
 MAX_SUPPORTED_COPPER_LAYERS = 8
 
 
-def layer_count_support(n_copper_layers: int) -> tuple[str, str]:
+def layer_count_support(
+    n_copper_layers: int,
+    config: MultilayerConfig | None = None,
+) -> tuple[str, str]:
     """Support status + reason for a board with `n_copper_layers` copper layers.
 
     Returns ("supported", reason) for 2/4/6/8 layers and ("not-supported",
@@ -198,29 +202,36 @@ def layer_count_support(n_copper_layers: int) -> tuple[str, str]:
     The topology is still built for such boards — the flag is the
     downgrade, and consumers must check it before treating the output as
     a supported-board audit.
+
+    `config` (Phase 4): a `MultilayerConfig` overriding the supported set
+    / cap; with ``None`` the module constants apply (identical values).
     """
-    if n_copper_layers in SUPPORTED_COPPER_LAYER_COUNTS:
+    cfg = config if config is not None else None
+    supported = cfg.supported_copper_layer_counts if cfg is not None else SUPPORTED_COPPER_LAYER_COUNTS
+    max_layers = cfg.max_supported_copper_layers if cfg is not None else MAX_SUPPORTED_COPPER_LAYERS
+    scope = "/".join(str(c) for c in sorted(supported))
+    if n_copper_layers in supported:
         return (
             "supported",
             f"{n_copper_layers}-layer board is within the supported "
-            "2/4/6/8-layer scope",
+            f"{scope}-layer scope",
         )
     if n_copper_layers <= 0:
         return (
             "not-supported",
             "no copper layers known; layer count cannot be judged",
         )
-    if n_copper_layers > MAX_SUPPORTED_COPPER_LAYERS:
+    if n_copper_layers > max_layers:
         return (
             "not-supported",
-            f"{n_copper_layers} copper layers exceeds the 8-layer cap "
+            f"{n_copper_layers} copper layers exceeds the {max_layers}-layer cap "
             "(user scope 2026-12-10); not supported, cannot be judged as "
             "a supported board",
         )
     return (
         "not-supported",
         f"{n_copper_layers} copper layers is outside the supported "
-        "2/4/6/8-layer set (non-standard stackup); not supported, "
+        f"{scope}-layer set (non-standard stackup); not supported, "
         "cannot be judged as a supported board",
     )
 
@@ -841,6 +852,7 @@ def build_cross_layer_topology(
     *,
     role_table: LayerRoleTable | None = None,
     source_pads: dict[str, tuple[float, float]] | None = None,
+    config: MultilayerConfig | None = None,
 ) -> CrossLayerTopology:
     """Build the read-only cross-layer topology for one PCB.
 
@@ -851,11 +863,14 @@ def build_cross_layer_topology(
     in mil, for traversal-direction reconstruction; nets without a unique
     pad and without a designation keep direction "unknown" (see
     :func:`reconstruct_event_directions`).
+
+    `config` (Phase 4): a `MultilayerConfig` driving the support range and
+    the role thresholds; with ``None`` the module constants apply.
     """
     ordered, order_basis = _ordered_copper_layers(pcb)
-    support_status, support_note = layer_count_support(len(ordered))
+    support_status, support_note = layer_count_support(len(ordered), config)
     if role_table is None:
-        role_table = identify_layer_roles(pcb)
+        role_table = identify_layer_roles(pcb, config=config)
     position = {lid: i for i, lid in enumerate(ordered)}
 
     via_spans: list[ViaSpan] = []
