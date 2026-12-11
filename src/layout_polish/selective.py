@@ -320,7 +320,16 @@ def collect_findings(
     findings: list[Finding] = []
     domain = board_domain(pcb)
 
+    parse_loss = pcb.parse_loss or {}
+    critical_loss = int(parse_loss.get("critical_loss_count") or 0)
+
     def _add(finding: Finding) -> None:
+        if critical_loss and finding.module != "PARSER":
+            finding = Finding(**{**finding.__dict__, "limitations": [
+                *finding.limitations,
+                f"KiCad 解析损失 {critical_loss} 个关键铜对象未转换"
+                f"（覆盖率 {parse_loss.get('parse_coverage_pct')}%），结论可能受影响",
+            ]})
         # P2-1: identity = board domain + module/rule + stable object
         # key.  The id producers below already exclude coordinates;
         # the pre-Batch-E form is retained as legacy_finding_id.
@@ -599,6 +608,22 @@ def collect_findings(
                       "net_name": item.get("id") if item.get("kind") == "net" else ""},
         ))
 
+    if critical_loss:
+        _add(Finding(
+            finding_id="PARSER:KICAD_PARSE_LOSS",
+            module="PARSER", rule="KICAD_PARSE_LOSS",
+            target_ids=(pcb.title,),
+            title="KiCad 解析损失：关键铜对象未转换",
+            detail=(f"{critical_loss} 个关键对象未转换，解析覆盖率 "
+                    f"{parse_loss.get('parse_coverage_pct')}%；相关模块结论已附 limitations"),
+            severity="WARN", fixable=False,
+            unfixable_reason="解析信息不足，需人工核对源文件",
+            before_state={"critical_loss_count": critical_loss},
+            pcb_title=pcb.title,
+            evidence={"source": "rules", "parse_loss": parse_loss},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
     return FindingCollection(
         findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,

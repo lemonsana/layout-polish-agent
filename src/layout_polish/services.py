@@ -551,6 +551,8 @@ def build_audit_report_for_project(
             "M4_diff_pairs": [d.to_dict() for d in diff_audit.pairs],
             "M4_diff_pair_audit": diff_audit.to_dict(),
             "M5_ground_system": gnd.to_dict(),
+            "parse_loss": pcb.parse_loss or None,
+            "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
         }
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
@@ -1223,6 +1225,7 @@ def _run_selective_board(
     started_batch_ids: set[str] = set()
     # action finding_id -> applied action dict (for post-fix verification)
     applied_by_finding: dict[str, dict[str, Any]] = {}
+    pour_unverified_ids: set[str] = set()
     applied_action_by_finding: dict[str, tuple[str, dict[str, Any]]] = {}
     canvas_ops_batches: list[dict[str, Any]] = []
 
@@ -1265,6 +1268,10 @@ def _run_selective_board(
             batches_done += 1
             continue
         batch_info["report_summary"] = report.get("summary") or {}
+        if command == "chamfer" and report.get("pour_rebuild_status") not in (
+                None, "NOT_REQUIRED"):
+            batch_info["pour_rebuild_status"] = report["pour_rebuild_status"]
+            pour_unverified_ids.update(batch_ids)
         _wb = report.get("writeback") if isinstance(report.get("writeback"), dict) else {}
         batch_info["writeback"] = {
             k: _wb.get(k) for k in (
@@ -1376,6 +1383,11 @@ def _run_selective_board(
             if format_validation != "lceda-pro":
                 _record(fid, "APPLIED_UNVERIFIED_FORMAT",
                         "修复后重新检查原问题已解决，但未做官方 format validate，不计入 verified",
+                        batch=finding.fix_command)
+            elif fid in pour_unverified_ids:
+                _record(fid, "APPLIED_UNVERIFIED",
+                        "修复后原问题已解决，但受影响铺铜重建状态未验证"
+                        "（需在 EDA 重建铺铜后重读核对），不计入 verified",
                         batch=finding.fix_command)
             else:
                 _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",

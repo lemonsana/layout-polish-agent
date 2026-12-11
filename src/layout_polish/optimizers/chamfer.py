@@ -136,12 +136,23 @@ class ChamferReport:
     skipped: list[ChamferSkipped] = field(default_factory=list)
     affected_pours: list[AffectedPour] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
+    clearance_threshold_mil: float = 6.0
+    clearance_threshold_source: str = "default"
+    limitations: list[str] = field(default_factory=list)
     canvas_ops: dict[str, Any] = field(default_factory=dict)
     writeback: WriteBackResult | None = None
 
     @property
     def rebuild_pour_required(self) -> bool:
         return bool(self.affected_pours)
+
+    @property
+    def pour_rebuild_status(self) -> str:
+        """P2-3: rebuild state is never claimed verified offline."""
+        if not self.affected_pours:
+            return "NOT_REQUIRED"
+        return ("WOULD_REQUIRE_REBUILD_UNVERIFIED" if self.dry_run
+                else "UNVERIFIED_REBUILD_REQUIRED")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +179,10 @@ class ChamferReport:
             "skipped": [s.to_dict() for s in self.skipped],
             "affected_pours": [p.to_dict() for p in self.affected_pours],
             "rebuild_pour_required": self.rebuild_pour_required,
+            "pour_rebuild_status": self.pour_rebuild_status,
+            "clearance_threshold_mil": self.clearance_threshold_mil,
+            "clearance_threshold_source": self.clearance_threshold_source,
+            "limitations": list(self.limitations),
             "notices": list(self.notices),
             "canvas_ops": self.canvas_ops or build_chamfer_canvas_ops([], [], self.affected_pours),
             "writeback": self.writeback.to_dict() if self.writeback is not None else None,
@@ -640,7 +655,7 @@ def chamfer_pcb(
     chamfer_mil: float | None = None,
     min_chamfer_mil: float = 4.0,
     min_remaining_mil: float = 3.0,
-    min_clearance_mil: float = 6.0,
+    min_clearance_mil: float | None = None,
     board_margin_mil: float = 10.0,
     keepout_margin_mil: float = 0.0,
     min_seg_mil: float = 3.0,
@@ -663,6 +678,26 @@ def chamfer_pcb(
     NOT recorded as skipped -- the selective-fix layer reports them.
     """
     model = load_pcb_file(Path(pcb)) if isinstance(pcb, (str, Path)) else pcb
+    # P2-3 threshold resolution: explicit > caller-set design rule >
+    # default.  Parsed RULE safeSpacing matrices are recorded on the
+    # model but their axis semantics are unverified, so they are not
+    # silently consumed; the limitation is reported instead.
+    clearance_limitations: list[str] = []
+    if min_clearance_mil is not None:
+        clearance_source = "explicit"
+    elif (model.design_rules or {}).get("chamfer_clearance_mil") is not None:
+        min_clearance_mil = float(model.design_rules["chamfer_clearance_mil"])
+        clearance_source = "design_rule"
+    else:
+        min_clearance_mil = 6.0
+        clearance_source = "default"
+        if (model.design_rules or {}).get("rules"):
+            clearance_limitations.append(
+                "工程含 RULE 安全间距矩阵，但其对象轴语义未经验证，未消费为倒角阈值；"
+                "当前使用默认 6.0 mil，不宣称满足工程 design rule")
+        else:
+            clearance_limitations.append(
+                "工程未提供可读 design rule 间距；当前使用默认 6.0 mil")
     before_issues = check_right_angles(model, min_seg_mil=min_seg_mil)
     before_total, before_right, before_acute = _count_corners(before_issues)
 
@@ -934,4 +969,7 @@ def chamfer_pcb(
         notices=notices,
         canvas_ops=chamfer_canvas_ops,
         writeback=writeback_res,
+        clearance_threshold_mil=float(min_clearance_mil),
+        clearance_threshold_source=clearance_source,
+        limitations=clearance_limitations,
     )

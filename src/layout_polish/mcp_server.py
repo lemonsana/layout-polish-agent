@@ -207,7 +207,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "project": p_proj, **write_opts,
                 "chamfer_mil": {"type": "number"},
                 "min_chamfer_mil": {"type": "number", "default": 4.0},
-                "min_clearance_mil": {"type": "number", "default": 6.0},
+                "min_clearance_mil": {"type": "number", "description": "Clearance threshold mil; omitted = design-rule/default resolution with source reported."},
                 "include_acute": {"type": "boolean", "default": True},
             },
             required=("project",),
