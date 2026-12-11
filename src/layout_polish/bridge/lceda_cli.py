@@ -17,6 +17,94 @@ _EXE_NAMES_WIN = ("lceda-pro.exe", "easyeda-pro.exe")
 _EXE_NAMES_POSIX = ("lceda-pro", "easyeda-pro")
 _REG_EXE_RE = re.compile(r'"([^"]+?\.exe)"|([^\s"]+?\.exe)', re.IGNORECASE)
 
+# Compatibility matrix (P1-17): one fact source for doctor output, the
+# write-path version gate and the documentation.  The extension manifest
+# ``engines.eda`` range is the extension API version, a different axis
+# from the EDA product / CLI version -- do not conflate them.
+MIN_CLI_VERSION = (4, 1, 70)
+VERIFIED_CLI_VERSIONS = ((4, 1, 123), (4, 1, 128))
+EXTENSION_API_RANGE = "^3.2.0"
+EXPERIMENTAL_CLI_ENV = "LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI"
+_VERSION_RE = re.compile(r"(?<!\d)v?(\d+)\.(\d+)\.(\d+)(?!\d)", re.IGNORECASE)
+_SECRET_SUMMARY_RES = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{6,}", re.I), r"\1[REDACTED]"),
+    (re.compile(r"((?:api[_-]?key|token|secret)\s*[=:]\s*)[^\s,;]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9\-_]{10,}"), "[REDACTED]"),
+)
+
+
+def _fmt_version(version: tuple[int, int, int] | None) -> str | None:
+    return ".".join(str(x) for x in version) if version else None
+
+
+def parse_cli_version(value: Any) -> tuple[int, int, int] | None:
+    """Extract an EDA/CLI product version from doctor output of any shape."""
+    if isinstance(value, dict):
+        for key in ("version", "edaVersion", "cliVersion", "appVersion", "productVersion"):
+            parsed = parse_cli_version(value.get(key))
+            if parsed:
+                return parsed
+        for item in value.values():
+            parsed = parse_cli_version(item)
+            if parsed:
+                return parsed
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            parsed = parse_cli_version(item)
+            if parsed:
+                return parsed
+        return None
+    if isinstance(value, str):
+        m = _VERSION_RE.search(value)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return None
+
+
+def assess_cli_version(version: tuple[int, int, int] | None) -> dict[str, Any]:
+    """Classify a CLI version against the compatibility matrix."""
+    if version is None:
+        status, write_allowed = "unparseable", True
+        warning = "无法从 doctor 输出解析 lceda-pro 版本；兼容性未验证"
+    elif version < MIN_CLI_VERSION:
+        status, write_allowed = "below_minimum", False
+        warning = f"lceda-pro {_fmt_version(version)} 低于最低支持版本 {_fmt_version(MIN_CLI_VERSION)}，拒绝写操作"
+    elif version in VERIFIED_CLI_VERSIONS:
+        status, write_allowed, warning = "verified", True, ""
+    elif version > max(VERIFIED_CLI_VERSIONS):
+        status, write_allowed = "unverified_newer", True
+        warning = f"lceda-pro {_fmt_version(version)} 未经实机验证（已验证 {_fmt_version(max(VERIFIED_CLI_VERSIONS))}），写操作将记录此警告"
+    else:
+        status, write_allowed = "unverified", True
+        warning = f"lceda-pro {_fmt_version(version)} 在声称范围内但未经实机验证"
+    return {
+        "version": _fmt_version(version),
+        "status": status,
+        "write_allowed": write_allowed,
+        "warning": warning,
+        "minimum_version": _fmt_version(MIN_CLI_VERSION),
+        "verified_versions": [_fmt_version(v) for v in VERIFIED_CLI_VERSIONS],
+        "extension_api_range": EXTENSION_API_RANGE,
+    }
+
+
+def compatibility_matrix() -> dict[str, Any]:
+    return {
+        "eda_cli_minimum_claimed": _fmt_version(MIN_CLI_VERSION),
+        "eda_cli_verified_live": [_fmt_version(v) for v in VERIFIED_CLI_VERSIONS],
+        "eda_cli_unverified": "all other versions, including newer than the latest verified",
+        "extension_api_range": EXTENSION_API_RANGE,
+        "note": "engines.eda is the extension API version, not the EDA product version",
+    }
+
+
+def _redact_summary(text: str, limit: int = 500) -> str:
+    out = str(text or "")
+    for pat, repl in _SECRET_SUMMARY_RES:
+        out = pat.sub(repl, out)
+    return out.strip()[:limit]
+
 
 def _exe_names_for_platform(platform: str | None = None) -> tuple[str, ...]:
     plat = (platform or sys.platform).lower()
@@ -245,10 +333,29 @@ class CliResult:
     error: dict[str, Any] | None = None
     raw_stdout: str = ""
     raw_stderr: str = ""
+    command: tuple[str, ...] = ()
+    returncode: int | None = None
+    timeout_s: float | None = None
+    retryable: bool = False
+
+    @property
+    def error_code(self) -> str:
+        return str((self.error or {}).get("code") or "")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "value": self.value,
+            "error": self.error,
+            "command": list(self.command),
+            "returncode": self.returncode,
+            "timeout_s": self.timeout_s,
+            "retryable": self.retryable,
+        }
 
 
 class LcedaCli:
-    """Thin, reliable subprocess client for `lceda-pro` v4.1.70+."""
+    """Subprocess client for `lceda-pro` (minimum claimed 4.1.70; see compatibility_matrix)."""
 
     def __init__(self, executable: str | None = None, timeout: int = 60) -> None:
         self.executable = executable or self.discover_executable()
@@ -290,34 +397,95 @@ class LcedaCli:
         )
 
     def _run(self, args: list[str], timeout: int | None = None) -> CliResult:
-        proc = subprocess.run(
-            [self.executable, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout or self.timeout,
-        )
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        """Run the CLI; every failure mode is a structured CliResult (P1-18).
+
+        Timeout, spawn failure, empty output, missing/invalid JSON and a
+        non-zero exit are distinct stable error codes.  A non-zero exit
+        is never ok, even if stdout carries an ``ok: true`` payload.
+        """
+        effective_timeout = timeout or self.timeout
+        command = tuple(args)
+
+        def fail(code: str, message: str, *, stdout: str = "", stderr: str = "",
+                 returncode: int | None = None, retryable: bool = False,
+                 value: Any = None) -> CliResult:
+            return CliResult(
+                ok=False, value=value,
+                error={"code": code, "message": _redact_summary(message),
+                       "stderr_summary": _redact_summary(stderr),
+                       "command": list(command), "returncode": returncode,
+                       "timeout_s": effective_timeout, "retryable": retryable},
+                raw_stdout=stdout, raw_stderr=stderr, command=command,
+                returncode=returncode, timeout_s=effective_timeout,
+                retryable=retryable,
+            )
+
+        try:
+            proc = subprocess.run(
+                [self.executable, *args],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return fail(
+                "CLI_TIMEOUT",
+                f"lceda-pro {' '.join(args)} 超时（{effective_timeout}s），结果未验证",
+                stdout=exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
+                stderr=exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""),
+                retryable=True,
+            )
+        except OSError as exc:
+            return fail("CLI_SPAWN_FAILED", f"无法启动 lceda-pro：{exc}", retryable=False)
+        stdout, stderr = proc.stdout or "", proc.stderr or ""
+        combined = stdout + "\n" + stderr
+        if not combined.strip():
+            return fail("CLI_EMPTY_OUTPUT", "lceda-pro 无任何输出，结果未验证",
+                        stdout=stdout, stderr=stderr, returncode=proc.returncode,
+                        retryable=True)
         json_lines = [line.strip() for line in combined.splitlines() if line.strip().startswith("{")]
         if not json_lines:
-            return CliResult(
-                ok=False,
-                error={"code": "NO_JSON_OUTPUT", "message": combined.strip()[:500]},
-                raw_stdout=proc.stdout or "",
-                raw_stderr=proc.stderr or "",
+            return fail("CLI_NO_JSON_OUTPUT", combined,
+                        stdout=stdout, stderr=stderr, returncode=proc.returncode,
+                        retryable=True)
+        try:
+            payload = json.loads(json_lines[-1])
+        except json.JSONDecodeError as exc:
+            return fail("CLI_JSON_DECODE", f"lceda-pro 输出 JSON 解析失败：{exc}",
+                        stdout=stdout, stderr=stderr, returncode=proc.returncode,
+                        retryable=True)
+        if not isinstance(payload, dict):
+            return fail("CLI_JSON_SHAPE", "lceda-pro 输出 JSON 不是对象，结果未验证",
+                        stdout=stdout, stderr=stderr, returncode=proc.returncode)
+        if proc.returncode != 0:
+            return fail(
+                "CLI_NONZERO_EXIT",
+                f"lceda-pro 退出码 {proc.returncode}，即使输出含 ok 载荷也不计为成功",
+                stdout=stdout, stderr=stderr, returncode=proc.returncode,
+                retryable=True, value=payload.get("value"),
             )
-        payload = json.loads(json_lines[-1])
+        error = payload.get("error")
+        if not payload.get("ok") and not (isinstance(error, dict) and error.get("code")):
+            error = {"code": "CLI_REPORTED_ERROR",
+                     "message": _redact_summary(str(error or "lceda-pro 报告失败")),
+                     "stderr_summary": _redact_summary(stderr),
+                     "command": list(command), "returncode": proc.returncode,
+                     "timeout_s": effective_timeout, "retryable": False}
         return CliResult(
-            ok=bool(payload.get("ok")),
-            value=payload.get("value"),
-            error=payload.get("error"),
-            raw_stdout=proc.stdout or "",
-            raw_stderr=proc.stderr or "",
+            ok=bool(payload.get("ok")), value=payload.get("value"), error=error,
+            raw_stdout=stdout, raw_stderr=stderr, command=command,
+            returncode=proc.returncode, timeout_s=effective_timeout,
         )
 
     def doctor(self) -> CliResult:
         return self._run(["doctor"])
+
+    def compatibility(self) -> dict[str, Any]:
+        """Doctor + version assessment against the compatibility matrix."""
+        res = self.doctor()
+        assessment = assess_cli_version(parse_cli_version(res.value) if res.ok else None)
+        assessment["doctor_ok"] = res.ok
+        assessment["doctor_error_code"] = res.error_code
+        return assessment
 
     def mode_query(self) -> CliResult:
         return self._run(["mode", "query"])
@@ -332,7 +500,24 @@ class LcedaCli:
             return []
         return match_active_sessions(res.value, target_path)
 
+    def _experimental_gate(self, command: str) -> CliResult | None:
+        # P2-9: open/close have no production caller (live tests only).
+        # They stay available for explicit live verification but are
+        # disabled by default so no production path can reach them.
+        if os.environ.get(EXPERIMENTAL_CLI_ENV, "").strip().lower() in ("1", "true", "yes"):
+            return None
+        return CliResult(
+            ok=False,
+            error={"code": "EXPERIMENTAL_CLI_DISABLED",
+                   "message": f"{command} 是实验通道，默认禁用；实机验证时设置 {EXPERIMENTAL_CLI_ENV}=1",
+                   "command": [command], "retryable": False},
+            command=(command,),
+        )
+
     def open_project(self, eprj3_file: str | Path, headless: bool = True) -> CliResult:
+        gate = self._experimental_gate("open")
+        if gate is not None:
+            return gate
         p = str(Path(eprj3_file).resolve()).replace("\\", "/")
         args = ["open", "--path", p]
         if headless:
@@ -340,6 +525,9 @@ class LcedaCli:
         return self._run(args)
 
     def close_session(self, session_id: str, destroy: bool = True) -> CliResult:
+        gate = self._experimental_gate("session close")
+        if gate is not None:
+            return gate
         args = ["session", "close", "--session", session_id]
         if destroy:
             args.append("--destroy")
@@ -351,29 +539,6 @@ class LcedaCli:
         if lenient:
             args.extend(["--lenient", "true"])
         return self._run(args)
-
-    def invoke_code_file(
-        self,
-        session_id: str,
-        code_file: str | Path,
-        args_obj: dict[str, Any] | None = None,
-        ext_uuid: str = "eda",
-        timeout_ms: int = 60000,
-    ) -> CliResult:
-        cmd = [
-            "invoke",
-            "--session",
-            session_id,
-            "--ext-uuid",
-            ext_uuid,
-            "--code-file",
-            str(Path(code_file).resolve()),
-            "--timeout",
-            str(timeout_ms),
-        ]
-        if args_obj is not None:
-            cmd.extend(["--args", json.dumps(args_obj, ensure_ascii=False)])
-        return self._run(cmd, timeout=max(self.timeout, timeout_ms // 1000 + 10))
 
 
 def detect_open_eda_sessions(

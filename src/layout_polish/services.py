@@ -27,7 +27,7 @@ from layout_polish.agent.intent import (
 )
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
-from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 from layout_polish.checkers.bom_gate import audit_bom_gate
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
@@ -1513,7 +1513,7 @@ def run_selective_fix(
         validator_available = False
         if validate_requested:
             try:
-                from layout_polish.bridge.lceda_cli import LcedaCli
+                from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 
                 LcedaCli(executable=lceda_bin)  # raises when missing
                 validator_available = True
@@ -2573,12 +2573,17 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
         doc_res = cli.doctor()
         mode_res = cli.mode_query()
         sess_res = cli.session_list()
+        from layout_polish.bridge.lceda_cli import assess_cli_version, parse_cli_version
+
         return {
             "executable": cli.executable,
             "ok": doc_res.ok,
             "doctor": doc_res.value if doc_res.ok else doc_res.error,
             "mode": mode_res.value if mode_res.ok else mode_res.error,
             "sessions": sess_res.value if sess_res.ok else sess_res.error,
+            "compatibility": assess_cli_version(
+                parse_cli_version(doc_res.value) if doc_res.ok else None),
+            "compatibility_matrix": compatibility_matrix(),
         }
     except FileNotFoundError as exc:
         return {
@@ -2590,6 +2595,8 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
             "doctor": None,
             "mode": None,
             "sessions": None,
+            "compatibility": None,
+            "compatibility_matrix": compatibility_matrix(),
         }
 
 

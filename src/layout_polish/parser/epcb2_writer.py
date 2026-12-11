@@ -20,7 +20,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from layout_polish.bridge.lceda_cli import CliResult, LcedaCli, detect_open_eda_sessions
+from layout_polish.bridge.lceda_cli import (
+    CliResult,
+    LcedaCli,
+    assess_cli_version,
+    detect_open_eda_sessions,
+    parse_cli_version,
+)
 
 ACTIVE_SESSION_WARNING = (
     "检测到目标工程正在嘉立创 EDA 中打开：请勿在 EDA 窗口直接按 Ctrl+S"
@@ -476,6 +482,32 @@ class Epcb2Writer:
                     hint="请关闭 EDA 中的该工程后重试，或显式 allow_active_session 覆盖（须进入授权令牌）。",
                 )
 
+        # P1-17 version gate (pre-write): a parsed CLI version below the
+        # claimed minimum refuses the write before any byte changes.
+        # Unparseable/unverified versions warn but do not block: doctor
+        # output shape is not yet live-verified for every release.
+        version_warning = ""
+        if validate:
+            gate_cli: Any = cli
+            try:
+                if gate_cli is None:
+                    gate_cli = LcedaCli(executable=lceda_bin)
+                doctor = getattr(gate_cli, "doctor", None)
+                if callable(doctor):
+                    doc_res = doctor()
+                    assessment = assess_cli_version(
+                        parse_cli_version(getattr(doc_res, "value", None))
+                        if getattr(doc_res, "ok", False) else None)
+                    if not assessment["write_allowed"]:
+                        raise Epcb2ValidationError(
+                            f"未改盘：{assessment['warning']}",
+                            pcb_path=self.pcb_path, rolled_back=False,
+                            code="LCEDA_VERSION_BELOW_MINIMUM",
+                            hint="升级嘉立创 EDA 后重试；离线预览请使用 --dry-run。",
+                        )
+                    version_warning = str(assessment.get("warning") or "")
+            except FileNotFoundError:
+                pass  # existing post-write path reports LCEDA_NOT_FOUND + rollback
         snapshot_path = self.create_snapshot(backup_dir=backup_dir)
         payload_bytes = self.render_text(bump_dochead=True).encode("utf-8")
         written_sha = hashlib.sha256(payload_bytes).hexdigest()
@@ -537,6 +569,8 @@ class Epcb2Writer:
                 else bool(_COPPER_TRACK_TYPES & self._mutated_types)
             )
             warnings: list[str] = []
+            if version_warning:
+                warnings.append(version_warning)
             if active_sessions:
                 warnings.append(ACTIVE_SESSION_WARNING)
             if rebuild_pour:
