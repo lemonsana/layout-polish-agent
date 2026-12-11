@@ -98,6 +98,16 @@ def cmd_tapeout_check(args: argparse.Namespace) -> int:
     return int(payload["exit_code"])
 
 
+def cmd_schematic_check(args: argparse.Namespace) -> int:
+    payload = services.run_schematic_check(
+        args.project,
+        pcb_index=args.pcb_index,
+        pcb_title=args.pcb_title,
+    )
+    _emit(payload, args.out)
+    return int(payload["exit_code"])
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     try:
         store = _resolve_constraint_sheets(args.constraint_sheets)
@@ -746,6 +756,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_to.add_argument("--rot-tol-deg", type=float, default=5.0, help="CPL 旋转角度允许偏差（度，默认 5.0）")
     p_to.add_argument("--out", default=None, help="将三态签核 JSON 保存到文件")
     p_to.set_defaults(func=cmd_tapeout_check)
+
+    p_sch = sub.add_parser(
+        "schematic-check",
+        help="原理图级检查（悬空脚/悬空网络/引脚号/网名一致性/值可解析；退出码 PASS/WARN=0、FAIL=1、UNMEASURED=2）",
+    )
+    p_sch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_sch.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
+    p_sch.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
+    p_sch.add_argument("--out", default=None, help="将原理图检查 JSON 保存到文件")
+    p_sch.set_defaults(func=cmd_schematic_check)
 
     p_aud = sub.add_parser("audit", help="对 .eprj3 工程执行 4+1 PCB 中后期体检与丝印冲突扫描（含 .esch2 原理图语义）")
     p_aud.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")

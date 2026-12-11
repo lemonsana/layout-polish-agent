@@ -124,7 +124,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 17)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
         for write_tool in (

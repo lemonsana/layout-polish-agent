@@ -327,6 +327,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             read_only=True,
         ),
         _tool(
+            "schematic_check",
+            "Read-only schematic-level audit (.esch2 as check subject: floating pins, dangling nets, pin-number sets, alias-aware sch/PCB net agreement, power-pin nets, unparseable R/C/L values) with PASS/WARN/FAIL/UNMEASURED status.",
+            {
+                "project": p_proj,
+                **board_sel,
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
             "list_findings",
             "Read-only list of all M1-M5 findings, each with a stable finding_id (the selection source for run_selective_fix).",
             {"project": p_proj, **audit_thresh, **board_sel},
@@ -529,6 +539,8 @@ class McpServer:
             }
         if name == "tapeout_check":
             return services.run_tapeout_check(args.pop("project"), **args)
+        if name == "schematic_check":
+            return services.run_schematic_check(args.pop("project"), **args)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

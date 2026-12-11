@@ -34,6 +34,7 @@ from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.multilayer_config import MultilayerConfig, load_multilayer_config
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.checkers.schematic import audit_schematic
 from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
@@ -1693,6 +1694,39 @@ def run_tapeout_check(
         rot_tol_deg=rot_tol_deg,
     )
     return report.to_dict()
+
+
+def _project_dir_for_target(target_path: Path) -> Path:
+    """Directory searched for BOM/CPL sidecar files for a project target."""
+    if target_path.is_dir():
+        return target_path
+    if target_path.suffix.lower() == ".eprj3":
+        return target_path.parent
+    if target_path.parent.name.lower() == "pcb":
+        return target_path.parent.parent
+    return target_path.parent
+
+
+def run_schematic_check(
+    target: str | Path,
+    *,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """Schematic-level audit (S1/S2/S3/S4/S5/S7) for one board of a project.
+
+    Uses the board's own paired schematic sheet (``_board_schematic``),
+    not the merged project schematic, so multi-board projects audit each
+    board against its own sheet.
+    """
+    target_path = Path(target)
+    name, proj, pcbs, _merged = _resolve_project_models(target_path)
+    if not pcbs:
+        raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
+    selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
+    _idx, pcb = selected[0]
+    schematic = _board_schematic(proj, pcb) if proj is not None else None
+    return audit_schematic(schematic, pcb, project_name=name).to_dict()
 
 
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:

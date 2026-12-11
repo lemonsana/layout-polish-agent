@@ -179,6 +179,18 @@ _IND_RE = re.compile(
     r"([0-9]*\.?[0-9]+)\s*(p|n|u|µ|μ|m)?\s*H\b", re.IGNORECASE
 )
 _VOLT_RE = re.compile(r"([0-9]*\.?[0-9]+)\s*V\b", re.IGNORECASE)
+# Resistance: "5.1kΩ" / "10k" / "0R" / "30mΩ" / "1MΩ" and the embedded
+# EIA form "4k7" (=4.7kΩ) / "5R1" (=5.1Ω). Prefixes are case-sensitive
+# (m = milli, M = mega); a bare number with neither prefix nor unit is
+# NOT guessed, same rule as the capacitance parser above.
+_RES_PREFIX_FACTOR = {"m": 1e-3, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
+_RES_EMBEDDED_RE = re.compile(r"^([0-9]+)([kKMmGRr])([0-9]+)\s*(?:Ω|(?i:ohm))?$")
+_RES_RE = re.compile(
+    r"^([0-9]*\.?[0-9]+)\s*([kKMmG])?\s*(Ω|(?i:ohm)|R)?$"
+)
+_RES_SEARCH_RE = re.compile(
+    r"([0-9]*\.?[0-9]+)\s*([kKMmG])?\s*(?:Ω|(?i:ohm))\b"
+)
 
 
 class ConstraintSheetError(ValueError):
@@ -221,6 +233,34 @@ def parse_inductance_uH(text: str | None) -> float | None:
     prefix = (m.group(2) or "u").lower()
     factor = {"p": 1e-6, "n": 1e-3, "u": 1.0, "µ": 1.0, "μ": 1.0, "m": 1e3}[prefix]
     return value * factor
+
+
+def parse_resistance_ohm(text: str | None) -> float | None:
+    """Parse a resistance string to ohms; None when unparseable.
+
+    Accepts "5.1kΩ", "10k", "0R", "30mΩ", "1MΩ", embedded "4k7"/"5R1",
+    and a nominal value embedded in a longer BOM string ("10kΩ 1%").
+    Bare numbers without a prefix or unit are NOT guessed (a bare "10"
+    could be 10Ω or 10kΩ) -- return None so the caller reports
+    "cannot judge" instead of inventing a value.
+    """
+    if not text:
+        return None
+    s = text.strip()
+    m = _RES_EMBEDDED_RE.match(s)
+    if m:
+        whole, marker, frac = m.group(1), m.group(2), m.group(3)
+        factor = 1.0 if marker in ("R", "r") else _RES_PREFIX_FACTOR[marker]
+        return float(f"{whole}.{frac}") * factor
+    m = _RES_RE.match(s)
+    if m and (m.group(2) or m.group(3)):
+        factor = _RES_PREFIX_FACTOR[m.group(2)] if m.group(2) else 1.0
+        return float(m.group(1)) * factor
+    m = _RES_SEARCH_RE.search(s)
+    if m:
+        factor = _RES_PREFIX_FACTOR[m.group(2)] if m.group(2) else 1.0
+        return float(m.group(1)) * factor
+    return None
 
 
 def parse_nominal_voltage_v(text: str | None) -> float | None:
