@@ -337,6 +337,21 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             read_only=True,
         ),
         _tool(
+            "bom_gate",
+            "Read-only BOM gate (hard pre-tapeout gate: designator/quantity/value/MPN/DNP checks reusing tapeout three-way comparison; missing external BOM is UNMEASURED, never PASS on self-consistency).",
+            {
+                "project": p_proj,
+                "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON file path."},
+                "cpl_path": {"type": "string", "description": "Optional CPL pick-and-place CSV/TSV/JSON file path."},
+                **board_sel,
+                "require_bom": {"type": "boolean", "default": False, "description": "Upgrade missing external BOM from UNMEASURED to FAIL."},
+                "cpl_pos_tol_mm": {"type": "number", "default": 1.5, "description": "Max allowed CPL-to-pad offset in mm (default: 1.5)."},
+                "rot_tol_deg": {"type": "number", "default": 5.0, "description": "Max allowed CPL rotation mismatch in deg (default: 5.0)."},
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
             "list_findings",
             "Read-only list of all M1-M5 findings, each with a stable finding_id (the selection source for run_selective_fix).",
             {"project": p_proj, **audit_thresh, **board_sel},
@@ -541,6 +556,8 @@ class McpServer:
             return services.run_tapeout_check(args.pop("project"), **args)
         if name == "schematic_check":
             return services.run_schematic_check(args.pop("project"), **args)
+        if name == "bom_gate":
+            return services.run_bom_gate(args.pop("project"), **args)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

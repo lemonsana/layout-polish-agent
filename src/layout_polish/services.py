@@ -28,6 +28,7 @@ from layout_polish.agent.intent import (
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
 from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.checkers.bom_gate import audit_bom_gate
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
@@ -1727,6 +1728,44 @@ def run_schematic_check(
     _idx, pcb = selected[0]
     schematic = _board_schematic(proj, pcb) if proj is not None else None
     return audit_schematic(schematic, pcb, project_name=name).to_dict()
+
+
+def run_bom_gate(
+    target: str | Path,
+    *,
+    bom_path: str | Path | None = None,
+    cpl_path: str | Path | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    require_bom: bool = False,
+    cpl_pos_tol_mm: float = 1.5,
+    rot_tol_deg: float = 5.0,
+) -> dict[str, Any]:
+    """BOM gate (G1-G7) for one board; missing external BOM is UNMEASURED.
+
+    Unlike ``run_tapeout_check`` this resolves the board's own paired
+    schematic sheet, so value/MPN comparison uses the right sheet on
+    multi-board projects.
+    """
+    target_path = Path(target)
+    name, proj, pcbs, _merged = _resolve_project_models(target_path)
+    if not pcbs:
+        raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
+    selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
+    _idx, pcb = selected[0]
+    schematic = _board_schematic(proj, pcb) if proj is not None else None
+    report = audit_bom_gate(
+        pcb,
+        schematic,
+        project_name=name,
+        project_dir=_project_dir_for_target(target_path),
+        bom_path=bom_path,
+        cpl_path=cpl_path,
+        require_bom=require_bom,
+        cpl_pos_tol_mm=cpl_pos_tol_mm,
+        rot_tol_deg=rot_tol_deg,
+    )
+    return report.to_dict()
 
 
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:

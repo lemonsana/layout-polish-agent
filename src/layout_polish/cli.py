@@ -108,6 +108,21 @@ def cmd_schematic_check(args: argparse.Namespace) -> int:
     return int(payload["exit_code"])
 
 
+def cmd_bom_gate(args: argparse.Namespace) -> int:
+    payload = services.run_bom_gate(
+        args.project,
+        bom_path=args.bom,
+        cpl_path=args.cpl,
+        pcb_index=args.pcb_index,
+        pcb_title=args.pcb_title,
+        require_bom=args.require_bom,
+        cpl_pos_tol_mm=args.cpl_pos_tol_mm,
+        rot_tol_deg=args.rot_tol_deg,
+    )
+    _emit(payload, args.out)
+    return int(payload["exit_code"])
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     try:
         store = _resolve_constraint_sheets(args.constraint_sheets)
@@ -766,6 +781,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
     p_sch.add_argument("--out", default=None, help="将原理图检查 JSON 保存到文件")
     p_sch.set_defaults(func=cmd_schematic_check)
+
+    p_gate = sub.add_parser(
+        "bom-gate",
+        help="BOM 门禁（位号/数量/值/型号/DNP 硬门；缺外部 BOM 判 UNMEASURED 不靠自洽放行；退出码 PASS=0/FAIL=1/UNMEASURED=2）",
+    )
+    p_gate.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_gate.add_argument("--bom", default=None, help="可选：外部 BOM 文件路径（CSV/TSV/JSON；缺失时判 UNMEASURED）")
+    p_gate.add_argument("--cpl", default=None, help="可选：CPL 贴片坐标文件路径（CSV/TSV/JSON，缺失时判 UNMEASURED）")
+    p_gate.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
+    p_gate.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
+    p_gate.add_argument("--require-bom", action="store_true", help="缺外部 BOM 时从 UNMEASURED 升级为 FAIL（CI 场景）")
+    p_gate.add_argument("--cpl-pos-tol-mm", type=float, default=1.5, help="CPL 坐标距器件焊盘包络允许最大偏差（mm，默认 1.5）")
+    p_gate.add_argument("--rot-tol-deg", type=float, default=5.0, help="CPL 旋转角度允许偏差（度，默认 5.0）")
+    p_gate.add_argument("--out", default=None, help="将 BOM 门禁 JSON 保存到文件")
+    p_gate.set_defaults(func=cmd_bom_gate)
 
     p_aud = sub.add_parser("audit", help="对 .eprj3 工程执行 4+1 PCB 中后期体检与丝印冲突扫描（含 .esch2 原理图语义）")
     p_aud.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
