@@ -139,7 +139,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
     audit_thresh = {
         "max_decouple_mm": {"type": "number", "default": 5.0},
         "max_gnd_via_mm": {"type": "number", "default": 3.0},
-        "max_skew_mm": {"type": "number", "default": 2.0},
+        "max_skew_mm": {"type": ["number", "null"], "description": "Explicit skew override in mm; omit/null = per-protocol threshold"},
         "board_margin_mil": {"type": "number", "default": 8.0},
         "vendor": p_vendor,
         "timeout": p_timeout,

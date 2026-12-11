@@ -84,6 +84,20 @@ def resolve_skew_threshold_mm(
     return PROTOCOL_SKEW_THRESHOLDS_MM.get(proto_u, DEFAULT_SKEW_THRESHOLD_MM)
 
 
+def skew_threshold_source(
+    protocol: str,
+    warn_skew_mm: float | None = None,
+    protocol_thresholds_mm: dict[str, float] | None = None,
+) -> str:
+    """Where the effective skew threshold came from: explicit/custom/protocol/default."""
+    if warn_skew_mm is not None:
+        return "explicit"
+    proto_u = (protocol or "").strip().upper()
+    if protocol_thresholds_mm and any(k.strip().upper() == proto_u for k in protocol_thresholds_mm):
+        return "custom"
+    return "protocol" if proto_u in PROTOCOL_SKEW_THRESHOLDS_MM else "default"
+
+
 def resolve_coupling_threshold_mm(
     protocol: str,
     max_coupling_spacing_mm: float | None = None,
@@ -167,6 +181,7 @@ class DiffPairReport:
     source: str = "rules"
     reason: str = ""
     skew_threshold_mm: float = DEFAULT_SKEW_THRESHOLD_MM
+    skew_threshold_source: str = "default"
     pos_raw_length_mm: float = 0.0
     neg_raw_length_mm: float = 0.0
     pos_stub_length_mm: float = 0.0
@@ -191,6 +206,7 @@ class DiffPairReport:
             "neg_length_mm": round(self.neg_length_mm, 3),
             "skew_mm": round(self.skew_mm, 3),
             "skew_threshold_mm": round(self.skew_threshold_mm, 3),
+            "skew_threshold_source": self.skew_threshold_source,
             "status": self.status,
             "source": self.source,
             "pos_raw_length_mm": round(self.pos_raw_length_mm, 3),
@@ -957,6 +973,7 @@ def audit_diff_pairs(
                     "end_to_end_neg_length_mm": round(e2e_neg_mm, 3),
                     "end_to_end_skew_mm": round(e2e_skew_mm, 3),
                     "skew_threshold_mm": round(threshold_mm, 3),
+                    "skew_threshold_source": skew_threshold_source(proto, warn_skew_mm, protocol_thresholds_mm),
                     "status": e2e_status,
                 }
             )
@@ -1011,6 +1028,7 @@ def audit_diff_pairs(
                 source=source,
                 reason=reason,
                 skew_threshold_mm=threshold_mm,
+                skew_threshold_source=skew_threshold_source(proto, warn_skew_mm, protocol_thresholds_mm),
                 pos_raw_length_mm=raw_p,
                 neg_raw_length_mm=raw_n,
                 pos_stub_length_mm=stub_p,

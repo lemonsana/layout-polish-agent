@@ -17,7 +17,8 @@
   const DEFAULT_PARAMS = {
     max_decouple_mm: 5.0,
     max_gnd_via_mm: 3.0,
-    max_skew_mm: 2.0,
+    max_skew_mm: null,
+    max_skew_explicit: false,
     pad_margin_mil: 2.0,
     board_margin_mil: 8.0,
     pin_font_size_mil: 35.0,
@@ -112,6 +113,9 @@
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
       if (!saved || typeof saved !== "object") return base;
       const merged = { ...base, ...saved, params: { ...DEFAULT_PARAMS, ...(saved.params || {}) } };
+      // P0-2 migration: pre-fix saved state has no explicit marker and the old
+      // default 2.0 must not masquerade as a user override -> per-protocol.
+      if (!merged.params.max_skew_explicit) merged.params.max_skew_mm = null;
       if (!Array.isArray(merged.tabs) || !merged.tabs.length) merged.tabs = base.tabs;
       if (!merged.tabs.some((t) => t.id === merged.activeTabId)) merged.activeTabId = merged.tabs[0].id;
       return merged;
@@ -4231,7 +4235,7 @@
       const numFields = [
         ["max_decouple_mm", "去耦电容最大距离 (mm)", 0.5],
         ["max_gnd_via_mm", "电容地过孔最大距离 (mm)", 0.5],
-        ["max_skew_mm", "差分对允许线长差 (mm)", 0.5],
+        ["max_skew_mm", "差分对允许线长差 (mm，留空=按协议)", 0.5],
         ["pad_margin_mil", "丝印距焊盘间距 (mil)", 0.5],
         ["board_margin_mil", "丝印距板框间距 (mil)", 1.0],
         ["pin_font_size_mil", "排针功能标脚字高 (mil)", 0.5],
@@ -4243,10 +4247,19 @@
         const inp = document.createElement("input");
         inp.type = "number";
         inp.step = String(step);
-        inp.value = String(state.params[key]);
+        inp.value = state.params[key] == null ? "" : String(state.params[key]);
+        if (key === "max_skew_mm") inp.placeholder = "按协议";
         inp.addEventListener("change", () => {
+          if (key === "max_skew_mm" && inp.value.trim() === "") {
+            state.params.max_skew_mm = null; state.params.max_skew_explicit = false;
+            saveState(); renderTopbar(); return;
+          }
           const v = Number(inp.value);
-          if (Number.isFinite(v) && v >= 0) { state.params[key] = v; saveState(); renderTopbar(); }
+          if (Number.isFinite(v) && v >= 0) {
+            state.params[key] = v;
+            if (key === "max_skew_mm") state.params.max_skew_explicit = true;
+            saveState(); renderTopbar();
+          }
         });
         row.appendChild(inp);
         form.appendChild(row);

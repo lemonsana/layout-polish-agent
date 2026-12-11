@@ -172,7 +172,7 @@ def collect_findings(
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
     constraint_sheets: ConstraintSheetStore | None = None,
