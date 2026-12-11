@@ -204,12 +204,13 @@
     "AMS1117CS-3.3",
     "AMS1117-3V3"
   ],
-  "model_pattern": null,
+  "model_pattern": "AMS1117-3\\.3S?",
   "mpn": "AMS1117-3.3",
   "notes": [
     "LCSC part number for AMS1117-3.3 is deliberately omitted: it was not verified against the board's BOM, and the sheet must not guess identifiers.",
     "The 22µF vs 10µF output-capacitor discrepancy between the AMS original and the 2020 REV 1.0 is a real variant conflict; the checker uses 22µF (AMS original) and the report must surface the variant whenever the check runs.",
-    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed."
+    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed.",
+    "model_pattern covers the SOT-223 package code S (AMS1117-3.3S, same die and 1-GND/2-VOUT/3-VIN pinout as AMS1117-3.3); a different output voltage such as AMS1117-5.0 is a different part and does not match."
   ],
   "pin_maps": [
     {

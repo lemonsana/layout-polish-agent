@@ -664,7 +664,32 @@ class ConstraintSheet:
         return None
 
     def matches(self, model: str | None) -> bool:
-        """True when a model string identifies this chip."""
+        """True when a model string identifies this chip.
+
+        Exact ``match_names`` first, then ``model_pattern`` (``re.fullmatch``
+        on the normalized model).  The pattern is where a sheet declares
+        which trailing suffixes are ignorable for THIS device -- suffix
+        knowledge is device-specific, so it lives in the sheet, not in a
+        generic matcher allowlist (one vendor's ordering code must never
+        be applied to another vendor's part).
+
+        Suffix rules (what counts as ignorable vs a different part):
+        - Ignorable: a trailing token that changes only the ordering /
+          packaging variant of the same die -- lead-free / RoHS ordering
+          codes (MP1584EN ``-LF``, ``-Z``), a distributor suffix
+          (``-JSM``, seen on real BOMs), or a package code that keeps the
+          same die and pinout (AMS1117-3.3 ``S`` = SOT-223, same
+          1-GND/2-VOUT/3-VIN as the sheet's pin map).  Such a suffix must
+          be attested (datasheet ordering information or a real BOM), and
+          the sheet records it in ``model_pattern`` + ``notes``.
+        - Different part (must NOT match): any change to the base number
+          (``MP1584ENX`` -- a bare trailing letter is not a documented
+          suffix), any change to the electrical value (``AMS1117-5.0`` --
+          a different output voltage), or any undocumented trailing
+          code.  When in doubt, do not match: a missed match leaves the
+          DS checks silent (visible, vacuous), while a false match would
+          present verdicts for the wrong part.
+        """
         norm = normalize_model(model)
         if not norm:
             return False

@@ -321,12 +321,13 @@
     "MP1584EN-LF",
     "MP1584"
   ],
-  "model_pattern": null,
+  "model_pattern": "MP1584EN(-LF)?(-Z)?(-JSM)?",
   "mpn": "MP1584EN",
   "notes": [
     "The MP1584 datasheet states no numeric minimum for input/output capacitance and no numeric placement distance; wherever this sheet reports a measurement instead of a verdict, that is deliberate (see the multilayer A/B/C discipline: no deterministic violation without a numeric datasheet basis).",
     "Inductor Table 3 values are typical combinations per output voltage; the checker uses the row matching the board's output-net voltage when the net name carries one (e.g. '5V'), otherwise the union range 4.7–33µH.",
-    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed."
+    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed.",
+    "model_pattern covers the MPS ordering suffixes -LF (lead-free) and -Z plus the distributor suffix -JSM seen on real BOMs (e.g. MP1584EN-LF-Z-JSM on the BSD board); a bare trailing letter such as MP1584ENX is a different part and does not match."
   ],
   "pin_maps": [
     {

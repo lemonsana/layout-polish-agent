@@ -154,6 +154,19 @@ or an explicit note saying the station was searched and is absent.
 9. **Never mark a C constraint as a datasheet requirement.** Provenance
    C is engineering experience: no `original_evidence`, never MANDATORY,
    and the requirement text must say it is experience, not a quote.
+10. **Model suffixes are declared per sheet, never guessed.** Real BOMs
+    carry ordering/packaging suffixes the bare MPN does not
+    (`MP1584EN-LF-Z-JSM`, `AMS1117-3.3S`). The sheet covers them with
+    `model_pattern` (fullmatch on the normalized model): ignorable is a
+    trailing token that changes only the ordering/packaging variant of
+    the same die -- lead-free/RoHS ordering codes, a distributor suffix,
+    or a package code with the same die and pinout -- and it must be
+    attested (datasheet ordering information or a real BOM) and recorded
+    in `notes`. A different part must never match: any change to the
+    base number (`MP1584ENX`), any change to the electrical value
+    (`AMS1117-5.0`), or any undocumented trailing code. When in doubt,
+    do not match: a missed match leaves the DS checks silent (visible),
+    a false match presents verdicts for the wrong part.
 
 ## 3. Check-kind mapping
 
