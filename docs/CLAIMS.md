@@ -1,0 +1,32 @@
+# 声称—证据对照表（Claim-to-Evidence）
+
+规则：README / ACCEPTANCE / architecture 中每条关键声称必须能在此表找到证据等级。
+等级：**真机**（嘉立创 GUI/CLI 实机轮次）/ **真板离线**（外部真板离线审计）/
+**样本**（仓内 3 套脱敏样本，口径限于样本）/ **离线首跑**（无人工真值）/
+**自动测试**（离线套件/CI）/ **未实现·待验证**。百分比只在样本口径内成立，
+不声称 Precision/Recall/泛化准确率。真板输入哈希与复现命令见
+[../evidence/manifest.json](../evidence/manifest.json)，待实机清单见
+[../evidence/real-machine-checklist.md](../evidence/real-machine-checklist.md)。
+
+| 声称 | 证据等级 | 依据 |
+| :--- | :--- | :--- |
+| MCP 工具 18 个 | 自动测试 | 代码 `mcp_server.TOOL_DEFINITIONS`，`scripts/check_docs.py` 校验文档计数 |
+| 模型预设 10 家、已实测 2 家（Gemini 8/8、DeepSeek 7/8），其余 8 家未实测 | 样本（固定 3 板 8 任务） | `docs/benchmarks/multi_model_eval_log.json`（哈希入 evidence manifest）；缺省只测当前 `.env` 单 endpoint |
+| `lceda-pro` 声称最低 V4.1.70；实机验证 V4.1.123 / V4.1.128；其余未验证 | 真机（两版本） | `bridge/lceda_cli.py` 兼容矩阵单一事实源；低于最低版写回拒绝，未验证版警告放行 |
+| 扩展 `engines.eda ^3.2.0` 与 EDA 产品版本是两条轴 | 自动测试 | extension manifest + doctor 兼容矩阵输出 |
+| M1 丝印冲突 13→0 / 19→0 / 29→0、标脚 40/40、14/14、8/8 | 样本 | `scripts/run_demo.py` 3 板断言；62/62 为样本内人工核对，非泛化准确率 |
+| M2/M3/M4/M5 检出计数（demo 表） | 样本 | demo 输出；注入故障矩阵见 faulty-vs-fixed 对照板 |
+| 选择性修复只修选中项、逐项验证、未选中零改动 | 真机（隔离板）+ 自动测试 | 第 5 轮真机；执行令牌绑定批准集（Batch A P0-1） |
+| Live Canvas 回滚/锁拦截/`STATE_UNKNOWN` 不谎报 | 真机 | 第 4 轮；`primitiveLock` 官方答复 by design，代码侧拦截为唯一保护 |
+| Studio↔插件联动 apply 33/33 `APPLIED_VERIFIED` | 真机（隔离板，2026-12-10） | 第 7 轮；收件箱一圈需重导入新版 `.eext` 后复测 |
+| 4 层叠层/角色/换层与真机一致（林海主控板） | 真机 + 真板离线 | 第 6 轮；输入哈希见 evidence manifest（第三方板不整包入仓） |
+| 与嘉立创标准叠层模板自动比对 | **未实现** | 工具只解析工程内叠层；第 6 轮为人工核对一致 |
+| 6/8 层角色/事件/缝合数字 | 离线首跑，无人工真值 | KiCad 板（antmicro 6L、pinguz97 8L）哈希入 manifest；数字钉在 `tests/test_kicad_6l8l.py` |
+| BSD 板回流不完整（LDO 断开、buck 跨分割） | 真板离线 | 外部真板审计；M5 计数含 FAR_CAP 逐电容拆分口径 |
+| ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log；`POST /api/studio/diff`，未接 Studio 修复流程 |
+| 约束单 3 张试点（MP1584EN/AMS1117-3.3/ME6210） | 自动测试 + datasheet 出处 | schema v2 出处等级；STM32 单待人工复核未收录 |
+| 原理图检查/BOM 门禁判级 | 样本 + 真板离线 + 变异测试 | 林海 5 板 0 发现、BSD U7 脱节；缺外部 BOM 判 UNMEASURED |
+| wheel 安装可用（static/web_dist/SOP/约束单齐全） | 自动测试（CI venv 冒烟） | `scripts/check_wheel.py`；Windows GUI 打开待实机 |
+| 前端三份副本与 web_dist 新鲜度 | 自动测试 | `scripts/check_frontend_freshness.py` + mutant 测试 |
+| demo video | **未录制** | 仅脚本 `docs/demo-video-script.md` |
+| 自动更新 | **无** | 侧载 `.eext` 手动重导入，见 `docs/UPGRADE.md`；`check-update` 只比对版本 |

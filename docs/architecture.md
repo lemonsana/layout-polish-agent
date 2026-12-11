@@ -2,6 +2,8 @@
 
 本文档是 **LayoutPolish Agent** 的静态架构真相源，描述模块边界、核心数据流、内部模型契约以及关键架构决策记录（ADR）。
 
+> 基线：2026-12-11 可靠性审计 Batch E 收口。计数类事实以代码为唯一事实源（MCP 工具数 `mcp_server.TOOL_DEFINITIONS`、模型预设 `llm_client.DEFAULT_VENDOR_PRESETS` 共 10 家、兼容矩阵 `bridge/lceda_cli.py`），`scripts/check_docs.py` 在 CI 中校验本文与 README/ACCEPTANCE 不漂移；声称证据等级见 [CLAIMS.md](./CLAIMS.md)。
+
 ---
 
 ## 1. 系统整体架构与数据流
@@ -69,16 +71,16 @@ flowchart TD
 
 ### 2.5 `agent/`、`report/`、`server/` & `services.py`（语义层、可视化报告与按需弹窗桥接）
 - `services.py`：面向 CLI Agent、弹窗工作台与 Agent Skill 的高层确定性服务编排层（`build_audit_report`、`run_report`、`run_silkscreen`、`run_pin_labels`、`run_chamfer`、`run_validate`、`run_doctor`、`discover_projects`）。
-- `server/app.py` & `server/live_snapshot.py` & `server/lifecycle.py` & `server/static/`：按需轻量本地 HTTP 桥接、受控临时画布快照管理器（`LiveSnapshotManager`，支持 `.epro2` base64 解包与活跃 PCB 自动匹配、`getDocumentSource` + `getDocumentFootprintSources` + 器件焊盘回退组装、体积上限与 ZIP 炸弹拦截、停机自动清理）与类 Claudian 对话式/卡片式交互前端（零开机自启后台、零桌面分栏接管）。支持自然语言/斜杠命令路由（`agent/intent.py`）与确定性摘要（`agent/summarize.py`），全量端点强制 `Host` / `Origin` 白名单与 `X-LayoutPolish-Token` 恒定时间鉴权，打通 **Live Canvas 画布直连模式** 与本地 `.eprj3` 磁盘双模式下的 `audit`（含告警坐标点击画布定位）、`silkscreen`、`pin-labels`、`chamfer`、`report`（含直连前后快照对比与磁盘 `.epcb2.bak` 对比）、`advise`、12 家模型配置与 `eval-models` 横评矩阵。
+- `server/app.py` & `server/live_snapshot.py` & `server/lifecycle.py` & `server/static/`：按需轻量本地 HTTP 桥接、受控临时画布快照管理器（`LiveSnapshotManager`，支持 `.epro2` base64 解包与活跃 PCB 自动匹配、`getDocumentSource` + `getDocumentFootprintSources` + 器件焊盘回退组装、体积上限与 ZIP 炸弹拦截、停机自动清理）与类 Claudian 对话式/卡片式交互前端（零开机自启后台、零桌面分栏接管）。支持自然语言/斜杠命令路由（`agent/intent.py`）与确定性摘要（`agent/summarize.py`），全量端点强制 `Host` / `Origin` 白名单与 `X-LayoutPolish-Token` 恒定时间鉴权，打通 **Live Canvas 画布直连模式** 与本地 `.eprj3` 磁盘双模式下的 `audit`（含告警坐标点击画布定位）、`silkscreen`、`pin-labels`、`chamfer`、`report`（含直连前后快照对比与磁盘 `.epcb2.bak` 对比）、`advise`、10 家模型配置与 `eval-models` 横评矩阵。
 - `eext_pack.py` & `extensions/layout-polish-eext/`：纯 Python 标准库 `.eext` 打包器与嘉立创 EDA 扩展入口（`v0.9.0`）。通过 `build_standalone_iframe_html()` 将 `server/static/` 内联进 `iframe/index.html` 兼容嘉立创 IndexedDB iframe 约束，并在 `dist/index.js` 注册 `eda.sys_MessageBus.rpcService` 私有 RPC 服务与 iframe 直调双通道，采用 `eda.sys_IFrame.openIFrame(..., { maximizeButton: true, minimizeButton: true })` 打开居中可调大小的独立浮动弹窗，集成基于嘉立创 EDA Pro 官方顶层丝印 `#FFCC00` 矢量笔画字体绘制的重叠 `R1`/`C1` 图标。
-- `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（支持 12 家预设，案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、厂商别名解析、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、本地服务探测 `probe_local_service()`、`redact_secrets()` 零密钥脱敏与 `test_endpoint()` 连通性检测。
+- `agent/llm_client.py`：基于 Python 标准库 `urllib` 的 OpenAI-Compatible 多厂商客户端（支持 10 家预设，案例默认推荐 `Google-Gemini / gemini-3.5-flash-lite`），支持 `.env` 自动加载、厂商别名解析、`GEMINI_MODEL`/`GEMINI_BASE_URL` 等按厂商覆写、本地服务探测 `probe_local_service()`、`redact_secrets()` 零密钥脱敏与 `test_endpoint()` 连通性检测。
 - `agent/eval_tasks.py` & `agent/eval_matrix.py`（入口 `scripts/eval_models.py` / `cli.py eval-models`）：在同一 Git Commit 与固定 3 套真实 `.eprj3` 工程上构建 8 项结构化 JSON 评测任务（M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要）及确定性校验器（Schema 合法性、关键字段命中率、防幻觉校验、耗时统计），自动生成零密钥脱敏 JSON 日志与 Markdown 横评对比表。
 - `agent/semantic.py`、`agent/pin_semantics.py` & `agent/domain_semantics.py`：AI 语义增强层（默认 `Google-Gemini` + 全量离线确定性原理图规则回退），分别负责 M4 隐式差分对发现/运放模拟对去误报、M1 排针/接口功能丝印提炼与 M5 `DCDC`/`LDO` 电源模块及模拟/功率功能域识别，所有 LLM 输出均经过严格真网表/真器件/ASCII 护栏校验。
 - `report/svg_renderer.py` & `report/html_report.py`：零第三方依赖与零外部 CDN 的独立 SVG/HTML 红线诊断与前后对比报告生成器，按 PCB `(x, -y)` 坐标准确渲染板框、多层实铺铜（`fill-rule="evenodd"` 挖空）、走线、焊盘、过孔、丝印与 M1–M5 红线高亮，支持图层开关、滚轮缩放拖拽、M1/M2 `--compare-after` 前后双栏对比与整改清单筛选。
 - `agent/recommender.py`：严格遵循 ADR-001 的确定性下一步动作推荐与零幻觉改板建议生成器（`layout-polish advise`），基于真实引擎数据可选调用 Gemini 或其他厂商输出逐脚中文整改步骤。
 
 ### 2.6 `studio/` & `src/layout_polish/studio/`（独立桌面工作台 Studio MVP，Phase 1）
-- `studio/`：基于 Vite + React 18 + TypeScript + Tailwind CSS 构建的三栏专业 EDA 桌面端 SPA，构建产物输出至 `src/layout_polish/studio/web_dist/` 随包分发（零 Node 运行时依赖）。支持全屏交互式 PCB 画布缩放拖拽、M1–M5 红线高亮与平滑居中聚焦、**拉杆对比（Split Curtain）** / **同步双栏对比**、参数实时预演（Dry-Run 0.1s 出对比）、安全写回磁盘与 `.epcb2.bak` 快照时间线回溯、全窗 `.epro2` 拖放解包导入及 12 家模型配置弹窗。
+- `studio/`：基于 Vite + React 18 + TypeScript + Tailwind CSS 构建的三栏专业 EDA 桌面端 SPA，构建产物输出至 `src/layout_polish/studio/web_dist/` 随包分发（零 Node 运行时依赖）。支持全屏交互式 PCB 画布缩放拖拽、M1–M5 红线高亮与平滑居中聚焦、**拉杆对比（Split Curtain）** / **同步双栏对比**、参数实时预演（Dry-Run 0.1s 出对比）、安全写回磁盘与 `.epcb2.bak` 快照时间线回溯、全窗 `.epro2` 拖放解包导入及 10 家模型配置弹窗。
 - `src/layout_polish/studio/geometry.py`：`serialize_pcb_geometry`（严格遵守 PCB 数据原点 mil Y-up 与前端 `(x, -y)` 渲染约定）与 `apply_canvas_ops_to_geometry`（基于 `live-canvas-ops-v1` 在内存中即时构造预演后几何与位移矢量/增改差分清单）。
 - `src/layout_polish/studio/workspace.py`：`StudioWorkspaceManager` 负责 `.epro2` base64 拖放安全解包（ZIP 炸弹/路径遍历/体积门禁）与工程级 `.epcb2.bak` 快照时间线列举及防越权解析。
 - `src/layout_polish/studio/launcher.py`：`launch_studio`（`layout-polish studio` / `layout-polish-studio`）统一托管 `127.0.0.1:8765` 本地桥接并优先通过可选依赖 `pywebview`（Windows Edge WebView2）弹出原生桌面窗口，未安装时自动优雅降级为 Edge/Chrome `--app` 独立窗口。
@@ -128,7 +130,7 @@ flowchart TD
 
 ### ADR-011：类 Claudian 居中独立浮动弹窗 + 按需轻量本地桥接（v0.8.0）
 - **背景**：纯 CLI 命令虽适合自动化 Agent 调用，但用户在嘉立创 EDA 图形界面画板时频繁切回 PowerShell 敲命令仍有割裂感；而 `eda.sys_IFrame.openIFrame` 在居中弹窗模式下既不会挤压/关闭嘉立创原生右侧面板，又能在编辑器内部直接交互。
-- **决策**：① 在 `extensions/layout-polish-eext/` 中使用 `eda.sys_IFrame.openIFrame("/iframe/index.html", ..., { maximizeButton: true, minimizeButton: true })` 居中弹出类 Claudian 对话式/卡片式工作台（`name: "layout-polish-agent"`、`displayName: "LayoutPolish Agent"`、`version: "0.8.0"`），保留 `#FFCC00` 官方矢量笔画 `R1`/`C1` 图标；② 通过 `eext_pack.py` 将 `server/static/` 全部内联进 `iframe/index.html` 以满足嘉立创 IndexedDB 沙箱约束；③ 恢复并升级 `server/app.py`、`agent/intent.py`、`agent/summarize.py`，全量接入 M1–M5、排针标脚、SVG/HTML 对比报告、AI 改板建议、12 家模型设置与 T6 横评矩阵；④ 新增 `server/lifecycle.py` 与 `layout-polish bridge {start,stop,status}`，实现无自启脚本的按需轻量启停。
+- **决策**：① 在 `extensions/layout-polish-eext/` 中使用 `eda.sys_IFrame.openIFrame("/iframe/index.html", ..., { maximizeButton: true, minimizeButton: true })` 居中弹出类 Claudian 对话式/卡片式工作台（`name: "layout-polish-agent"`、`displayName: "LayoutPolish Agent"`、`version: "0.8.0"`），保留 `#FFCC00` 官方矢量笔画 `R1`/`C1` 图标；② 通过 `eext_pack.py` 将 `server/static/` 全部内联进 `iframe/index.html` 以满足嘉立创 IndexedDB 沙箱约束；③ 恢复并升级 `server/app.py`、`agent/intent.py`、`agent/summarize.py`，全量接入 M1–M5、排针标脚、SVG/HTML 对比报告、AI 改板建议、10 家模型设置与 T6 横评矩阵；④ 新增 `server/lifecycle.py` 与 `layout-polish bridge {start,stop,status}`，实现无自启脚本的按需轻量启停。
 - **收益**：用户在嘉立创 EDA 内零切屏一键完成体检、写回、对比与改板建议，同时保持零常驻流氓后台与完整纯 CLI 能力。
 
 ### ADR-009：`.esch2` 原理图网表解析与「离线规则 + LLM 语义增强」双层护栏设计

@@ -1,10 +1,10 @@
 # LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛`
-> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + **16 工具** MCP Server + 多厂商大模型兼容）
-> **大模型评测**：12 家 OpenAI 兼容预设，**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 10 家待配 Key / 本地 Ollama，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）
-> **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` v4.1.70+）
-> **新增**：**多层板（2–8 层）叠层感知体检** + **KiCad 工程只读解析** + **选择性修复** + **Studio 与插件双向联动** + **ECO Diff 视图** + **数据手册约束单** + **M5 回流风险 A/B/C 分级**，全部经真机（V4.1.128）与真板实测验证，见第二节。
+> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + **18 工具** MCP Server + 多厂商大模型兼容）
+> **大模型评测**：10 家 OpenAI 兼容预设（以代码 `DEFAULT_VENDOR_PRESETS` 为唯一事实源），**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 8 家未实测，不计入兼容结论，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）
+> **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` 声称最低 V4.1.70；实机验证 V4.1.123 与 V4.1.128，其他版本未验证，`doctor` 会给出兼容矩阵与警告）
+> **新增**：**多层板（2–8 层）叠层感知体检** + **KiCad 工程只读解析** + **选择性修复** + **Studio 与插件双向联动** + **ECO Diff 视图** + **数据手册约束单** + **M5 回流风险 A/B/C 分级**，证据等级分开写：4 层真板与 Live Canvas/Studio 联动经真机（V4.1.128）验证；6/8 层为 KiCad 离线首跑、无人工层功能真值；ECO Diff 与约束单为离线实现+自动测试，未接 Studio 修复流程/未做真机验证的部分如实标注，见第二节与 [docs/CLAIMS.md](./docs/CLAIMS.md)。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ### 新增：多层板叠层感知（2–8 层）与 KiCad 支持
 
-6. **叠层解析**：直接读取工程文件里的 `LAYER_PHYS` 与 `PREFERENCE.preferenceConfig`，还原真实叠层（铜层顺序、介质厚度、材料），并与嘉立创标准叠层（如 `JLC04161H-7628`）逐层比对，不再靠层号猜。
+6. **叠层解析**：直接读取工程文件里的 `LAYER_PHYS` 与 `PREFERENCE.preferenceConfig`，还原真实叠层（铜层顺序、介质厚度、材料），不再靠层号猜。注：与嘉立创标准叠层模板（如 `JLC04161H-7628`）的自动比对尚未实现——真机轮次中是人工核对叠层一致，工具本身只解析并报告工程内叠层。
 7. **每层功能识别**：不按层数套规则，而是识别每一层的功能——信号层、地平面、电源层、混合层。判断依据是铺铜网络 + 覆盖率 + 连通性 + 走线统计，线宽与铺铜大小只作佐证，不单独定性。每层角色附证据与置信度。
 8. **跨层连接**：还原过孔类型（通孔 / 盲孔 / 埋孔）与跨层范围，记录每一次换层事件（哪根线、从哪层到哪层、参考层是否变化）。真机实测：林海飞控主控板 86 个换层事件、85 个换层过孔，USB DP/DM 各换层 2 次，坐标逐项核对一致。
 9. **人为确定 + 机器检查**：使用者可以直接指定某一层就是电源层（写 JSON 标注文件），机器仍会跑自己的推断，两边不一致时报出 disagreement、两边证据都摆出来；标注不存在的层会被直接拒绝，不会悄悄忽略。
@@ -54,12 +54,12 @@
 - 现场生成管线：对一块新板，先识别芯片清单（按板配对各自的原理图，型号来自原理图/BOM，未知不猜），再下载数据手册（ST、TI 直链；LCSC 只能打开产品页，型号搜索走不通），最后按五站法抽约束并过校验门。没有公开数据手册的芯片如实报 `not_found`，不编一张假的。
 - 诚实边界：真实 PCB 元器件不带 Value / 型号属性，电容电感值只在原理图里，所以 M3 的值检查需要原理图值，没有就判 `CANNOT_JUDGE`，不硬判。
 
-### 新增：多层板 Phase 4（回流风险分级 + 6/8 层真板）
+### 新增：多层板 Phase 4（回流风险分级 + 6/8 层离线首跑）
 
 - M5 回流风险按半边分级：输入半边（输入电容 → 芯片地）与输出半边（芯片地 → 输出电容）各判一档——A 确定（通或断，都是确定的）、B 潜在风险、C 无法判断。B/C 永远不标为“违规”，也不输出“电气安全”结论。
 - 多层板配置与分派分离：严格 JSON 配置（默认值就是当前常量），按角色表分派到 M3/M4/M5；M6c 缝合规则已实现（只认“跨接”不认“靠近”），但暂无检查器调用——写明了，不假装它已生效。
-- BSD 板回流验证（摩托车盲区监测板，MP1584EN + AMS1117-3.3，真机实测）：M5“完整回流”的主张在这块板上**不成立**——LDO 回流确实断开（2.04 mm 地缺口），buck 电感压在参考平面分割线上（66.7%）；顺带定位并修复了 3 个引擎缺陷（带续流二极管的 buck 被误判成 boost、约束单型号匹配漏了真实 BOM 后缀、雷达模组焊盘在源文件里就偏了 7200 mil，不是解析器 bug）。修复后重审：PCB1_1 0 条 DS 发现，15 项 DS 实测全部通过，这次是真的 0，不是检查没跑起来。
-- 6/8 层 KiCad 真板引擎运行（2026-12-11，用户批准后首次运行）：6 层 STM32H7 板角色表与模板一致（SIG/GND/SIG/SIG/PWR/SIG），309 个换层事件，缝合 A 85 / B 224 / C 0；8 层 Zynq 板 1 层 UNKNOWN、3 层 UNUSED_DECLARED，471 个换层事件，缝合 A 0 / B 405 / C 66。数字已钉进 `tests/test_kicad_6l8l.py` 的精确断言，解析器改动让数字漂移会响亮失败。8 层板角色识别不如 6 层干净是如实记录：系统按规则报 unknown 而不是强行归类。
+- BSD 板回流验证（摩托车盲区监测板，MP1584EN + AMS1117-3.3，外部真板离线审计，非嘉立创 GUI 真机轮次）：M5“完整回流”的主张在这块板上**不成立**——LDO 回流确实断开（2.04 mm 地缺口），buck 电感压在参考平面分割线上（66.7%）；顺带定位并修复了 3 个引擎缺陷（带续流二极管的 buck 被误判成 boost、约束单型号匹配漏了真实 BOM 后缀、雷达模组焊盘在源文件里就偏了 7200 mil，不是解析器 bug）。修复后重审：PCB1_1 0 条 DS 发现，15 项 DS 实测全部通过，这次是真的 0，不是检查没跑起来。
+- 6/8 层 KiCad 板引擎离线首跑（2026-12-11，用户批准后首次运行；无人工层功能真值、无嘉立创 6/8 层真板验证）：6 层 STM32H7 板角色表与模板一致（SIG/GND/SIG/SIG/PWR/SIG），309 个换层事件，缝合 A 85 / B 224 / C 0；8 层 Zynq 板 1 层 UNKNOWN、3 层 UNUSED_DECLARED，471 个换层事件，缝合 A 0 / B 405 / C 66。数字已钉进 `tests/test_kicad_6l8l.py` 的精确断言，解析器改动让数字漂移会响亮失败。8 层板角色识别不如 6 层干净是如实记录：系统按规则报 unknown 而不是强行归类。
 
 ### 新增：原理图级检查 + BOM 门禁（投板前最后一道门）
 
@@ -93,7 +93,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **轻量投板签核 `tapeout-check`**：`.esch2` 与 `.epcb2` 位号一致性、外部 BOM 数量与位号一致性、CPL 贴片坐标与旋转角核对，三态退出码 `PASS=0 / FAIL=1 / UNMEASURED=2`，缺 CPL 判 `UNMEASURED` 而不是误判 `FAIL`。
 - **逐脚中文改板方案 `advise`**：基于真实体检数据逐脚给改板建议，默认纯离线规则，可选大模型增强，超时自动回退规则。
 - **可视化红线报告 `report`**：零依赖 SVG/HTML 诊断报告，可双击打开；支持 `--compare-after` 生成整改前后对比视图。
-- **多厂商大模型横向评测 `eval-models`**：12 家 OpenAI 兼容厂商预设，同一提交、同一 3 套真实工程、8 项结构化任务横评，已实测 Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL。
+- **多厂商大模型横向评测 `eval-models`**：10 家 OpenAI 兼容厂商预设，同一提交、同一 3 套真实工程、8 项结构化任务横评（缺省只测当前 `.env` 单 endpoint），已实测 Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL。
 - **`.epro2` 规范解包**：云端导出的 `.epro2` 一键转为标准 `.eprj3` 目录，严格遵循官方 Y 轴翻转规范，默认自动脱敏。
 - **18 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
@@ -110,7 +110,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 python scripts/run_demo.py
 ```
 
-以下数据为本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `19.77s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、标脚、签核与报告）：
+以下数据为历史实测：本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `19.77s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、标脚、签核与报告）：
 
 | 样本板 | validate | M1 冲突 (`before→after`) | M1 标脚 (`rules`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | `tapeout-check` | 各步耗时 s (`val/aud/silk/rep`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -120,7 +120,7 @@ python scripts/run_demo.py
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
-> Linux 离线复测（最新，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致；与 Windows `19.77s` 的差值来自环境（是否跑 `lceda-pro validate`）与机器性能，并非口径变化。
+> Linux 离线复测（历史，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致；与 Windows `19.77s` 的差值来自环境（是否跑 `lceda-pro validate`）与机器性能，并非口径变化。
 
 ### Faulty vs Fixed 对照板验证（`examples/faulty-vs-fixed/`）
 
@@ -142,12 +142,12 @@ python scripts/run_demo.py
 | 第 6 轮 | 多层板真机：叠层、角色表、换层、人工标注、KiCad | 叠层逐层一致（林海主控板 `JLC04161H-7628`，62.447 mil）；角色表 28/28 一致；换层事件 86/86 一致；人工标注 4/4 通过；KiCad 在 Windows 与 Linux 结果逐项一致 |
 | 第 7 轮 | Studio Phase 2 双向联动 + 三项修复复测 | 隔离板 M1 预演 33 条，应用 33/33 `APPLIED_VERIFIED`（350 ms），重读零偏差，冲突 29→0；桥接 SSH 断开后仍存活（WMI 派生，Session 0），重启后 7 个快照全恢复，预演板子 ID 盖章后提交入队成功 |
 
-### 补充验证：BSD 板回流与 6/8 层真板引擎运行
+### 补充验证：BSD 板回流（离线审计）与 6/8 层 KiCad 离线首跑
 
 | 验证 | 做法 | 结论 |
 | :--- | :--- | :--- |
 | BSD 板回流验证 | 摩托车盲区监测板（MP1584EN → 5V → AMS1117-3.3 → 3.3V），59 器件 / 785 走线，实测 M5 回流 | “完整回流”不成立：LDO 回流断开（2.04 mm 地缺口），buck 电感跨参考平面分割（66.7%，独立网格复核 70.9%）；M5 报告 7 条 WARN、0 条 ERROR，不谎称完整 |
-| 6/8 层真板引擎运行 | 6 层 STM32H7 板 + 8 层 Zynq 板，KiCad 解析后跑同一套角色识别、换层分析与缝合判断（2026-12-11，用户批准） | 6 层：角色表与模板一致，309 事件，缝合 A 85 / B 224 / C 0；8 层：1 层 UNKNOWN、3 层 UNUSED_DECLARED，471 事件，缝合 A 0 / B 405 / C 66；两测试通过（6.3s），数字钉进精确断言 |
+| 6/8 层 KiCad 离线首跑（无人工真值） | 6 层 STM32H7 板 + 8 层 Zynq 板，KiCad 解析后跑同一套角色识别、换层分析与缝合判断（2026-12-11，用户批准） | 6 层：角色表与模板一致，309 事件，缝合 A 85 / B 224 / C 0；8 层：1 层 UNKNOWN、3 层 UNUSED_DECLARED，471 事件，缝合 A 0 / B 405 / C 66；两测试通过（6.3s），数字钉进精确断言 |
 
 > 能力边界（诚实写明）：Live Canvas 的 `lp_live_apply` RPC 在扩展 iframe 之外不可达（平台限制，已显式报 `RPC_UNAVAILABLE`）；提交超时、GUI 工作台 iframe 路径、大批量时序等仍有未验证项；M5 回流风险判断分三档——A 确定、B 潜在风险、C 无法判断，B/C 永不标为“违规”，也不输出“电气安全”结论。M6c 缝合规则已实现但暂无检查器调用；8 层板有 1 层角色 UNKNOWN，系统按规则报 unknown 而不是强行归类。宁可明确说无法判断，也不在缺依据时给错误的安全结论。Studio 联动日常使用需先在扩展管理器里重新导入新版 `.eext`，否则插件轮询器不在，收件箱那一圈走不通。
 
@@ -156,8 +156,8 @@ python scripts/run_demo.py
 ## 三、环境要求与快速安装
 
 - **Python**：3.10+（核心解析、体检、写回优化与 CLI 桥接**零第三方强制依赖**，仅依赖 Python 标准库即可运行）
-- **嘉立创 EDA 专业版桌面客户端**：V4.1.70 及以上（本地实测版本：`V4.1.128`）
-- **平台边界**：**LayoutPolish Studio / `.eext` 扩展需 Windows + 嘉立创 EDA V4.1.70+**；**CLI 核心（`audit` / `silkscreen --dry-run` / `report` / `pin-labels --vendor rules` / `tapeout-check`）可在 Linux 完全离线运行**，但 `validate` 与写回落盘校验需本机 `lceda-pro`（缺失时安全回滚并返回结构化 JSON + 安装提示）。
+- **嘉立创 EDA 专业版桌面客户端**：声称最低 V4.1.70；实机验证版本 `V4.1.123`（demo/API）与 `V4.1.128`（真板轮次）；其余版本未验证——低于 V4.1.70 时写回被版本门拒绝，未验证版本允许写回但 `doctor`/报告会警告。扩展 manifest 的 `engines.eda ^3.2.0` 是扩展 API 版本轴，与 EDA 产品版本是两条轴
+- **平台边界**：**LayoutPolish Studio / `.eext` 扩展需 Windows + 嘉立创 EDA（声称最低 V4.1.70，实机验证 V4.1.123/V4.1.128）**；**CLI 核心（`audit` / `silkscreen --dry-run` / `report` / `pin-labels --vendor rules` / `tapeout-check`）可在 Linux 完全离线运行**，但 `validate` 与写回落盘校验需本机 `lceda-pro`（缺失时安全回滚并返回结构化 JSON + 安装提示）。
 
 ```bash
 # 1. 克隆仓库
@@ -302,13 +302,13 @@ python -m layout_polish.cli audit samples/stm32f405_board --constraint-sheets bu
   - 暂不支持实时创建过孔：含 `create_vias` 的 Live 应用会在解析阶段被明确拒绝（请改用磁盘写回），绝不静默丢弃；每份 `canvas_ops` 带 `batch_id`（UUID）与 `pcb_uuid`，重试同一批次直接返回首次结果而不重放，跨板应用会被拒绝。
 - **居中浮动工作台与按需轻量桥接**：采用 `eda.sys_IFrame.openIFrame` 打开可调大小独立浮动弹窗（`Alt+Shift+L` 呼出，绝不关闭原生右侧面板），本地桥接采用按需轻量启停（无开机自启后台）并强制 `X-LayoutPolish-Token` 鉴权与 `Origin` 白名单；执行 `python scripts/build_eext.py --no-refresh-logo` 打包为 `dist/layout-polish-agent_v0.9.0.eext`，在嘉立创 EDA 专业版「设置 → 扩展 → 扩展管理器 → 导入扩展文件 (.eext)」导入（勾选「允许外部交互」与「显示在顶部菜单」）即可使用。
 
-### 多厂商大模型横向兼容评测（T6 · 12 家预设，已实测 2 家）
+### 多厂商大模型横向兼容评测（T6 · 10 家预设，已实测 2 家）
 
-仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models` / MCP 只读工具 `eval_models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，内置 **12 家**兼容 OpenAI 接口厂商预设（`Google-Gemini`、`DeepSeek`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`ByteDance-Doubao`、`MiniMax`、`SiliconFlow`、`OpenRouter`、`OpenAI`、`Groq`、`Ollama-Local`）：
+仓库内置 `scripts/eval_models.py`（及 CLI 子命令 `layout-polish eval-models` / MCP 只读工具 `eval_models`），在同一 Git Commit 与固定 3 套 `.eprj3` 真实工程上执行 **8 项结构化 JSON 评测任务**（覆盖 M1 排针语义标脚、M4 隐式差分对与运放去误报、M5 模拟/功率功能域标注、M3/M5 整改摘要），通过确定性校验器核查 Schema 合法性、关键字段命中率、防幻觉校验与耗时，内置 **10 家**兼容 OpenAI 接口厂商预设（以代码 `DEFAULT_VENDOR_PRESETS` 为唯一事实源：`Google-Gemini`、`DeepSeek`、`OpenAI`、`Alibaba-Qwen`、`Zhipu-GLM`、`Moonshot-Kimi`、`SiliconFlow`、`OpenRouter`、`Ollama-Local`、`vLLM-Local`）。缺省只测当前 `.env` 单 endpoint；逐厂商运行须显式指定，未配置的厂商记 SKIPPED、不计入兼容结论，预设存在不等于兼容已验证：
 
 - 最新实测对比表：[docs/benchmarks/multi_model_eval.md](./docs/benchmarks/multi_model_eval.md)
 - 零密钥脱敏原始日志：[docs/benchmarks/multi_model_eval_log.json](./docs/benchmarks/multi_model_eval_log.json)
-- **已实测 2 家**（其余 10 家待配 Key / 本地 Ollama）：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 10 家预设均已在对比表中标明待配环境变量，离线 12 家 mock 回归已通过。
+- **已实测 2 家**（其余 8 家未实测；多模型复测按计划延期约一个月）：`Google-Gemini`（`gemini-3.5-flash-lite`）**8/8 PASS**（Schema 100%、关键命中率 96.9%、防幻觉 100%、平均 5840 ms）；`DeepSeek`（`deepseek-chat`）**7/8 PARTIAL**（Schema 100%、关键命中率 98.2%、防幻觉 88%、平均 1369 ms，因 1 项误将 `VBUS1/VBUS2` 归入模拟网触发防幻觉拦截）；其余 8 家预设在对比表中标明未实测；离线 mock 回归只证明评测管线可跑，不证明厂商兼容。
 
 ---
 
@@ -333,11 +333,11 @@ Remove-Item Env:LAYOUT_POLISH_OFFLINE_ONLY -ErrorAction SilentlyContinue; Remove
 python -m unittest discover -s tests -v
 ```
 
-最新离线全量（`36c49d36`，Linux 云端 VM、无 `lceda-pro`）：**646 个测试全过（skipped=14），约 519s**，demo 约 `16.4s`，三板 M1 `13→0 / 19→0 / 29→0`、标脚 `40/40、14/14、8/8` 与第二节一致，2 层板输出逐字节零回归。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行（见第二节补充验证），缺批准时自动 skip。
+离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。历史实测数字（`36c49d36` 时 646 tests、skipped=14）只代表当时提交，不冒充当前 HEAD；当前数字以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 网表 100% 匹配；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 `40/40` 排针无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 命名网表与 PCB 焊盘网络逐项一致（该样本内比对口径，见 CLAIMS）；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 `40/40` 排针无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 `14/14` 接口引脚标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除运放误报；M5 检出 `25` 条告警与 `54` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 `8/8` 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 检出 `17` 条告警与 `70` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，四项归零（`0/0/0/0`），`format validate` 均为 `0` 错误 |
@@ -347,13 +347,15 @@ python -m unittest discover -s tests -v
 
 ## 六、目标验收表
 
-完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)，覆盖 M1–M5 检出与写回、Live Canvas 事务与回滚、选择性修复逐条验证、多层板叠层/角色/换层、Studio 联动回写、以及 demo 一键复现的通过标准。验收数字以本节与第二节的实测表为准，不写没有跑过的数据。
+完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)，覆盖 M1–M5 检出与写回、Live Canvas 事务与回滚、选择性修复逐条验证、多层板叠层/角色/换层、Studio 联动回写、以及 demo 一键复现的通过标准。验收数字以本节与第二节的实测表为准，不写没有跑过的数据；每条关键声称的证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)，真板证据清单与哈希见 [evidence/](./evidence/README.md)。
 
 ---
 
 ## 七、项目知识库与工程文档
 
 - 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
+- 声称—证据对照表：[docs/CLAIMS.md](./docs/CLAIMS.md)；真板证据包：[evidence/README.md](./evidence/README.md)
+- 隐私说明：[docs/PRIVACY.md](./docs/PRIVACY.md)；升级路径：[docs/UPGRADE.md](./docs/UPGRADE.md)（侧载 `.eext` 无自动更新，手动重导入）
 - 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
 - M2/M3/M5 误报抽查报告：[docs/benchmarks/false_positive_audit.md](./docs/benchmarks/false_positive_audit.md)
 - AI 协作规则与按需工作流技能：[AGENTS.md](./AGENTS.md) 与 `.agents/`
