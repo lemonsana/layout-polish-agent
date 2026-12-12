@@ -417,6 +417,8 @@ def collect_findings(
         constraint_sheets=constraint_sheets,
     )
     for issue in ground.issues:
+        if issue.finding_source == "summary_only":
+            continue
         fixable = issue.code in M5_VIA_ISSUE_CODES
         anchor = issue.designator or issue.net_name or ""
         _add(Finding(

@@ -34,6 +34,9 @@ class GroundIssue:
     # information / intent unknown, never a deterministic violation.
     alert_class: str = ""
     requires_human_review: bool = False
+    # "finding" = canonical detail; "summary_only" = audit-text mirror of a
+    # structured split/domain item and must not become another Finding.
+    finding_source: str = "finding"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -65,6 +68,7 @@ class GroundIssue:
             out["alert_class"] = self.alert_class
         if self.requires_human_review:
             out["requires_human_review"] = True
+        out["finding_source"] = self.finding_source
         return out
 
 

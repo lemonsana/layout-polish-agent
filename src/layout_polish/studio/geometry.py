@@ -253,7 +253,7 @@ def _build_overlays(
                     "designator": dm.analog_item,
                 }
             )
-        for idx, gi in enumerate(ground_audit.issues[:40]):
+        for idx, gi in enumerate([i for i in ground_audit.issues if i.finding_source != "summary_only"][:40]):
             # Avoid duplicating split crossings already emitted above when they share coords/title
             overlays.append(
                 {

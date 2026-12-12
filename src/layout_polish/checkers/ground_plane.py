@@ -68,7 +68,19 @@ class GroundAuditSummary:
             "cross_ground_domain_count": sum(1 for c in self.split_crossings if c.kind == "CROSS_GROUND_DOMAIN"),
             "domain_mixing_count": len(self.domain_mixing),
             "issue_count": len(self.issues),
-            "error_count": sum(1 for i in self.issues if i.severity == "ERROR"),
+            "summary_only_issue_count": sum(
+                1 for i in self.issues if i.finding_source == "summary_only"
+            ),
+            "finding_issue_count": (
+                sum(1 for i in self.issues if i.finding_source != "summary_only")
+                + len(self.split_crossings) + len(self.domain_mixing)
+            ),
+            "error_count": (
+                sum(1 for i in self.issues
+                    if i.finding_source != "summary_only" and i.severity == "ERROR")
+                + sum(1 for c in self.split_crossings if c.severity == "ERROR")
+                + sum(1 for d in self.domain_mixing if d.severity == "ERROR")
+            ),
             "power_modules": [m.to_dict() for m in self.power_modules],
             "split_crossings": [c.to_dict() for c in self.split_crossings[:25]],
             "domain_mixing": [d.to_dict() for d in self.domain_mixing[:20]],
@@ -402,6 +414,7 @@ def check_ground_system(
                 y_mil=sc.y_mil,
                 layer_id=sc.layer_id,
                 net_name=sc.net_name,
+                finding_source="summary_only",
             )
         )
 
@@ -425,6 +438,7 @@ def check_ground_system(
                     y_mil=dm.y_mil,
                     designator=dm.analog_item if dm.analog_kind == "COMPONENT" else dm.power_module,
                     net_name=dm.analog_item if dm.analog_kind == "TRACK" else "",
+                    finding_source="summary_only",
                 )
             )
 
