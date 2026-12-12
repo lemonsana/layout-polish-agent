@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UploadCloud } from "lucide-react";
 import { studioApi } from "./api/client";
 import { ContextDrawer } from "./components/ContextDrawer";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
-import { SettingsModal } from "./components/SettingsModal";
+import { SystemPanel } from "./components/SystemPanel";
+import { clamp01, useSpringDriver } from "./lib/motion";
 import type {
   ApplyResponse,
   BoardAudit,
@@ -32,6 +33,10 @@ const OPT_COMMAND_LABELS: Record<OptCommand, string> = {
   chamfer: "45° 倒角",
   "gnd-vias": "补打地过孔",
 };
+
+const DRAWER_W = 308;
+const DRAWER_OMEGA_OPEN = 13;
+const DRAWER_OMEGA_CLOSE = 20;
 
 function formatPreviewBanner(command: OptCommand, diff: DiffMeta): string {
   const s = diff.summary;
@@ -140,6 +145,22 @@ export function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const drawerSpring = useSpringDriver(drawerOpen ? DRAWER_W : 0, DRAWER_OMEGA_OPEN, (value) => {
+    const el = drawerRef.current;
+    if (!el) return;
+    el.style.width = `${value.toFixed(2)}px`;
+    el.style.opacity = String(clamp01(value / 120));
+  });
+
+  useEffect(() => {
+    drawerSpring.current?.setTarget(
+      drawerOpen ? DRAWER_W : 0,
+      drawerOpen ? DRAWER_OMEGA_OPEN : DRAWER_OMEGA_CLOSE
+    );
+  }, [drawerOpen, drawerSpring]);
+
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [validateNotice, setValidateNotice] = useState<string | null>(null);
@@ -651,21 +672,23 @@ export function App() {
       {/* Razor-thin top progress indicator when busy */}
       {busy && (
         <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-[2px] overflow-hidden bg-white/10">
-          <div className="h-full w-1/3 animate-pulse bg-amber-400" />
+          <div className="lp-busy-bar h-full w-1/3 bg-amber-400" />
         </div>
       )}
 
       {/* Floating error toast */}
       {bannerError && (
-        <div className="studio-glass fixed left-1/2 top-3 z-50 flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
-          <span className="truncate">{bannerError}</span>
-          <button
-            type="button"
-            onClick={() => setBannerError(null)}
-            className="shrink-0 font-medium underline"
-          >
-            关闭
-          </button>
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-50 flex justify-center px-4">
+          <div className="studio-glass lp-toast pointer-events-auto flex max-w-lg items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
+            <span className="truncate">{bannerError}</span>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              className="shrink-0 font-medium underline"
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 
@@ -698,7 +721,7 @@ export function App() {
 
       {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
       <aside className="pointer-events-auto absolute bottom-3 left-3 top-3 z-30 flex items-stretch">
-        <div className="studio-glass flex h-full rounded-2xl transition-all duration-200">
+        <div className="studio-glass flex h-full rounded-2xl">
           <FloatingRail
             activeTab={activeTab}
             drawerOpen={drawerOpen}
@@ -706,18 +729,12 @@ export function App() {
             onSelectTab={handleSelectRailTab}
             onOpenFolder={() => void handleOpenFolder()}
             onImportEpro2={() => void handleImportEpro2Click()}
-            onOpenSettings={() => setSettingsOpen(true)}
             theme={theme}
             onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            bridgeOnline={bridgeOnline}
             issueCount={issueCount}
           />
 
-          <div
-            className={`shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-out ${
-              drawerOpen ? "w-[308px] opacity-100" : "w-0 opacity-0"
-            }`}
-          >
+          <div ref={drawerRef} className="shrink-0 overflow-hidden">
           <ContextDrawer
             open={drawerOpen}
             activeTab={activeTab}
@@ -771,11 +788,12 @@ export function App() {
         </div>
       </aside>
 
-      <SettingsModal
+      <SystemPanel
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onOpenChange={setSettingsOpen}
         models={models}
         onRefreshModels={loadModels}
+        bridgeOnline={bridgeOnline}
       />
 
       {dragOver && (
