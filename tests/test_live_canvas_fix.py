@@ -362,10 +362,14 @@ class TestStudioPhase2LinkJs(unittest.TestCase):
     # beginCommandGroup counts measured before the Phase 2 change
     # (2026-12-10): the new code reuses the existing apply entry point
     # and must not add another command-group implementation.
+    # Exact mention counts.  +2 per copy since Live Sync: the read-only
+    # capability probe names beginCommandGroup (key + typeof check); it
+    # is not an apply implementation.  Any further increase means a
+    # second apply path appeared and must be reviewed.
     BEGIN_COMMAND_GROUP_COUNTS = {
-        "app.js": 8,
-        "dist/index.js": 7,
-        "iframe/index.html": 8,
+        "app.js": 10,
+        "dist/index.js": 9,
+        "iframe/index.html": 10,
     }
 
     def setUp(self) -> None:

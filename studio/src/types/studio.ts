@@ -706,3 +706,45 @@ export interface AssemblyExportResponse {
   report_url: string;
   download_url: string;
 }
+
+export interface LiveSyncSession {
+  session_id: string;
+  document_uuid: string;
+  project_id: string;
+  title: string;
+  pcb_title: string;
+  client_version: string;
+  capabilities: Record<string, boolean>;
+  connected: boolean;
+  age_seconds: number;
+  connected_at: number;
+  last_seen_at: number;
+  last_push_at: number | null;
+  snapshot_count: number;
+  last_result: Record<string, unknown> | null;
+}
+
+export interface LiveSyncCommand {
+  command_id: string;
+  session_id: string;
+  // Read-only queue only; canvas writes go through the mailbox + token.
+  kind: "navigate" | "capture_snapshot";
+  payload: Record<string, unknown>;
+  created_at: number;
+  status: "pending" | "dispatched" | "succeeded" | "failed" | "expired";
+  dispatched_at: number | null;
+  completed_at: number | null;
+  result: Record<string, unknown> | null;
+  error: string;
+}
+
+export interface LiveSyncStatusResponse {
+  ok: boolean;
+  write_policy: string;
+  allowed_command_kinds: string[];
+  connected: boolean;
+  active_session: LiveSyncSession | null;
+  sessions: LiveSyncSession[];
+  pending_commands: number;
+  recent_commands: LiveSyncCommand[];
+}

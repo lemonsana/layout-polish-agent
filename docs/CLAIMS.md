@@ -39,3 +39,4 @@
 | audit CI 门禁 `--fail-on error/warn` 退出码 0/1/2/3 | 自动测试 | 默认 none 恒 0；2=参数/环境错误，3=解析失败 |
 | SMT 基础库平替节省估算（`smt-cost`/`analyze_smt_cost`） | 样本 + 自动测试 | 3 样本实测：stm32/current 各 1 组可直替（估算省 ¥20/组）、usb 0 组；目录为 2026-12-07 静态快照、非实时立创数据，输出含 `catalog_snapshot_date`/provenance；条件组不计节省；换料前人工核实库别/封装/引脚 |
 | 焊接装配位号图（`assembly`/`generate_assembly_drawing`） | 自动测试 | 离线零外链 SVG/HTML、底面镜像位号正向、1 脚标记、分组清单；可视化辅助，非生产签核，未真机打印验证 |
+| Live Sync 只读队列 + 写回委托 mailbox | 自动测试，**真机待验证** | `tests/test_studio_live_sync.py`：写指令 manager/HTTP 双层拒绝、裸 command 拒绝、未登记批次/无令牌拒绝、登记批次+令牌只进 mailbox 队列；插件三份副本无 sync-apply 执行路径。真机联动（推送→状态→重抓）未在本环境验证 |

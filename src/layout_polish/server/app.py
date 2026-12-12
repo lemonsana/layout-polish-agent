@@ -8,6 +8,7 @@ origins, so arbitrary web pages cannot drive write-back operations.
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
@@ -100,6 +101,7 @@ from layout_polish.server.live_snapshot import (
     is_valid_snapshot_id,
 )
 from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
+from layout_polish.server.live_sync import LiveSyncManager
 from layout_polish.server.live_state import LiveStateStore
 from layout_polish.verification import verification_scope as _verification_scope
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
@@ -172,6 +174,9 @@ class BridgeBackend:
             base_dir=self.live_snapshots.base_dir,
             snapshot_getter=self.live_snapshots.get,
         )
+        # Live Sync session registry + READ-ONLY command queue
+        # (navigate/capture only; writes delegate to the mailbox).
+        self.live_sync = LiveSyncManager()
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
         self.examples_cache_dir = (
             Path(examples_cache_dir) if examples_cache_dir is not None else None)
@@ -264,6 +269,19 @@ class BridgeBackend:
         # stale True.
         resp = {"ok": True, **snap.to_public_dict()}
         snap.already_exists = False
+        raw_sid = str(payload.get("session_id") or snap.active_pcb_uuid or "").strip()
+        if raw_sid and (payload.get("session_id") or payload.get("client_version")
+                        or payload.get("capabilities")):
+            self.live_sync.record_pushed_snapshot(
+                session_id=raw_sid,
+                project_id=str(resp["project_ref"]),
+                title=snap.active_pcb_title or snap.project_name,
+                document_uuid=snap.active_pcb_uuid,
+                meta={
+                    "client_version": payload.get("client_version"),
+                    "capabilities": payload.get("capabilities"),
+                },
+            )
         return resp
 
     def list_live_snapshots(self) -> dict[str, Any]:
@@ -2163,6 +2181,162 @@ class BridgeBackend:
             "download_url": f"/reports/{token}?download=1",
         }
 
+    # ---- Live Sync (read-only queue; writes via mailbox+token) ----------
+    def live_sync_status(self, session_id: str | None = None) -> dict[str, Any]:
+        return self.live_sync.get_status(session_id=session_id)
+
+    def live_sync_register(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.live_sync.register_session(payload)
+
+    def live_sync_push(self, payload: dict[str, Any]) -> dict[str, Any]:
+        snap_payload = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else payload
+        snap_res = self.upload_live_snapshot(snap_payload)
+        sess = self.live_sync.record_pushed_snapshot(
+            session_id=str(payload.get("session_id") or snap_res.get("active_pcb_uuid")
+                           or snap_res.get("project_ref") or ""),
+            project_id=str(snap_res["project_ref"]),
+            title=str(snap_res.get("active_pcb_title") or snap_res.get("project_name") or "LivePCB"),
+            document_uuid=str(snap_res.get("active_pcb_uuid") or ""),
+            meta={
+                "client_version": payload.get("client_version") or snap_payload.get("client_version"),
+                "capabilities": payload.get("capabilities") or snap_payload.get("capabilities"),
+            },
+        )
+        return {
+            "ok": True,
+            "project_id": snap_res["project_ref"],
+            "project_ref": snap_res["project_ref"],
+            "snapshot": snap_res,
+            "session": sess,
+        }
+
+    def live_sync_poll(
+        self,
+        session_id: str | None,
+        *,
+        wait_ms: int = 0,
+        session_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        return self.live_sync.poll_commands(sid, wait_ms=wait_ms, session_meta=session_meta)
+
+    def live_sync_navigate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            x = float(payload["x"])
+            y = float(payload["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("navigate 需要合法的数值坐标 x, y") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("navigate 坐标必须为有限数值")
+        cmd_payload = {
+            "x": round(x, 3),
+            "y": round(y, 3),
+            "designator": str(payload.get("designator") or ""),
+            "label": str(payload.get("label") or ""),
+        }
+        session_id = str(payload.get("session_id") or "").strip() or None
+        cmd = self.live_sync.enqueue_command(
+            kind="navigate", payload=cmd_payload, session_id=session_id)
+        wait_ms = int(payload.get("wait_ms") or 0)
+        latest = self.live_sync.get_command(cmd.command_id, wait_ms=wait_ms) or cmd
+        return {"ok": True, "command": latest.to_dict()}
+
+    def live_sync_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Canvas write via Live Sync: delegates to the mailbox.
+
+        The sync queue never carries writes.  The caller must supply a
+        preview-stamped ``canvas_ops`` (registered batch + payload hash),
+        its ``execution_token`` and a ``request_id``; all mailbox gates
+        (batch registry, token, freeze, audit, plugin confirmation)
+        apply exactly as for POST /api/live/link/apply.  A bare
+        command name (branch behaviour: preview-then-apply with no
+        token) is refused.
+        """
+        canvas_ops = payload.get("canvas_ops")
+        if not isinstance(canvas_ops, dict):
+            raise ValueError(
+                "WRITE_COMMAND_REFUSED: Live Sync 不接受裸 command 写回；"
+                "请先预演并传入带 execution_token 的 canvas_ops，"
+                "写回只走 mailbox + 执行令牌（POST /api/live/link/apply）"
+            )
+        request_id = str(payload.get("request_id") or "").strip()
+        if not request_id:
+            raise ValueError("live sync apply 需要 request_id（32 位小写十六进制）")
+        pcb_uuid = str(payload.get("pcb_uuid") or canvas_ops.get("pcb_uuid") or "").strip()
+        if not pcb_uuid:
+            session_id = str(payload.get("session_id") or "").strip() or None
+            st = self.live_sync.get_status(session_id=session_id)
+            active = st.get("active_session") or {}
+            pcb_uuid = str(active.get("document_uuid") or "").strip()
+        if not pcb_uuid:
+            raise ValueError("live sync apply 需要 pcb_uuid（或已连接会话的 document_uuid）")
+        mailbox_payload = {
+            "request_id": request_id,
+            "kind": "apply",
+            "pcb_uuid": pcb_uuid,
+            "snapshot_id": str(payload.get("snapshot_id")
+                               or canvas_ops.get("snapshot_id") or ""),
+            "canvas_ops": canvas_ops,
+            "execution_token": str(payload.get("execution_token")
+                                   or canvas_ops.get("execution_token") or ""),
+            "command": str(payload.get("command") or canvas_ops.get("command") or ""),
+        }
+        res = self.live_link_submit_apply(mailbox_payload)
+        return {
+            "ok": bool(res.get("ok")),
+            "write_path": "mailbox+execution-token",
+            "request": res.get("request"),
+            **({"error": res["error"], "error_code": res.get("error_code")}
+               if not res.get("ok") else {}),
+        }
+
+    def live_sync_request_capture(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "").strip() or None
+        cmd = self.live_sync.enqueue_command(
+            kind="capture_snapshot", payload={}, session_id=session_id)
+        wait_ms = int(payload.get("wait_ms") or 0)
+        latest = self.live_sync.get_command(cmd.command_id, wait_ms=wait_ms) or cmd
+        return {"ok": True, "command": latest.to_dict()}
+
+    def live_sync_result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        command_id = str(payload.get("command_id") or "").strip()
+        if not command_id:
+            raise ValueError("command_id 不能为空")
+        ok_flag = bool(payload.get("ok", True))
+        res_data = dict(payload.get("result") or {}) if isinstance(payload.get("result"), dict) else {}
+        session_id = str(payload.get("session_id") or "").strip() or None
+        snap_payload = payload.get("snapshot_payload")
+        if isinstance(snap_payload, dict):
+            snap_res = self.upload_live_snapshot(snap_payload)
+            self.live_sync.record_pushed_snapshot(
+                session_id=session_id or str(snap_res.get("active_pcb_uuid")
+                                              or snap_res.get("project_ref") or ""),
+                project_id=str(snap_res["project_ref"]),
+                title=str(snap_res.get("active_pcb_title")
+                          or snap_res.get("project_name") or "LivePCB"),
+                document_uuid=str(snap_res.get("active_pcb_uuid") or ""),
+            )
+            res_data["after_project_ref"] = snap_res["project_ref"]
+            res_data["after_snapshot"] = snap_res
+        return self.live_sync.submit_result(
+            command_id=command_id,
+            ok=ok_flag,
+            result=res_data,
+            error=str(payload.get("error") or ""),
+            session_id=session_id,
+        )
+
+    def live_sync_get_command(self, command_id: str | None, *, wait_ms: int = 0) -> dict[str, Any]:
+        cid = (command_id or "").strip()
+        if not cid:
+            raise ValueError("command_id 不能为空")
+        cmd = self.live_sync.get_command(cid, wait_ms=wait_ms)
+        if cmd is None:
+            raise ValueError(f"未找到指令：{cid}")
+        return {"ok": True, "command": cmd.to_dict()}
+
     def studio_examples(self) -> dict[str, Any]:
         """GET /api/studio/examples — bundled three + six opt-in
         downloadable boards with local status. Offline, no download."""
@@ -2538,6 +2712,28 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_studio_geometry()
         elif path == "/api/studio/snapshots":
             self._handle_studio_snapshots()
+        elif path == "/api/live/sync/status":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            sid = (qs.get("session_id") or [""])[0] or None
+            self._dispatch(lambda: self._backend.live_sync_status(sid))
+        elif path == "/api/live/sync/poll":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            sid = (qs.get("session_id") or [""])[0] or None
+            wait_raw = (qs.get("wait_ms") or ["0"])[0]
+            self._dispatch(lambda: self._backend.live_sync_poll(
+                sid, wait_ms=int(wait_raw or 0)))
+        elif path == "/api/live/sync/command":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            cid = (qs.get("command_id") or [""])[0] or None
+            wait_raw = (qs.get("wait_ms") or ["0"])[0]
+            self._dispatch(lambda: self._backend.live_sync_get_command(
+                cid, wait_ms=int(wait_raw or 0)))
         elif path == "/api/studio/smt-cost":
             if not self._token_ok():
                 return
@@ -2639,6 +2835,17 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
             "/api/studio/smt-cost": lambda: self._backend.studio_smt_cost(payload),
             "/api/studio/assembly-export": lambda: self._backend.studio_assembly_export(payload),
+            "/api/live/sync/register": lambda: self._backend.live_sync_register(payload),
+            "/api/live/sync/push": lambda: self._backend.live_sync_push(payload),
+            "/api/live/sync/poll": lambda: self._backend.live_sync_poll(
+                str(payload.get("session_id") or "") or None,
+                wait_ms=int(payload.get("wait_ms") or 0),
+                session_meta=payload,
+            ),
+            "/api/live/sync/navigate": lambda: self._backend.live_sync_navigate(payload),
+            "/api/live/sync/apply": lambda: self._backend.live_sync_apply(payload),
+            "/api/live/sync/request-capture": lambda: self._backend.live_sync_request_capture(payload),
+            "/api/live/sync/result": lambda: self._backend.live_sync_result(payload),
             "/api/studio/examples/fetch": lambda: self._backend.studio_examples_fetch(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),
@@ -2671,7 +2878,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
         max_body_bytes = (
             self._backend.live_snapshots.max_upload_bytes
-            if path in ("/api/live/snapshot", "/api/studio/import-epro2")
+            if path in ("/api/live/snapshot", "/api/live/sync/push",
+                        "/api/live/sync/result", "/api/studio/import-epro2")
             else DEFAULT_MAX_POST_BYTES
         )
         try:

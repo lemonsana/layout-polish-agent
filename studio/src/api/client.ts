@@ -8,6 +8,8 @@ import type {
   LiveLinkResult,
   LiveLinkSubmitResponse,
   LivePush,
+  LiveSyncCommand,
+  LiveSyncStatusResponse,
   ModelVendor,
   OptCommand,
   PreviewResponse,
@@ -436,6 +438,35 @@ class StudioApiClient {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  }
+
+  // ---- Live Sync (read-only queue; writes stay on the mailbox) ----
+
+  async getLiveSyncStatus(sessionId?: string | null): Promise<LiveSyncStatusResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.request(`/api/live/sync/status${qs}`);
+  }
+
+  async liveSyncRequestCapture(
+    sessionId?: string | null,
+    waitMs = 6000
+  ): Promise<{ ok: boolean; command: LiveSyncCommand }> {
+    return this.request("/api/live/sync/request-capture", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(sessionId ? { session_id: sessionId } : {}),
+        wait_ms: waitMs,
+      }),
+    });
+  }
+
+  async getLiveSyncCommand(
+    commandId: string,
+    waitMs = 0
+  ): Promise<{ ok: boolean; command: LiveSyncCommand }> {
+    const qs = new URLSearchParams({ command_id: commandId });
+    if (waitMs > 0) qs.set("wait_ms", String(waitMs));
+    return this.request(`/api/live/sync/command?${qs.toString()}`);
   }
 
   async getLiveLinkResult(requestId: string): Promise<LiveLinkResult> {

@@ -2545,6 +2545,17 @@
         project_name: (ctx && ctx.projectName) || (state.project && state.project.activeProjectName) || "",
         pcb_title: (ctx && ctx.pcbName) || (state.project && state.project.activePcbName) || "",
       });
+      try {
+        await apiRequest("/api/live/sync/register", "POST", {
+          session_id: pcbUuid,
+          document_uuid: pcbUuid,
+          title: (ctx && (ctx.pcbName || ctx.projectName)) || "",
+          pcb_title: (ctx && ctx.pcbName) || "",
+          client_version: "0.9.0",
+          capabilities: probeLiveCapabilities(),
+        });
+      } catch (_) {}
+      startLiveSyncPoller();
       if (snap && snap.already_exists) {
         toast("该画布已在 Studio 中，无需重复推送（live:" + snapshotId + "）", "ok");
       } else {
@@ -2703,11 +2714,148 @@
     }
   }
 
+
+  // ---- Live Sync read-only command poller ----
+  // The server queue carries ONLY navigate / capture_snapshot.  Any
+  // other kind (including apply_canvas_ops) is reported failed and
+  // NEVER executed here: canvas writes go through the mailbox above
+  // (preview batch + execution token + human confirmation).
+  let liveSyncPollTimer = null;
+  let liveSyncPollBusy = false;
+  let liveSyncBackoffMs = 2000;
+  const LIVE_SYNC_MAX_BACKOFF_MS = 30000;
+
+  function probeLiveCapabilities() {
+    const edaApi = getEda();
+    return {
+      rebuildAllCopperRegions: Boolean(
+        edaApi && edaApi.pcb_PrimitivePour &&
+        typeof edaApi.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+      ),
+      navigateToCoordinates: Boolean(
+        edaApi && edaApi.pcb_Document &&
+        typeof edaApi.pcb_Document.navigateToCoordinates === "function"
+      ),
+      beginCommandGroup: Boolean(
+        edaApi && edaApi.pcb_Document &&
+        typeof edaApi.pcb_Document.beginCommandGroup === "function"
+      ),
+    };
+  }
+
+  async function executeLiveSyncCommand(cmd, sessionId) {
+    const kind = cmd && cmd.kind;
+    const payload = (cmd && cmd.payload) || {};
+    try {
+      let resPayload = {};
+      if (kind === "navigate") {
+        resPayload = await LiveCanvasBridge.navigate(Number(payload.x), Number(payload.y));
+        if (!resPayload || !resPayload.ok) throw new Error("画布跳转未生效");
+      } else if (kind === "capture_snapshot") {
+        const pushed = await pushCurrentCanvasToStudio();
+        if (!pushed || !pushed.ok) {
+          throw new Error((pushed && pushed.error) || "画布抓取推送失败");
+        }
+        resPayload = {
+          captured: true,
+          snapshot_id: pushed.snapshot_id || "",
+          after_project_ref: pushed.snapshot_id ? "live:" + pushed.snapshot_id : "",
+        };
+      } else {
+        throw new Error(
+          "WRITE_COMMAND_REFUSED: Live Sync 只执行只读指令，拒绝执行 " + String(kind) +
+          "；画布写回只走 mailbox + 执行令牌"
+        );
+      }
+      await apiRequest("/api/live/sync/result", "POST", {
+        command_id: cmd.command_id,
+        session_id: sessionId,
+        ok: true,
+        result: resPayload,
+      });
+    } catch (cmdErr) {
+      try {
+        await apiRequest("/api/live/sync/result", "POST", {
+          command_id: cmd.command_id,
+          session_id: sessionId,
+          ok: false,
+          error: cmdErr && cmdErr.message ? cmdErr.message : String(cmdErr),
+        });
+      } catch (_) {}
+    }
+  }
+
+  function scheduleLiveSyncPoll(delayMs) {
+    if (liveSyncPollTimer !== null) {
+      try { clearTimeout(liveSyncPollTimer); } catch (_) {}
+      liveSyncPollTimer = null;
+    }
+    liveSyncPollTimer = setTimeout(runLiveSyncPoll, Math.max(200, delayMs || 500));
+  }
+
+  async function runLiveSyncPoll() {
+    liveSyncPollTimer = null;
+    if (liveSyncPollBusy) {
+      scheduleLiveSyncPoll(1500);
+      return;
+    }
+    if (!LiveCanvasBridge.isAvailable() || !isLiveProject(state.project)) {
+      scheduleLiveSyncPoll(3000);
+      return;
+    }
+    liveSyncPollBusy = true;
+    try {
+      const ctx = await LiveCanvasBridge.getContext();
+      const pcbUuid = (ctx && ctx.pcbUuid) || "";
+      if (!ctx || !ctx.isPcbActive || !pcbUuid) {
+        liveSyncPollBusy = false;
+        scheduleLiveSyncPoll(3000);
+        return;
+      }
+      const res = await apiRequest("/api/live/sync/poll", "POST", {
+        session_id: pcbUuid,
+        document_uuid: pcbUuid,
+        title: (ctx && (ctx.pcbName || ctx.projectName)) || "",
+        pcb_title: (ctx && ctx.pcbName) || "",
+        client_version: "0.9.0",
+        capabilities: probeLiveCapabilities(),
+        wait_ms: 8000,
+      });
+      liveSyncBackoffMs = 2000;
+      const cmds = Array.isArray(res && res.commands) ? res.commands : [];
+      for (const cmd of cmds) {
+        await executeLiveSyncCommand(cmd, pcbUuid);
+      }
+      liveSyncPollBusy = false;
+      scheduleLiveSyncPoll(cmds.length > 0 ? 250 : 600);
+    } catch (_) {
+      liveSyncPollBusy = false;
+      const nextDelay = liveSyncBackoffMs;
+      liveSyncBackoffMs = Math.min(LIVE_SYNC_MAX_BACKOFF_MS, Math.round(liveSyncBackoffMs * 1.8));
+      scheduleLiveSyncPoll(nextDelay);
+    }
+  }
+
+  function startLiveSyncPoller() {
+    if (liveSyncPollTimer !== null || liveSyncPollBusy) return;
+    if (!LiveCanvasBridge.isAvailable()) return;
+    scheduleLiveSyncPoll(400);
+  }
+
+  function stopLiveSyncPoller() {
+    if (liveSyncPollTimer !== null) {
+      try { clearTimeout(liveSyncPollTimer); } catch (_) {}
+      liveSyncPollTimer = null;
+    }
+  }
+
   function syncLiveLinkPoller() {
     if (isLiveProject(state.project) && LiveCanvasBridge.isAvailable()) {
       startLiveLinkPoller();
+      startLiveSyncPoller();
     } else {
       stopLiveLinkPoller();
+      stopLiveSyncPoller();
     }
   }
 

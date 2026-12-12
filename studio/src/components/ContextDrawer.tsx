@@ -21,6 +21,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { LiveSyncPanel } from "./LiveSyncPanel";
 import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
 import type {
@@ -32,6 +33,7 @@ import type {
   LayerVisibility,
   LiveLinkState,
   LivePush,
+  LiveSyncStatusResponse,
   ModelVendor,
   ModuleId,
   OptCommand,
@@ -102,6 +104,11 @@ interface ContextDrawerProps {
   validateNotice?: string | null;
   busy: boolean;
   projectLoaded: boolean;
+  liveSyncStatus?: LiveSyncStatusResponse | null;
+  liveSyncBusy?: boolean;
+  onRefreshLiveSync?: () => void;
+  onLoadLiveCanvas?: (projectId: string) => void;
+  onRequestLiveCapture?: () => void;
 }
 
 const LAYER_ITEMS: Array<{
@@ -280,6 +287,11 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   validateNotice,
   busy,
   projectLoaded,
+  liveSyncStatus = null,
+  liveSyncBusy = false,
+  onRefreshLiveSync,
+  onLoadLiveCanvas,
+  onRequestLiveCapture,
 }) => {
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
@@ -583,6 +595,19 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               </div>
             )}
           </div>
+
+          {/* Live Sync 只读会话状态（加载/重抓）；写回在下方联动区走
+              mailbox + 执行令牌 + 插件确认。 */}
+          {onRefreshLiveSync && onLoadLiveCanvas && onRequestLiveCapture && (
+            <LiveSyncPanel
+              status={liveSyncStatus}
+              busy={liveSyncBusy}
+              activeProject={selectedProject}
+              onRefresh={onRefreshLiveSync}
+              onLoadLiveCanvas={onLoadLiveCanvas}
+              onRequestCapture={onRequestLiveCapture}
+            />
+          )}
 
           {/* Live Canvas 联动（Studio Phase 2）：加载嘉立创推送的画布快照，
               并把预演结果应用回画布 / 在画布中定位告警。 */}

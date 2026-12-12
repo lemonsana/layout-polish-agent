@@ -13,6 +13,7 @@ import type {
   ChatPendingAction,
   DiffMeta,
   LayerVisibility,
+  LiveSyncStatusResponse,
   ModelVendor,
   ModuleId,
   OptCommand,
@@ -162,6 +163,8 @@ export function App() {
   }, [drawerOpen, drawerSpring]);
 
   const [busy, setBusy] = useState(false);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<LiveSyncStatusResponse | null>(null);
+  const [liveSyncBusy, setLiveSyncBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [validateNotice, setValidateNotice] = useState<string | null>(null);
 
@@ -270,6 +273,56 @@ export function App() {
       cancelled = true;
     };
   }, [loadBoard, loadModels]);
+
+  const refreshLiveSync = useCallback(async () => {
+    try {
+      setLiveSyncStatus(await studioApi.getLiveSyncStatus());
+    } catch {
+      // keep silent when offline
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!bridgeOnline) return;
+    void refreshLiveSync();
+    const id = window.setInterval(() => {
+      void refreshLiveSync();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [bridgeOnline, refreshLiveSync]);
+
+  const handleLoadLiveCanvas = async (projectRef: string) => {
+    if (!projectRef) return;
+    setSelectedProject(projectRef);
+    setSelectedSnapshot(null);
+    await loadBoard(projectRef, null, null);
+  };
+
+  const handleRequestLiveCapture = async () => {
+    setLiveSyncBusy(true);
+    setBannerError(null);
+    try {
+      const res = await studioApi.liveSyncRequestCapture(
+        liveSyncStatus?.active_session?.session_id,
+        8000
+      );
+      let cmd = res.command;
+      if (cmd.status === "pending" || cmd.status === "dispatched") {
+        cmd = (await studioApi.getLiveSyncCommand(cmd.command_id, 6000)).command;
+      }
+      await refreshLiveSync();
+      const afterRef = String(cmd.result?.after_project_ref || "");
+      if (cmd.status === "failed") {
+        setBannerError(cmd.error || "嘉立创画布抓取失败");
+      } else if (afterRef) {
+        await handleLoadLiveCanvas(afterRef);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveSyncBusy(false);
+    }
+  };
 
   const handleSelectRailTab = (tab: RailTab) => {
     if (drawerOpen && activeTab === tab) {
@@ -784,6 +837,11 @@ export function App() {
             validateNotice={validateNotice}
             busy={busy}
             projectLoaded={Boolean(selectedProject)}
+            liveSyncStatus={liveSyncStatus}
+            liveSyncBusy={liveSyncBusy}
+            onRefreshLiveSync={() => void refreshLiveSync()}
+            onLoadLiveCanvas={(id) => void handleLoadLiveCanvas(id)}
+            onRequestLiveCapture={() => void handleRequestLiveCapture()}
           />
           </div>
         </div>

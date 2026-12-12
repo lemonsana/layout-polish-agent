@@ -137,6 +137,8 @@ async function testDist() {
       handshakeBridgeToken: async () => true,
       startLiveLinkPoller: () => {},
       stopLiveLinkPoller: () => {},
+      startLiveSyncPoller: () => {},
+      stopLiveSyncPoller: () => {},
       toast: () => {},
       errMsg: (e) => String(e && e.message ? e.message : e),
     });
