@@ -85,12 +85,14 @@ class FetchResult:
 
     mpn: str
     lcsc: str | None
-    status: str  # "downloaded" | "not_found"
+    # "downloaded" | "not_found" | "egress_unconfirmed" (zero requests)
+    status: str
     pdf_url: str | None = None
     pdf_path: str | None = None
     text_path: str | None = None
     attempts: list[FetchAttempt] = field(default_factory=list)
     note: str = ""
+    egress_manifest: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -195,12 +197,42 @@ def extract_text(pdf_path: Path, text_path: Path) -> bool:
     return proc.returncode == 0 and text_path.is_file()
 
 
+def outbound_destinations(mpn: str, lcsc: str | None = None) -> list[str]:
+    """Origins a fetch would contact (identifiers only in paths)."""
+    dests = ["https://www.st.com", "https://www.ti.com"]
+    if lcsc:
+        dests.insert(0, "https://www.lcsc.com")
+    return dests
+
+
+def onsite_egress_manifest(items: list[str], *,
+                           destinations: list[str],
+                           project_fingerprint: str = "no-project") -> dict:
+    """User-visible manifest: exact identifiers locally, audit-safe."""
+    from layout_polish.egress import build_manifest
+    return build_manifest(
+        purpose="onsite_datasheet_fetch",
+        destination_origin=destinations[0] if destinations else "",
+        destinations=destinations,
+        vendor="LCSC/ST/TI",
+        model="datasheet",
+        project_fingerprint=project_fingerprint,
+        counts={"parts": len(items)},
+        items=items,
+    )
+
+
 def fetch_datasheet(
     mpn: str,
     *,
     lcsc: str | None = None,
     work_dir: str | Path,
     http_get: HttpGetter | None = None,
+    allow_outbound: bool = False,
+    egress_confirmation_ids=None,
+    audit_log=None,
+    entrypoint: str = "onsite",
+    project_fingerprint: str = "no-project",
 ) -> FetchResult:
     """Locate and download one chip's datasheet PDF (+ extracted text).
 
@@ -209,10 +241,45 @@ def fetch_datasheet(
     (see module docstring) rather than attempted. Returns a FetchResult;
     on failure ``status == "not_found"`` and no sheet is ever produced.
     """
+    injected = http_get is not None
     http_get = http_get or default_http_get
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     result = FetchResult(mpn=mpn, lcsc=lcsc, status="not_found")
+    # Local cache first: a previously downloaded datasheet needs no egress.
+    cached_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", mpn.lower()) + ".pdf"
+    cached_pdf = work_dir / cached_name
+    if cached_pdf.is_file() and cached_pdf.stat().st_size > 0:
+        text_path = work_dir / (cached_name + ".txt")
+        result.status = "downloaded"
+        result.pdf_path = str(cached_pdf)
+        result.text_path = str(text_path) if text_path.is_file() else None
+        result.attempts.append(FetchAttempt(
+            source="local-cache", detail="cached datasheet reused; zero requests",
+            ok=True))
+        result.note = "Local cache hit; no outbound query was made."
+        return result
+    if not injected:
+        # P1-14: real outbound queries need confirmation / explicit
+        # authorization.  Only the part identifier leaves; never project
+        # name, designators, quantities or BOM combination.
+        from layout_polish.egress import authorize_egress
+        items = [mpn] + ([lcsc] if lcsc else [])
+        manifest = onsite_egress_manifest(
+            items, destinations=outbound_destinations(mpn, lcsc),
+            project_fingerprint=project_fingerprint)
+        result.egress_manifest = manifest
+        decision = authorize_egress(
+            manifest, explicit=bool(allow_outbound),
+            confirmation_ids=egress_confirmation_ids,
+            entrypoint=entrypoint, audit_log=audit_log)
+        if not decision["allowed"]:
+            result.status = "egress_unconfirmed"
+            result.note = (
+                "Outbound datasheet query not confirmed: zero requests sent. "
+                "Review the egress manifest (identifiers + domains), then "
+                "confirm or pass explicit authorization.")
+            return result
     pdf_url: str | None = None
 
     if lcsc:

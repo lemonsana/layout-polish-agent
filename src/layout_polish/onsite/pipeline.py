@@ -23,7 +23,14 @@ from layout_polish.onsite.extract import (
     validate_extracted_sheet,
     write_sheet,
 )
-from layout_polish.onsite.fetch import FetchResult, fetch_datasheet
+from layout_polish.egress import authorize_egress
+from layout_polish.execution_token import fingerprint_paths
+from layout_polish.onsite.fetch import (
+    FetchResult,
+    fetch_datasheet,
+    onsite_egress_manifest,
+    outbound_destinations,
+)
 from layout_polish.onsite.identify import BoardInventory, identify_project
 from layout_polish.parser.eprj3_loader import Eprj3Project
 
@@ -55,7 +62,12 @@ def run_onsite(
     store: ConstraintSheetStore | None = None,
     work_dir: str | Path,
     out_dir: str | Path,
-    do_fetch: bool = True,
+    do_fetch: bool = False,
+    allow_outbound: bool = False,
+    egress_confirmation_ids=None,
+    audit_log=None,
+    entrypoint: str = "onsite",
+    http_get=None,
 ) -> dict:
     """Run identify + fetch for a project; scaffold extraction work orders.
 
@@ -83,10 +95,39 @@ def run_onsite(
                 entry["designators"].append(
                     f"{board.board_title}:{chip.designator}"
                 )
+    # P1-14: plan is local-only by default.  The egress manifest lists
+    # the exact identifiers + domains a fetch WOULD query; fetching
+    # requires confirmation / explicit authorization, and queries carry
+    # identifiers only (never project/designators/quantities/BOM combo).
+    models_sorted = sorted(by_model)
+    destinations: list[str] = []
+    for model in models_sorted:
+        for dest in outbound_destinations(model):
+            if dest not in destinations:
+                destinations.append(dest)
+    fingerprint = fingerprint_paths(
+        [pcb.pcb_path for pcb in getattr(project, "pcbs", [])]) \
+        if getattr(project, "pcbs", None) else "no-project"
+    manifest = onsite_egress_manifest(
+        models_sorted, destinations=destinations,
+        project_fingerprint=fingerprint) if models_sorted else None
+    fetch_authorized = False
+    if do_fetch and manifest is not None and http_get is None:
+        decision = authorize_egress(
+            manifest, explicit=bool(allow_outbound),
+            confirmation_ids=egress_confirmation_ids,
+            entrypoint=entrypoint, audit_log=audit_log)
+        fetch_authorized = bool(decision["allowed"])
+    elif do_fetch:
+        fetch_authorized = True  # injected transport = no real egress
     plan: dict = {
         "inventory": inventory.to_dict(),
         "out_dir": str(out_dir),
         "models": [],
+        "egress_manifest": manifest,
+        "egress_confirmation_required": bool(
+            do_fetch and manifest is not None and not fetch_authorized),
+        "fetch_requested": bool(do_fetch),
     }
     for model in sorted(by_model):
         entry = by_model[model]
@@ -98,9 +139,17 @@ def run_onsite(
             "work_order": None,
             "status": "pending",
         }
-        if do_fetch:
+        if do_fetch and not fetch_authorized:
+            item["status"] = "pending-egress-confirmation"
+            item["note"] = ("Outbound query not confirmed: zero requests sent. "
+                            "Confirm the egress manifest or pass explicit "
+                            "authorization, then re-run with fetch enabled.")
+        elif do_fetch:
             fetch: FetchResult = fetch_datasheet(
-                model, work_dir=work_dir / model.lower().replace(" ", "_")
+                model, work_dir=work_dir / model.lower().replace(" ", "_"),
+                http_get=http_get, allow_outbound=True,
+                audit_log=audit_log, entrypoint=entrypoint,
+                project_fingerprint=fingerprint,
             )
             item["fetch"] = fetch.to_dict()
             if fetch.status == "downloaded":

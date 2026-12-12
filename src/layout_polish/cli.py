@@ -269,15 +269,25 @@ def cmd_constraint_sheets(args: argparse.Namespace) -> int:
                 store=store,
                 work_dir=args.work_dir,
                 out_dir=args.out_dir,
-                do_fetch=not args.no_fetch,
+                do_fetch=bool(getattr(args, "fetch", False)) and not args.no_fetch,
+                allow_outbound=bool(getattr(args, "allow_outbound", False)),
+                audit_log=AuditLog(),
+                entrypoint="cli",
             )
             _emit(plan, args.out)
-            return 0
+            return 2 if plan.get("egress_confirmation_required") else 0
         if action == "fetch":
             result = fetch_datasheet(
-                args.mpn, lcsc=args.lcsc, work_dir=args.work_dir
+                args.mpn, lcsc=args.lcsc, work_dir=args.work_dir,
+                allow_outbound=bool(getattr(args, "allow_outbound", False)),
+                audit_log=AuditLog(), entrypoint="cli",
             )
-            _emit(result.to_dict(), args.out)
+            payload = result.to_dict()
+            if result.status == "egress_unconfirmed":
+                payload["egress_confirmation_required"] = True
+            _emit(payload, args.out)
+            if result.status == "egress_unconfirmed":
+                return 2
             return 0 if result.status == "downloaded" else 1
         if action == "scaffold":
             order = scaffold_work_order(
@@ -907,17 +917,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cs_list.add_argument("project", help=".eprj3 目录或单个 .epcb2 文件路径（.epro2 需先 unpack）")
     p_cs_list.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：用哪组单子判断已有覆盖（默认不查单子）")
     p_cs_list.add_argument("--out", default=None, help="将 JSON 库存保存到文件")
-    p_cs_plan = p_cs_sub.add_parser("plan", help="对缺失单子的每个型号拉取数据手册并生成提取工作单（不写单子本身）")
+    p_cs_plan = p_cs_sub.add_parser("plan", help="本地识别缺失单子并列出出境清单（默认零外联；--fetch --allow-outbound 才拉取数据手册）")
     p_cs_plan.add_argument("project", help=".eprj3 目录路径")
     p_cs_plan.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：已有单子来源（默认 bundled）")
     p_cs_plan.add_argument("--work-dir", required=True, help="数据手册与工作单的缓存目录（不在仓库内）")
     p_cs_plan.add_argument("--out-dir", required=True, help="生成的单子输出目录（供 --constraint-sheets 使用）")
-    p_cs_plan.add_argument("--no-fetch", action="store_true", help="只识别不拉取数据手册")
+    p_cs_plan.add_argument("--fetch", action="store_true", help="请求拉取数据手册（仍需 --allow-outbound 显式授权，否则只出清单零请求）")
+    p_cs_plan.add_argument("--allow-outbound", action="store_true", help="显式授权向 LCSC/ST/TI 查询清单中的型号标识（不含工程名/位号/数量/BOM 组合）")
+    p_cs_plan.add_argument("--no-fetch", action="store_true", help="只识别不拉取数据手册（默认行为，兼容保留）")
     p_cs_plan.add_argument("--out", default=None, help="将 JSON 计划保存到文件")
     p_cs_fetch = p_cs_sub.add_parser("fetch", help="拉取单个型号的数据手册 PDF（+ pdftotext 文本）")
     p_cs_fetch.add_argument("--mpn", required=True, help="型号，如 STM32F405RGT6")
     p_cs_fetch.add_argument("--lcsc", default=None, help="可选：LCSC 编号，如 C123456")
     p_cs_fetch.add_argument("--work-dir", required=True, help="缓存目录")
+    p_cs_fetch.add_argument("--allow-outbound", action="store_true", help="显式授权向 LCSC/ST/TI 查询该型号标识（默认未授权只出清单零请求）")
     p_cs_fetch.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
     p_cs_scaf = p_cs_sub.add_parser("scaffold", help="为单个芯片生成提取工作单（按 SOP.md 五站法）")
     p_cs_scaf.add_argument("--mpn", required=True, help="型号")
