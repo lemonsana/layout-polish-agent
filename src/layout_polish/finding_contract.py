@@ -70,6 +70,9 @@ _RULE_SEMANTICS: dict[tuple[str, str], tuple[str, str, tuple[str, ...], bool]] =
     ("PARSER", "NET_NAME_UNRESOLVED"): ("D", "unknown", ("未解析/冲突的 numeric net 以合成身份保留；基于 net 名的语义检查对这些网受限，M3/M4/M5 零命中不等于无问题",), True),
     ("PARSER", "SILKSCREEN_NOT_CONVERTED"): ("D", "unknown", ("KiCad 丝印文本未转换，M1 不适用；M1 零命中不等于丝印无冲突",), True),
     ("RECOGNITION", "UNRECOGNIZED_OBJECT"): ("D", "unknown", ("启发式未识别不等于对象不存在或无风险",), True),
+    ("PARSER", "NO_AUDITABLE_OBJECTS"): ("D", "unknown", ("板上无可审计对象，零命中不等于审计通过",), True),
+    ("PARSER", "SILKSCREEN_COVERAGE_UNKNOWN"): ("D", "unknown", ("无可见位号丝印可审计（可能有意隐藏或未转换），M1 零命中不等于丝印无冲突",), True),
+    ("PARSER", "BOARD_OUTLINE_UNKNOWN"): ("D", "unknown", ("无板框数据，丝印出板/边距无法判定，零命中不等于在板内",), True),
 }
 
 _SEVERITY_BY_CLASS = {"A": "ERROR", "B": "WARN", "C": "WARN", "D": "WARN"}

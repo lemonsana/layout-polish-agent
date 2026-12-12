@@ -660,6 +660,65 @@ def collect_findings(
             location={"pcb_title": pcb.title},
             requires_human_review=True,
         ))
+    # --- Coverage honesty (UNKNOWN discipline): missing input data must
+    # surface as D-class, never as a silently clean module.  Same pattern
+    # as NET_NAME_UNRESOLVED / SILKSCREEN_NOT_CONVERTED above.
+    if not (pcb.components or pcb.tracks or pcb.pours or pcb.vias):
+        _add(Finding(
+            finding_id="PARSER:NO_AUDITABLE_OBJECTS",
+            module="PARSER", rule="NO_AUDITABLE_OBJECTS",
+            target_ids=(pcb.title,),
+            title="无可审计对象：审计未实际运行",
+            detail=("板模型中无器件、走线、铺铜或过孔，M1–M5 均无对象可查；"
+                    "零命中不等于审计通过，请确认工程文件是否完整解析"),
+            severity="WARN", fixable=False,
+            unfixable_reason="输入数据缺失，需人工确认工程文件完整性",
+            before_state={"components": 0, "tracks": 0, "pours": 0, "vias": 0},
+            pcb_title=pcb.title,
+            evidence={"source": "rules"},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
+    elif (pcb.components and silk_report.total_visible == 0
+          and not silkscreen_coverage.get("degraded")):
+        # Components exist but no visible designator silkscreen was
+        # audited (hidden by design, absent, or unconverted without a
+        # parser coverage flag): M1 silence must not read as "no silk
+        # conflicts".  KiCad boards with counted silk candidates already
+        # carry SILKSCREEN_NOT_CONVERTED and are not double-reported.
+        _add(Finding(
+            finding_id="PARSER:SILKSCREEN_COVERAGE_UNKNOWN",
+            module="PARSER", rule="SILKSCREEN_COVERAGE_UNKNOWN",
+            target_ids=(pcb.title,),
+            title="无可见位号丝印可审计：M1 覆盖未知",
+            detail=(f"板上有 {len(pcb.components)} 个器件，但无可见位号丝印进入 M1 审计"
+                    "（可能有意隐藏、源文件无丝印或未转换）；"
+                    "M1 零命中不等于丝印无冲突"),
+            severity="WARN", fixable=False,
+            unfixable_reason="丝印覆盖信息不足，需人工确认是隐藏设计还是数据缺失",
+            before_state={"components": len(pcb.components),
+                          "visible_designators": 0},
+            pcb_title=pcb.title,
+            evidence={"source": "rules"},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
+    if silk_report.total_visible > 0 and not pcb.board_outline:
+        _add(Finding(
+            finding_id="PARSER:BOARD_OUTLINE_UNKNOWN",
+            module="PARSER", rule="BOARD_OUTLINE_UNKNOWN",
+            target_ids=(pcb.title,),
+            title="无板框数据：丝印出板判定未知",
+            detail=("板模型无板框（board_outline 为空），M1 无法判定丝印是否出板/距边过近；"
+                    "OUT_OF_BOARD 零命中不等于丝印在板内"),
+            severity="WARN", fixable=False,
+            unfixable_reason="板框数据缺失，需人工核对源文件板框",
+            before_state={"visible_designators": silk_report.total_visible},
+            pcb_title=pcb.title,
+            evidence={"source": "rules"},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
     if critical_loss:
         _add(Finding(
             finding_id="PARSER:KICAD_PARSE_LOSS",
