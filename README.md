@@ -1,16 +1,36 @@
-# LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
+# LayoutPolish Agent｜嘉立创 EDA 打板前审查与丝印整改
 
-打板前，先找出压焊盘的丝印、去耦走线顺序和差分线长问题。用自然语言制定整改计划，预演后再确认写回。
+> AI Agent 赛道 · `#嘉立创EDA AI生态热身赛` · [CI 运行记录](https://github.com/lemonsana/layout-polish-agent/actions/workflows/ci.yml)
 
-**先跑三块样板**　克隆仓库后，在根目录运行 `python scripts/run_demo.py`。无需 API Key，脚本使用规则引擎，不修改原板。打开 `out/demo/usb_hub_board_report.html`，查看 USB HUB 的 29 处丝印冲突和两组差分线长告警。预演结果见 `out/demo/demo_summary.json`。
+在已有的 `.eprj3` 工程里，定位丝印冲突、去耦拓扑、差分线长和参考地跨缝问题。Studio 把整改建议按风险排序，点击证据可回到板上对应位置。写回前可以逐项核对变化。
+
+**同一块 USB HUB，用户允许改多少，结果就有多不同。**
+
+| 操作 | 样板实测 | 怎么核对 |
+|---|---|---|
+| 只读体检 | DP2/DM2 长度差 8.757 mm，超出当前 2 mm 阈值 6.757 mm | 查看报告的差分对明细；这是几何测量，不是通信失效判定 |
+| 只调整 R1、C1 的丝印 | 冲突 29 → 27，移动 2 个位号 | 临时副本写回后重读，其他位号、走线和过孔不变 |
+| 全板丝印重排预演 | 冲突 29 → 0，移动 33 个位号 | 查看 `demo_summary.json` 的 `silkscreen` 字段，不写回原板 |
+
+### 先跑只读示例
+
+安装 Python 3.10+ 后运行以下命令。无需 API Key 或第三方 Python 包，未安装嘉立创 CLI 也能运行。
+
+```bash
+git clone https://github.com/lemonsana/layout-polish-agent.git
+cd layout-polish-agent
+python scripts/run_demo.py --skip-validate
+```
+
+用浏览器打开 `out/demo/usb_hub_board_report.html`。要复现第二行，在 Windows 项目根目录运行 `python -m pip install ".[studio]"`，然后运行 `python -m layout_polish.cli studio --project samples/usb_hub_board`。在「AI 副驾驶」输入：
+
+> 先检查，只改 R1、C1 的丝印，不动走线，其他问题只给建议
+
+停在预演即可查看逐项差异。实际写回请使用工程副本，并启动嘉立创 EDA 专业版。中文范围限制由本地规则解析；模型可参与语义识别与建议生成，几何数值由代码计算。
 
 [三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md)
 
-> **参赛话题**：`#嘉立创EDA AI生态热身赛`
-> **参赛赛道**：AI Agent 赛道（独立 CLI Agent + **18 工具** MCP Server + 多厂商大模型兼容）
-> **大模型评测**：10 家 OpenAI 兼容预设（以代码 `DEFAULT_VENDOR_PRESETS` 为唯一事实源），**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 8 家未实测，不计入兼容结论，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）
-> **技术底座**：原生解析/写回嘉立创 `.eprj3` 工程文件（`.esch2` / `.epcb2`）+ 嘉立创 EDA 专业版内置 CLI（`lceda-pro` 声称最低 V4.1.70；实机验证 V4.1.123 与 V4.1.128，其他版本未验证，`doctor` 会给出兼容矩阵与警告）
-> **新增**：**多层板（2–8 层）叠层感知体检** + **KiCad 工程只读解析** + **选择性修复** + **Studio 与插件双向联动** + **ECO Diff 视图** + **数据手册约束单** + **M5 回流风险 A/B/C 分级**，证据等级分开写：4 层真板与 Live Canvas/Studio 联动经真机（V4.1.128）验证；6/8 层为 KiCad 离线首跑、无人工层功能真值；ECO Diff 与约束单为离线实现+自动测试，未接 Studio 修复流程/未做真机验证的部分如实标注，见第二节与 [docs/CLAIMS.md](./docs/CLAIMS.md)。
+可通过 Studio、嘉立创插件、CLI 或 **18 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。
 
 ---
 
