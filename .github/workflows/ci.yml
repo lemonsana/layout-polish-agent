@@ -14,10 +14,11 @@ jobs:
     timeout-minutes: 40
     env:
       LAYOUT_POLISH_OFFLINE_ONLY: "1"
+      PYTHONUTF8: "1"
       PYTHONPATH: src
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Evidence pack hashes and schema
