@@ -174,3 +174,37 @@ class TestP13LlmGate(unittest.TestCase):
             {e.pos_net, e.neg_net} == {"PA12", "PA11"}
             for e in result.excluded_analog_pairs
         ))
+
+
+class TestP14Recognition(unittest.TestCase):
+    def test_unrecognized_inventory_fixtures(self):
+        from pathlib import Path
+
+        from layout_polish.checkers.power_graph import is_decoupling_cap
+        from layout_polish.checkers.recognition import build_recognition_coverage
+        from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel
+
+        def comp(des, nets, attrs=None):
+            pads = [PadWorld(des, des, f"{des}p{i}", str(i + 1), net, 1, i * 100.0, 0, 40, 40)
+                    for i, net in enumerate(nets)]
+            return ComponentItem(des, des, "", 1, 0, 0, 0, attrs or {}, pads)
+
+        comps = {
+            "C1": comp("C1", ["VCORE", "GND"]),                    # atypical power net
+            "C2": comp("C2", ["+3V3", "GND"], {"Value": "DNP"}),  # DNP cap
+            "K1": comp("K1", ["+3V3", "GND"], {"Description": "ceramic capacitor"}),
+            "U9": comp("U9", ["+5V", "GND", "SW_X", "+3V3"],
+                       {"Description": "USB connector socket"}),  # connector as U
+            "U10": comp("U10", ["+5V", "GND", "SW_X", "+3V3"],
+                        {"Name": "MP1584ENX"}),                   # unknown suffix
+        }
+        pcb = PcbModel(Path("x"), "fixture", components=comps,
+                       nets=["VCORE", "GND", "+3V3", "+5V", "SW_X"])
+        cov = build_recognition_coverage(pcb, None, [], {})
+        ids = {u["id"] for u in cov["unrecognized"]}
+        self.assertTrue({"VCORE", "C1", "C2", "K1", "U9", "U10"} <= ids)
+        self.assertEqual(cov["nets"]["unrecognized"] + cov["components"]["unrecognized"],
+                         len(cov["unrecognized"]))
+        self.assertFalse(is_decoupling_cap(comps["C2"])[0])  # DNP not evidence
+        dnp = next(u for u in cov["unrecognized"] if u["id"] == "C2")
+        self.assertTrue(dnp["dnp"])

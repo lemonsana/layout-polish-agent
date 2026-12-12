@@ -498,6 +498,23 @@ def collect_findings(
                       "y_mil": getattr(mix, "y_mil", None)},
         ))
 
+    for item in (ground.recognition_coverage or {}).get("unrecognized", []):
+        _add(Finding(
+            finding_id=f"RECOGNITION:UNRECOGNIZED_OBJECT:{item.get('kind')}:{item.get('id')}",
+            module="RECOGNITION", rule="UNRECOGNIZED_OBJECT",
+            target_ids=(str(item.get("id")),),
+            title="疑似对象未被启发式识别",
+            detail=f"{item.get('id')}：{item.get('reason')}",
+            severity="WARN", fixable=False,
+            unfixable_reason="识别信息不足，需人工确认对象类型/装配状态",
+            before_state={"recognition": item}, pcb_title=pcb.title,
+            evidence={"source": "rules", "recognition": item},
+            location={"pcb_title": pcb.title, "x_mil": item.get("x_mil"),
+                      "y_mil": item.get("y_mil"), "layer_id": item.get("layer_id"),
+                      "designator": item.get("id") if item.get("kind") == "component" else "",
+                      "net_name": item.get("id") if item.get("kind") == "net" else ""},
+        ))
+
     return FindingCollection(
         findings=findings,
         pcb_title=pcb.title,

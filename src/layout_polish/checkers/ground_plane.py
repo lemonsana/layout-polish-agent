@@ -53,6 +53,7 @@ class GroundAuditSummary:
     domain_zones: dict[str, dict[str, Any]] = field(default_factory=dict)
     semantic_source: str = "rules"
     notices: list[str] = field(default_factory=list)
+    recognition_coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +88,7 @@ class GroundAuditSummary:
             "issues": [i.to_dict() for i in self.issues[:30]],
             "domain_zones": self.domain_zones,
             "notices": list(self.notices),
+            "recognition_coverage": dict(self.recognition_coverage),
         }
 
 
@@ -459,4 +461,5 @@ def check_ground_system(
         domain_zones=domain_zones,
         semantic_source=semantics.source,
         notices=list(semantics.notices) + ([n] if (n := dispatch_note(_mdispatch)) else []),
+        recognition_coverage=dict(semantics.recognition_coverage),
     )

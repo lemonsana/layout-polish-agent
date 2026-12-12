@@ -28,6 +28,7 @@ from layout_polish.agent.semantic import (
     extract_json_object,
 )
 from layout_polish.checkers.power_graph import GND_NET_RE, MIL_TO_MM, POWER_NET_RE
+from layout_polish.checkers.recognition import build_recognition_coverage, is_dnp
 from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel
 from layout_polish.parser.esch2_loader import SchComponent, SchematicModel
 
@@ -205,6 +206,8 @@ def _find_associated_caps(
     same_block: list[tuple[float, str]] = []
     nearby: list[tuple[float, str]] = []
     for des, comp in comp_by_des.items():
+        if is_dnp(comp, schematic.get_component(des) if schematic else None):
+            continue  # DNP cap is not return/decoupling evidence
         pair = _cap_nets(comp)
         if pair is None or pair[0] != target_net:
             continue
@@ -250,6 +253,8 @@ def _detect_power_modules(
         model, blob, block = _comp_blob(comp, sc)
         if _REGULATOR_EXCLUDE_RE.search(blob):
             continue
+        if re.search(r"(connector|socket|header|receptacle|连接器|插座|排针|端子)", blob, re.I):
+            continue  # connector masquerading as U/IC: coverage D, not a module
 
         low = blob.lower()
         # Gather pin semantics
@@ -650,4 +655,5 @@ def infer_domain_semantics(
         source=source,
         notices=notices,
         adjudications=adjudications,
+        recognition_coverage=build_recognition_coverage(pcb, schematic, modules, domains),
     )
