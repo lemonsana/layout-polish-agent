@@ -417,11 +417,16 @@ class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
         if not node:
             self.skipTest("node not available")
         extractor = ROOT / "tests" / "extract_live_apply_fix3.py"
+        # encoding pinned: text=True alone decodes with the locale
+        # codec (GBK on Chinese Windows), which chokes on the UTF-8
+        # output and leaves stdout/stderr as None.
         ext = subprocess.run(
             [sys.executable, str(extractor)],
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
         self.assertEqual(ext.returncode, 0, ext.stdout + ext.stderr)
@@ -431,6 +436,8 @@ class TestLiveCanvasFix3NodeSuite(unittest.TestCase):
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

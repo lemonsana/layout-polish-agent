@@ -666,7 +666,7 @@ class TestCli(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out.read_text())["mpn"], "TEST123")
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["mpn"], "TEST123")
             sheet_path = Path(tmp) / "sheet.json"
             sheet_path.write_text(json.dumps(_valid_sheet_dict()), encoding="utf-8")
             rc = main(
@@ -711,7 +711,7 @@ class TestCli(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
-            inventory = json.loads(out.read_text())
+            inventory = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(inventory["summary"]["chips_total"], 4)
             self.assertEqual(inventory["summary"]["missing_sheet"], 3)
 

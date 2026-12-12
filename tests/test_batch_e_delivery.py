@@ -50,6 +50,60 @@ class TestFrontendFreshness(unittest.TestCase):
     def test_current_tree_fresh(self) -> None:
         self.assertEqual(freshness.check(ROOT), [])
 
+    def test_collect_keys_use_posix_separators(self) -> None:
+        # Regression (2026-12-12 Windows run): _collect recorded
+        # str(relative_to) keys, i.e. backslashes on Windows, so the
+        # gate reported every manifest file missing.  Keys must be
+        # POSIX on every platform.
+        keys = freshness._collect(ROOT)
+        self.assertTrue(keys)
+        self.assertFalse([k for k in keys if "\\" in k])
+
+    def test_check_tolerates_backslash_manifest_keys(self) -> None:
+        # Simulate a manifest written by the pre-fix Windows --write:
+        # same files/hashes, backslash keys.  check() must not
+        # false-positive on separator style alone.
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in (
+                "studio/src/App.tsx", "studio/index.html", "studio/package.json",
+                "studio/vite.config.ts", "studio/tailwind.config.js",
+                "studio/postcss.config.js", "studio/tsconfig.json",
+                "src/layout_polish/server/static/index.html",
+                "src/layout_polish/server/static/app.js",
+                "src/layout_polish/server/static/renderers.js",
+                "src/layout_polish/server/static/style.css",
+                "src/layout_polish/studio/web_dist/index.html",
+                "src/layout_polish/studio/web_dist/assets/index-x.js",
+                "extensions/layout-polish-eext/extension.json",
+                "extensions/layout-polish-eext/dist/index.js",
+                "extensions/layout-polish-eext/iframe/index.html",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x\n", encoding="utf-8")
+            for rel in ("src/layout_polish/server/static/index.html",
+                        "src/layout_polish/server/static/app.js",
+                        "src/layout_polish/server/static/renderers.js",
+                        "src/layout_polish/server/static/style.css",
+                        "extensions/layout-polish-eext/iframe/index.html"):
+                shutil.copyfile(ROOT / rel, root / rel)
+            (root / "src/layout_polish/__init__.py").write_text("", encoding="utf-8")
+            shutil.copyfile(ROOT / "src/layout_polish/eext_pack.py",
+                            root / "src/layout_polish/eext_pack.py")
+            manifest_path = freshness.write_manifest(root)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"] = {
+                key.replace("/", "\\"): value
+                for key, value in manifest["files"].items()
+            }
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8", newline="\n")
+            self.assertEqual(freshness.check(root), [])
+
     def test_mutant_source_and_artifact_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

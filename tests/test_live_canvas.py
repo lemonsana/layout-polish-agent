@@ -686,6 +686,12 @@ class TestLiveSnapshotAndHttpApi(unittest.TestCase):
         fake_proc.poll.return_value = None
         fake_proc.pid = 12345
         with (
+            # Hermetic on Windows too: without this, _is_windows() is
+            # really True there and start_bridge_background takes the
+            # real WMI spawn path instead of the mocked Popen.
+            mock.patch(
+                "layout_polish.server.lifecycle._is_windows", return_value=False
+            ),
             mock.patch(
                 "layout_polish.server.lifecycle.bridge_status",
                 side_effect=[stale_status, fresh_status],

@@ -47,7 +47,10 @@ def _collect(root: Path) -> dict[str, str]:
     for pattern in (*SOURCE_GLOBS, *ARTIFACT_GLOBS):
         for path in sorted(root.glob(pattern)):
             if path.is_file() and "node_modules" not in path.parts:
-                rel = str(path.relative_to(root))
+                # POSIX separators always: the manifest is committed and
+                # checked cross-platform; str() would record backslashes
+                # on Windows and false-positive every file as missing.
+                rel = path.relative_to(root).as_posix()
                 files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return files
 
@@ -69,7 +72,12 @@ def check(root: Path = ROOT) -> list[str]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         return [f"{MANIFEST_NAME} invalid JSON: {exc}"]
-    recorded: dict[str, str] = manifest.get("files") or {}
+    # Tolerate a manifest written with Windows separators (pre-fix
+    # --write on Windows); keys are compared in POSIX form.
+    recorded: dict[str, str] = {
+        key.replace("\\", "/"): value
+        for key, value in (manifest.get("files") or {}).items()
+    }
     current = _collect(root)
     for rel in sorted(set(recorded) | set(current)):
         if rel not in recorded:

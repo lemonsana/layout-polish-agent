@@ -186,7 +186,9 @@ class TestResolveConstraintSheets(unittest.TestCase):
     def test_bad_path_fails_loudly_with_path_in_message(self) -> None:
         with self.assertRaises(ConstraintSheetError) as ctx:
             _resolve_constraint_sheets("/nonexistent/constraint-sheets-dir")
-        self.assertIn("/nonexistent/constraint-sheets-dir", str(ctx.exception))
+        # Windows renders the path with backslashes; compare in POSIX form.
+        self.assertIn("/nonexistent/constraint-sheets-dir",
+                      str(ctx.exception).replace("\\", "/"))
 
     def test_file_not_directory_fails(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
@@ -213,7 +215,8 @@ class TestCliFlagDefaultOff(unittest.TestCase):
         code, payload = _run_cli(["audit", "--constraint-sheets", "/nonexistent/sheets", str(STM32F405)])
         self.assertEqual(code, 1)
         self.assertFalse(payload.get("ok", True))
-        self.assertIn("/nonexistent/sheets", str(payload.get("error", "")))
+        self.assertIn("/nonexistent/sheets",
+                      str(payload.get("error", "")).replace("\\", "/"))
 
     def test_findings_default_and_bundled_identical_no_ds(self) -> None:
         code, default = _run_cli(["findings", str(STM32F405)])
