@@ -398,3 +398,10 @@
 - `LcedaCli.invoke_code_file` 恢复但保留今天 experimental gate（`LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1` 才可达 open/invoke/close）；本 VM 无 lceda-pro，live DRC **pending-live**，`test_drc_and_rollback.py` 9 项 mock 测试过、1 项 live 整测 skip。
 - CLI：四写回命令 `--verify-drc`（门禁失败退出 1）；`audit --fail-on none/error/warn` + 退出码 0/1/2（参数/环境）/3（解析失败），默认行为不变。
 - 未接：selective-fix 多批次事务未接 DRC 门禁（需单独设计批次级快照语义），列为后续；MCP/Studio 未暴露 `--verify-drc`。
+
+## 可信度计划（2026-12-13 夜 · 本地提交未推送）
+
+- 起点 `30f1e9a`（856 tests OK skipped=18）→ 终点 `8fd8e4b` + 本综合提交（951 tests，skipped=19，expected failures=5）。提交链：`e51c08c` manifest 扩至 29 板（4L×10/6L×10/8L×9，下载校验、许可核查、层数直读，全部 default_download=false，零设计文件入仓）→ `a8206e7` KiCad numeric-net 解析修复（19 板语义层打开：M3 0→102、M4 0→152、层 UNKNOWN 28/110→3/110；无声明 id 报 D 类不猜名；KiCad 丝印未转换 D 类明示）→ `a41f3b6` headline 刷新 → `473b802` L0–L4 验证等级注册表 + check_docs gate → `a2fba1e` UNKNOWN 四处静默修复（空板/无丝印/无板框 D 类、DNP token）→ `91af384` taxonomy 43 例（DEF-TAX-01..05 xfail 钉住）+ 多层不变量 11 例 + corpus pins → `b9d6220` DEF-ECO-01 磁盘 diff 修复 → `9a41e82` DEF-BOM-01 空文件 vacuous PASS 修复 → `8fd8e4b` DEF-COH-01 域混排注册 + FINDING-COHERENCE 文档。
+- 索引：`docs/CREDIBILITY-PROGRAM.md`；等级全表 `docs/VERIFICATION-LEVELS.md`（35 行）；协议 `docs/FINDING-COHERENCE.md`。A–E 五份交付物（审计/覆盖率/缺陷/修改记录/下一阶段建议）在仓库外工作区，不入仓避免双维护。
+- 诚实边界不变：无逐 finding 真值集（P/R 不可测、语料计数≠准确率）、6/8L 无人工角色真值、BOM 无真实工厂样本、ECO 未真机、11 项 pending-live + DRC + 插件 D 类未清账。未修缺陷：DEF-TAX-01..05、DEF-COH-02/03、PCB10 伪影、M5 U3 误分类、zone 多层缺口（watchy/hslink-pro）、M6c 无消费者、无 --multilayer-config、STM32 约束单未收录、USB 镜像丝印、architecture_overview.png 待重绘。
+- 待用户：本地领先 origin/main 17+ 提交推送（含 PNG/RA6E2 二进制，需本地 git push）、删除 local-work-20261212 分支、Windows 重打包 .eext、一次 GUI 会话清 pending-live、CI 首跑。

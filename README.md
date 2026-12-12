@@ -421,7 +421,7 @@ python -m unittest discover -s tests -v
 ## 七、项目知识库与工程文档
 
 - 架构设计与技术决策（ADR）：[docs/architecture.md](./docs/architecture.md)
-- 声称—证据对照表：[docs/CLAIMS.md](./docs/CLAIMS.md)；模块验证等级注册表（L0–L4）：[docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)；Finding 协议一致性：[docs/FINDING-COHERENCE.md](./docs/FINDING-COHERENCE.md)；真板证据包：[evidence/README.md](./evidence/README.md)
+- 声称—证据对照表：[docs/CLAIMS.md](./docs/CLAIMS.md)；模块验证等级注册表（L0–L4）：[docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)；Finding 协议一致性：[docs/FINDING-COHERENCE.md](./docs/FINDING-COHERENCE.md)；可信度计划索引：[docs/CREDIBILITY-PROGRAM.md](./docs/CREDIBILITY-PROGRAM.md)；真板证据包：[evidence/README.md](./evidence/README.md)
 - 隐私说明：[docs/PRIVACY.md](./docs/PRIVACY.md)；升级路径：[docs/UPGRADE.md](./docs/UPGRADE.md)（侧载 `.eext` 无自动更新，手动重导入）
 - 当前开发进度与交接追踪：[docs/PROGRESS.md](./docs/PROGRESS.md)
 - M2/M3/M5 误报抽查报告：[docs/benchmarks/false_positive_audit.md](./docs/benchmarks/false_positive_audit.md)
