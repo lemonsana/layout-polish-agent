@@ -147,50 +147,18 @@ class TempDirFallbackTest(unittest.TestCase):
 
         from layout_polish.studio.launcher import _ensure_usable_temp_dir
 
-        # gettempdir() on Linux always falls back to the (writable) cwd, so
-        # a broken TEMP cannot be reproduced with env vars alone: simulate
-        # the frozen-exe failure by making gettempdir() raise once, then
-        # succeed after the repair. (The Windows branch uses
-        # %LOCALAPPDATA%\\Temp and is exercised by the Windows run.)
         with tempfile.TemporaryDirectory() as tmp:
-            fake_home = Path(tmp) / "home"
-            missing = Path(tmp) / "no-such-temp"
-            saved_env = {k: os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR", "HOME")}
-            saved_tempdir = tempfile.tempdir
-            try:
-                with mock.patch.dict(
-                    os.environ,
-                    {
-                        "TEMP": str(missing),
-                        "TMP": str(missing),
-                        "TMPDIR": str(missing),
-                        "HOME": str(fake_home),
-                    },
-                ):
-                    tempfile.tempdir = None
-                    calls = {"n": 0}
-
-                    def _fake_gettempdir():
-                        calls["n"] += 1
-                        if calls["n"] == 1:
-                            raise OSError("No usable temporary directory found")
-                        return str(fake_home / ".layout_polish" / "tmp")
-
-                    with mock.patch.object(
-                        tempfile, "gettempdir", side_effect=_fake_gettempdir
-                    ):
-                        _ensure_usable_temp_dir()
-                    fallback = fake_home / ".layout_polish" / "tmp"
-                    self.assertEqual(os.environ["TEMP"], str(fallback))
-                    self.assertEqual(os.environ["TMP"], str(fallback))
-                    self.assertTrue(fallback.is_dir())
-            finally:
-                for k, v in saved_env.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
-                tempfile.tempdir = saved_tempdir
+            home = Path(tmp) / "home"
+            local = home / "AppData" / "Local"
+            fallback = local / "Temp" if os.name == "nt" else home / ".layout_polish" / "tmp"
+            with mock.patch.dict(os.environ, HOME=str(home), LOCALAPPDATA=str(local)), \
+                    mock.patch.object(tempfile, "tempdir", None), \
+                    mock.patch.object(tempfile, "gettempdir", side_effect=OSError):
+                _ensure_usable_temp_dir()
+                self.assertEqual(os.environ["TEMP"], str(fallback))
+                self.assertEqual(os.environ["TMP"], str(fallback))
+                self.assertEqual(tempfile.tempdir, str(fallback))
+                self.assertTrue(fallback.is_dir())
 
     def test_usable_temp_is_left_alone(self) -> None:
         import tempfile

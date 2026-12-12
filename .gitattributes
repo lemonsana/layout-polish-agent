@@ -4,3 +4,12 @@
 *.evar text eol=lf
 *.epan2 text eol=lf
 *.eprj3 text eol=lf
+
+# Files checked byte-for-byte by the evidence and frontend manifests.
+/docs/benchmarks/multi_model_eval_log.json text eol=lf
+/studio/** text=auto eol=lf
+/src/layout_polish/server/static/** text=auto eol=lf
+/src/layout_polish/studio/web_dist/** text=auto eol=lf
+/extensions/layout-polish-eext/extension.json text eol=lf
+/extensions/layout-polish-eext/dist/index.js text eol=lf
+/extensions/layout-polish-eext/iframe/index.html text eol=lf

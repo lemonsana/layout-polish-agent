@@ -7,6 +7,7 @@ and smokes import + resource lookup + the doctor CLI entry point.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -72,13 +73,14 @@ def venv_smoke(wheel: Path, work: Path) -> None:
         "assert list((root/'checkers/data/constraint_sheets').glob('*.json'))\n"
         "print('venv smoke ok', layout_polish.__version__)\n"
     )
-    out = subprocess.run([str(py), "-c", probe], check=True,
+    out = subprocess.run([str(py), "-I", "-c", probe], check=True,
                          capture_output=True, text=True, timeout=120)
     print(out.stdout.strip())
     # Doctor entry point must run; without lceda-pro it reports
     # LCEDA_NOT_FOUND with a non-zero exit, which is the honest result.
     cli = venv / ("Scripts/layout-polish.exe" if sys.platform == "win32" else "bin/layout-polish")
-    doc = subprocess.run([str(cli), "doctor"], capture_output=True, text=True, timeout=120)
+    doc = subprocess.run([str(cli), "doctor"], capture_output=True, text=True, timeout=120,
+                         env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
     if "compatibility_matrix" not in doc.stdout:
         raise RuntimeError(f"doctor smoke failed: rc={doc.returncode} out={doc.stdout[:400]}")
 

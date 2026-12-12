@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -181,6 +182,7 @@ class TestFetch(unittest.TestCase):
 
 
 class TestCli(unittest.TestCase):
+    @mock.patch("sys.stdin", io.StringIO())
     def test_examples_list_and_fetch_confirmation_gate(self) -> None:
         from layout_polish.cli import main
 
@@ -191,6 +193,15 @@ class TestCli(unittest.TestCase):
             # exit 2, zero download.
             self.assertEqual(
                 main(["examples", "fetch", "minif405-hd", "--cache-dir", tmp]), 2)
+            self.assertFalse((Path(tmp) / "minif405-hd").exists())
+
+    def test_interactive_eof_cancels_download(self) -> None:
+        from layout_polish.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdin") as stdin, \
+                mock.patch("builtins.input", side_effect=EOFError):
+            stdin.isatty.return_value = True
+            self.assertEqual(main(["examples", "fetch", "minif405-hd", "--cache-dir", tmp]), 2)
             self.assertFalse((Path(tmp) / "minif405-hd").exists())
 
 

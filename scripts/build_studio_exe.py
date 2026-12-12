@@ -106,7 +106,8 @@ def build_studio_exe(
         npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
         subprocess.run([npm_cmd, "run", "build"], cwd=str(studio_dir), check=True)
 
-    web_dist = REPO_ROOT / "src" / "layout_polish" / "studio" / "web_dist"
+    package_dir = REPO_ROOT / "src" / "layout_polish"
+    web_dist = package_dir / "studio" / "web_dist"
     if not (web_dist / "index.html").is_file():
         raise FileNotFoundError(f"未找到前端构建产物：{web_dist / 'index.html'}")
 
@@ -163,6 +164,14 @@ def build_studio_exe(
         "--add-data",
         f"{web_dist}{sep}layout_polish/studio/web_dist",
         "--add-data",
+        f"{package_dir / 'examples_manifest.json'}{sep}layout_polish",
+        "--add-data",
+        f"{package_dir / 'checkers/data/constraint_sheets'}{sep}layout_polish/checkers/data/constraint_sheets",
+        "--add-data",
+        f"{package_dir / 'server/static'}{sep}layout_polish/server/static",
+        "--add-data",
+        f"{package_dir / 'onsite/SOP.md'}{sep}layout_polish/onsite",
+        "--add-data",
         f"{staged_samples}{sep}samples",
         "--collect-submodules",
         "webview",
@@ -190,6 +199,10 @@ def build_studio_exe(
             raise FileNotFoundError(
                 f"绿色目录版缺少前端静态资源：{internal_dir / 'layout_polish' / 'studio' / 'web_dist' / 'index.html'}"
             )
+        for resource in ("examples_manifest.json", "server/static/index.html", "onsite/SOP.md",
+                         "checkers/data/constraint_sheets/mp1584en.json"):
+            if not (internal_dir / "layout_polish" / resource).is_file():
+                raise FileNotFoundError(f"绿色目录版缺少运行资源：{resource}")
         if not (internal_dir / "samples").is_dir():
             raise FileNotFoundError(f"绿色目录版缺少示例板卡目录：{internal_dir / 'samples'}")
         exe_config = bundle_dir / f"{name}.exe.config"

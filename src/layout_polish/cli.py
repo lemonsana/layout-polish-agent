@@ -123,7 +123,10 @@ def cmd_examples(args: argparse.Namespace) -> int:
         )
         if not args.yes:
             if sys.stdin.isatty():
-                answer = input("确认下载？[y/N] ").strip().lower()
+                try:
+                    answer = input("确认下载？[y/N] ").strip().lower()
+                except EOFError:
+                    answer = ""
                 if answer not in ("y", "yes"):
                     _emit({"ok": False, "confirmation_required": True,
                            "status": "cancelled", "slug": args.slug})
