@@ -41,6 +41,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, token_hash
 from layout_polish.execution_token import fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
@@ -89,6 +90,222 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
 def _attach_execution_token(result, binding):
     result["execution_token"] = issue_token({**binding, "ops_hash": ops_hash(result)})
     result["ops_hash"] = ops_hash(result)
+    return result
+
+
+# ---- P1-7 persistent audit log integration -------------------------------
+# Entry points (CLI/MCP/server) pass ``audit_log`` (AuditLog | path | True
+# for the per-user default) plus ``audit_entrypoint`` /
+# ``audit_authorization`` through opts. Direct library calls without an
+# audit log stay unaudited (tests, embedding); every shipped entry point
+# supplies one. A configured-but-unwritable log refuses the write before
+# any disk change (fail-closed); a finish-record failure downgrades the
+# result so nothing unaudited is reported verified.
+
+def _pop_audit_opts(opts: dict[str, Any]) -> dict[str, Any]:
+    raw = opts.pop("audit_log", None)
+    log: AuditLog | None
+    if raw is None or raw is False:
+        log = None
+    elif isinstance(raw, AuditLog):
+        log = raw
+    elif raw is True:
+        log = AuditLog()
+    else:
+        log = AuditLog(raw)
+    return {
+        "log": log,
+        "entrypoint": str(opts.pop("audit_entrypoint", "service") or "service"),
+        "authorization": opts.pop("audit_authorization", None),
+    }
+
+
+def _audit_boards_before(pcbs) -> list[dict[str, Any]]:
+    return [{
+        "pcb_title": p.title,
+        "pcb_path": str(p.pcb_path),
+        "sha256_before": file_sha256(p.pcb_path),
+    } for p in pcbs]
+
+
+def _audit_begin(audit: dict[str, Any], command: str, pcbs, *,
+                 request_id: str | None, execution_token: str | None,
+                 finding_ids: list[str] | None = None,
+                 dry_run: bool = False, live: bool = False,
+                 binding: dict[str, Any] | None = None):
+    """Append execution_started (or authorization_issued for previews).
+
+    Returns (context_or_None, refusal_or_None)."""
+    log: AuditLog | None = audit.get("log")
+    if log is None:
+        return None, None
+    fingerprint = fingerprint_paths([p.pcb_path for p in pcbs])
+    ctx = {
+        "log": log, "command": command, "fingerprint": fingerprint,
+        "request_id": request_id or uuid.uuid4().hex,
+        "entrypoint": audit.get("entrypoint", "service"),
+        "boards_before": _audit_boards_before(pcbs),
+        "finding_ids": sorted(finding_ids or []),
+        "token_hash": token_hash(execution_token),
+        "binding": binding or {},
+        "dry_run": dry_run, "live": live,
+    }
+    authorization = audit.get("authorization") or {
+        "mode": "execution_token" if execution_token else "explicit_entrypoint",
+        "entrypoint": ctx["entrypoint"],
+    }
+    ctx["authorization"] = authorization
+    if dry_run or live:
+        return ctx, None
+    try:
+        log.prune()
+        log.append({
+            "event_type": "execution_started",
+            "request_id": ctx["request_id"],
+            "command": command,
+            "entrypoint": ctx["entrypoint"],
+            "project_fingerprint": fingerprint,
+            "finding_ids": ctx["finding_ids"],
+            "execution_token_hash": ctx["token_hash"],
+            "ops_hash": (binding or {}).get("ops_hash"),
+            "human_authorization": authorization,
+            "boards_before": ctx["boards_before"],
+            "dry_run": dry_run, "live": live,
+            "status": "PREVIEW" if (dry_run or live) else "STARTED",
+        })
+    except AuditLogError as exc:
+        return None, {
+            "ok": False, "error_code": "AUDIT_LOG_UNAVAILABLE",
+            "error": f"未改盘：审计日志不可写，拒绝未审计写操作（{exc}）",
+            "board_count": 0, "boards": [],
+        }
+    return ctx, None
+
+
+def _board_audit_summary(board: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
+    wb = board.get("writeback") if isinstance(board.get("writeback"), dict) else {}
+    actions = board.get("applied_actions") or board.get("applied") or board.get("placed") or []
+    results = board.get("results") or []
+    return {
+        "pcb_title": board.get("pcb_title") or before.get("pcb_title"),
+        "pcb_path": board.get("pcb_path") or before.get("pcb_path"),
+        "sha256_before": before.get("sha256_before"),
+        "sha256_after": file_sha256(board.get("pcb_path") or before.get("pcb_path") or ""),
+        "changed": bool(wb.get("changed")) if wb else None,
+        "snapshot_path": wb.get("snapshot_path") or (
+            (board.get("snapshot_paths") or [None])[0]),
+        "format_validation": board.get("format_validation") or (
+            "lceda-pro" if wb.get("validated") else None),
+        "format_ok": wb.get("format_ok"),
+        "rolled_back": bool(wb.get("rolled_back")) if wb else False,
+        "field_diff": actions,
+        "results": [
+            {k: r.get(k) for k in ("finding_id", "status", "batch",
+                                   "verification_scope", "not_verified")}
+            for r in results if isinstance(r, dict)
+        ],
+        "authorization_violation": bool(board.get("authorization_violation")),
+        "ok": board.get("ok"),
+        "error_code": board.get("error_code"),
+        "status": board.get("status"),
+        "transaction_status": board.get("transaction_status"),
+        "verification_scope": board.get("verification_scope"),
+        "not_verified": board.get("not_verified"),
+    }
+
+
+def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Append execution_finished; on failure downgrade verified claims."""
+    if ctx is None:
+        return result
+    boards = result.get("boards") or []
+    summaries = [
+        _board_audit_summary(b, ctx["boards_before"][i] if i < len(ctx["boards_before"]) else {})
+        for i, b in enumerate(boards) if isinstance(b, dict)
+    ]
+    statuses = [r.get("status") for s in summaries for r in s["results"]]
+    final_status = (
+        "STATE_UNKNOWN" if "STATE_UNKNOWN" in statuses or result.get("transaction_status") == "STATE_UNKNOWN"
+        else "PARTIAL" if result.get("transaction_status") == "PARTIAL"
+        else "APPLIED_VERIFIED" if statuses and all(
+            s in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for s in statuses)
+        else "COMPLETED" if result.get("ok", True) and not result.get("error_code")
+        else "FAILED"
+    )
+    unchanged = [s["pcb_title"] for s in summaries
+                 if s["sha256_before"] and s["sha256_before"] == s["sha256_after"]]
+    event = {
+        "event_type": "execution_finished",
+        "request_id": ctx["request_id"],
+        "command": ctx["command"],
+        "entrypoint": ctx["entrypoint"],
+        "project_fingerprint": ctx["fingerprint"],
+        "finding_ids": ctx["finding_ids"],
+        "execution_token_hash": ctx["token_hash"],
+        "ops_hash": result.get("ops_hash") or ctx["binding"].get("ops_hash"),
+        "human_authorization": ctx["authorization"],
+        "boards": summaries,
+        "unchanged_boards": unchanged,
+        "snapshot_paths": [s["snapshot_path"] for s in summaries if s["snapshot_path"]],
+        "rollback": {
+            "rolled_back_boards": [s["pcb_title"] for s in summaries if s["rolled_back"]],
+            "transaction_status": result.get("transaction_status"),
+            "rollback_result": result.get("rollback_result"),
+        },
+        "verification_scope": result.get("verification_scope"),
+        "not_verified": result.get("not_verified"),
+        "reconcile_required": final_status == "STATE_UNKNOWN",
+        "status": final_status,
+        "ok": bool(result.get("ok", True)) and not result.get("error_code"),
+        "error_code": result.get("error_code"),
+    }
+    try:
+        stored = ctx["log"].append(event)
+    except AuditLogError as exc:
+        result["audit_error"] = str(exc)
+        result["ok"] = False
+        for board in boards:
+            if isinstance(board, dict):
+                board["ok"] = False
+                for r in board.get("results") or []:
+                    if isinstance(r, dict) and r.get("status") == "APPLIED_VERIFIED":
+                        r["status"] = "APPLIED_UNVERIFIED"
+                        r["detail"] = (str(r.get("detail") or "")
+                                       + "；审计日志写入失败，未审计结果不计入 verified")
+        return result
+    result["audit"] = {
+        "request_id": ctx["request_id"],
+        "project_fingerprint": ctx["fingerprint"],
+        "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
+        "event_hash": stored.get("event_hash"),
+    }
+    return result
+
+
+def _audit_preview(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Record the issued token hash + ops hash for a preview."""
+    if ctx is None:
+        return result
+    try:
+        ctx["log"].append({
+            "event_type": "authorization_issued",
+            "request_id": ctx["request_id"],
+            "command": ctx["command"],
+            "entrypoint": ctx["entrypoint"],
+            "project_fingerprint": ctx["fingerprint"],
+            "finding_ids": ctx["finding_ids"],
+            "execution_token_hash": token_hash(result.get("execution_token")),
+            "ops_hash": result.get("ops_hash"),
+            "human_authorization": ctx["authorization"],
+            "status": "PREVIEW",
+        })
+    except AuditLogError as exc:
+        result["audit_error"] = str(exc)
+    result["audit"] = {
+        "request_id": ctx["request_id"],
+        "project_fingerprint": ctx["fingerprint"],
+        "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
+    }
     return result
 
 
@@ -296,11 +513,16 @@ def run_pin_labels(
     _tok = opts.pop("execution_token", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "pin-labels", pcbs, {"vendor": vendor, "designators": designators, **opts},
         dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "pin-labels", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -325,7 +547,9 @@ def run_pin_labels(
         "board_count": len(reports),
         "boards": reports,
     }
-    return _attach_execution_token(result, _binding) if dry_run else result
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(result, _binding))
+    return _audit_finish(_actx, result)
 
 
 def run_silkscreen(
@@ -344,14 +568,21 @@ def run_silkscreen(
     _tok = opts.pop("execution_token", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "silkscreen", pcbs, dict(opts), dry_run=dry_run,
         execution_token=_tok, require_execution_token=_req)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "silkscreen", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    return _attach_execution_token(result, _binding) if dry_run else result
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(result, _binding))
+    return _audit_finish(_actx, result)
 
 
 def run_chamfer(
@@ -370,14 +601,21 @@ def run_chamfer(
     _tok = opts.pop("execution_token", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "chamfer", pcbs, dict(opts), dry_run=dry_run,
         execution_token=_tok, require_execution_token=_req)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "chamfer", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    return _attach_execution_token(result, _binding) if dry_run else result
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(result, _binding))
+    return _audit_finish(_actx, result)
 
 
 def run_gnd_vias(
@@ -396,11 +634,16 @@ def run_gnd_vias(
     _tok = opts.pop("execution_token", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "gnd-vias", pcbs, dict(opts),
         dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "gnd-vias", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -416,7 +659,9 @@ def run_gnd_vias(
         rep["schematic_pairing"] = pairing
         reports.append(rep)
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    return _attach_execution_token(result, _binding) if dry_run else result
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(result, _binding))
+    return _audit_finish(_actx, result)
 
 
 def list_findings(
@@ -732,6 +977,14 @@ def _run_selective_board(
             batches_done += 1
             continue
         batch_info["report_summary"] = report.get("summary") or {}
+        _wb = report.get("writeback") if isinstance(report.get("writeback"), dict) else {}
+        batch_info["writeback"] = {
+            k: _wb.get(k) for k in (
+                "snapshot_path", "changed", "validated", "format_ok",
+                "rolled_back", "file_sha256_before", "file_sha256_after")
+        } if _wb else None
+        if _wb.get("snapshot_path"):
+            board.setdefault("snapshot_paths", []).append(_wb["snapshot_path"])
         if live:
             ops = report.get("canvas_ops") or {}
             if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
@@ -787,6 +1040,10 @@ def _run_selective_board(
         for fid in executable:
             if fid not in results:
                 _record(fid, "APPLIED_UNVERIFIED", "已生成待应用 canvas_ops，待画布应用后对账确认", batch=by_id[fid].fix_command)
+        board["applied_actions"] = [
+            {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+             "action": applied_action_by_finding[fid][1]}
+            for fid in sorted(applied_action_by_finding)]
         board["results"] = [results[fid] for fid in sorted(results)]
         board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
         if registry_key:
@@ -803,6 +1060,10 @@ def _run_selective_board(
                             batch=by_id[fid].fix_command)
                 else:
                     _record(fid, "FAILED", "dry-run 预演未生成修复动作", batch=by_id[fid].fix_command)
+        board["applied_actions"] = [
+            {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+             "action": applied_action_by_finding[fid][1]}
+            for fid in sorted(applied_action_by_finding)]
         board["results"] = [results[fid] for fid in sorted(results)]
         board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
         return board
@@ -881,6 +1142,10 @@ def _run_selective_board(
             "finding_id": fid, "detail": "未选中的问题在修复后消失，但无共享动作解释——存在未授权修改",
         })
 
+    board["applied_actions"] = [
+        {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+         "action": applied_action_by_finding[fid][1]}
+        for fid in sorted(applied_action_by_finding)]
     board["results"] = [results[fid] for fid in sorted(results)]
     board["ok"] = not board["authorization_violation"] and all(
         r["status"] in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT", "SKIPPED", "BLOCKED")
@@ -946,6 +1211,7 @@ def run_selective_fix(
         raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
     if request_id is None:
         request_id = uuid.uuid4().hex
+    _audit = _pop_audit_opts(opts)
     # P0-3 fail-closed: a disk write without the official format gate is
     # only allowed on explicit opt-in (allow_unvalidated_write), and its
     # per-item status is then downgraded to APPLIED_UNVERIFIED_FORMAT.
@@ -1024,6 +1290,14 @@ def run_selective_fix(
     if _sel_refusal is not None:
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_sel_refusal}
+    _actx, _aref = _audit_begin(
+        _audit, "selective-fix", pcbs, request_id=request_id,
+        execution_token=execution_token,
+        finding_ids=_split_ids(finding_ids), dry_run=dry_run, live=live,
+        binding=_sel_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, "live": live,
+                "request_id": request_id, **_aref}
     boards = [
         _run_selective_board(
             pcb,
@@ -1058,7 +1332,9 @@ def run_selective_fix(
         "boards": boards,
         "notices": [validation_note] if validation_note else [],
     }
-    return _attach_execution_token(result, _sel_binding) if (dry_run or live) else result
+    if dry_run or live:
+        return _audit_preview(_actx, _attach_execution_token(result, _sel_binding))
+    return _audit_finish(_actx, result)
 
 
 def _resolve_multilayer_config_arg(
@@ -1595,6 +1871,7 @@ def run_workflow_pipeline(
     stop_on_error: bool = True,
     timeout: int = 35,
     backup_dir: str | Path | None = None,
+    **audit_opts: Any,
 ) -> dict[str, Any]:
     """Execute a multi-step LayoutPolish workflow sequentially with automatic before/after snapshot capture."""
     resolved_steps, planned_obj = _normalize_workflow_steps(plan=plan, instruction=instruction, steps=steps)
@@ -1649,7 +1926,7 @@ def run_workflow_pipeline(
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -1662,7 +1939,7 @@ def run_workflow_pipeline(
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         timeout=int(opts.pop("timeout", timeout)),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -1673,7 +1950,7 @@ def run_workflow_pipeline(
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts},
                     )
                     if not step_dry:
                         writes_executed = True

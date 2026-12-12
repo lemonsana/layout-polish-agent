@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish import services
+from layout_polish.audit_log import AuditLog
 from layout_polish.checkers.constraint_conflict import (
     UserConstraint,
     apply_resolutions,
@@ -50,6 +51,10 @@ from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
 from layout_polish.parser.epcb2_writer import Epcb2ValidationError
 from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+
+
+def _audit_kwargs() -> dict[str, Any]:
+    return {"audit_log": AuditLog(), "audit_entrypoint": "cli"}
 
 
 def _emit(payload: dict[str, Any], out: str | None = None) -> None:
@@ -201,6 +206,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
             constraint_sheets=store,
         )
     except ValueError as exc:
@@ -443,6 +449,7 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
@@ -467,6 +474,7 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
@@ -496,6 +504,7 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
@@ -526,6 +535,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from layout_polish import __version__, services
+from layout_polish.audit_log import AuditLog
 from layout_polish.agent.eval_matrix import run_multi_model_eval
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -430,6 +431,7 @@ class McpServer:
     def __init__(self, *, lceda_bin: str | None = None, default_framing: str = "auto") -> None:
         self.lceda_bin = lceda_bin
         self.default_framing = default_framing
+        self.audit_log = AuditLog()
         self.initialized = False
         self.client_info: dict[str, Any] = {}
 
@@ -444,6 +446,10 @@ class McpServer:
         if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
                     "add_ground_vias", "run_selective_fix") and not bool(args.get("dry_run", True)):
             args["require_execution_token"] = True
+        if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
+                    "add_ground_vias", "run_selective_fix", "run_workflow_pipeline"):
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("audit_entrypoint", "mcp")
 
         if name == "audit_pcb":
             return services.build_audit_report(args.pop("project"), **args)

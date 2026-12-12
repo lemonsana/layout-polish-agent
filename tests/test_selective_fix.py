@@ -107,7 +107,7 @@ class TestFindingIdentity(SelectiveFixTestBase):
         )
         self.assertEqual(len({f["finding_id"] for f in first["findings"]}), len(first["findings"]))
         for f in first["findings"]:
-            self.assertRegex(f["finding_id"], r"^M[1-5]:")
+            self.assertRegex(f["finding_id"], r"^(M[1-5]|RECOGNITION|DS):")  # Batch B D-class ids
             if f["fixable"]:
                 self.assertIn(f["fix_command"], ("silkscreen", "chamfer", "gnd-vias"))
             else:

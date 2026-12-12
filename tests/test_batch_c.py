@@ -1,0 +1,184 @@
+"""Batch C tests: persistent audit, verification scope, partial success,
+reconcile evidence, concurrency (P1-7..P1-11). Offline only; writes run
+exclusively in TemporaryDirectory copies of sample boards."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from layout_polish import services
+from layout_polish.audit_log import AuditLog
+from layout_polish.execution_token import fingerprint_paths
+from layout_polish.parser.eprj3_loader import load_eprj3_project
+from layout_polish.selective import collect_findings
+
+SAMPLES = ROOT / "samples"
+
+
+def _hash_tree(root: Path) -> dict[str, str]:
+    return {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and ".layout_polish_backups" not in p.parts
+    }
+
+
+class BatchCTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.addCleanup(self._td.cleanup)
+
+    def copy_board(self, name: str = "usb_hub_board") -> Path:
+        dest = self.td / name
+        shutil.copytree(SAMPLES / name, dest)
+        return dest
+
+    def fixable_m2(self, board: Path) -> str:
+        proj = load_eprj3_project(board)
+        fc = collect_findings(proj.pcbs[0], proj.schematic)
+        m2 = [f for f in fc.findings if f.module == "M2" and f.fixable]
+        self.assertEqual(len(m2), 1)
+        return m2[0].finding_id
+
+
+class TestAuditLogUnit(BatchCTestBase):
+    def test_hash_chain_and_tamper_detection(self) -> None:
+        log = AuditLog(self.td / "audit")
+        log.append({"event_type": "execution_started", "request_id": "r1",
+                    "project_fingerprint": "fp1", "status": "STARTED"})
+        log.append({"event_type": "execution_finished", "request_id": "r1",
+                    "project_fingerprint": "fp1", "status": "COMPLETED"})
+        # Restart: a fresh instance reads the same history.
+        again = AuditLog(self.td / "audit")
+        events = again.read_events("fp1")
+        self.assertEqual([e["event_type"] for e in events],
+                         ["execution_started", "execution_finished"])
+        self.assertEqual(events[1]["prev_hash"], events[0]["event_hash"])
+        self.assertTrue(again.verify_chain("fp1")["ok"])
+        # Tamper with the first line: chain must break.
+        path = again.path_for("fp1")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        first = json.loads(lines[0])
+        first["status"] = "FORGED"
+        lines[0] = json.dumps(first, ensure_ascii=False, sort_keys=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        verdict = again.verify_chain("fp1")
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["broken_at"], 0)
+
+    def test_secrets_and_content_never_logged(self) -> None:
+        log = AuditLog(self.td / "audit")
+        log.append({
+            "event_type": "execution_started", "request_id": "r2",
+            "project_fingerprint": "fp2",
+            "execution_token": "SECRET-TOKEN-VALUE",
+            "api_key": "sk-secret",
+            "canvas_ops": {"create_lines": [{"x": 1}]},
+            "execution_token_hash": "abc123",
+        })
+        raw = log.path_for("fp2").read_text(encoding="utf-8")
+        self.assertNotIn("SECRET-TOKEN-VALUE", raw)
+        self.assertNotIn("sk-secret", raw)
+        self.assertNotIn("create_lines", raw)
+        self.assertIn("abc123", raw)
+
+    def test_retention_never_deletes_unreconciled(self) -> None:
+        log = AuditLog(self.td / "audit", retention_days=180)
+        old = time.time() - 200 * 86400
+        log.append({"event_type": "execution_finished", "request_id": "done",
+                    "project_fingerprint": "old-done", "status": "COMPLETED",
+                    "at": old})
+        log.append({"event_type": "execution_finished", "request_id": "stuck",
+                    "project_fingerprint": "old-stuck", "status": "STATE_UNKNOWN",
+                    "reconcile_required": True, "at": old})
+        for fp in ("old-done", "old-stuck"):
+            path = log.path_for(fp)
+            import os
+            os.utime(path, (old, old))
+        removed = log.prune()
+        self.assertEqual(len(removed), 1)
+        self.assertFalse(log.path_for("old-done").exists())
+        self.assertTrue(log.path_for("old-stuck").exists())
+
+
+class TestAuditLogSelective(BatchCTestBase):
+    def test_selective_fix_writes_audit_trail(self) -> None:
+        board = self.copy_board()
+        target = self.fixable_m2(board)
+        audit_dir = self.td / "audit"
+        preview = services.run_selective_fix(
+            board, dry_run=True, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target],
+            audit_log=AuditLog(audit_dir), audit_entrypoint="test")
+        token = preview["execution_token"]
+        res = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="audit-1",
+            execution_token=token, require_execution_token=True,
+            audit_log=AuditLog(audit_dir), audit_entrypoint="test")
+        self.assertTrue(res["boards"][0]["ok"], res)
+        fp = res["audit"]["project_fingerprint"]
+        # Restart read: history survives process boundaries.
+        events = AuditLog(audit_dir).read_events(fp)
+        types = [e["event_type"] for e in events]
+        self.assertIn("authorization_issued", types)
+        self.assertIn("execution_started", types)
+        self.assertIn("execution_finished", types)
+        finished = [e for e in events if e["event_type"] == "execution_finished"][-1]
+        self.assertEqual(finished["request_id"], "audit-1")
+        self.assertEqual(finished["finding_ids"], [target])
+        self.assertTrue(finished["execution_token_hash"])
+        summary = finished["boards"][0]
+        self.assertTrue(summary["snapshot_path"])
+        self.assertNotEqual(summary["sha256_before"], summary["sha256_after"])
+        self.assertTrue(summary["field_diff"])
+        raw = AuditLog(audit_dir).path_for(fp).read_text(encoding="utf-8")
+        self.assertNotIn(token, raw)
+        self.assertTrue(AuditLog(audit_dir).verify_chain(fp)["ok"])
+
+    def test_unwritable_audit_log_refuses_zero_write(self) -> None:
+        board = self.copy_board()
+        target = self.fixable_m2(board)
+        before = _hash_tree(board)
+        blocker = self.td / "not-a-dir"
+        blocker.write_text("x", encoding="utf-8")
+        res = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="audit-2",
+            audit_log=AuditLog(blocker / "audit"), audit_entrypoint="test")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "AUDIT_LOG_UNAVAILABLE")
+        self.assertEqual(_hash_tree(board), before)
+
+    def test_two_runs_distinguishable(self) -> None:
+        board = self.copy_board()
+        target = self.fixable_m2(board)
+        audit_dir = self.td / "audit"
+        first = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="run-a",
+            audit_log=AuditLog(audit_dir), audit_entrypoint="test")
+        fp = first["audit"]["project_fingerprint"]
+        # Second run on the fixed board: fingerprint changed, new file.
+        res2 = services.run_selective_fix(
+            board, dry_run=True, select_all_fixable=True,
+            audit_log=AuditLog(audit_dir), audit_entrypoint="test")
+        self.assertNotEqual(res2["audit"]["project_fingerprint"], fp)
+        files = list(audit_dir.glob("*.jsonl"))
+        self.assertGreaterEqual(len(files), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from layout_polish import __version__, services
+from layout_polish.audit_log import AuditLog, AuditLogError, token_hash as _audit_token_hash
 from layout_polish.agent.eval_matrix import (
     DEFAULT_LOG_OUT,
     DEFAULT_MD_OUT,
@@ -123,6 +124,7 @@ class BridgeBackend:
         live_snapshot_dir: Path | None = None,
         max_live_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
         studio_workspace_dir: Path | None = None,
+        audit_dir: Path | None = None,
     ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
@@ -156,6 +158,15 @@ class BridgeBackend:
             snapshot_getter=self.live_snapshots.get,
         )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
+        # P1-7: persistent audit log. Explicit audit_dir wins; tests that
+        # isolate live snapshots get an isolated audit dir beside them;
+        # production defaults to the per-user data directory.
+        if audit_dir is not None:
+            self.audit_log = AuditLog(audit_dir)
+        elif live_snapshot_dir is not None:
+            self.audit_log = AuditLog(Path(live_snapshot_dir) / "audit")
+        else:
+            self.audit_log = AuditLog()
         load_local_env(self.env_path)
         # One-time migration on bridge startup: snapshots pushed before
         # the dedupe fix share (project, pcb, content) and collapse to
@@ -190,6 +201,23 @@ class BridgeBackend:
         self.live_snapshots.persist_pins()
         self.live_state_store.flush()
         self.live_link.flush()
+
+    # ---- P1-7 audit log (live events) ----------------------------------
+    def _audit_live(self, event_type: str, pcb_uuid: str, **fields: Any) -> str | None:
+        """Append a live-canvas audit event; returns error text or None."""
+        import hashlib as _hl
+        try:
+            self.audit_log.append({
+                "event_type": event_type,
+                "entrypoint": "bridge",
+                "project_fingerprint": _hl.sha256(
+                    f"live:{pcb_uuid}".encode()).hexdigest(),
+                "pcb_uuid": pcb_uuid,
+                **fields,
+            })
+            return None
+        except AuditLogError as exc:
+            return str(exc)
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -281,7 +309,12 @@ class BridgeBackend:
             project_id=payload.get("project_id"),
             project_name=payload.get("project_name"),
         )
-        return {"ok": True, "pcb_uuid": pcb_uuid, "frozen": rec}
+        err = self._audit_live(
+            "freeze", pcb_uuid, batch_id=str(payload.get("batch_id") or ""),
+            status="STATE_UNKNOWN", reconcile_required=True,
+            reason=str(payload.get("reason") or "STATE_UNKNOWN"))
+        return {"ok": err is None, "pcb_uuid": pcb_uuid, "frozen": rec,
+                **({"audit_error": err} if err else {})}
 
     def live_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Clear a freeze after explicit user confirmation (``POST
@@ -301,6 +334,15 @@ class BridgeBackend:
             sid = (entry or {}).get("snapshot_id")
             if sid:
                 self.live_snapshots.unpin_snapshot(str(sid))
+        err = self._audit_live(
+            "reconcile", pcb_uuid, batch_id=str(res.get("batch_id") or ""),
+            snapshot_id=snapshot_id, status=state, ok=bool(res.get("ok")),
+            human_authorization={"mode": "user_confirmed", "confirmed_by": confirmed_by},
+            error_code=res.get("code"))
+        if err:
+            res = {**res, "audit_error": err}
+            if res.get("ok"):
+                res["ok"] = False
         return res
 
     def live_batch_record(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -339,7 +381,15 @@ class BridgeBackend:
                 reason,
                 project_id=payload.get("project_id"),
             )
-        return {"ok": True, "batch_id": batch_id, "state": state, "batch": entry}
+        err = self._audit_live(
+            "execution_finished", pcb_uuid, batch_id=batch_id,
+            ops_hash=str(payload.get("payload_hash") or ""),
+            snapshot_id=str(payload.get("snapshot_id") or "") or None,
+            status=state, reconcile_required=state == "STATE_UNKNOWN",
+            verification_scope=result_dict.get("verification_scope"),
+            not_verified=result_dict.get("not_verified"))
+        return {"ok": err is None, "batch_id": batch_id, "state": state,
+                "batch": entry, **({"audit_error": err} if err else {})}
 
     def live_batch_get(self, batch_id: str) -> dict[str, Any]:
         """Batch registry lookup (``GET /api/live/batch``)."""
@@ -477,6 +527,22 @@ class BridgeBackend:
             command=str(payload.get("command") or ""),
             note=str(payload.get("note") or ""),
         )
+        if kind == "apply":
+            err = self._audit_live(
+                "execution_started", pcb_uuid, request_id=request_id,
+                batch_id=str((canvas_ops or {}).get("batch_id") or ""),
+                ops_hash=canvas_ops_payload_hash(canvas_ops or {}),
+                snapshot_id=str(payload.get("snapshot_id") or ""),
+                execution_token_hash=_audit_token_hash(
+                    str(payload.get("execution_token")
+                        or (canvas_ops or {}).get("execution_token") or "")),
+                human_authorization={"mode": "execution_token", "entrypoint": "mailbox"},
+                status="STARTED")
+            if err:
+                self.live_link.void_request(request_id, "audit_log_unavailable")
+                return {"ok": False, "error_code": "AUDIT_LOG_UNAVAILABLE",
+                        "error": f"审计日志不可写，请求已作废不得执行：{err}",
+                        "request": rec}
         return {"ok": True, "request": rec}
 
     def live_link_poll_requests(self, pcb_uuid: str) -> dict[str, Any]:
@@ -531,7 +597,18 @@ class BridgeBackend:
                     or "live link 回执为 STATE_UNKNOWN"
                 )[:200]
                 self.live_state_store.freeze(pcb_uuid, batch_id, reason)
-        return {"ok": True, "request_id": request_id, "status": "done", "result": stored}
+        err = None
+        if req.get("status") != "done":
+            err = self._audit_live(
+                "execution_finished", str(req.get("pcb_uuid") or ""),
+                request_id=request_id,
+                batch_id=str(result.get("batch_id") or ""),
+                snapshot_id=str(req.get("snapshot_id") or "") or None,
+                status=state, reconcile_required=state == "STATE_UNKNOWN",
+                verification_scope=result.get("verification_scope"),
+                not_verified=result.get("not_verified"))
+        return {"ok": err is None, "request_id": request_id, "status": "done",
+                "result": stored, **({"audit_error": err} if err else {})}
 
     def live_link_get_result(self, request_id: str) -> dict[str, Any]:
         """Result lookup (``GET /api/live/link/result``)."""
@@ -871,6 +948,13 @@ class BridgeBackend:
         bin_ = self.lceda_bin
         opts = dict(kwargs)
         _yolo = bool(opts.pop("yolo_authorized", False))
+        if command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix"):
+            opts.setdefault("audit_log", self.audit_log)
+            opts.setdefault("audit_entrypoint", "bridge")
+            opts.setdefault("audit_authorization", {
+                "mode": "standing_yolo" if _yolo else "execution_token",
+                "entrypoint": "bridge",
+            })
         extra_notices = notices if notices is not None else []
         live_snap = self._resolve_live_snapshot(project)
         target_project: str | Path | None = live_snap.manifest_path if live_snap is not None else project

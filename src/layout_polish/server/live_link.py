@@ -318,6 +318,18 @@ class LiveLinkStore:
             self._save_locked()
             return copy.deepcopy(rec)
 
+    def void_request(self, request_id: str, reason: str = "") -> bool:
+        """Void one not-yet-done request so a poller can never claim it."""
+        rid = (request_id or "").strip()
+        with self._lock:
+            rec = self._state["requests"].get(rid)
+            if rec is None or rec.get("status") == "done":
+                return False
+            rec["status"] = "void"
+            rec["void_reason"] = str(reason or "voided")
+            self._save_locked()
+            return True
+
     def count_non_done(self, pcb_uuid: str) -> int:
         """Number of requests for ``pcb_uuid`` not yet ``done``.
         Voided requests (their snapshot was deleted) never count:
