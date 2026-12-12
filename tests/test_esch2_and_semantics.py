@@ -695,10 +695,32 @@ class TestM1PinLabelsAndWriteback(unittest.TestCase):
                 before_audit = audit_silkscreen(before_pcb)
 
                 if board == "usb_hub_board":
-                    # Test full CLI `pin-labels` end-to-end on usb_hub_board
+                    # Test full CLI `pin-labels` end-to-end on usb_hub_board.
+                    # P0-1: write-back without a preview execution token is
+                    # refused (exit 1, zero writes); preview issues the
+                    # token and executing with it proceeds.
+                    pcb_bytes_before = (dst / "pcb" / "PCB1.epcb2").read_bytes()
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         rc = cli_main(["pin-labels", str(dst), "--vendor", "rules"])
+                    self.assertEqual(rc, 1)
+                    refused = json.loads(buf.getvalue())
+                    self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+                    self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = cli_main(["pin-labels", str(dst), "--vendor", "rules", "--dry-run"])
+                    self.assertEqual(rc, 0)
+                    preview = json.loads(buf.getvalue())
+                    self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = cli_main([
+                            "pin-labels", str(dst), "--vendor", "rules",
+                            "--execution-token", preview["execution_token"],
+                        ])
                     self.assertEqual(rc, 0)
                     payload = json.loads(buf.getvalue())
                     self.assertTrue(payload["has_schematic"])

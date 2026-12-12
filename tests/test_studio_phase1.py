@@ -568,8 +568,50 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                     sp["before_geometry"]["stats"]["vias"] + sp["diff_meta"]["summary"]["added_vias_count"],
                 )
 
-                # Confirm apply writes VIA + fanout LINE safely with lceda-pro format validate (when available)
+                # P0-1: Studio apply without a preview execution token is
+                # refused with zero writes; the authorized flow is
+                # /api/studio/preview (issues token) -> apply with token,
+                # exactly what the Studio frontend does.
                 apply_opts = {} if has_live_lceda() else {"validate": False}
+                pcb_bytes_before = (board_copy / "pcb" / "PCB1.epcb2").read_bytes()
+                status_n, _, body_n = _http_request(
+                    base_url,
+                    "/api/studio/apply",
+                    method="POST",
+                    payload={
+                        "project": str(board_copy),
+                        "command": "gnd-vias",
+                        "options": apply_opts,
+                        "model": "rules",
+                        "pcb_index": 0,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status_n, 200)
+                refused = json.loads(body_n.decode("utf-8"))
+                self.assertFalse(refused["ok"])
+                self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+                self.assertEqual((board_copy / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+                status_p, _, body_p = _http_request(
+                    base_url,
+                    "/api/studio/preview",
+                    method="POST",
+                    payload={
+                        "project": str(board_copy),
+                        "command": "gnd-vias",
+                        "options": apply_opts,
+                        "model": "rules",
+                        "pcb_index": 0,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status_p, 200)
+                preview_data = json.loads(body_p.decode("utf-8"))
+                self.assertTrue(preview_data["ok"])
+                self.assertEqual((board_copy / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+                # Confirm apply writes VIA + fanout LINE safely with lceda-pro format validate (when available)
                 status_a, _, body_a = _http_request(
                     base_url,
                     "/api/studio/apply",
@@ -580,6 +622,7 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                         "options": apply_opts,
                         "model": "rules",
                         "pcb_index": 0,
+                        "execution_token": preview_data["execution_token"],
                     },
                     headers=headers,
                 )

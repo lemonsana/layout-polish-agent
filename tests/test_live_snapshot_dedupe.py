@@ -261,6 +261,27 @@ class _DedupeHttpBase(unittest.TestCase):
         return body
 
     def _submit_apply(self, snap: dict, request_id: str | None = None) -> dict:
+        from layout_polish.execution_token import issue_token
+        from layout_polish.optimizers.canvas_ops import canvas_ops_payload_hash
+        ops = {
+            "batch_id": _hex32(),
+            "pcb_uuid": snap["active_pcb_uuid"],
+            "total_ops": 1,
+            "modify_attributes": [],
+            "create_strings": [],
+            "create_lines": [],
+            "modify_lines": [],
+            "create_vias": [],
+        }
+        ops["payload_hash"] = canvas_ops_payload_hash(ops)
+        self.backend.live_state_store.register_batch(
+            ops["batch_id"], snap["active_pcb_uuid"], ops["payload_hash"],
+            snapshot_id=snap["snapshot_id"])
+        ops["execution_token"] = issue_token({
+            "kind": "live-link-apply", "pcb_uuid": snap["active_pcb_uuid"],
+            "batch_id": ops["batch_id"], "ops_hash": ops["payload_hash"],
+            "snapshot_id": snap["snapshot_id"],
+        })
         code, body = self._req(
             "/api/live/link/apply", method="POST",
             payload={
@@ -268,16 +289,7 @@ class _DedupeHttpBase(unittest.TestCase):
                 "kind": "apply",
                 "pcb_uuid": snap["active_pcb_uuid"],
                 "snapshot_id": snap["snapshot_id"],
-                "canvas_ops": {
-                    "batch_id": _hex32(),
-                    "pcb_uuid": snap["active_pcb_uuid"],
-                    "total_ops": 1,
-                    "modify_attributes": [],
-                    "create_strings": [],
-                    "create_lines": [],
-                    "modify_lines": [],
-                    "create_vias": [],
-                },
+                "canvas_ops": ops,
                 "command": "silkscreen",
             },
             headers=self._auth(),

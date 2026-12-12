@@ -27,11 +27,24 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from layout_polish import __version__, services
+from layout_polish.audit_log import AuditLog, AuditLogError, token_hash as _audit_token_hash
 from layout_polish.agent.eval_matrix import (
     DEFAULT_LOG_OUT,
     DEFAULT_MD_OUT,
+    resolve_target_endpoints,
     run_multi_model_eval,
 )
+from layout_polish.agent.eval_tasks import FIXED_SAMPLE_BOARDS
+from layout_polish.egress import (
+    ConsentStore,
+    EgressConfirmationRequired,
+    authorize_egress,
+    authorized_endpoint,
+    fingerprint_text,
+    manifest_for_endpoint,
+    record_egress_decision,
+)
+from layout_polish.execution_token import fingerprint_paths
 from layout_polish.agent.intent import (
     COMMAND_SPECS,
     Intent,
@@ -64,6 +77,7 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
+from layout_polish.diff_view import build_diff_view_from_payload, build_ops_diff_view
 from layout_polish.parser.epcb2_writer import (
     ACTIVE_SESSION_WARNING,
     REBUILD_POUR_WARNING,
@@ -86,6 +100,7 @@ from layout_polish.server.live_snapshot import (
 )
 from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
 from layout_polish.server.live_state import LiveStateStore
+from layout_polish.verification import verification_scope as _verification_scope
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
@@ -122,6 +137,8 @@ class BridgeBackend:
         live_snapshot_dir: Path | None = None,
         max_live_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
         studio_workspace_dir: Path | None = None,
+        audit_dir: Path | None = None,
+        examples_cache_dir: Path | None = None,
     ) -> None:
         self.lceda_bin = lceda_bin
         self.samples_dirs = samples_dirs
@@ -136,6 +153,7 @@ class BridgeBackend:
         self.recent_paths: list[str] = []
         self._write_lock = threading.Lock()
         self._report_registry: dict[str, Path] = {}
+        self._used_token_nonces: set[str] = set()
         self.live_snapshots = LiveSnapshotManager(
             base_dir=live_snapshot_dir,
             max_upload_bytes=max_live_upload_bytes,
@@ -154,6 +172,22 @@ class BridgeBackend:
             snapshot_getter=self.live_snapshots.get,
         )
         self.studio_workspace = StudioWorkspaceManager(workspace_dir=studio_workspace_dir)
+        self.examples_cache_dir = (
+            Path(examples_cache_dir) if examples_cache_dir is not None else None)
+        # P1-7: persistent audit log. Explicit audit_dir wins; tests that
+        # isolate live snapshots get an isolated audit dir beside them;
+        # production defaults to the per-user data directory.
+        if audit_dir is not None:
+            self.audit_log = AuditLog(audit_dir)
+        elif live_snapshot_dir is not None:
+            self.audit_log = AuditLog(Path(live_snapshot_dir) / "audit")
+        else:
+            self.audit_log = AuditLog()
+        # Consent store lives beside the audit log so isolated
+        # backends (tests, alternate workspaces) never share grants
+        # with the user's real store.
+        self.consent_store = ConsentStore(
+            self.audit_log.base_dir.parent / "egress_consents.json")
         load_local_env(self.env_path)
         # One-time migration on bridge startup: snapshots pushed before
         # the dedupe fix share (project, pcb, content) and collapse to
@@ -188,6 +222,23 @@ class BridgeBackend:
         self.live_snapshots.persist_pins()
         self.live_state_store.flush()
         self.live_link.flush()
+
+    # ---- P1-7 audit log (live events) ----------------------------------
+    def _audit_live(self, event_type: str, pcb_uuid: str, **fields: Any) -> str | None:
+        """Append a live-canvas audit event; returns error text or None."""
+        import hashlib as _hl
+        try:
+            self.audit_log.append({
+                "event_type": event_type,
+                "entrypoint": "bridge",
+                "project_fingerprint": _hl.sha256(
+                    f"live:{pcb_uuid}".encode()).hexdigest(),
+                "pcb_uuid": pcb_uuid,
+                **fields,
+            })
+            return None
+        except AuditLogError as exc:
+            return str(exc)
 
     # ---- metadata -------------------------------------------------------
     def health(self) -> dict[str, Any]:
@@ -279,7 +330,12 @@ class BridgeBackend:
             project_id=payload.get("project_id"),
             project_name=payload.get("project_name"),
         )
-        return {"ok": True, "pcb_uuid": pcb_uuid, "frozen": rec}
+        err = self._audit_live(
+            "freeze", pcb_uuid, batch_id=str(payload.get("batch_id") or ""),
+            status="STATE_UNKNOWN", reconcile_required=True,
+            reason=str(payload.get("reason") or "STATE_UNKNOWN"))
+        return {"ok": err is None, "pcb_uuid": pcb_uuid, "frozen": rec,
+                **({"audit_error": err} if err else {})}
 
     def live_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Clear a freeze after explicit user confirmation (``POST
@@ -291,7 +347,8 @@ class BridgeBackend:
         note = str(payload.get("note") or "")
         state = str(payload.get("state") or "APPLIED_VERIFIED").strip()
         res = self.live_state_store.reconcile(
-            pcb_uuid, snapshot_id, confirmed_by, note=note, state=state
+            pcb_uuid, snapshot_id, confirmed_by, note=note, state=state,
+            evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else None,
         )
         if res.get("ok"):
             batch_id = str(res.get("batch_id") or "")
@@ -299,6 +356,15 @@ class BridgeBackend:
             sid = (entry or {}).get("snapshot_id")
             if sid:
                 self.live_snapshots.unpin_snapshot(str(sid))
+        err = self._audit_live(
+            "reconcile", pcb_uuid, batch_id=str(res.get("batch_id") or ""),
+            snapshot_id=snapshot_id, status=state, ok=bool(res.get("ok")),
+            human_authorization={"mode": "user_confirmed", "confirmed_by": confirmed_by},
+            error_code=res.get("code"))
+        if err:
+            res = {**res, "audit_error": err}
+            if res.get("ok"):
+                res["ok"] = False
         return res
 
     def live_batch_record(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +379,11 @@ class BridgeBackend:
             raise ValueError("apply-report 需要 batch_id / pcb_uuid / state")
         result = payload.get("result")
         result_dict = result if isinstance(result, dict) else {}
+        if not isinstance(result_dict.get("verification_scope"), dict):
+            result_dict["verification_scope"] = _verification_scope(
+                state, live=True,
+                pours_verified=result_dict.get("poursVerified"))
+            result_dict["not_verified"] = result_dict["verification_scope"]["not_verified"]
         entry = self.live_state_store.record_batch(
             batch_id,
             pcb_uuid,
@@ -337,7 +408,15 @@ class BridgeBackend:
                 reason,
                 project_id=payload.get("project_id"),
             )
-        return {"ok": True, "batch_id": batch_id, "state": state, "batch": entry}
+        err = self._audit_live(
+            "execution_finished", pcb_uuid, batch_id=batch_id,
+            ops_hash=str(payload.get("payload_hash") or ""),
+            snapshot_id=str(payload.get("snapshot_id") or "") or None,
+            status=state, reconcile_required=state == "STATE_UNKNOWN",
+            verification_scope=result_dict.get("verification_scope"),
+            not_verified=result_dict.get("not_verified"))
+        return {"ok": err is None, "batch_id": batch_id, "state": state,
+                "batch": entry, **({"audit_error": err} if err else {})}
 
     def live_batch_get(self, batch_id: str) -> dict[str, Any]:
         """Batch registry lookup (``GET /api/live/batch``)."""
@@ -433,6 +512,30 @@ class BridgeBackend:
                 raise ValueError("canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
             if self._live_link_has_create_vias(canvas_ops):
                 raise ValueError("不支持实时创建过孔（create_vias）：请改用离线写回或手动布线")
+            # P0-6: bridge token alone is NOT canvas write permission. The
+            # ops must reference a server-registered preview batch whose
+            # payload hash matches, and carry the execution token issued
+            # for that exact batch/board/snapshot.
+            from layout_polish.execution_token import verify_token as _verify
+            submitted_hash = canvas_ops_payload_hash(canvas_ops)
+            batch_entry = self.live_state_store.get_batch(batch_id)
+            if batch_entry is None:
+                raise ValueError("AUTHORIZATION_STALE: canvas_ops.batch_id 未在服务端登记（非预演签发），拒绝入队")
+            if str(batch_entry.get("pcb_uuid") or "") != pcb_uuid:
+                raise ValueError("AUTHORIZATION_STALE: 登记批次的 pcb_uuid 与请求不一致，拒绝入队")
+            if str(batch_entry.get("payload_hash") or "") != submitted_hash:
+                raise ValueError("AUTHORIZATION_STALE: canvas_ops 与登记批次 payload_hash 不一致，拒绝入队")
+            if batch_entry.get("state") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED", "ROLLBACK_VERIFIED"):
+                raise ValueError("AUTHORIZATION_TOKEN_REPLAYED: 该批次已执行，拒绝重放")
+            token = str(payload.get("execution_token")
+                        or canvas_ops.get("execution_token") or "")
+            ok_tok, code_tok = _verify(token, {
+                "kind": "live-link-apply", "pcb_uuid": pcb_uuid,
+                "batch_id": batch_id, "ops_hash": submitted_hash,
+                "snapshot_id": str(payload.get("snapshot_id") or ""),
+            })
+            if not ok_tok:
+                raise ValueError(f"{code_tok}: mailbox apply 缺少或持有无效的执行令牌，拒绝入队")
         else:  # locate
             for axis in ("x", "y"):
                 val = payload.get(axis)
@@ -451,6 +554,22 @@ class BridgeBackend:
             command=str(payload.get("command") or ""),
             note=str(payload.get("note") or ""),
         )
+        if kind == "apply":
+            err = self._audit_live(
+                "execution_started", pcb_uuid, request_id=request_id,
+                batch_id=str((canvas_ops or {}).get("batch_id") or ""),
+                ops_hash=canvas_ops_payload_hash(canvas_ops or {}),
+                snapshot_id=str(payload.get("snapshot_id") or ""),
+                execution_token_hash=_audit_token_hash(
+                    str(payload.get("execution_token")
+                        or (canvas_ops or {}).get("execution_token") or "")),
+                human_authorization={"mode": "execution_token", "entrypoint": "mailbox"},
+                status="STARTED")
+            if err:
+                self.live_link.void_request(request_id, "audit_log_unavailable")
+                return {"ok": False, "error_code": "AUDIT_LOG_UNAVAILABLE",
+                        "error": f"审计日志不可写，请求已作废不得执行：{err}",
+                        "request": rec}
         return {"ok": True, "request": rec}
 
     def live_link_poll_requests(self, pcb_uuid: str) -> dict[str, Any]:
@@ -458,6 +577,12 @@ class BridgeBackend:
         uuid = (pcb_uuid or "").strip()
         if not uuid:
             raise ValueError("live link poll 需要 pcb_uuid")
+        # P1-10: re-check freeze at claim time; a frozen board's queued
+        # apply requests must not be claimed until reconciled.
+        frozen = self.live_state_store.get_frozen(uuid)
+        if frozen is not None:
+            return {"ok": True, "pcb_uuid": uuid, "requests": [],
+                    "frozen": frozen, "error_code": "BOARD_FROZEN"}
         return {"ok": True, "pcb_uuid": uuid, "requests": self.live_link.poll_requests(uuid)}
 
     def live_link_record_result(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -483,6 +608,10 @@ class BridgeBackend:
         if not isinstance(result.get("ok"), bool) or not isinstance(result.get("state"), str) or not result["state"]:
             raise ValueError("live link 结果需要 ok（bool）与 state（str）")
         state = str(result["state"])
+        if not isinstance(result.get("verification_scope"), dict):
+            result["verification_scope"] = _verification_scope(
+                state, live=True, pours_verified=result.get("poursVerified"))
+            result["not_verified"] = result["verification_scope"]["not_verified"]
         stored = self.live_link.record_result(request_id, result)
         # record_result is idempotent, so side effects below run only on
         # the first (non-done) recording; a replay must not re-freeze or
@@ -505,7 +634,18 @@ class BridgeBackend:
                     or "live link 回执为 STATE_UNKNOWN"
                 )[:200]
                 self.live_state_store.freeze(pcb_uuid, batch_id, reason)
-        return {"ok": True, "request_id": request_id, "status": "done", "result": stored}
+        err = None
+        if req.get("status") != "done":
+            err = self._audit_live(
+                "execution_finished", str(req.get("pcb_uuid") or ""),
+                request_id=request_id,
+                batch_id=str(result.get("batch_id") or ""),
+                snapshot_id=str(req.get("snapshot_id") or "") or None,
+                status=state, reconcile_required=state == "STATE_UNKNOWN",
+                verification_scope=result.get("verification_scope"),
+                not_verified=result.get("not_verified"))
+        return {"ok": err is None, "request_id": request_id, "status": "done",
+                "result": stored, **({"audit_error": err} if err else {})}
 
     def live_link_get_result(self, request_id: str) -> dict[str, Any]:
         """Result lookup (``GET /api/live/link/result``)."""
@@ -575,6 +715,11 @@ class BridgeBackend:
         ]
         return {
             "ok": True,
+            # P1-12: recommendation is information only.  The default is
+            # always offline rules and clients must never auto-switch to
+            # a configured cloud model (a saved key is not consent).
+            "default_model_id": RULES_MODEL_ID,
+            "never_auto_switch": True,
             "recommended_vendor": RECOMMENDED_VENDOR,
             "models": items,
             "presets": presets,
@@ -610,15 +755,28 @@ class BridgeBackend:
             "model": resolved.model,
             "base_url": resolved.base_url,
             "configured": is_endpoint_configured(resolved),
+            "auto_switch": False,
+            "default_model_id": RULES_MODEL_ID,
         }
 
-    def test_model(self, vendor: str = RECOMMENDED_VENDOR) -> dict[str, Any]:
-        """Verify live connectivity using currently saved `.env` / environment config."""
+    def test_model(self, vendor: str = RECOMMENDED_VENDOR,
+                   egress_confirmation_ids: Any = None) -> dict[str, Any]:
+        """Verify live connectivity using currently saved `.env` / environment config.
+
+        A non-local probe is itself egress (API-key header): unconfirmed
+        it returns a structured manifest and sends zero requests.
+        """
         load_local_env(self.env_path)
         ep = _find_endpoint((vendor or RECOMMENDED_VENDOR).strip())
         if ep is None:
             raise ValueError(f"未找到模型配置：{vendor}")
-        return test_endpoint(ep)
+        try:
+            return test_endpoint(
+                ep, egress_confirmation_ids=self._egress_ids(egress_confirmation_ids),
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
+        except EgressConfirmationRequired as exc:
+            return self._egress_required_result([exc.manifest], "test-model")
 
     def projects(self, include_sessions: bool = True) -> dict[str, Any]:
         items = services.discover_projects(
@@ -770,6 +928,23 @@ class BridgeBackend:
         save_files = bool(opts.get("save", False))
         probe_local = bool(opts.get("probe_local", True))
         samples_dir = self.samples_dirs[0] if self.samples_dirs else None
+        confirm_ids = self._egress_ids(opts.get("egress_confirmation_ids"))
+        # Preflight every configured non-local endpoint before running
+        # anything, so a confirmation retry never re-runs local vendors
+        # or sends to one cloud vendor while another awaits consent.
+        unconfirmed: list[dict[str, Any]] = []
+        for ep in resolve_target_endpoints(vendors):
+            if ep.is_local or not is_endpoint_configured(ep):
+                continue
+            manifest = manifest_for_endpoint(
+                ep, purpose="model_eval",
+                project_fingerprint=fingerprint_text(
+                    "eval-samples:" + ",".join(FIXED_SAMPLE_BOARDS)),
+                counts={"boards": len(FIXED_SAMPLE_BOARDS)})
+            if self._manifest_unconfirmed(manifest, confirm_ids):
+                unconfirmed.append(manifest)
+        if unconfirmed:
+            return self._egress_required_result(unconfirmed, "eval-models")
 
         res = run_multi_model_eval(
             vendors=vendors,
@@ -779,6 +954,10 @@ class BridgeBackend:
             md_out=self.eval_md_path if save_files else None,
             log_out=self.eval_log_path if save_files else None,
             probe_local=probe_local,
+            egress_confirmation_ids=confirm_ids,
+            audit_log=self.audit_log,
+            egress_entrypoint="bridge",
+            consent_store=self.consent_store,
         )
         return {
             "ok": True,
@@ -827,6 +1006,81 @@ class BridgeBackend:
             return RULES_MODEL_ID, [f"未配置 {ENV_LLM_API_KEY}，已使用离线确定性规则引擎。"]
         return ep.vendor, []
 
+    # ---- P1-12 egress confirmation ------------------------------------
+    @staticmethod
+    def _egress_ids(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [v.strip() for v in value.split(",") if v.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [str(v).strip() for v in value if str(v).strip()]
+        return [str(value).strip()] if str(value).strip() else []
+
+    def _manifest_unconfirmed(self, manifest: dict[str, Any],
+                              confirm_ids: list[str]) -> bool:
+        if manifest.get("is_local"):
+            return False
+        if str(manifest.get("manifest_id") or "") in set(confirm_ids):
+            return False
+        return not self.consent_store.is_granted(manifest)
+
+    def _egress_required_result(self, manifests: list[dict[str, Any]],
+                                command: str) -> dict[str, Any]:
+        for manifest in manifests:
+            record_egress_decision(
+                manifest, decision="confirmation_required",
+                entrypoint="bridge", audit_log=self.audit_log)
+        return {
+            "ok": True,
+            "egress_confirmation_required": True,
+            "egress_manifest": manifests[0] if manifests else None,
+            "egress_manifests": manifests,
+            "command": command,
+            "reply": ("云端数据出境未确认：尚未发送任何数据。请查看 egress 清单"
+                      "（目标 endpoint、用途、字段类别）后确认，或改用离线 rules。"),
+            "notices": ["egress_confirmation_required：零请求已发送，等待用户确认清单。"],
+        }
+
+    def _project_pcbs(self, target: Any) -> list[Any] | None:
+        try:
+            _name, _proj, pcbs, _sch = services._resolve_project_models(target)
+        except Exception:
+            return None
+        return pcbs
+
+    def _preflight_project_egress(
+        self, command: str, target: Any, model_id: str | None,
+        explicit_vendor: Any, confirm_ids: list[str],
+    ) -> tuple[str, list[str], list[Any] | None, dict[str, Any] | None]:
+        """(vendor, notices, pcbs, unconfirmed_manifest_or_None).
+
+        Runs BEFORE execution so an unconfirmed cloud request never
+        executes as rules first (a pin-labels apply must not write
+        rules labels while the user is still deciding)."""
+        purpose = {"audit": "audit_semantics", "report": "audit_semantics",
+                   "advise": "advise", "pin-labels": "pin_labels"}.get(command)
+        vendor, notes = self._effective_vendor(
+            model_id, str(explicit_vendor) if explicit_vendor else None)
+        if purpose is None or vendor == RULES_MODEL_ID:
+            return vendor, notes, None, None
+        endpoint = resolve_endpoint(vendor)
+        if endpoint is None or endpoint.is_local or not is_endpoint_configured(endpoint):
+            return vendor, notes, None, None
+        pcbs = self._project_pcbs(target)
+        if pcbs is None:
+            return vendor, notes, None, None  # execute() surfaces load error
+        manifest = manifest_for_endpoint(
+            endpoint, purpose=purpose,
+            project_fingerprint=(fingerprint_paths([b.pcb_path for b in pcbs])
+                                 if pcbs else "no-project"),
+            counts={"boards": len(pcbs),
+                    "components": sum(len(getattr(b, "components", {}) or {}) for b in pcbs),
+                    "nets": sum(len(getattr(b, "nets", []) or []) for b in pcbs)})
+        if self._manifest_unconfirmed(manifest, confirm_ids):
+            return vendor, notes, pcbs, manifest
+        return vendor, notes, pcbs, None
+
     def execute(
         self,
         command: str,
@@ -844,6 +1098,14 @@ class BridgeBackend:
             raise ValueError("请先选择工程（点击输入框下方的文件夹图标，或输入 @ 选择）")
         bin_ = self.lceda_bin
         opts = dict(kwargs)
+        _yolo = bool(opts.pop("yolo_authorized", False))
+        if command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix"):
+            opts.setdefault("audit_log", self.audit_log)
+            opts.setdefault("audit_entrypoint", "bridge")
+            opts.setdefault("audit_authorization", {
+                "mode": "standing_yolo" if _yolo else "execution_token",
+                "entrypoint": "bridge",
+            })
         extra_notices = notices if notices is not None else []
         live_snap = self._resolve_live_snapshot(project)
         target_project: str | Path | None = live_snap.manifest_path if live_snap is not None else project
@@ -853,12 +1115,29 @@ class BridgeBackend:
             for w in live_snap.warnings:
                 if w and w not in extra_notices:
                     extra_notices.append(w)
+        # P1-12: confirmation ids are transport-level, never service opts
+        # (they must not leak into optimizer/token binding).  An explicit
+        # allow flag is NOT accepted from interactive payloads.
+        confirm_ids = self._egress_ids(
+            opts.pop("egress_confirmation_ids", None)
+            or opts.pop("egress_confirmation_id", None))
+        opts.pop("allow_cloud_egress", None)
+        _pre_vendor: str | None = None
+        _pre_pcbs: list[Any] | None = None
+        if command in ("audit", "report", "advise", "pin-labels"):
+            _pre_vendor, _v_notes, _pre_pcbs, _manifest = self._preflight_project_egress(
+                command, target_project, model_id, opts.get("vendor"), confirm_ids)
+            extra_notices.extend(_v_notes)
+            if _manifest is not None:
+                return self._egress_required_result([_manifest], command)
 
         if command == "audit":
-            explicit_v = opts.pop("vendor", None)
-            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
-            extra_notices.extend(v_notes)
-            return services.build_audit_report(target_project, vendor=vendor, **opts)  # type: ignore[arg-type]
+            opts.pop("vendor", None)
+            opts.setdefault("egress_confirmation_ids", confirm_ids)
+            opts.setdefault("audit_log", self.audit_log)
+            opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
+            return services.build_audit_report(target_project, vendor=_pre_vendor or RULES_MODEL_ID, **opts)  # type: ignore[arg-type]
 
         if command == "validate":
             return services.run_validate(target_project, lceda_bin=bin_)  # type: ignore[arg-type]
@@ -875,27 +1154,41 @@ class BridgeBackend:
         if command == "eval-models":
             refresh = bool(opts.pop("refresh", False))
             if refresh or opts.get("vendors") or opts.get("tasks"):
+                opts.setdefault("egress_confirmation_ids", confirm_ids)
                 return self.run_eval_models(opts)
             return self.get_eval_models()
 
         if command == "advise":
-            explicit_v = opts.pop("vendor", None)
-            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
-            extra_notices.extend(v_notes)
+            opts.pop("vendor", None)
+            vendor = _pre_vendor or RULES_MODEL_ID
             focus = str(opts.pop("focus", None) or "M3").upper()
             audit_report = services.build_audit_report(target_project, **opts)  # type: ignore[arg-type]
             boards = audit_report.get("boards") or []
             if not boards:
                 raise ValueError("工程中未找到 PCB 文件")
             ep = None if vendor == RULES_MODEL_ID else resolve_endpoint(vendor)
+            egress_info: dict[str, Any] = {"status": "offline_rules", "manifest": None}
+            if ep is not None:
+                pcbs = _pre_pcbs if _pre_pcbs is not None else (self._project_pcbs(target_project) or [])
+                ep, egress_info = services._egress_gate(
+                    ep, purpose="advise", pcbs=pcbs,
+                    egress_confirmation_ids=confirm_ids,
+                    audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
+                if egress_info.get("notice"):
+                    extra_notices.append(str(egress_info["notice"]))
             advice = generate_focused_advice(boards[0], focus, endpoint=ep)
+            advice["egress"] = egress_info
             extra_notices.extend(advice.get("notices") or [])
             return advice
 
         if command == "report":
-            explicit_v = opts.pop("vendor", None)
-            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
-            extra_notices.extend(v_notes)
+            opts.pop("vendor", None)
+            vendor = _pre_vendor or RULES_MODEL_ID
+            opts.setdefault("egress_confirmation_ids", confirm_ids)
+            opts.setdefault("audit_log", self.audit_log)
+            opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             out_opt = opts.pop("out", None)
             compare_opt = opts.pop("compare_after", None)
             open_browser = bool(opts.pop("open_browser", False))
@@ -931,6 +1224,10 @@ class BridgeBackend:
 
         # Live Canvas mode NEVER mutates temporary snapshot files on disk; edits apply in JLCEDA Pro via `canvas_ops`.
         effective_disk_dry = True if live_snap is not None else dry_run
+        if (not effective_disk_dry and live_snap is None
+                and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix")
+                and not _yolo):
+            opts["require_execution_token"] = True
 
         if command == "findings":
             return services.list_findings(target_project, **opts)  # type: ignore[arg-type]
@@ -950,9 +1247,11 @@ class BridgeBackend:
                 return services.run_selective_fix(target_project, lceda_bin=bin_, dry_run=False, **opts)  # type: ignore[arg-type]
 
         if command == "pin-labels":
-            explicit_v = opts.pop("vendor", None)
-            vendor, v_notes = self._effective_vendor(model_id, explicit_v)
-            extra_notices.extend(v_notes)
+            opts.pop("vendor", None)
+            vendor = _pre_vendor or RULES_MODEL_ID
+            opts.setdefault("egress_confirmation_ids", confirm_ids)
+            opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             if effective_disk_dry:
                 return services.run_pin_labels(target_project, vendor=vendor, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
             with self._write_lock:
@@ -1057,6 +1356,13 @@ class BridgeBackend:
                     project_id=live_snap.project_name,
                     snapshot_id=live_snap.snapshot_id,
                 )
+                from layout_polish.execution_token import issue_token as _issue
+                bops["execution_token"] = _issue({
+                    "kind": "live-link-apply", "pcb_uuid": live_snap.active_pcb_uuid,
+                    "batch_id": str(bops["batch_id"]),
+                    "ops_hash": str(bops["payload_hash"]),
+                    "snapshot_id": live_snap.snapshot_id,
+                })
             ops = b.get("canvas_ops")
             if not isinstance(ops, dict):
                 continue
@@ -1077,6 +1383,13 @@ class BridgeBackend:
                 project_id=live_snap.project_name,
                 snapshot_id=live_snap.snapshot_id,
             )
+            from layout_polish.execution_token import issue_token as _issue
+            ops["execution_token"] = _issue({
+                "kind": "live-link-apply", "pcb_uuid": live_snap.active_pcb_uuid,
+                "batch_id": str(ops["batch_id"]),
+                "ops_hash": str(ops["payload_hash"]),
+                "snapshot_id": live_snap.snapshot_id,
+            })
         return pending
 
     def _respond(
@@ -1131,6 +1444,25 @@ class BridgeBackend:
             model_id=model_id,
             notices=exec_notices,
         )
+        if isinstance(result, dict) and result.get("egress_confirmation_required"):
+            return {
+                "ok": True,
+                "reply": result.get("reply") or "云端数据出境未确认，尚未发送任何数据。",
+                "command": command,
+                "intent": intent.to_dict(),
+                "project": resolved,
+                "options": intent.options,
+                "result": result,
+                "dry_run": effective_dry_run,
+                "pending_write": False,
+                "live_mode": is_live,
+                "pending_live_apply": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+                "notices": exec_notices + intent.errors + list(result.get("notices") or []),
+                "egress_confirmation_required": True,
+                "egress_manifest": result.get("egress_manifest"),
+                "egress_manifests": result.get("egress_manifests") or [],
+            }
         if writes and not is_live:
             self._annotate_writeback_warnings(
                 command,
@@ -1197,6 +1529,8 @@ class BridgeBackend:
                     "before_geometry": before_geom,
                     "after_geometry": after_geom,
                     "diff_meta": diff_meta,
+                    # Provenance diff view (same builder as /api/studio/preview).
+                    "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
                     "has_changes": bool(has_canvas_ops),
                     "elapsed_ms": resp["elapsed_ms"],
                     "notices": list(resp["notices"]),
@@ -1224,6 +1558,8 @@ class BridgeBackend:
         errors: list[str] = []
         raw = payload.get("options") or {}
         kwargs = apply_flags(command, raw, errors) if any(str(k).startswith("--") for k in raw) else dict(raw)
+        if payload.get("egress_confirmation_ids"):
+            kwargs.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
         intent = Intent(command=command, options=kwargs, source="button", errors=errors)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
         return self._respond(
@@ -1242,8 +1578,27 @@ class BridgeBackend:
         live_snap = self._resolve_live_snapshot(resolved)
         focus = str(payload.get("focus") or "M3").upper()
         model_id = str(payload.get("model") or RULES_MODEL_ID)
-        vendor, notices = self._effective_vendor(model_id)
+        confirm_ids = self._egress_ids(payload.get("egress_confirmation_ids"))
+        target = live_snap.manifest_path if live_snap is not None else resolved
+        vendor, notices, pcbs, manifest = self._preflight_project_egress(
+            "advise", target, model_id, None, confirm_ids)
+        if manifest is not None:
+            result = self._egress_required_result([manifest], "advise")
+            return {**result, "project": resolved, "result": result,
+                    "dry_run": True, "pending_write": False,
+                    "live_mode": live_snap is not None,
+                    "intent": {"command": "advise", "source": "rules"}}
         endpoint = _find_endpoint(vendor) if vendor != RULES_MODEL_ID else None
+        egress_info: dict[str, Any] = {"status": "offline_rules", "manifest": None}
+        if endpoint is not None:
+            endpoint, egress_info = services._egress_gate(
+                endpoint, purpose="advise",
+                pcbs=pcbs if pcbs is not None else (self._project_pcbs(target) or []),
+                egress_confirmation_ids=confirm_ids,
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
+            if egress_info.get("notice"):
+                notices.append(str(egress_info["notice"]))
 
         t0 = time.perf_counter()
         if live_snap is not None:
@@ -1261,6 +1616,7 @@ class BridgeBackend:
         if not boards:
             raise ValueError("工程中未找到 PCB 文件")
         advice = generate_focused_advice(boards[0], focus, endpoint=endpoint)
+        advice["egress"] = egress_info
         notices.extend(advice.get("notices") or [])
         reply = advice.get("llm_advice") or f"已基于真实体检数据生成「{advice['title']}」（共 {len(advice['steps'])} 条操作建议）。"
         resp: dict[str, Any] = {
@@ -1286,12 +1642,38 @@ class BridgeBackend:
             raise ValueError("消息为空")
         model_id = str(payload.get("model") or RULES_MODEL_ID)
         dry_run = not bool(payload.get("yolo", False))
+        _yolo_chat = bool(payload.get("yolo", False))
         notices: list[str] = []
+        confirm_ids = self._egress_ids(payload.get("egress_confirmation_ids"))
 
         if message.startswith("/"):
             intent = parse_slash_command(message)
         elif model_id != RULES_MODEL_ID:
             endpoint = _find_endpoint(model_id)
+            if endpoint is not None and not endpoint.is_local and is_endpoint_configured(endpoint):
+                # Chat routing sends the typed message verbatim: its own
+                # manifest/purpose, confirmed before any request.  The
+                # command's project-data manifest is confirmed separately
+                # in execute() preflight (two-step, ids accumulate).
+                resolved_proj = self.resolve_project(payload.get("project"), None)
+                live_snap = self._resolve_live_snapshot(resolved_proj) if resolved_proj else None
+                target = live_snap.manifest_path if live_snap is not None else resolved_proj
+                pcbs = self._project_pcbs(target) if target else []
+                manifest = manifest_for_endpoint(
+                    endpoint, purpose="chat_routing",
+                    project_fingerprint=(fingerprint_paths([b.pcb_path for b in pcbs])
+                                         if pcbs else "no-project"),
+                    counts={"messages": 1, "characters": len(message)})
+                decision = authorize_egress(
+                    manifest, confirmation_ids=confirm_ids,
+                    entrypoint="bridge", audit_log=self.audit_log,
+                    consent_store=self.consent_store)
+                if not decision["allowed"]:
+                    result = self._egress_required_result([manifest], "chat")
+                    return {**result, "command": None, "project": resolved_proj,
+                            "result": result,
+                            "intent": {"command": None, "source": "rules"}}
+                endpoint = authorized_endpoint(endpoint, decision)
             try:
                 if endpoint is None:
                     raise RuntimeError(f"未知模型 {model_id}")
@@ -1299,12 +1681,16 @@ class BridgeBackend:
                     ok, msg = probe_local_service(endpoint, timeout=0.6)
                     if not ok:
                         raise RuntimeError(f"本地 OpenAI 兼容服务不可达：{msg}")
+                elif not is_endpoint_configured(endpoint):
+                    raise RuntimeError(f"未配置 {ENV_LLM_API_KEY}")
                 intent = route_with_llm(message, endpoint)
             except Exception as exc:  # network / key / JSON errors -> offline fallback
                 notices.append(f"大模型调用失败，已回退规则引擎：{redact_secrets(str(exc))}")
                 intent = route_by_rules(message)
         else:
             intent = route_by_rules(message)
+        if confirm_ids:
+            intent.options.setdefault("egress_confirmation_ids", confirm_ids)
 
         if intent.command is None:
             reply = intent.reply or (
@@ -1313,6 +1699,8 @@ class BridgeBackend:
             return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
         pcb_idx_raw = payload.get("pcb_index")
         pcb_idx = int(pcb_idx_raw) if pcb_idx_raw is not None else None
+        if _yolo_chat and not dry_run:
+            intent.options["yolo_authorized"] = True
         return self._respond(
             intent,
             payload.get("project"),
@@ -1359,6 +1747,7 @@ class BridgeBackend:
         pcb_index: int | None = None,
         compare_snapshot: str | None = None,
         vendor: str = RULES_MODEL_ID,
+        egress_confirmation_ids: Any = None,
     ) -> dict[str, Any]:
         resolved = self.resolve_project(project, None)
         if not resolved:
@@ -1373,13 +1762,29 @@ class BridgeBackend:
 
         eff_vendor, v_notices = self._effective_vendor(vendor, None)
         endpoint = None if eff_vendor == RULES_MODEL_ID else resolve_endpoint(eff_vendor)
+        egress_info: dict[str, Any] = {"status": "offline_rules", "manifest": None}
+        if endpoint is not None:
+            # Geometry must still load offline: unconfirmed cloud falls
+            # back to rules geometry and carries the manifest for the
+            # UI to confirm + reload (never blocks the canvas).
+            endpoint, egress_info = services._egress_gate(
+                endpoint, purpose="audit_semantics", pcbs=proj.pcbs,
+                egress_confirmation_ids=self._egress_ids(egress_confirmation_ids),
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
+            if egress_info.get("notice"):
+                v_notices.append(str(egress_info["notice"]))
 
         sel_idx = 0 if eff_pcb_idx is None else int(eff_pcb_idx)
         if sel_idx < 0 or sel_idx >= len(proj.pcbs):
             raise ValueError(f"pcb_index 超出范围：{sel_idx}（有效范围 0..{len(proj.pcbs) - 1}）")
         pcb = proj.pcbs[sel_idx]
 
-        snap = services._audit_single_snapshot(pcb, proj.schematic, endpoint=endpoint)
+        # Per-board schematic (same pairing as the audit report): the merged
+        # schematic misresolves chips on multi-board projects (Lin Hai
+        # main-board connector U4 as an ME6210 LDO). Falls back to merged
+        # when the board does not pair; single-board projects unchanged.
+        snap = services._audit_single_snapshot(pcb, services._board_schematic(proj, pcb), endpoint=endpoint)
         geom = serialize_pcb_geometry(
             pcb,
             silk_audit=snap.silk,
@@ -1394,7 +1799,9 @@ class BridgeBackend:
         if compare_snapshot and live_snap is None:
             snap_file = self.studio_workspace.resolve_snapshot(resolved, compare_snapshot)
             cmp_pcb = load_pcb_file(snap_file)
-            cmp_snap = services._audit_single_snapshot(cmp_pcb, proj.schematic, endpoint=endpoint)
+            # The snapshot PCB pairs by its own designator set, same as a
+            # project PCB; it is never assumed to be proj.pcbs[sel_idx].
+            cmp_snap = services._audit_single_snapshot(cmp_pcb, services._board_schematic(proj, cmp_pcb), endpoint=endpoint)
             compare_geom = serialize_pcb_geometry(
                 cmp_pcb,
                 silk_audit=cmp_snap.silk,
@@ -1418,6 +1825,9 @@ class BridgeBackend:
             "snapshots": snapshots,
             "compare_geometry": compare_geom,
             "notices": v_notices,
+            "egress": egress_info,
+            "egress_confirmation_required": egress_info.get("status") == "confirmation_required_fallback_rules",
+            "egress_manifest": egress_info.get("manifest"),
         }
 
     def studio_snapshots(self, project: str | None) -> dict[str, Any]:
@@ -1437,12 +1847,15 @@ class BridgeBackend:
         filename = str(payload.get("filename") or "board.epro2")
         content_b64 = str(payload.get("content_base64") or "")
         project_name = payload.get("project_name")
-        sanitize = bool(payload.get("sanitize", False))
+        # P1-13: Studio import sanitizes by default, same policy as
+        # CLI/MCP; retain-original requires explicit sanitize=false.
+        sanitize = bool(payload.get("sanitize", True))
         imported = self.studio_workspace.import_epro2_base64(
             filename,
             content_b64,
             project_name=str(project_name) if project_name else None,
             sanitize=sanitize,
+            sanitize_tier=str(payload.get("sanitize_tier") or "local"),
         )
         proj_entry = imported["project"]
         proj_dir = str(proj_entry["path"])
@@ -1464,6 +1877,8 @@ class BridgeBackend:
         if pcb_index is not None:
             raw_opts.setdefault("pcb_index", pcb_index)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
+        if payload.get("egress_confirmation_ids"):
+            raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
         notices: list[str] = []
 
         t0 = time.perf_counter()
@@ -1475,6 +1890,8 @@ class BridgeBackend:
             model_id=model_id,
             notices=notices,
         )
+        if isinstance(res, dict) and res.get("egress_confirmation_required"):
+            return {**res, "project": resolved, "result": res, "notices": notices}
         boards = res.get("boards") or []
         if not boards:
             raise ValueError("未获取到板卡优化结果")
@@ -1507,6 +1924,12 @@ class BridgeBackend:
             "before_geometry": before_geom,
             "after_geometry": after_geom,
             "diff_meta": diff_meta,
+            # Provenance diff view: renders exactly the ops this preview
+            # generated (before -> after, grouped by op type). No second
+            # board state is read and nothing is inferred; see diff_view.
+            "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
+            "execution_token": res.get("execution_token"),
+            "ops_hash": res.get("ops_hash"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
@@ -1532,7 +1955,34 @@ class BridgeBackend:
         if pcb_index is not None:
             raw_opts.setdefault("pcb_index", pcb_index)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
+        if payload.get("egress_confirmation_ids"):
+            raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
         notices: list[str] = []
+        token = payload.get("execution_token") or raw_opts.get("execution_token")
+        if not token:
+            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_MISSING",
+                    "error": "未改盘：Studio 写回必须携带预演签发的 execution_token，请先预演确认。",
+                    "command": command, "project": resolved}
+        # Recompute the preview on current state and compare ops hash with
+        # the approved token before any write (P0-1).
+        from layout_polish.execution_token import ops_hash as _ops_hash
+        from layout_polish.execution_token import verify_token as _verify_token
+        preview_res = self.execute(command, resolved, dict(raw_opts),
+                                   dry_run=True, model_id=model_id, notices=[])
+        if isinstance(preview_res, dict) and preview_res.get("egress_confirmation_required"):
+            return {**preview_res, "project": resolved, "result": preview_res}
+        ok_tok, code_tok = _verify_token(str(token), {"ops_hash": _ops_hash(preview_res)})
+        if not ok_tok:
+            return {"ok": False, "error_code": code_tok,
+                    "error": f"未改盘：批准的预演与当前重算不一致（{code_tok}），请重新预演。",
+                    "command": command, "project": resolved}
+        from layout_polish.execution_token import token_nonce as _nonce
+        if _nonce(str(token)) in self._used_token_nonces:
+            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
+                    "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演。",
+                    "command": command, "project": resolved}
+        raw_opts["execution_token"] = str(token)
+        raw_opts["require_execution_token"] = True
 
         t0 = time.perf_counter()
         res = self.execute(
@@ -1543,6 +1993,7 @@ class BridgeBackend:
             model_id=model_id,
             notices=notices,
         )
+        self._used_token_nonces.add(_nonce(str(token)))
         self._annotate_writeback_warnings(
             command,
             resolved,
@@ -1553,6 +2004,11 @@ class BridgeBackend:
         boards = res.get("boards") or []
         board_res = boards[0] if boards else {}
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+        # Provenance diff view for what this apply actually wrote back.
+        # Disk apply returns the same canvas_ops shape as preview; an
+        # empty payload renders an empty view with its coverage intact.
+        apply_ops = board_res.get("canvas_ops") or {}
+        diff_view = build_ops_diff_view(apply_ops, command=command, mode="applied")
 
         return {
             "ok": True,
@@ -1561,6 +2017,7 @@ class BridgeBackend:
             "pcb_index": geom_bundle["pcb_index"],
             "result": res,
             "summary": board_res.get("summary") or {},
+            "diff_view": diff_view,
             "geometry": geom_bundle["geometry"],
             "audit": geom_bundle["audit"],
             "snapshots": geom_bundle["snapshots"],
@@ -1568,6 +2025,48 @@ class BridgeBackend:
             "notices": notices,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
         }
+
+    def studio_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Provenance diff view for records the caller already holds.
+
+        POST /api/studio/diff — renders a diff view from a ``canvas_ops``
+        payload or selective-fix records (findings / results / op
+        batches). Pure rendering: no board is read, no audit runs,
+        nothing is inferred. Empty or ambiguous payloads raise
+        ValueError (HTTP 400); see ``diff_view.build_diff_view_from_payload``.
+        """
+        return {"ok": True, "diff_view": build_diff_view_from_payload(payload)}
+
+    def studio_examples(self) -> dict[str, Any]:
+        """GET /api/studio/examples — bundled three + six opt-in
+        downloadable boards with local status. Offline, no download."""
+        from layout_polish.examples_fetch import list_examples
+
+        return list_examples(cache_dir=self.examples_cache_dir)
+
+    def studio_examples_fetch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/examples/fetch — explicit opt-in download.
+
+        Requires ``confirm: true`` (the UI shows license/attribution/
+        size first); without it, zero requests are sent.  Hash mismatch
+        / network failure surface as honest errors, never success.
+        """
+        from layout_polish.examples_fetch import (
+            ExampleFetchError,
+            fetch_example,
+        )
+
+        slug = str(payload.get("slug", ""))
+        if payload.get("confirm") is not True:
+            return {"ok": False, "confirmation_required": True,
+                    "status": "not_downloaded", "slug": slug}
+        try:
+            return fetch_example(
+                slug, cache_dir=self.examples_cache_dir,
+                force=bool(payload.get("force")))
+        except ExampleFetchError as exc:
+            return {"ok": False, "error": str(exc), "code": exc.code,
+                    "status": "failed", "slug": slug}
 
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
@@ -1815,12 +2314,14 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
         cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
         vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
+        egress_ids = (qs.get("egress_confirmation_ids") or [""])[0]
         self._dispatch(
             lambda: self._backend.studio_geometry(
                 proj_arg,
                 pcb_index=pcb_idx,
                 compare_snapshot=cmp_snap,
                 vendor=vendor_arg,
+                egress_confirmation_ids=egress_ids,
             )
         )
 
@@ -1866,6 +2367,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/projects": self._backend.projects,
             "/api/eval-models": self._backend.get_eval_models,
             "/api/live/snapshots": self._backend.list_live_snapshots,
+            "/api/studio/examples": self._backend.studio_examples,
         }
         if path in auth_routes:
             if not self._token_ok():
@@ -1993,6 +2495,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/import-epro2": lambda: self._backend.studio_import_epro2(payload),
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
+            "/api/studio/diff": lambda: self._backend.studio_diff(payload),
+            "/api/studio/examples/fetch": lambda: self._backend.studio_examples_fetch(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),
                 None
@@ -2005,7 +2509,9 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 if "model" not in payload or payload.get("model") is None
                 else str(payload.get("model", "")),
             ),
-            "/api/models/test": lambda: self._backend.test_model(str(payload.get("vendor", RECOMMENDED_VENDOR))),
+            "/api/models/test": lambda: self._backend.test_model(
+                str(payload.get("vendor", RECOMMENDED_VENDOR)),
+                egress_confirmation_ids=payload.get("egress_confirmation_ids")),
         }
 
     def do_POST(self) -> None:  # noqa: N802

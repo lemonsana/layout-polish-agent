@@ -26,6 +26,7 @@ import type {
   BoardAudit,
   ChatMessage,
   ChatPendingAction,
+  DiffView,
   LayerVisibility,
   LiveLinkState,
   LivePush,
@@ -85,6 +86,8 @@ interface ContextDrawerProps {
   models: ModelVendor[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
+  neverAutoSwitchCloud: boolean;
+  onChangeNeverAutoSwitchCloud: (next: boolean) => void;
   adviseFocus: "M2" | "M3" | "M4" | "M5";
   onChangeAdviseFocus: (focus: "M2" | "M3" | "M4" | "M5") => void;
   chatHistory: ChatMessage[];
@@ -117,6 +120,115 @@ const LAYER_ITEMS: Array<{
   { key: "silkscreen", label: "丝印位号与标脚", color: "#FFCC00" },
   { key: "overlays", label: "M1–M5 红线标注", color: "#fb7185" },
 ];
+
+const DIFF_STATUS_STYLE: Record<string, string> = {
+  APPLIED_VERIFIED: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+  APPLIED_UNVERIFIED: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+  APPLIED: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+  PREVIEW: "bg-black/[0.06] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300",
+  FAILED: "bg-red-500/15 text-red-600 dark:text-red-400",
+  BLOCKED: "bg-amber-500/15 text-amber-600 dark:text-amber-300",
+  SKIPPED: "bg-black/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400",
+  MIXED: "bg-amber-500/15 text-amber-600 dark:text-amber-300",
+  UNKNOWN: "bg-black/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400",
+};
+
+const DIFF_KIND_LABEL: Record<string, string> = {
+  moved: "移动",
+  modified: "修改",
+  added: "新增",
+};
+
+/** Provenance diff view (ECO Diff 视图): renders exactly the ops the
+ * repair pipeline logged. Before/after values come from the log itself;
+ * nothing is inferred from two board states. The coverage note is
+ * rendered from the view's own `coverage` field, not hard-coded here. */
+function DiffViewPanel({ view }: { view: DiffView }) {
+  const s = view.summary;
+  return (
+    <div className="space-y-2 rounded-xl border border-black/[0.08] bg-black/[0.03] p-3 text-xs dark:border-white/[0.08] dark:bg-white/[0.04]">
+      <div className="flex items-center justify-between font-medium text-zinc-900 dark:text-zinc-100">
+        <span>
+          Diff 视图
+          {view.mode === "preview" ? " · 预演" : view.mode === "applied" ? " · 已写回" : " · 选择性修复"}
+        </span>
+        <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+          {s.total_ops} 条操作
+        </span>
+      </div>
+      <div className="grid grid-cols-4 gap-1 text-center text-[11px] text-zinc-600 dark:text-zinc-400">
+        <div>移动 {s.moved}</div>
+        <div>修改 {s.modified}</div>
+        <div>新增 {s.added}</div>
+        <div>删除 {s.removed}</div>
+      </div>
+      {view.groups.map((g, gi) => (
+        <div key={gi} className="space-y-1 rounded-lg bg-black/[0.04] p-2 dark:bg-black/35">
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate font-medium text-zinc-800 dark:text-zinc-200">
+              {g.kind === "finding"
+                ? `${g.module ?? ""} ${g.rule ?? ""} · ${g.title ?? ""}`
+                : g.kind === "command"
+                  ? `${g.label ?? g.command ?? ""}（批次）`
+                  : (g.title ?? "未知 finding")}
+            </span>
+            <span
+              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                DIFF_STATUS_STYLE[g.status] ?? DIFF_STATUS_STYLE.UNKNOWN
+              }`}
+            >
+              {g.status}
+            </span>
+          </div>
+          {g.finding_id && (
+            <div className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+              {g.finding_id}
+            </div>
+          )}
+          {g.entries.length === 0 ? (
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              无操作记录{g.status_detail ? ` — ${g.status_detail}` : ""}
+            </div>
+          ) : (
+            g.entries.map((e, ei) => (
+              <div
+                key={ei}
+                className="flex items-start gap-1.5 text-[11px] text-zinc-700 dark:text-zinc-300"
+              >
+                <span className="shrink-0 rounded bg-black/[0.06] px-1 py-0.5 font-medium dark:bg-white/[0.08]">
+                  {DIFF_KIND_LABEL[e.kind] ?? e.kind}
+                </span>
+                <span className="min-w-0 flex-1 break-words">{e.detail}</span>
+                {e.status !== "PREVIEW" && e.status !== "APPLIED" && (
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                      DIFF_STATUS_STYLE[e.status] ?? DIFF_STATUS_STYLE.UNKNOWN
+                    }`}
+                  >
+                    {e.status}
+                  </span>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      ))}
+      {view.unrendered_keys.length > 0 && (
+        <div className="text-[11px] text-amber-700 dark:text-amber-300">
+          日志中有未渲染的操作类型：{view.unrendered_keys.join(", ")}
+        </div>
+      )}
+      {view.unrenderable.length > 0 && (
+        <div className="text-[11px] text-amber-700 dark:text-amber-300">
+          {view.unrenderable.length} 条操作无法解析，已保留在记录中
+        </div>
+      )}
+      <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+        {view.coverage.covers}。{view.coverage.not_covered}
+      </p>
+    </div>
+  );
+}
 
 export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   open,
@@ -152,6 +264,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   models,
   selectedModel,
   onSelectModel,
+  neverAutoSwitchCloud,
+  onChangeNeverAutoSwitchCloud,
   adviseFocus,
   onChangeAdviseFocus,
   chatHistory,
@@ -168,6 +282,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
+  const [alertClassFilter, setAlertClassFilter] = useState<"ALL" | "A" | "B" | "C" | "D">("ALL");
 
   // Optimize parameters
   const [padMarginMil, setPadMarginMil] = useState(2.0);
@@ -199,9 +314,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     return overlays.filter((o) => {
       if (activeModule !== "ALL" && o.module !== activeModule) return false;
       if (severityFilter !== "ALL" && o.severity !== severityFilter) return false;
+      if (alertClassFilter !== "ALL" && o.alert_class !== alertClassFilter) return false;
       return true;
     });
-  }, [overlays, activeModule, severityFilter]);
+  }, [overlays, activeModule, severityFilter, alertClassFilter]);
 
   const handleAddPath = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -521,6 +637,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </button>
                 ))}
               </div>
+              <div className="flex gap-1">
+                {(["ALL", "A", "B", "C", "D"] as const).map((cls) => (
+                  <button key={cls} type="button" onClick={() => setAlertClassFilter(cls)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${alertClassFilter === cls ? "bg-black/[0.09] font-medium text-zinc-950 dark:bg-white/[0.13] dark:text-white" : "text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.07]"}`}>
+                    {cls === "ALL" ? "全类" : `${cls}类`}
+                  </button>
+                ))}
+              </div>
               {activeModule !== "ALL" && (
                 <button
                   type="button"
@@ -564,7 +688,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                                 : "bg-sky-500"
                           }`}
                         />
-                        {ov.module} · {ov.severity}
+                        {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
                       </span>
                       {ov.x !== null && ov.y !== null && (
                         <span className="inline-flex items-center gap-0.5 font-mono">
@@ -579,6 +703,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
                       {ov.detail}
                     </div>
+                    {ov.confidence && (
+                      <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-500">
+                        证据等级 {ov.confidence.level} · {ov.confidence.basis}
+                        {ov.limitations?.length ? ` · 限制：${ov.limitations.join("；")}` : ""}
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -758,6 +888,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </span>
                 </div>
               )}
+              {lastPreview.diff_view && <DiffViewPanel view={lastPreview.diff_view} />}
             </div>
           )}
 
@@ -776,6 +907,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   <span>{w}</span>
                 </div>
               ))}
+              {lastApply.diff_view && <DiffViewPanel view={lastApply.diff_view} />}
             </div>
           )}
         </div>
@@ -926,6 +1058,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 <option value="M5">M5 地网</option>
               </select>
             </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <input
+                type="checkbox"
+                checked={neverAutoSwitchCloud}
+                onChange={(e) => onChangeNeverAutoSwitchCloud(e.target.checked)}
+              />
+              永不自动切换到云端模型（保存 Key 不切换；首次出境先确认清单）
+            </label>
             <button
               type="button"
               disabled={!projectLoaded || busy}
@@ -1362,7 +1502,7 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       setLinkTone("success");
       setLinkMessage(
         kind === "apply"
-          ? "已应用到嘉立创画布并校验通过"
+          ? "已应用到嘉立创画布并通过本地校验（仅目标对象/几何；连通性、DRC、电气功能未验证）"
           : "已在嘉立创画布中定位"
       );
     } else if (state === "APPLIED_UNVERIFIED") {

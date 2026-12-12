@@ -1,5 +1,6 @@
 import type {
   ApplyResponse,
+  EgressManifest,
   GeometryBundleResponse,
   LiveLinkApplyPayload,
   LiveLinkLocatePayload,
@@ -9,6 +10,7 @@ import type {
   ModelVendor,
   OptCommand,
   PreviewResponse,
+  ExamplesListResponse,
   ProjectEntry,
   SnapshotItem,
 } from "../types/studio";
@@ -100,6 +102,74 @@ class StudioApiClient {
     return data as T;
   }
 
+  // ---- P1-12 egress confirmation ----
+  private formatEgressManifest(m: EgressManifest): string {
+    const counts = Object.entries(m.counts || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+    const lines = [
+      `用途：${m.purpose_label || m.purpose}`,
+      `目标 endpoint：${(m.destinations || [m.destination_origin]).join(", ")}`,
+      `厂商/模型：${m.vendor || ""} / ${m.model || ""}`,
+      `数据类别：${(m.categories || []).join(", ")}`,
+      `字段：${(m.fields || []).join(", ")}`,
+    ];
+    if (counts) lines.push(`估计数量：${counts}`);
+    if (m.items?.length) lines.push(`条目：${m.items.join(", ")}`);
+    lines.push(`脱敏状态：${m.sanitization || ""}`);
+    if (m.transport === "plaintext_http") lines.push("警告：非本地明文 HTTP，内容与 API Key 将明文传输！");
+    return lines.join("\n");
+  }
+
+  private egressManifestsOf(data: Record<string, unknown>): EgressManifest[] {
+    const result = (data.result || {}) as Record<string, unknown>;
+    const list = (data.egress_manifests || result.egress_manifests) as EgressManifest[] | undefined;
+    if (list?.length) return list;
+    const single = (data.egress_manifest || result.egress_manifest) as EgressManifest | undefined;
+    return single ? [single] : [];
+  }
+
+  private confirmEgress(manifests: EgressManifest[]): boolean {
+    const text = "云端数据出境确认（尚未发送任何数据）\n\n"
+      + manifests.map((m) => this.formatEgressManifest(m)).join("\n\n---\n\n")
+      + "\n\n确认后将按上述清单发送；拒绝则改用离线 rules（无 rules 模式的操作将取消）。";
+    return typeof window.confirm === "function" ? window.confirm(text) : false;
+  }
+
+  /** POST with first-egress manifest confirmation.  Rejection retries
+   * with offline rules when the payload carries a model, otherwise
+   * returns an honest egress_rejected marker (zero requests sent). */
+  private async postWithEgress<T>(path: string, payload: Record<string, unknown>): Promise<T> {
+    let body: Record<string, unknown> = { ...payload };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const data = await this.request<Record<string, unknown>>(path, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      const result = (data.result || {}) as Record<string, unknown>;
+      const required = Boolean(data.egress_confirmation_required || result.egress_confirmation_required);
+      const manifests = this.egressManifestsOf(data);
+      if (!required || !manifests.length) return data as T;
+      if (this.confirmEgress(manifests)) {
+        const ids = new Set<string>((body.egress_confirmation_ids as string[] | undefined) || []);
+        manifests.forEach((m) => { if (m.manifest_id) ids.add(m.manifest_id); });
+        body = { ...body, egress_confirmation_ids: Array.from(ids) };
+        continue;
+      }
+      if (body.model && body.model !== "rules") {
+        const retry: Record<string, unknown> = { ...body, model: "rules" };
+        delete retry.egress_confirmation_ids;
+        const opts = retry.options as Record<string, unknown> | undefined;
+        if (opts?.vendor) retry.options = { ...opts, vendor: "rules" };
+        return this.request<T>(path, { method: "POST", body: JSON.stringify(retry) });
+      }
+      return {
+        ...data,
+        egress_rejected: true,
+        reply: "已拒绝云端数据出境：未发送任何数据，操作已取消。",
+      } as T;
+    }
+    throw new Error("egress 确认重试次数超限，未发送数据");
+  }
+
   async getHealth(): Promise<{ ok: boolean; version: string; pid: number }> {
     const resp = await fetch(this.url("/api/health"));
     return resp.json();
@@ -116,7 +186,7 @@ class StudioApiClient {
     });
   }
 
-  async importEpro2(filename: string, contentBase64: string, sanitize = false): Promise<{
+  async importEpro2(filename: string, contentBase64: string, sanitize = true): Promise<{
     project: ProjectEntry;
     unpack: Record<string, unknown>;
   }> {
@@ -140,7 +210,18 @@ class StudioApiClient {
     if (opts?.vendor) {
       qs.set("vendor", opts.vendor);
     }
-    return this.request(`/api/studio/geometry?${qs.toString()}`);
+    const bundle = await this.request<GeometryBundleResponse>(
+      `/api/studio/geometry?${qs.toString()}`);
+    if (bundle.egress_confirmation_required && bundle.egress_manifest) {
+      // Rules geometry already loaded; confirm to reload with cloud
+      // semantics, reject keeps the offline bundle untouched.
+      if (this.confirmEgress([bundle.egress_manifest])) {
+        qs.set("egress_confirmation_ids", bundle.egress_manifest.manifest_id);
+        return this.request(`/api/studio/geometry?${qs.toString()}`);
+      }
+      return { ...bundle, egress_rejected: true };
+    }
+    return bundle;
   }
 
   async getSnapshots(project: string): Promise<{ snapshots: SnapshotItem[] }> {
@@ -155,10 +236,7 @@ class StudioApiClient {
     model?: string;
     pcb_index?: number;
   }): Promise<PreviewResponse> {
-    return this.request("/api/studio/preview", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return this.postWithEgress("/api/studio/preview", payload as Record<string, unknown>);
   }
 
   async applyAction(payload: {
@@ -167,11 +245,9 @@ class StudioApiClient {
     options: Record<string, unknown>;
     model?: string;
     pcb_index?: number;
+    execution_token?: string | null;
   }): Promise<ApplyResponse> {
-    return this.request("/api/studio/apply", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return this.postWithEgress("/api/studio/apply", payload as Record<string, unknown>);
   }
 
   async runAdvise(payload: {
@@ -187,10 +263,7 @@ class StudioApiClient {
     };
     notices: string[];
   }> {
-    return this.request("/api/advise", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return this.postWithEgress("/api/advise", payload as unknown as Record<string, unknown>);
   }
 
   async runChat(payload: {
@@ -207,25 +280,23 @@ class StudioApiClient {
     studio_preview?: PreviewResponse;
     notices: string[];
   }> {
-    return this.request("/api/chat", {
-      method: "POST",
-      body: JSON.stringify({ ...payload, yolo: false }),
-    });
+    return this.postWithEgress("/api/chat", { ...payload, yolo: false });
   }
 
-  async generateReport(project: string, compareAfter?: string | null, openBrowser = true): Promise<{
-    result: { report_url?: string; report_id?: string };
-  }> {
-    return this.request("/api/run", {
-      method: "POST",
-      body: JSON.stringify({
-        command: "report",
-        project,
-        options: {
-          ...(compareAfter ? { compare_after: compareAfter } : {}),
-          open_browser: openBrowser,
-        },
-      }),
+  async generateReport(
+    project: string,
+    compareAfter?: string | null,
+    openBrowser = true,
+    model = "rules"
+  ): Promise<{ result: { report_url?: string; report_id?: string } }> {
+    return this.postWithEgress("/api/run", {
+      command: "report",
+      project,
+      model,
+      options: {
+        ...(compareAfter ? { compare_after: compareAfter } : {}),
+        open_browser: openBrowser,
+      },
     });
   }
 
@@ -236,7 +307,12 @@ class StudioApiClient {
     });
   }
 
-  async getModels(): Promise<{ recommended_vendor: string; models: ModelVendor[] }> {
+  async getModels(): Promise<{
+    recommended_vendor: string;
+    default_model_id?: string;
+    never_auto_switch?: boolean;
+    models: ModelVendor[];
+  }> {
     return this.request("/api/models");
   }
 
@@ -252,11 +328,14 @@ class StudioApiClient {
     });
   }
 
-  async testModel(vendor: string): Promise<{ ok: boolean; latency_ms?: number; detail?: string; model?: string }> {
-    return this.request("/api/models/test", {
-      method: "POST",
-      body: JSON.stringify({ vendor }),
-    });
+  async testModel(vendor: string): Promise<{
+    ok: boolean;
+    latency_ms?: number;
+    detail?: string;
+    model?: string;
+    egress_rejected?: boolean;
+  }> {
+    return this.postWithEgress("/api/models/test", { vendor });
   }
 
   async runDoctor(): Promise<{ result: Record<string, unknown> }> {
@@ -313,6 +392,19 @@ class StudioApiClient {
         ...payload,
         kind: "locate",
       }),
+    });
+  }
+
+  // ---- 示例板：自绘三块打包，六块第三方可选下载（默认不下载） ----
+
+  async getExamples(): Promise<ExamplesListResponse> {
+    return this.request("/api/studio/examples");
+  }
+
+  async fetchExample(slug: string): Promise<{ ok: boolean; status: string; path: string }> {
+    return this.request("/api/studio/examples/fetch", {
+      method: "POST",
+      body: JSON.stringify({ slug, confirm: true }),
     });
   }
 

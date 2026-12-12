@@ -124,7 +124,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 18)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
         for write_tool in (
@@ -565,9 +565,9 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
             self.assertEqual(gv_payload["board_count"], 1)
             self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_before)
 
-            # 2. unpack_project delegates to unpack_epro2_to_eprj3 with sanitize=True by default
+            # 2. unpack_project delegates to unpack_epro2_with_manifest with sanitize=True by default
             fake_manifest = td_path / "unpacked_proj" / "demo.eprj3"
-            with mock.patch("layout_polish.mcp_server.unpack_epro2_to_eprj3", return_value=fake_manifest) as m_unp:
+            with mock.patch("layout_polish.mcp_server.unpack_epro2_with_manifest", return_value=(fake_manifest, {"sanitized": True})) as m_unp:
                 resp_unp = server.handle_message(
                     {
                         "jsonrpc": "2.0",

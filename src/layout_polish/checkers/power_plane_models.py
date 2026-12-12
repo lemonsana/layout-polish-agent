@@ -15,7 +15,7 @@ BBox = tuple[float, float, float, float]
 class GroundIssue:
     code: str
     severity: str  # "ERROR" | "WARN"
-    category: str  # "POWER_PLANE" | "SPLIT_CROSSING" | "MULTI_GROUND" | "DOMAIN_MIXING"
+    category: str  # "POWER_PLANE" | "SPLIT_CROSSING" | "MULTI_GROUND" | "DOMAIN_MIXING" | "DATASHEET"
     title: str
     detail: str
     recommendation: str
@@ -24,6 +24,23 @@ class GroundIssue:
     layer_id: int | None = None
     net_name: str = ""
     designator: str = ""
+    # Datasheet-constraint provenance (DS_* findings only; "" otherwise).
+    constraint_id: str = ""
+    datasheet_ref: str = ""
+    # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
+    constraint_type: str = ""
+    fix_permission: str = ""
+    # Alert semantics (P0-7; Batch B generalizes): "D" = insufficient
+    # information / intent unknown, never a deterministic violation.
+    alert_class: str = ""
+    requires_human_review: bool = False
+    # "finding" = canonical detail; "summary_only" = audit-text mirror of a
+    # structured split/domain item and must not become another Finding.
+    finding_source: str = "finding"
+    # Structured return-loop attribution (P1-6): titles are display-only.
+    half: str = ""  # "input" | "output" | "both" | ""
+    related_caps: list[str] = field(default_factory=list)
+    related_designators: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -43,6 +60,25 @@ class GroundIssue:
             out["net"] = self.net_name
         if self.designator:
             out["designator"] = self.designator
+        if self.constraint_id:
+            out["constraint_id"] = self.constraint_id
+        if self.datasheet_ref:
+            out["datasheet_ref"] = self.datasheet_ref
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
+        if self.alert_class:
+            out["alert_class"] = self.alert_class
+        if self.requires_human_review:
+            out["requires_human_review"] = True
+        out["finding_source"] = self.finding_source
+        if self.half:
+            out["half"] = self.half
+        if self.related_caps:
+            out["related_caps"] = list(self.related_caps)
+        if self.related_designators:
+            out["related_designators"] = list(self.related_designators)
         return out
 
 
@@ -75,9 +111,17 @@ class PowerModuleReport:
     ref_layer_intruding_nets: list[str]
     status: str  # "OK" | "WARN" | "ERROR"
     issues: list[GroundIssue] = field(default_factory=list)
+    # Datasheet-constraint sheet applied to this module (None = no sheet).
+    constraint_sheet_mpn: str | None = None
+    datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
+    # M5 return-risk assessment (Phase 4 item 1): the A/B/C verdict dict,
+    # or None when the board is not a known multilayer board (2-layer
+    # boards keep byte-identical output). Stored as a plain dict so this
+    # models module does not import the assessment module.
+    return_risk: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "designator": self.designator,
             "model": self.model,
             "module_type": self.module_type,
@@ -114,6 +158,17 @@ class PowerModuleReport:
             "status": self.status,
             "issues": [i.to_dict() for i in self.issues],
         }
+        # Only present when a constraint sheet was applied, so boards without
+        # a matching sheet serialize byte-identically to before.
+        if self.constraint_sheet_mpn is not None:
+            out["constraint_sheet_mpn"] = self.constraint_sheet_mpn
+        if self.datasheet_measurements:
+            out["datasheet_measurements"] = list(self.datasheet_measurements)
+        # Only present on known multilayer boards (return-risk assessment
+        # attached); 2-layer boards serialize byte-identically to before.
+        if self.return_risk is not None:
+            out["return_risk"] = dict(self.return_risk)
+        return out
 
 
 @dataclass

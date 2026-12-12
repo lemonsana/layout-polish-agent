@@ -5,10 +5,40 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from layout_polish import services
+from layout_polish.audit_log import AuditLog
+from layout_polish.checkers.constraint_conflict import (
+    UserConstraint,
+    apply_resolutions,
+    detect_conflicts,
+    load_resolution_log,
+    load_user_constraints,
+    resolve_conflict,
+    save_user_constraints,
+)
+from layout_polish.checkers.constraint_manage import (
+    delete_constraint,
+    edit_constraint,
+    export_sheet,
+    find_sheet_path,
+    import_sheet,
+    list_sheets,
+    load_sheet_dict,
+    parse_updates,
+    save_sheet_dict,
+    set_constraint_enabled,
+    show_sheet,
+)
+from layout_polish.checkers.constraint_sheet import ConstraintSheetError, ConstraintSheetStore
+from layout_polish.onsite.extract import scaffold_work_order
+from layout_polish.onsite.fetch import fetch_datasheet
+from layout_polish.onsite.identify import BoardInventory, identify_pcb, identify_project
+from layout_polish.onsite.pipeline import apply_sheet, run_onsite
+from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.agent.eval_matrix import add_eval_arguments, run_eval_from_args
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -20,7 +50,17 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
 from layout_polish.parser.epcb2_writer import Epcb2ValidationError
-from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
+
+
+def _audit_kwargs() -> dict[str, Any]:
+    return {"audit_log": AuditLog(), "audit_entrypoint": "cli"}
+
+
+def _add_allow_cloud_egress_arg(parser: Any) -> None:
+    parser.add_argument(
+        "--allow-cloud-egress", action="store_true",
+        help="显式授权把工程派生数据发送到非本地模型 endpoint（默认未确认则回退离线 rules 并报告 egress 清单）")
 
 
 def _emit(payload: dict[str, Any], out: str | None = None) -> None:
@@ -38,14 +78,80 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_check_update(args: argparse.Namespace) -> int:
+    from layout_polish.update_check import check_for_update
+
+    out = check_for_update()
+    _emit(out)
+    return 0 if out["status"] in ("up_to_date", "update_available", "ahead_of_latest") else 1
+
+
+def cmd_examples(args: argparse.Namespace) -> int:
+    """Example boards: bundled three + six opt-in downloads (default off).
+
+    ``list``/``status`` are offline.  ``fetch`` shows license,
+    attribution and size first and requires explicit confirmation
+    (interactive prompt, or ``--yes``); without it, zero requests are
+    sent and the exit code is 2 (same convention as egress gates).
+    """
+    from layout_polish.examples_fetch import (
+        ExampleFetchError,
+        fetch_example,
+        list_examples,
+        load_manifest,
+    )
+
+    try:
+        if args.examples_action in ("list", "status"):
+            _emit(list_examples(cache_dir=args.cache_dir))
+            return 0
+        manifest = load_manifest()
+        entry = next(
+            (e for e in manifest["downloadable"] if e["slug"] == args.slug), None)
+        if entry is None:
+            _emit({"ok": False, "error": {"code": "unknown_example",
+                                          "message": f"未知示例板：{args.slug}"}})
+            return 1
+        size_mb = entry["archive_bytes"] / (1024 * 1024)
+        print(
+            f"示例板 {entry['name']}（{entry['layers']} 层）\n"
+            f"  许可：{entry['license']}（第三方板保留自身许可，不受仓库 MIT 覆盖）\n"
+            f"  署名：{entry['attribution']}\n"
+            f"  来源：{entry['source_url']} @ {entry['pinned_commit'][:12]}\n"
+            f"  下载体积：{size_mb:.1f} MB（SHA-256 校验后解压到本机缓存，永不执行）",
+            file=sys.stderr,
+        )
+        if not args.yes:
+            if sys.stdin.isatty():
+                answer = input("确认下载？[y/N] ").strip().lower()
+                if answer not in ("y", "yes"):
+                    _emit({"ok": False, "confirmation_required": True,
+                           "status": "cancelled", "slug": args.slug})
+                    return 2
+            else:
+                _emit({"ok": False, "confirmation_required": True,
+                       "status": "not_downloaded", "slug": args.slug,
+                       "hint": "非交互环境需显式传 --yes 才下载（默认不下载）"})
+                return 2
+        result = fetch_example(
+            args.slug, cache_dir=args.cache_dir, manifest=manifest,
+            force=bool(args.force))
+        _emit(result)
+        return 0
+    except ExampleFetchError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return 1
+
+
 def cmd_unpack(args: argparse.Namespace) -> int:
-    manifest = unpack_epro2_to_eprj3(
+    manifest, san_manifest = unpack_epro2_with_manifest(
         epro2_path=args.epro2,
         output_dir=args.output,
         project_name=args.name,
         sanitize=not args.no_sanitize,
+        sanitize_tier=getattr(args, "sanitize_tier", "local"),
     )
-    _emit({"ok": True, "manifest": str(manifest)})
+    _emit({"ok": True, "manifest": str(manifest), "sanitization": san_manifest})
     return 0
 
 
@@ -69,7 +175,38 @@ def cmd_tapeout_check(args: argparse.Namespace) -> int:
     return int(payload["exit_code"])
 
 
+def cmd_schematic_check(args: argparse.Namespace) -> int:
+    payload = services.run_schematic_check(
+        args.project,
+        pcb_index=args.pcb_index,
+        pcb_title=args.pcb_title,
+    )
+    _emit(payload, args.out)
+    return int(payload["exit_code"])
+
+
+def cmd_bom_gate(args: argparse.Namespace) -> int:
+    payload = services.run_bom_gate(
+        args.project,
+        bom_path=args.bom,
+        cpl_path=args.cpl,
+        pcb_index=args.pcb_index,
+        pcb_title=args.pcb_title,
+        require_bom=args.require_bom,
+        strict=args.strict,
+        cpl_pos_tol_mm=args.cpl_pos_tol_mm,
+        rot_tol_deg=args.rot_tol_deg,
+    )
+    _emit(payload, args.out)
+    return int(payload["exit_code"])
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
+    try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     try:
         report = services.build_audit_report(
             args.project,
@@ -79,6 +216,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             vendor=args.vendor,
             timeout=args.timeout,
+            constraint_sheets=store,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -90,6 +231,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 def cmd_findings(args: argparse.Namespace) -> int:
     """List M1-M5 findings with stable finding_ids (read-only selection source)."""
+    try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     payload = services.list_findings(
         args.project,
         max_decouple_mm=args.max_decouple_mm,
@@ -97,6 +243,7 @@ def cmd_findings(args: argparse.Namespace) -> int:
         max_skew_mm=args.max_skew_mm,
         board_margin_mil=args.board_margin_mil,
         timeout=args.timeout,
+        constraint_sheets=store,
     )
     _emit(payload, args.out)
     return 0
@@ -110,6 +257,11 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
     skip_ids: list[str] | None = None
     if args.skip:
         skip_ids = [item.strip() for raw in args.skip for item in raw.split(",") if item.strip()]
+    try:
+        store = _resolve_constraint_sheets(args.constraint_sheets)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     try:
         payload = services.run_selective_fix(
             args.project,
@@ -126,6 +278,12 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             timeout=args.timeout,
             validate=not args.no_validate,
+            allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
+            keep_partial_success=bool(getattr(args, "keep_partial_success", False)),
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
+            constraint_sheets=store,
         )
     except ValueError as exc:
         _emit({"ok": False, "error": str(exc)})
@@ -133,8 +291,221 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if payload.get("error_code"):
+        return 1
     boards = payload.get("boards") or []
     return 0 if all(bool(b.get("ok")) for b in boards) else 1
+
+
+def cmd_constraint_sheets(args: argparse.Namespace) -> int:
+    """Onsite constraint-sheet pipeline: list / plan / fetch / scaffold / write.
+
+    Default-off by design: ``list`` and ``plan`` only read the board and
+    (for ``plan``) download datasheets; nothing is written to the repo and
+    no sheet is produced without an agent completing the extraction per
+    SOP.md. Bad paths and invalid sheets fail loudly (exit 1).
+    """
+    action = args.cs_action
+    try:
+        if action == "list":
+            store = _resolve_constraint_sheets(args.store) if args.store else None
+            path = Path(args.project)
+            if path.is_file() and path.name.lower().endswith((".epcb2", ".epcb2.bak")):
+                board = identify_pcb(load_pcb_file(path), store=store)
+                inventory = BoardInventory(
+                    project_name=path.stem, boards=[board]
+                )
+            else:
+                if path.suffix.lower() == ".epro2":
+                    raise ValueError(
+                        f"{args.project}: .epro2 must be unpacked first "
+                        "(layout-polish unpack)"
+                    )
+                inventory = identify_project(
+                    load_eprj3_project(path), store=store
+                )
+            _emit(inventory.to_dict(), args.out)
+            return 0
+        if action == "plan":
+            store = _resolve_constraint_sheets(args.store) if args.store else None
+            project = load_eprj3_project(args.project)
+            plan = run_onsite(
+                project,
+                store=store,
+                work_dir=args.work_dir,
+                out_dir=args.out_dir,
+                do_fetch=bool(getattr(args, "fetch", False)) and not args.no_fetch,
+                allow_outbound=bool(getattr(args, "allow_outbound", False)),
+                audit_log=AuditLog(),
+                entrypoint="cli",
+            )
+            _emit(plan, args.out)
+            return 2 if plan.get("egress_confirmation_required") else 0
+        if action == "fetch":
+            result = fetch_datasheet(
+                args.mpn, lcsc=args.lcsc, work_dir=args.work_dir,
+                allow_outbound=bool(getattr(args, "allow_outbound", False)),
+                audit_log=AuditLog(), entrypoint="cli",
+            )
+            payload = result.to_dict()
+            if result.status == "egress_unconfirmed":
+                payload["egress_confirmation_required"] = True
+            _emit(payload, args.out)
+            if result.status == "egress_unconfirmed":
+                return 2
+            return 0 if result.status == "downloaded" else 1
+        if action == "scaffold":
+            order = scaffold_work_order(
+                args.mpn,
+                datasheet_title=args.datasheet_title,
+                datasheet_revision=args.datasheet_revision,
+                datasheet_url=args.datasheet_url,
+                pdf_path=args.pdf,
+                text_path=args.text,
+                board=args.board or "",
+                designators=list(args.designator or []),
+                package=args.package,
+            )
+            _emit(order.to_dict(), args.out)
+            return 0
+        if action == "write":
+            applied = apply_sheet(args.sheet, args.out_dir)
+            _emit({"ok": True, **applied})
+            return 0
+        if action == "sheets":
+            # List the sheets in a store (identity, revision, version,
+            # constraint counts) -- read-only.
+            store = _resolve_constraint_sheets(args.store)
+            _emit({"ok": True, "store": args.store, "sheets": list_sheets(store)}, args.out)
+            return 0
+        if action == "show":
+            store = _resolve_constraint_sheets(args.store)
+            _emit({"ok": True, "sheet": show_sheet(store, args.mpn)}, args.out)
+            return 0
+        if action in ("edit", "delete", "enable", "disable"):
+            # Mutations act on a store DIRECTORY (a user copy or a
+            # generated-sheets dir), never on the bundled store in place.
+            # The file is rewritten only after the edit validates.
+            if args.store in (None, "bundled"):
+                raise ValueError(
+                    "edit/delete/enable/disable need a store directory "
+                    "(--store PATH); the bundled store is read-only here. "
+                    "Copy the sheets to a directory first, or edit the "
+                    "bundled JSON in the repo and commit it."
+                )
+            store_dir = Path(args.store)
+            path = find_sheet_path(store_dir, args.mpn)
+            raw = load_sheet_dict(path)
+            if action == "edit":
+                updates = parse_updates(list(args.set or []))
+                if args.confirm:
+                    updates["user_confirmed"] = True
+                new_raw = edit_constraint(raw, args.constraint_id, updates)
+            elif action == "delete":
+                new_raw = delete_constraint(raw, args.constraint_id)
+            else:
+                new_raw = set_constraint_enabled(
+                    raw, args.constraint_id, action == "enable"
+                )
+            save_sheet_dict(new_raw, path)
+            _emit({
+                "ok": True,
+                "action": action,
+                "mpn": args.mpn,
+                "constraint_id": args.constraint_id,
+                "sheet_version": new_raw.get("sheet_version"),
+                "path": str(path),
+            }, args.out)
+            return 0
+        if action == "import":
+            applied = import_sheet(args.sheet, args.out_dir)
+            _emit({"ok": True, **applied})
+            return 0
+        if action == "export":
+            store = _resolve_constraint_sheets(args.store)
+            applied = export_sheet(store, args.mpn, args.out)
+            _emit({"ok": True, **applied})
+            return 0
+        if action == "conflicts":
+            store = _resolve_constraint_sheets(args.store)
+            user = (
+                load_user_constraints(args.user_constraints)
+                if args.user_constraints
+                else []
+            )
+            conflicts = detect_conflicts(store, user)
+            if args.log:
+                apply_resolutions(conflicts, load_resolution_log(args.log))
+            _emit({
+                "ok": True,
+                "conflicts": [c.to_dict() for c in conflicts],
+                "total": len(conflicts),
+                "unresolved": sum(1 for c in conflicts if c.resolution is None),
+            }, args.out)
+            return 0
+        if action == "resolve":
+            kind = ""
+            if args.store:
+                store = _resolve_constraint_sheets(args.store)
+                user = (
+                    load_user_constraints(args.user_constraints)
+                    if args.user_constraints
+                    else []
+                )
+                for c in detect_conflicts(store, user):
+                    if c.conflict_id == args.conflict_id:
+                        kind = c.kind
+                        break
+            entry = resolve_conflict(
+                args.log,
+                args.conflict_id,
+                args.decision,
+                args.reason,
+                args.by or "",
+                confirm=args.confirm,
+                conflict_kind=kind,
+            )
+            _emit({"ok": True, "resolution": entry})
+            return 0
+        if action == "user-add":
+            constraints = load_user_constraints(args.file)
+            if any(c.id == args.id for c in constraints):
+                raise ValueError(f"user constraint {args.id!r} already exists in {args.file}")
+            uc = UserConstraint(
+                id=args.id,
+                target_mpn=args.target_mpn,
+                target_designator=args.target_designator,
+                kind=args.kind,
+                parameter=args.parameter,
+                value=parse_updates([f"value={args.value}"])["value"]
+                if args.value is not None
+                else None,
+                reason=args.reason or "",
+                confirmed=args.confirm,
+                confirmed_by=args.by or "",
+                confirmed_at=(
+                    datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    if args.confirm
+                    else ""
+                ),
+            )
+            constraints.append(uc)
+            save_user_constraints(args.file, constraints)
+            _emit({"ok": True, "user_constraint": uc.to_dict()})
+            return 0
+        if action == "user-list":
+            constraints = load_user_constraints(args.file)
+            _emit({
+                "ok": True,
+                "file": args.file,
+                "user_constraints": [c.to_dict() for c in constraints],
+                "total": len(constraints),
+            }, args.out)
+            return 0
+    except (ValueError, OSError, ConstraintSheetError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    return 1
 
 
 def _emit_validation_error(exc: Epcb2ValidationError) -> int:
@@ -162,11 +533,14 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_gnd_vias(args: argparse.Namespace) -> int:
@@ -184,11 +558,14 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_silkscreen(args: argparse.Namespace) -> int:
@@ -211,11 +588,14 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_pin_labels(args: argparse.Namespace) -> int:
@@ -236,9 +616,13 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             skip_existing=not args.no_skip_existing,
             timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
+            execution_token=args.execution_token,
+            require_execution_token=not args.dry_run,
+            **_audit_kwargs(),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -247,7 +631,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
-    return 0
+    return 1 if payload.get("error_code") else 0
 
 
 def cmd_test_model(args: argparse.Namespace) -> int:
@@ -257,38 +641,45 @@ def cmd_test_model(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": f"未知模型厂商：{args.vendor}（可选：{known}）"})
         return 1
     try:
-        res = test_endpoint(ep, timeout=args.timeout)
+        res = test_endpoint(
+            ep, timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(), entrypoint="cli")
         _emit(res)
         return 0
     except Exception as exc:
-        _emit({"ok": False, "vendor": ep.vendor, "model": ep.model, "base_url": ep.base_url, "error": str(exc)})
+        payload = {"ok": False, "vendor": ep.vendor, "model": ep.model,
+                   "base_url": ep.base_url, "error": str(exc)}
+        manifest = getattr(exc, "manifest", None)
+        if manifest:
+            payload["egress_confirmation_required"] = True
+            payload["egress_manifest"] = manifest
+        _emit(payload)
         return 1
 
 
 def cmd_advise(args: argparse.Namespace) -> int:
-    report = services.build_audit_report(
-        args.project,
-        max_decouple_mm=args.max_decouple_mm,
-        max_gnd_via_mm=args.max_gnd_via_mm,
-        max_skew_mm=args.max_skew_mm,
-        board_margin_mil=args.board_margin_mil,
-    )
-    boards = report.get("boards") or []
-    if not boards:
-        _emit({"ok": False, "error": "工程中未找到 PCB 文件"})
-        return 1
-    endpoint = None if args.vendor.lower() == "rules" else resolve_endpoint(args.vendor)
-    if args.vendor.lower() != "rules" and endpoint is None:
+    try:
+        payload = services.run_advise(
+            args.project,
+            focus=args.focus,
+            vendor=args.vendor,
+            max_decouple_mm=args.max_decouple_mm,
+            max_gnd_via_mm=args.max_gnd_via_mm,
+            max_skew_mm=args.max_skew_mm,
+            board_margin_mil=args.board_margin_mil,
+            timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
+        )
+    except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"未知模型厂商：{args.vendor}（可选：rules, {known}）"})
+        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
         return 1
-    advice = generate_focused_advice(boards[0], args.focus, endpoint=endpoint, timeout=args.timeout)
-    payload = {
-        "ok": True,
-        "project": report["project"],
-        "pcb_title": boards[0]["pcb_title"],
-        **advice,
-    }
+    except FileNotFoundError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     _emit(payload, args.out)
     return 0
 
@@ -308,6 +699,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             pcb_index=args.pcb_index,
             pcb_title=args.pcb_title,
             all_boards=True if args.all_boards else None,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -444,6 +838,35 @@ def cmd_bridge(args: argparse.Namespace) -> int:
     return 1
 
 
+def _resolve_constraint_sheets(value: str | None) -> ConstraintSheetStore | None:
+    """Resolve ``--constraint-sheets``: None = off, ``bundled`` = shipped sheets, else a directory path.
+
+    A bad path fails loudly (``ConstraintSheetError``, a ``ValueError``) with
+    the path in the message — never silently ignored.
+    """
+    if value is None:
+        return None
+    if value == "bundled":
+        return ConstraintSheetStore.load_bundled()
+    return ConstraintSheetStore.load_dir(value)
+
+
+def _add_constraint_sheets_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--constraint-sheets",
+        default=None,
+        metavar="bundled|PATH",
+        help="可选：数据手册约束单（bundled 用内置单子，或传单子目录路径；默认关闭，不出 DS 告警）",
+    )
+
+
+def _add_execution_token_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--execution-token", default=None,
+        help="预演（--dry-run）签发的执行令牌；真实写回必须携带，绑定工程指纹/参数/ops，"
+             "不一致整批拒绝（AUTHORIZATION_STALE）")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="layout-polish", description="LayoutPolish Agent — JLCEDA Pro PCB 体检与丝印美化助手")
     p.add_argument("--lceda-bin", default=None, help="可选：手动指定 lceda-pro.exe 路径")
@@ -452,11 +875,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="检测本机嘉立创 EDA CLI 桥接连接状态")
     p_doc.set_defaults(func=cmd_doctor)
 
+    p_upd = sub.add_parser("check-update", help="检查 GitHub Release 新版（仅比对版本，手动升级，见 docs/UPGRADE.md）")
+    p_upd.set_defaults(func=cmd_check_update)
+
+    p_ex = sub.add_parser(
+        "examples",
+        help="示例板：自绘三块随软件打包；六块第三方板可选下载（默认不下载，下载前展示许可/署名/体积并需确认）")
+    p_ex_sub = p_ex.add_subparsers(dest="examples_action", required=True)
+    for _action, _help in (("list", "列出打包示例与可下载示例（离线）"),
+                           ("status", "查看可下载示例的本地下载状态（离线）")):
+        _p = p_ex_sub.add_parser(_action, help=_help)
+        _p.add_argument("--cache-dir", default=None,
+                        help="下载缓存目录（默认 ~/.layout_polish/examples）")
+    p_ex_fetch = p_ex_sub.add_parser(
+        "fetch", help="下载一块第三方示例板（显式确认 + SHA-256 校验，永不执行下载内容）")
+    p_ex_fetch.add_argument("slug", help="示例板 slug（见 examples list）")
+    p_ex_fetch.add_argument("--yes", action="store_true",
+                            help="已阅读许可/署名/体积并确认下载（非交互环境必需）")
+    p_ex_fetch.add_argument("--force", action="store_true",
+                            help="已下载也重新下载校验")
+    p_ex_fetch.add_argument("--cache-dir", default=None,
+                            help="下载缓存目录（默认 ~/.layout_polish/examples）")
+    p_ex.set_defaults(func=cmd_examples)
+
     p_unp = sub.add_parser("unpack", help="将 .epro2 工程归档解包为标准 .eprj3 目录")
     p_unp.add_argument("epro2", help=".epro2 文件路径")
     p_unp.add_argument("-o", "--output", required=True, help="输出 .eprj3 工程根目录")
     p_unp.add_argument("--name", default=None, help="工程名称（默认取输出目录名）")
-    p_unp.add_argument("--no-sanitize", action="store_true", help="保留原始个人信息字段（默认自动脱敏）")
+    p_unp.add_argument("--no-sanitize", action="store_true", help="显式保留原始字段（默认自动脱敏，保留会被记录在脱敏清单中）")
+    p_unp.add_argument("--sanitize-tier", default="local", choices=["local", "sharing"], help="脱敏层级：local 保留器件型号/BOM 供体检，sharing 更严（自由文本/丝印/器件标识一并清除）")
     p_unp.set_defaults(func=cmd_unpack)
 
     p_val = sub.add_parser("validate", help="调用 lceda-pro format validate 校验 .eprj3 工程完整性")
@@ -477,14 +924,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_to.add_argument("--out", default=None, help="将三态签核 JSON 保存到文件")
     p_to.set_defaults(func=cmd_tapeout_check)
 
+    p_sch = sub.add_parser(
+        "schematic-check",
+        help="原理图级检查（悬空脚/悬空网络/引脚号/网名一致性/值可解析；退出码 PASS/WARN=0、FAIL=1、UNMEASURED=2）",
+    )
+    p_sch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_sch.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
+    p_sch.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
+    p_sch.add_argument("--out", default=None, help="将原理图检查 JSON 保存到文件")
+    p_sch.set_defaults(func=cmd_schematic_check)
+
+    p_gate = sub.add_parser(
+        "bom-gate",
+        help="BOM 门禁（位号/数量/值/型号/DNP 硬门；缺外部 BOM 判 UNMEASURED 不靠自洽放行；退出码 PASS=0/FAIL=1/UNMEASURED=2）",
+    )
+    p_gate.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_gate.add_argument("--bom", default=None, help="可选：外部 BOM 文件路径（CSV/TSV/JSON；缺失时判 UNMEASURED）")
+    p_gate.add_argument("--cpl", default=None, help="可选：CPL 贴片坐标文件路径（CSV/TSV/JSON，缺失时判 UNMEASURED）")
+    p_gate.add_argument("--pcb-index", type=int, default=None, help="可选：多 PCB 工程中按 0 起始序号选择单块板卡")
+    p_gate.add_argument("--pcb-title", default=None, help="可选：多 PCB 工程中按板卡标题/文件名选择单块板卡")
+    p_gate.add_argument("--require-bom", action="store_true", help="缺外部 BOM 时从 UNMEASURED 升级为 FAIL（CI 场景）")
+    p_gate.add_argument("--strict", action="store_true", help="PCB 器件缺失于 CPL 从 WARN 升级为 FAIL（安装孔/测试点除外）")
+    p_gate.add_argument("--cpl-pos-tol-mm", type=float, default=1.5, help="CPL 坐标距器件焊盘包络允许最大偏差（mm，默认 1.5）")
+    p_gate.add_argument("--rot-tol-deg", type=float, default=5.0, help="CPL 旋转角度允许偏差（度，默认 5.0）")
+    p_gate.add_argument("--out", default=None, help="将 BOM 门禁 JSON 保存到文件")
+    p_gate.set_defaults(func=cmd_bom_gate)
+
     p_aud = sub.add_parser("audit", help="对 .eprj3 工程执行 4+1 PCB 中后期体检与丝印冲突扫描（含 .esch2 原理图语义）")
     p_aud.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_aud.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_aud.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
-    p_aud.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_aud.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_aud.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_aud.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_aud)
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    _add_constraint_sheets_arg(p_aud)
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 
@@ -492,9 +967,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_fin.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_fin.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
-    p_fin.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_fin.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_fin.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_fin.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    _add_constraint_sheets_arg(p_fin)
     p_fin.add_argument("--out", default=None, help="将 JSON 发现清单保存到文件")
     p_fin.set_defaults(func=cmd_findings)
 
@@ -505,25 +981,134 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--skip", action="append", default=None, help="主动跳过的 finding_id（逗号分隔或重复传参）")
     p_sf.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_sf.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
-    p_sf.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_sf.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_sf.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_sf.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     p_sf.add_argument("--request-id", default=None, help="幂等请求 ID；重复提交同一 ID 直接返回首次结果，不重新执行")
     p_sf.add_argument("--cancel-after", type=int, default=None, help="执行 N 个批次后取消（剩余项记 SKIPPED）")
     p_sf.add_argument("--dry-run", action="store_true", help="仅预演并输出逐项预检/执行计划，不修改磁盘文件")
-    p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁（等价显式允许无校验写盘，结果降级未验证）")
+    _add_execution_token_arg(p_sf)
+    p_sf.add_argument("--allow-unvalidated-write", action="store_true", help="无 lceda-pro 时显式允许无校验写盘（默认拒绝；结果降级 APPLIED_UNVERIFIED_FORMAT）")
+    p_sf.add_argument("--keep-partial-success", action="store_true", help="预先声明保留部分成功（默认整批回滚；该声明绑定进 execution token）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
+    _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_sf.set_defaults(func=cmd_selective_fix)
+
+    p_cs = sub.add_parser(
+        "constraint-sheets",
+        help="现场约束单流水线：识别板上芯片 → 拉取数据手册 → 脚手架提取单 → 校验并接线（默认关闭，不改 M1-M5）",
+    )
+    p_cs_sub = p_cs.add_subparsers(dest="cs_action", required=True)
+    p_cs_list = p_cs_sub.add_parser("list", help="列出工程每块板的芯片（位号/型号/封装/已有单子情况），只读")
+    p_cs_list.add_argument("project", help=".eprj3 目录或单个 .epcb2 文件路径（.epro2 需先 unpack）")
+    p_cs_list.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：用哪组单子判断已有覆盖（默认不查单子）")
+    p_cs_list.add_argument("--out", default=None, help="将 JSON 库存保存到文件")
+    p_cs_plan = p_cs_sub.add_parser("plan", help="本地识别缺失单子并列出出境清单（默认零外联；--fetch --allow-outbound 才拉取数据手册）")
+    p_cs_plan.add_argument("project", help=".eprj3 目录路径")
+    p_cs_plan.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：已有单子来源（默认 bundled）")
+    p_cs_plan.add_argument("--work-dir", required=True, help="数据手册与工作单的缓存目录（不在仓库内）")
+    p_cs_plan.add_argument("--out-dir", required=True, help="生成的单子输出目录（供 --constraint-sheets 使用）")
+    p_cs_plan.add_argument("--fetch", action="store_true", help="请求拉取数据手册（仍需 --allow-outbound 显式授权，否则只出清单零请求）")
+    p_cs_plan.add_argument("--allow-outbound", action="store_true", help="显式授权向 LCSC/ST/TI 查询清单中的型号标识（不含工程名/位号/数量/BOM 组合）")
+    p_cs_plan.add_argument("--no-fetch", action="store_true", help="只识别不拉取数据手册（默认行为，兼容保留）")
+    p_cs_plan.add_argument("--out", default=None, help="将 JSON 计划保存到文件")
+    p_cs_fetch = p_cs_sub.add_parser("fetch", help="拉取单个型号的数据手册 PDF（+ pdftotext 文本）")
+    p_cs_fetch.add_argument("--mpn", required=True, help="型号，如 STM32F405RGT6")
+    p_cs_fetch.add_argument("--lcsc", default=None, help="可选：LCSC 编号，如 C123456")
+    p_cs_fetch.add_argument("--work-dir", required=True, help="缓存目录")
+    p_cs_fetch.add_argument("--allow-outbound", action="store_true", help="显式授权向 LCSC/ST/TI 查询该型号标识（默认未授权只出清单零请求）")
+    p_cs_fetch.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_scaf = p_cs_sub.add_parser("scaffold", help="为单个芯片生成提取工作单（按 SOP.md 五站法）")
+    p_cs_scaf.add_argument("--mpn", required=True, help="型号")
+    p_cs_scaf.add_argument("--datasheet-title", required=True, help="数据手册标题")
+    p_cs_scaf.add_argument("--datasheet-revision", required=True, help="数据手册版本，如 DS8626 Rev 12")
+    p_cs_scaf.add_argument("--datasheet-url", required=True, help="数据手册 URL")
+    p_cs_scaf.add_argument("--pdf", default=None, help="可选：已下载 PDF 路径")
+    p_cs_scaf.add_argument("--text", default=None, help="可选：已提取文本路径")
+    p_cs_scaf.add_argument("--board", default=None, help="可选：板卡标题")
+    p_cs_scaf.add_argument("--designator", action="append", default=None, help="可选：位号，可重复传参")
+    p_cs_scaf.add_argument("--package", default=None, help="可选：封装，如 LQFP-64")
+    p_cs_scaf.add_argument("--out", default=None, help="将 JSON 工作单保存到文件")
+    p_cs_write = p_cs_sub.add_parser("write", help="校验一张已写好的单子并接线到输出目录（校验失败则大声拒绝，不写文件）")
+    p_cs_write.add_argument("--sheet", required=True, help="单子 JSON 文件路径")
+    p_cs_write.add_argument("--out-dir", required=True, help="单子输出目录")
+    p_cs_sheets = p_cs_sub.add_parser("sheets", help="列出单子库里的单子（型号/数据手册版本/单子版本/约束数），只读")
+    p_cs_sheets.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_sheets.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_show = p_cs_sub.add_parser("show", help="打印一张单子的完整 v2 JSON，只读")
+    p_cs_show.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_show.add_argument("--mpn", required=True, help="型号，如 AMS1117-3.3")
+    p_cs_show.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_edit = p_cs_sub.add_parser("edit", help="改一张单子里的单条约束（改完校验通过才写盘，单子版本 +1；只作用于目录型单子库，不改 bundled）")
+    p_cs_edit.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_edit.add_argument("--mpn", required=True, help="型号，如 AMS1117-3.3")
+    p_cs_edit.add_argument("--constraint-id", required=True, help="约束 ID，如 AMS1117-APP-OUTCAP")
+    p_cs_edit.add_argument("--set", action="append", default=None, metavar="FIELD=VALUE", help="要改的字段，可重复（如 --set check.min_uF=10 --set confidence=medium）")
+    p_cs_edit.add_argument("--confirm", action="store_true", help="同时把该约束标记为人工已确认（user_confirmed=true）")
+    p_cs_edit.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_del = p_cs_sub.add_parser("delete", help="从一张单子里删除单条约束（校验通过才写盘，单子版本 +1）")
+    p_cs_del.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_del.add_argument("--mpn", required=True, help="型号")
+    p_cs_del.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_del.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_en = p_cs_sub.add_parser("enable", help="启用一条约束（被禁用的约束仍被校验，但审计时跳过）")
+    p_cs_en.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_en.add_argument("--mpn", required=True, help="型号")
+    p_cs_en.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_en.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_dis = p_cs_sub.add_parser("disable", help="禁用一条约束（审计时跳过，但仍被校验；重新启用用 enable）")
+    p_cs_dis.add_argument("--store", required=True, metavar="PATH", help="单子目录路径")
+    p_cs_dis.add_argument("--mpn", required=True, help="型号")
+    p_cs_dis.add_argument("--constraint-id", required=True, help="约束 ID")
+    p_cs_dis.add_argument("--out", default=None, help="将 JSON 结果保存到文件")
+    p_cs_imp = p_cs_sub.add_parser("import", help="把一张单子校验后导入单子目录（同器件不同数据手册版本会大声拒绝，不写盘）")
+    p_cs_imp.add_argument("--sheet", required=True, help="单子 JSON 文件路径")
+    p_cs_imp.add_argument("--out-dir", required=True, help="单子输出目录")
+    p_cs_exp = p_cs_sub.add_parser("export", help="把一张单子从单子库导出为独立 JSON 文件")
+    p_cs_exp.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_exp.add_argument("--mpn", required=True, help="型号")
+    p_cs_exp.add_argument("--out", required=True, help="导出文件路径")
+    p_cs_con = p_cs_sub.add_parser("conflicts", help="列出单子库里的冲突（版本内记录的变体分歧、用户约束与数据手册/通用规则的冲突），双面证据，只读")
+    p_cs_con.add_argument("--store", required=True, metavar="bundled|PATH", help="单子来源（bundled 或单子目录路径）")
+    p_cs_con.add_argument("--user-constraints", default=None, help="可选：用户约束 JSON 文件路径")
+    p_cs_con.add_argument("--log", default=None, help="可选：冲突处理记录 JSON 路径（已处理的冲突会标出胜方）")
+    p_cs_con.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs_res = p_cs_sub.add_parser("resolve", help="记录一次冲突处理决定（写入处理记录 JSON；覆盖 MANDATORY 约束必须 --confirm + --reason）")
+    p_cs_res.add_argument("--log", required=True, help="冲突处理记录 JSON 路径")
+    p_cs_res.add_argument("--conflict-id", required=True, help="冲突 ID（见 conflicts 输出）")
+    p_cs_res.add_argument("--decision", required=True, choices=["datasheet", "user", "generic", "variant"], help="胜方")
+    p_cs_res.add_argument("--reason", required=True, help="处理理由（记入记录，不可为空）")
+    p_cs_res.add_argument("--by", default=None, help="可选：决定人")
+    p_cs_res.add_argument("--confirm", action="store_true", help="人工确认（用户侧胜出时必需）")
+    p_cs_res.add_argument("--store", default=None, metavar="bundled|PATH", help="可选：用于查冲突种类的单子来源")
+    p_cs_res.add_argument("--user-constraints", default=None, help="可选：配合 --store 查冲突种类的用户约束文件")
+    p_cs_ua = p_cs_sub.add_parser("user-add", help="向用户约束文件追加一条用户约束")
+    p_cs_ua.add_argument("--file", required=True, help="用户约束 JSON 文件路径")
+    p_cs_ua.add_argument("--id", required=True, help="用户约束 ID")
+    p_cs_ua.add_argument("--target-mpn", default=None, help="针对的芯片型号（device_override）")
+    p_cs_ua.add_argument("--target-designator", default=None, help="可选：针对的位号")
+    p_cs_ua.add_argument("--kind", default="device_override", choices=["device_override", "generic_override"], help="约束种类（默认 device_override）")
+    p_cs_ua.add_argument("--parameter", required=True, help="覆盖对象：约束 ID（device_override）或通用规则键（generic_override，如 m3_max_decouple_mm）")
+    p_cs_ua.add_argument("--value", required=True, help="覆盖值（数字/布尔按 JSON 解析，其余按字符串）")
+    p_cs_ua.add_argument("--reason", default=None, help="可选：理由")
+    p_cs_ua.add_argument("--by", default=None, help="可选：提出人")
+    p_cs_ua.add_argument("--confirm", action="store_true", help="人工确认该约束")
+    p_cs_ul = p_cs_sub.add_parser("user-list", help="列出用户约束文件里的约束，只读")
+    p_cs_ul.add_argument("--file", required=True, help="用户约束 JSON 文件路径")
+    p_cs_ul.add_argument("--out", default=None, help="将 JSON 保存到文件")
+    p_cs.set_defaults(func=cmd_constraint_sheets)
 
     p_ch = sub.add_parser("chamfer", help="对 .eprj3/.epcb2 执行 M2 安全 45° 自动倒角修复并安全写回")
     p_ch.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
     p_ch.add_argument("--chamfer-mil", type=float, default=None, help="目标倒角切边长度（mil，默认按线宽自适应）")
     p_ch.add_argument("--min-chamfer-mil", type=float, default=4.0, help="最小可接受倒角切边（mil，默认 4.0）")
-    p_ch.add_argument("--min-clearance-mil", type=float, default=6.0, help="异网安全间距门槛（mil，默认 6.0）")
+    p_ch.add_argument("--min-clearance-mil", type=float, default=None, help="异网安全间距门槛（mil；缺省按 design rule/默认 6.0 解析并报告来源）")
     p_ch.add_argument("--right-angle-only", action="store_true", help="仅修复直角拐点（82°..95°），跳过锐角")
     p_ch.add_argument("--dry-run", action="store_true", help="仅预演分析并输出前后对比，不修改磁盘文件")
     p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_ch)
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
@@ -539,6 +1124,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gv.add_argument("--caps-only", action="store_true", help="仅处理 M3 去耦电容，跳过 M5 电源模块芯片地脚")
     p_gv.add_argument("--dry-run", action="store_true", help="仅预演计算并输出前后对比，不修改磁盘文件")
     p_gv.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_gv)
     p_gv.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_gv.add_argument("--out", default=None, help="将 JSON 补孔报告保存到文件")
     p_gv.set_defaults(func=cmd_gnd_vias)
@@ -558,6 +1144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--seed", type=int, default=42, help="模拟退火确定性随机种子（默认 42）")
     p_sk.add_argument("--dry-run", action="store_true", help="仅预演求解并输出前后对比，不修改磁盘文件")
     p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_sk)
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
@@ -565,6 +1152,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("pin-labels", help="读取 .esch2 原理图自动生成排针/接口功能丝印（STRING）并安全写回（默认 rules 离线，可选 --vendor llm）")
     p_pl.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
     p_pl.add_argument("--vendor", default="rules", help="语义标脚模式（默认 rules 离线规则；传 --vendor llm 启用大模型增强，超时 35s 失败自动回退 rules）")
+    _add_allow_cloud_egress_arg(p_pl)
     p_pl.add_argument("--designators", action="append", default=None, help="可选：限定排针/接口位号（支持逗号分隔或重复传参，如 --designators H1,H2）")
     p_pl.add_argument("--font-size-mil", type=float, default=35.0, help="目标标脚字高（mil，默认 35.0）")
     p_pl.add_argument("--min-font-size-mil", type=float, default=31.5, help="嘉立创最小可读字高（mil，默认 31.5）")
@@ -576,12 +1164,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
     p_pl.add_argument("--dry-run", action="store_true", help="仅预演语义推理与无碰撞选位，不修改磁盘文件")
     p_pl.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_execution_token_arg(p_pl)
     p_pl.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_pl.add_argument("--out", default=None, help="将 JSON 标脚报告保存到文件")
     p_pl.set_defaults(func=cmd_pin_labels)
 
     p_tm = sub.add_parser("test-model", help="验证当前 OpenAI 兼容大模型配置（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）的 API 连通性")
     p_tm.add_argument("--vendor", default=RECOMMENDED_VENDOR, help="模型模式或预设名称（默认 llm，读取 .env 中的统一 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_tm)
     p_tm.add_argument("--timeout", type=int, default=20, help="请求超时时间（秒，默认 20）")
     p_tm.set_defaults(func=cmd_test_model)
 
@@ -589,9 +1179,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_adv.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_adv.add_argument("--focus", default="M3", choices=["M2", "M3", "M4", "M5"], help="聚焦模块（默认 M3）")
     p_adv.add_argument("--vendor", default="rules", help="推理模式（默认 rules 纯离线规则；传 --vendor llm 读取 .env 统一配置，超时 35s 失败自动回退 rules）")
+    _add_allow_cloud_egress_arg(p_adv)
     p_adv.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_adv.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
-    p_adv.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_adv.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_adv.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_adv.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
     p_adv.add_argument("--out", default=None, help="将整改建议 JSON 保存到文件")
@@ -606,9 +1197,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--all-boards", action="store_true", help="多 PCB 工程中强制输出全部板卡分板报告与汇总页")
     p_rep.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_rep.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
-    p_rep.add_argument("--max-skew-mm", type=float, default=2.0, help="差分对最大允许线长差（mm，默认 2.0）")
+    p_rep.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_rep.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_rep.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_rep)
     p_rep.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     p_rep.set_defaults(func=cmd_report)
 

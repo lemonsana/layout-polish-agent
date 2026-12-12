@@ -21,6 +21,7 @@ and rebuilt empty instead of crashing the Bridge.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -51,6 +52,36 @@ def _empty_state() -> dict[str, Any]:
         "order": [],
         "reconciliations": [],
     }
+
+
+def reconcile_evidence_hash(evidence: dict[str, Any]) -> str:
+    """Hash of the evidence package excluding the confirmation receipt."""
+    core = {k: v for k, v in evidence.items() if k != "confirmation_receipt"}
+    return hashlib.sha256(json.dumps(
+        core, ensure_ascii=False, sort_keys=True, default=str,
+    ).encode("utf-8")).hexdigest()
+
+
+def build_reconcile_evidence(
+    *, pcb_uuid: str, batch_id: str, ops_hash: str,
+    canvas_inventory_hash: str, snapshot_id: str,
+    before_fingerprint: str, after_fingerprint: str,
+    confirmed_by: str, ttl_seconds: float = 600.0,
+) -> dict[str, Any]:
+    """Evidence package + user confirmation receipt bound to its hash."""
+    evidence: dict[str, Any] = {
+        "pcb_uuid": pcb_uuid, "batch_id": batch_id, "ops_hash": ops_hash,
+        "canvas_inventory_hash": canvas_inventory_hash,
+        "snapshot_id": snapshot_id,
+        "before_fingerprint": before_fingerprint,
+        "after_fingerprint": after_fingerprint,
+    }
+    evidence["confirmation_receipt"] = {
+        "confirmed_by": confirmed_by, "batch_id": batch_id,
+        "evidence_hash": reconcile_evidence_hash(evidence),
+        "expires_at": time.time() + ttl_seconds,
+    }
+    return evidence
 
 
 class LiveStateStore:
@@ -174,6 +205,7 @@ class LiveStateStore:
         confirmed_by: str,
         note: str = "",
         state: str = "APPLIED_VERIFIED",
+        evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Clear a freeze after explicit user confirmation against a newer
         snapshot. Rejects (keeping the freeze) when: no freeze exists, no
@@ -205,6 +237,51 @@ class LiveStateStore:
                     "error": f"对账结果必须是已验证终端态（APPLIED_VERIFIED / ROLLBACK_VERIFIED），收到：{state}",
                     "pcb_uuid": uuid,
                 }
+            # P1-10: caller-stated terminal state is not evidence. The
+            # package must bind frozen batch + ops hash + snapshot board
+            # identity + canvas re-read hash + fingerprints + a user
+            # confirmation receipt bound to the evidence hash.
+            ev = evidence if isinstance(evidence, dict) else {}
+            missing: list[str] = []
+            frozen_batch = str(frozen.get("batch_id") or "")
+            batch_entry = self._state["batches"].get(frozen_batch) if frozen_batch else None
+            if str(ev.get("pcb_uuid") or "") != uuid:
+                missing.append("pcb_uuid")
+            if frozen_batch and str(ev.get("batch_id") or "") != frozen_batch:
+                missing.append("batch_id")
+            ops_hash = str(ev.get("ops_hash") or "")
+            if not ops_hash:
+                missing.append("ops_hash")
+            elif batch_entry is not None and ops_hash != str(batch_entry.get("payload_hash") or ""):
+                missing.append("ops_hash_mismatch")
+            inv = str(ev.get("canvas_inventory_hash") or "")
+            if len(inv) < 32:
+                missing.append("canvas_inventory_hash")
+            if str(ev.get("snapshot_id") or "") != snap_id:
+                missing.append("snapshot_id")
+            if not str(ev.get("before_fingerprint") or ""):
+                missing.append("before_fingerprint")
+            if not str(ev.get("after_fingerprint") or ""):
+                missing.append("after_fingerprint")
+            receipt = ev.get("confirmation_receipt")
+            if not isinstance(receipt, dict):
+                missing.append("confirmation_receipt")
+            else:
+                if str(receipt.get("confirmed_by") or "") != confirmer:
+                    missing.append("confirmation_receipt.confirmed_by")
+                if frozen_batch and str(receipt.get("batch_id") or "") != frozen_batch:
+                    missing.append("confirmation_receipt.batch_id")
+                if str(receipt.get("evidence_hash") or "") != reconcile_evidence_hash(ev):
+                    missing.append("confirmation_receipt.evidence_hash")
+                if float(receipt.get("expires_at") or 0) < time.time():
+                    missing.append("confirmation_receipt.expired")
+            if missing:
+                return {
+                    "ok": False, "code": "RECONCILE_EVIDENCE_INCOMPLETE",
+                    "error": "对账证据不完整或与冻结记录不符，冻结保留；缺失/不符："
+                             + ", ".join(missing),
+                    "pcb_uuid": uuid, "missing": missing,
+                }
             if self._snapshot_getter is not None:
                 snap = self._snapshot_getter(snap_id)
                 if snap is None:
@@ -221,6 +298,20 @@ class LiveStateStore:
                         "error": "对账快照早于冻结时间，请重新抓取快照后再对账",
                         "pcb_uuid": uuid,
                     }
+                snap_uuid = str(getattr(snap, "active_pcb_uuid", "") or "")
+                if snap_uuid and snap_uuid != uuid:
+                    return {
+                        "ok": False, "code": "RECONCILE_EVIDENCE_INCOMPLETE",
+                        "error": "对账快照属于另一块板（pcb_uuid 不符），冻结保留",
+                        "pcb_uuid": uuid, "missing": ["snapshot_board_identity"],
+                    }
+                snap_hash = str(getattr(snap, "content_hash", "") or "")
+                if snap_hash and str(ev.get("after_fingerprint") or "") != snap_hash:
+                    return {
+                        "ok": False, "code": "RECONCILE_EVIDENCE_INCOMPLETE",
+                        "error": "after_fingerprint 与对账快照内容哈希不符，冻结保留",
+                        "pcb_uuid": uuid, "missing": ["after_fingerprint_mismatch"],
+                    }
             batch_id = str(frozen.get("batch_id") or "")
             self._state["frozen"].pop(uuid, None)
             record = {
@@ -230,6 +321,7 @@ class LiveStateStore:
                 "state": state,
                 "confirmed_by": confirmer,
                 "note": str(note or ""),
+                "evidence_hash": reconcile_evidence_hash(ev),
                 "at": time.time(),
             }
             self._state["reconciliations"].append(record)

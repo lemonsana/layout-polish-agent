@@ -2063,6 +2063,8 @@ var edaEsbuildExportName = (function () {
 			poursRebuilt: counts.rebuilt_pours > 0,
 			poursVerified: poursVerified,
 			verificationScope: poursVerified ? "geometry+pour-fills" : "geometry-only",
+			verification_scope: { label: "APPLIED_VERIFIED_LOCAL", levels: { local_finding: "verified", geometry: poursVerified ? "verified" : "partial", format: "not_verified", connectivity: "not_verified", drc: "not_verified", electrical_function: "not_verified" }, not_verified: ["format", "connectivity", "drc", "electrical_function"] },
+			not_verified: ["format", "connectivity", "drc", "electrical_function"],
 			skipped: skippedOps,
 			batchId: batchId,
 			pcbUuid: pcbUuid,
@@ -2566,6 +2568,17 @@ var edaEsbuildExportName = (function () {
 						await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "link 请求缺少 canvas_ops" });
 						continue;
 					}
+					// P0-6: local human confirmation before mailbox apply
+					// (when a confirm dialog exists); token alone never writes.
+					if (typeof confirm === "function") {
+						var opsSummary = "Studio 请求应用到当前画布：" + (req.command || req.canvas_ops.command || "apply") +
+							"，共 " + (req.canvas_ops.total_ops || 0) + " 项操作，ops hash " +
+							String(req.canvas_ops.payload_hash || "").slice(0, 12) + "…。确认执行？";
+						if (!confirm(opsSummary)) {
+							await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "用户在插件端拒绝确认，画布未修改", batch_id: req.canvas_ops.batch_id });
+							continue;
+						}
+					}
 					var outcome;
 					try {
 						var res = await liveApplyCanvasOps(req.canvas_ops);
@@ -2973,7 +2986,7 @@ var edaEsbuildExportName = (function () {
 				"• M3：IC 去耦电容 BFS 防串接拓扑与 GND 过孔距离检测\n" +
 				"• M4：隐式差分对识别（含运放去误报）与 Skew/耦合度精确核算\n" +
 				"• M5：DCDC/LDO 电源回流平面、2D 跨分割与模拟/功率混排检测 + SVG/HTML 红线前后对比报告\n" +
-				"• T6：支持 12 家 OpenAI 兼容大模型配置与横向兼容评测\n\n" +
+				"• T6：支持 10 家 OpenAI 兼容大模型配置与横向兼容评测\n\n" +
 				"快捷键：Alt + Shift + L 打开/收起工作台\n" +
 				"按需桥接命令：python -m layout_polish.cli bridge start / bridge stop\n" +
 				"权限提醒：扩展管理器需勾选「允许外部交互」"

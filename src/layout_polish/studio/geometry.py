@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
+from layout_polish.finding_contract import semantic_fields
 from layout_polish.checkers.copper_index import deduplicate_layer_regions, deduplicate_layer_thermal_spokes
 from layout_polish.optimizers.geometry2d import _iter_pour_polygons, decode_outline_polygons
 from layout_polish.parser.eprj3_loader import PcbModel, silkscreen_bbox_for_pose
@@ -252,7 +253,7 @@ def _build_overlays(
                     "designator": dm.analog_item,
                 }
             )
-        for idx, gi in enumerate(ground_audit.issues[:40]):
+        for idx, gi in enumerate([i for i in ground_audit.issues if i.finding_source != "summary_only"][:40]):
             # Avoid duplicating split crossings already emitted above when they share coords/title
             overlays.append(
                 {
@@ -270,6 +271,29 @@ def _build_overlays(
                 }
             )
 
+    for ov in overlays:
+        kind = str(ov.get("kind") or "")
+        rule = {
+            "ACUTE": "ACUTE_ANGLE", "RIGHT_ANGLE": "RIGHT_ANGLE",
+            "DIFF_WARN": "SKEW_OR_COUPLING", "DIFF_UNROUTED": "UNROUTED",
+        }.get(kind, kind)
+        sem = semantic_fields(
+            str(ov.get("module") or ""), rule,
+            severity=str(ov.get("severity") or ""),
+            evidence={"kind": kind, "detail": ov.get("detail", ""), "source": "rules"},
+            location={"x_mil": ov.get("x"), "y_mil": ov.get("y"),
+                      "layer_id": ov.get("layer_id"), "net_name": ov.get("net", ""),
+                      "designator": ov.get("designator", "")},
+        )
+        ov.update({
+            "alert_class": sem["alert_class"], "confidence": sem["confidence"],
+            "evidence": sem["evidence"], "location": sem["location"],
+            "limitations": sem["limitations"],
+            "requires_human_review": sem["requires_human_review"],
+            "fixable": bool(ov.get("auto_chamferable")) and sem["alert_class"] != "D",
+        })
+        if ov.get("severity") != "INFO":
+            ov["severity"] = sem["severity"]
     return overlays
 
 

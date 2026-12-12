@@ -20,8 +20,12 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.checkers.constraint_checks_m3 import check_ic_constraints
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import (
     GND_NET_RE,
+    IC_DESIGNATOR_RE,
     MIL_TO_MM,
     POWER_NET_RE,
     PowerNetGraph,
@@ -54,6 +58,12 @@ class DecouplingIssue:
     gnd_net: str | None = None
     gnd_via_distance_mm: float | None = None
     nearest_gnd_via_id: str | None = None
+    # Datasheet-constraint provenance (DS_* findings only; "" otherwise).
+    constraint_id: str = ""
+    datasheet_ref: str = ""
+    # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
+    constraint_type: str = ""
+    fix_permission: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -82,6 +92,14 @@ class DecouplingIssue:
             out["nearest_gnd_via_id"] = self.nearest_gnd_via_id
         if self.detail:
             out["detail"] = self.detail
+        if self.constraint_id:
+            out["constraint_id"] = self.constraint_id
+        if self.datasheet_ref:
+            out["datasheet_ref"] = self.datasheet_ref
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
         return out
 
 
@@ -93,9 +111,15 @@ class DecouplingAuditSummary:
     counts_by_type: dict[str, int]
     power_sources_by_net: dict[str, list[str]]
     cap_gnd_via_distances_mm: dict[str, float | None]
+    # Datasheet-constraint results (empty when no store was passed).
+    datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
+    datasheet_checked_chips: list[str] = field(default_factory=list)
+    # Multilayer dispatch note (Phase 4 hook; empty on the legacy 2-layer
+    # route, so 2-layer output is byte-identical).
+    dispatch_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "issue_count": len(self.issues),
             "checked_ic_pins": self.checked_ic_pins,
             "checked_caps": self.checked_caps,
@@ -103,6 +127,16 @@ class DecouplingAuditSummary:
             "power_sources": dict(self.power_sources_by_net),
             "samples": [i.to_dict() for i in self.issues[:15]],
         }
+        # Only present when a constraint sheet was applied, so boards without
+        # a matching sheet serialize byte-identically to before.
+        if self.datasheet_measurements:
+            out["datasheet_measurements"] = list(self.datasheet_measurements)
+        if self.datasheet_checked_chips:
+            out["datasheet_checked_chips"] = list(self.datasheet_checked_chips)
+        # Only present off the legacy 2-layer route (see field comment).
+        if self.dispatch_notes:
+            out["dispatch_notes"] = list(self.dispatch_notes)
+        return out
 
 
 # Backward-compatible private helpers (re-exported for callers/tests)
@@ -729,8 +763,31 @@ def audit_decoupling(
     max_dist_mm: float = 5.0,
     max_gnd_via_dist_mm: float = 3.0,
     power_source_hints: dict[str, list[str]] | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    component_models: dict[str, str] | None = None,
+    schematic_values: dict[str, str] | None = None,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> DecouplingAuditSummary:
-    """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via)."""
+    """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via).
+
+    When ``constraint_sheets`` is given, every IC whose model matches a
+    sheet is additionally checked against its datasheet constraints
+    (pin-net match, exposed-pad GND, tab not grounded, INPUT cap value,
+    input-cap-close measurement).  Default ``None`` = the sheet check is
+    off and the output is byte-identical to before.
+
+    Phase 4 hook: the multilayer dispatch runs at this entry (keyed by
+    the role table, never by inferred layer count). On the legacy 2-layer
+    route the dispatch records nothing and the audit is unchanged; on
+    multilayer / unsupported / unknown routes a dispatch note is attached
+    (`dispatch_notes`). No multilayer-specific M3 branch exists yet -- the
+    hook is the routing decision, recorded for the branches to come.
+    """
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
+        pcb, config=multilayer_config, role_table=role_table
+    )
+    _dnote = dispatch_note(_mdispatch)
     caps_by_net, all_caps = _collect_decoupling_caps(pcb)
 
     # 2. Identify all power nets touched by ICs or decoupling caps and build their copper graphs
@@ -790,6 +847,14 @@ def audit_decoupling(
     issues.extend(gnd_issues)
 
     counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
+    ds_measurements: list[dict[str, Any]] = []
+    ds_chips: list[str] = []
+    if constraint_sheets is not None:
+        ds_issues, ds_measurements, ds_chips = _apply_constraint_sheets_m3(
+            pcb, constraint_sheets, component_models, schematic_values
+        )
+        issues.extend(ds_issues)
+        counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
     return DecouplingAuditSummary(
         issues=issues,
         checked_ic_pins=checked_ic_pins,
@@ -797,7 +862,70 @@ def audit_decoupling(
         counts_by_type=counts,
         power_sources_by_net=power_sources_by_net,
         cap_gnd_via_distances_mm=cap_gnd_via_distances_mm,
+        datasheet_measurements=ds_measurements,
+        datasheet_checked_chips=ds_chips,
+        dispatch_notes=[_dnote] if _dnote is not None else [],
     )
+
+
+def _apply_constraint_sheets_m3(
+    pcb: PcbModel,
+    store: ConstraintSheetStore,
+    component_models: dict[str, str] | None,
+    schematic_values: dict[str, str] | None,
+) -> tuple[list[DecouplingIssue], list[dict[str, Any]], list[str]]:
+    """Check every IC with a matching constraint sheet (M3 subset).
+
+    The model comes from the caller (schematic) when available; the PCB
+    attrs fallback exists only for future loaders -- real ``.eprj3`` PCB
+    components carry no model attrs, so without a schematic this finds
+    nothing (by design: no model, no check, no guess).
+    """
+    issues: list[DecouplingIssue] = []
+    measurements: list[dict[str, Any]] = []
+    chips: list[str] = []
+    for comp in pcb.components.values():
+        # Designator test only (no >= 4-pad floor): 3-pin LDOs (SOT-223,
+        # SOT23-3) are chips too, and the sheet match below is the real
+        # gate -- a component whose model matches no sheet is skipped.
+        if not IC_DESIGNATOR_RE.match(comp.designator.strip()):
+            continue
+        model = (component_models or {}).get(comp.designator)
+        if not model:
+            model = (
+                comp.attrs.get("Manufacturer Part")
+                or comp.attrs.get("Name")
+                or comp.attrs.get("Value")
+            )
+        sheet = store.get(model) if model else None
+        if sheet is None:
+            continue
+        findings, chip_measurements = check_ic_constraints(
+            pcb, comp, sheet, values_by_des=schematic_values
+        )
+        chips.append(comp.designator)
+        measurements.extend(chip_measurements)
+        for f in findings:
+            issues.append(
+                DecouplingIssue(
+                    ic_designator=f.designator,
+                    ic_pad_num=f.pin_num,
+                    power_net=f.net_name,
+                    nearest_cap=None,
+                    distance_mm=None,
+                    issue_type=f.code,
+                    severity=f.severity,
+                    layer_id=f.layer_id,
+                    x_mil=f.x_mil,
+                    y_mil=f.y_mil,
+                    detail=f"{f.detail} 建议：{f.recommendation}",
+                    constraint_id=f.constraint_id,
+                    datasheet_ref=f.datasheet_ref,
+                    constraint_type=f.constraint_type,
+                    fix_permission=f.fix_permission,
+                )
+            )
+    return issues, measurements, chips
 
 
 def check_decoupling(

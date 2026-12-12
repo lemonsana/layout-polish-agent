@@ -42,11 +42,20 @@ from layout_polish.optimizers.canvas_ops import (  # noqa: E402
 from layout_polish.server.app import BridgeBackend, create_server  # noqa: E402
 from layout_polish.server.lifecycle import TOKEN_HEADER  # noqa: E402
 from layout_polish.server.live_snapshot import LiveSnapshotManager  # noqa: E402
-from layout_polish.server.live_state import MAX_BATCHES, LiveStateStore  # noqa: E402
+from layout_polish.server.live_state import MAX_BATCHES, LiveStateStore, build_reconcile_evidence  # noqa: E402
 from tests._test_helpers import slow_test  # noqa: E402
 from tests.test_live_canvas import _http_request, _pack_eprj3_to_epro2_b64  # noqa: E402
 
 SAMPLES_DIR = ROOT / "samples"
+
+
+def _evidence(pcb_uuid="pcb-1", batch_id="b1", snapshot_id="snap-new",
+              ops_hash="a" * 64, after="b" * 64, confirmed_by="user"):
+    return build_reconcile_evidence(
+        pcb_uuid=pcb_uuid, batch_id=batch_id, ops_hash=ops_hash,
+        canvas_inventory_hash="c" * 64, snapshot_id=snapshot_id,
+        before_fingerprint="d" * 64, after_fingerprint=after,
+        confirmed_by=confirmed_by)
 
 
 class TestCanvasOpsPayloadHash(unittest.TestCase):
@@ -164,7 +173,7 @@ class TestLiveStateStore(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIsNotNone(store.get_frozen("pcb-1"))
             # Missing snapshot.
-            res = store.reconcile("pcb-1", "snap-missing", "user")
+            res = store.reconcile("pcb-1", "snap-missing", "user", evidence=_evidence(snapshot_id="snap-missing"))
             self.assertFalse(res["ok"])
             self.assertIsNotNone(store.get_frozen("pcb-1"))
             # UNKNOWN is not a reconcilable state.
@@ -181,12 +190,12 @@ class TestLiveStateStore(unittest.TestCase):
             )
             store.freeze("pcb-1", "b1", "unknown")
             # Snapshot older than the freeze is rejected, freeze kept.
-            res = store.reconcile("pcb-1", "snap-old", "user", state="APPLIED_VERIFIED")
+            res = store.reconcile("pcb-1", "snap-old", "user", state="APPLIED_VERIFIED", evidence=_evidence(snapshot_id="snap-old"))
             self.assertFalse(res["ok"])
             self.assertEqual(res["code"], "RECONCILE_REJECTED")
             self.assertIsNotNone(store.get_frozen("pcb-1"))
             # Newer snapshot + confirmer clears the freeze and audits it.
-            res = store.reconcile("pcb-1", "snap-new", "user", note="checked", state="ROLLBACK_VERIFIED")
+            res = store.reconcile("pcb-1", "snap-new", "user", note="checked", state="ROLLBACK_VERIFIED", evidence=_evidence())
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["batch_id"], "b1")
             self.assertIsNone(store.get_frozen("pcb-1"))
@@ -429,6 +438,9 @@ class TestLiveStateEndpoints(unittest.TestCase):
                 "snapshot_id": snap["snapshot_id"],
                 "confirmed_by": "user",
                 "state": "APPLIED_VERIFIED",
+                "evidence": _evidence(pcb_uuid=pcb_uuid, batch_id="b-freeze",
+                                      snapshot_id=snap["snapshot_id"],
+                                      after=snap.get("content_hash") or "b" * 64),
             },
             headers=self._auth(),
         )
@@ -446,6 +458,9 @@ class TestLiveStateEndpoints(unittest.TestCase):
                 "snapshot_id": snap2["snapshot_id"],
                 "confirmed_by": "user",
                 "state": "APPLIED_VERIFIED",
+                "evidence": _evidence(pcb_uuid=pcb_uuid, batch_id="b-freeze",
+                                      snapshot_id=snap2["snapshot_id"],
+                                      after=snap2.get("content_hash") or "b" * 64),
             },
             headers=self._auth(),
         )
@@ -502,6 +517,10 @@ class TestLiveStateEndpoints(unittest.TestCase):
                 "snapshot_id": snap2["snapshot_id"],
                 "confirmed_by": "user",
                 "state": "ROLLBACK_VERIFIED",
+                "evidence": _evidence(pcb_uuid=pcb_uuid, batch_id=batch_id,
+                                      snapshot_id=snap2["snapshot_id"],
+                                      ops_hash=ops["payload_hash"],
+                                      after=snap2.get("content_hash") or "b" * 64),
             },
             headers=self._auth(),
         )

@@ -458,7 +458,7 @@ class TestM2SafeChamfer(unittest.TestCase):
             # Default checker excludes pad/via hub false positives; raw mode still sees them
             filtered = check_right_angles(pcb)
             raw_all = check_right_angles(pcb, ignore_pad_via_hubs=False)
-            self.assertEqual(len(filtered), 7)
+            self.assertEqual(len(filtered), 5)  # Batch B P1-5 vertex dedupe
             self.assertTrue(all(a.is_branch for a in filtered))
             self.assertEqual(sum(1 for a in filtered if a.severity == "RIGHT_ANGLE"), 0)
             self.assertGreater(len(raw_all), len(filtered))
@@ -467,7 +467,7 @@ class TestM2SafeChamfer(unittest.TestCase):
             self.assertEqual(len(rep.applied), 0)
             self.assertIsNone(rep.writeback)
             self.assertEqual(pcb_path.read_bytes(), orig_bytes)
-            self.assertEqual(len(rep.skipped), 7)
+            self.assertEqual(len(rep.skipped), 5)  # Batch B P1-5 vertex dedupe
             self.assertEqual({s.reason_code for s in rep.skipped}, {"MULTI_BRANCH_JUNCTION"})
 
     def test_real_usb_hub_board_chamfer_via_cli(self) -> None:
@@ -479,10 +479,29 @@ class TestM2SafeChamfer(unittest.TestCase):
             argv = ["chamfer", str(dst), "--out", str(out_json)]
             if LIVE_CLI is None:
                 argv.append("--no-validate")
+            pcb_bytes_before = (dst / "pcb" / "PCB1.epcb2").read_bytes()
 
+            # P0-1: real write-back without a preview execution token is
+            # refused (exit 1, zero writes).
             buf = io.StringIO()
             with redirect_stdout(buf):
                 code = cli_main(argv)
+            self.assertEqual(code, 1)
+            refused = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            # Preview issues the token; executing with it proceeds.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--dry-run"])
+            self.assertEqual(code, 0)
+            preview = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--execution-token", preview["execution_token"]])
             self.assertEqual(code, 0)
 
             payload = json.loads(out_json.read_text(encoding="utf-8"))
@@ -491,8 +510,8 @@ class TestM2SafeChamfer(unittest.TestCase):
             board = payload["boards"][0]
             self.assertEqual(board["before"]["right_angle_count"], 1)
             self.assertEqual(board["after"]["right_angle_count"], 0)
-            self.assertEqual(board["before"]["total"], 5)
-            self.assertEqual(board["after"]["total"], 4)
+            self.assertEqual(board["before"]["total"], 4)  # Batch B P1-5 dedupe
+            self.assertEqual(board["after"]["total"], 3)  # Batch B P1-5 dedupe
             self.assertEqual(board["summary"]["applied_count"], 1)
             self.assertEqual(board["applied"][0]["net"], "VIN")
             self.assertGreaterEqual(board["applied"][0]["min_clearance_mil"], 6.0)

@@ -13,15 +13,19 @@ Statuses (per item, carried in the service result, not on the Finding itself):
 from __future__ import annotations
 
 import hashlib
+import json
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.silkscreen import audit_silkscreen
+from layout_polish.finding_contract import alert_counts, semantic_fields
 from layout_polish.parser.eprj3_loader import PcbModel
 
 # Fixable issue types / codes. Everything else is advice-only by design:
@@ -63,9 +67,64 @@ class Finding:
     fix_command: str | None = None  # silkscreen | chamfer | gnd-vias | None
     before_state: dict[str, Any] = field(default_factory=dict)
     pcb_title: str = ""
+    # Schema v2 datasheet provenance (DS_* findings only; "" otherwise).
+    # fix_permission is advisory metadata from the constraint sheet: even
+    # AUTO_FIX_ALLOWED never makes a DS finding fixable here, because no
+    # fixer exists for power/ground/return/high-speed changes -- DS
+    # findings stay advice-only (fixable=False) by design.
+    constraint_type: str = ""
+    fix_permission: str = ""
+    alert_class: str = ""
+    confidence: dict[str, Any] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
+    location: dict[str, Any] = field(default_factory=dict)
+    limitations: list[str] = field(default_factory=list)
+    requires_human_review: bool = False
+    # Pre-Batch-E id (coordinate-bearing / board-less), kept as a
+    # compatibility alias: selections may use it, audit records both.
+    legacy_finding_id: str = ""
+
+    def __post_init__(self) -> None:
+        evidence = dict(self.evidence)
+        if not evidence:
+            evidence = {
+                k: v for k, v in self.before_state.items()
+                if k not in {"locked"} and not isinstance(v, (dict, list, tuple))
+            }
+        location = dict(self.location)
+        location.setdefault("pcb_title", self.pcb_title)
+        location.setdefault("target_ids", list(self.target_ids))
+        for src, dst in (("x", "x_mil"), ("y", "y_mil"), ("x_mil", "x_mil"),
+                         ("y_mil", "y_mil"), ("layer_id", "layer_id"),
+                         ("net", "net_name"), ("designator", "designator")):
+            if src in self.before_state and dst not in location:
+                location[dst] = self.before_state[src]
+        sem = semantic_fields(
+            self.module, self.rule, severity=self.severity,
+            evidence=evidence, location=location,
+            alert_class=self.alert_class,
+            confidence_level=str(self.confidence.get("level") or ""),
+            confidence_basis=str(self.confidence.get("basis") or ""),
+            source=str(self.confidence.get("source") or evidence.get("source") or "rules"),
+            limitations=self.limitations or None,
+            requires_human_review=self.requires_human_review or None,
+            constraint_type=self.constraint_type,
+        )
+        object.__setattr__(self, "alert_class", sem["alert_class"])
+        object.__setattr__(self, "confidence", sem["confidence"])
+        object.__setattr__(self, "evidence", sem["evidence"])
+        object.__setattr__(self, "location", sem["location"])
+        object.__setattr__(self, "limitations", sem["limitations"])
+        object.__setattr__(self, "requires_human_review", sem["requires_human_review"])
+        object.__setattr__(self, "severity", sem["severity"])
+        if self.alert_class == "D" and self.fixable:
+            object.__setattr__(self, "fixable", False)
+            object.__setattr__(self, "fix_command", None)
+            if not self.unfixable_reason:
+                object.__setattr__(self, "unfixable_reason", "D 类信息不足，不可自动修复")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "finding_id": self.finding_id,
             "module": self.module,
             "rule": self.rule,
@@ -78,7 +137,19 @@ class Finding:
             "fix_command": self.fix_command,
             "before_state": dict(self.before_state),
             "pcb_title": self.pcb_title,
+            "alert_class": self.alert_class,
+            "confidence": dict(self.confidence),
+            "evidence": dict(self.evidence),
+            "location": dict(self.location),
+            "limitations": list(self.limitations),
+            "requires_human_review": self.requires_human_review,
+            "legacy_finding_id": self.legacy_finding_id,
         }
+        if self.constraint_type:
+            out["constraint_type"] = self.constraint_type
+        if self.fix_permission:
+            out["fix_permission"] = self.fix_permission
+        return out
 
 
 @dataclass
@@ -98,6 +169,7 @@ class FindingCollection:
             "fingerprint": self.fingerprint,
             "total": len(self.findings),
             "fixable_total": sum(1 for f in self.findings if f.fixable),
+            "alert_counts": alert_counts(self.findings),
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -113,6 +185,76 @@ def pcb_fingerprint(pcb: PcbModel) -> str:
 
 def _fmt_coord(value: float | None) -> str:
     return f"{value:.2f}" if value is not None else "0.00"
+
+
+def board_domain(pcb: PcbModel) -> str:
+    """Stable board domain: ``<title>@<project-folder>``.
+
+    Title alone collides across projects (every sample board is
+    ``PCB1``); the project folder name separates them while staying
+    stable for copies of the same project.
+    """
+    path = Path(str(pcb.pcb_path))
+    title = (pcb.title or "").strip() or path.stem or "board"
+    hint = path.parent.parent.name if path.parent.name.lower() == "pcb" else path.parent.name
+    raw = f"{title}@{hint}" if hint else title
+    return urllib.parse.quote(raw, safe="-_.@")
+
+
+_M3_TITLES = {
+    "MISSING_CAP": "去耦电容缺失",
+    "TOO_FAR": "去耦电容距离偏大",
+    "UNROUTED": "去耦电容未布通",
+    "REVERSED_ORDER": "去耦拓扑顺序反转",
+    "DAISY_CHAIN": "去耦电容串联链",
+    "GND_VIA_TOO_FAR": "去耦电容地过孔偏远",
+    "MISSING_GND_VIA": "去耦电容缺少地过孔",
+}
+
+
+def _stable_collision_key(f: Finding) -> str:
+    """Order-independent tie-breaker for duplicate base ids.
+
+    Coordinates/distances are excluded from identity; they only break
+    ties between otherwise indistinguishable objects (e.g. one line
+    crossing the same split twice), sorted so traversal order and
+    small moves that preserve relative order keep the same suffix.
+    """
+    def scrub(obj):
+        if isinstance(obj, dict):
+            return {k: scrub(v) for k, v in sorted(obj.items())
+                    if k not in {"x", "y", "x_mil", "y_mil", "distance_mm",
+                                 "gnd_via_distance_mm", "angle", "font_size"}}
+        if isinstance(obj, (list, tuple)):
+            return [scrub(v) for v in obj]
+        return obj
+    stable = json.dumps(
+        {"targets": list(f.target_ids), "before": scrub(f.before_state),
+         "evidence": scrub(f.evidence)},
+        sort_keys=True, ensure_ascii=False, default=str)
+    loc = f.location or {}
+    return f"{stable}|{loc.get('x_mil') or 0:.3f}|{loc.get('y_mil') or 0:.3f}"
+
+
+def finalize_finding_ids(findings: list[Finding]) -> list[Finding]:
+    """Assign deterministic collision suffixes (never traversal order)."""
+    groups: dict[str, list[Finding]] = {}
+    for f in findings:
+        groups.setdefault(f.finding_id, []).append(f)
+    out: list[Finding] = []
+    for f in findings:
+        group = groups[f.finding_id]
+        if len(group) == 1:
+            out.append(f)
+            continue
+        ordered = sorted(group, key=_stable_collision_key)
+        idx = ordered.index(f)
+        if idx == 0:
+            out.append(f)
+        else:
+            out.append(Finding(**{**f.__dict__,
+                                  "finding_id": f"{f.finding_id}#{idx + 1}"}))
+    return out
 
 
 def _silk_pose(pcb: PcbModel, designator: str) -> dict[str, Any]:
@@ -131,35 +273,70 @@ def _silk_pose(pcb: PcbModel, designator: str) -> dict[str, Any]:
     return {}
 
 
+def _schematic_model_maps(
+    schematic: Any,
+    constraint_sheets: ConstraintSheetStore | None,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Build (component_models, schematic_values) from a schematic.
+
+    Returns (None, None) when no constraint store is passed, so the
+    datasheet check stays fully off. Mirrors
+    :func:`layout_polish.services._schematic_model_maps` (kept local to
+    avoid a services import cycle); keep the two in sync.
+    """
+    if constraint_sheets is None or schematic is None:
+        return None, None
+    comp_models = {
+        des: sc.display_model for des, sc in schematic.components.items()
+    }
+    sch_values = {
+        des: sc.value for des, sc in schematic.components.items() if sc.value
+    }
+    return comp_models, sch_values
+
+
 def collect_findings(
     pcb: PcbModel,
     schematic: Any = None,
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> FindingCollection:
     """Run the existing M1-M5 checkers and map every result to a Finding.
 
     No checker is modified and no threshold is changed; this only reuses
     their outputs. M4 / non-via M3 / non-via M5 results are collected as
     advice-only findings (``fixable=False``) so the UI can show them as
-    "仅建议" and they can never enter an execution queue.
+    "仅建议" and they can never enter an execution queue. Datasheet
+    (``DS_*``) findings are advice-only for the same reason: no fixer
+    exists for them. ``constraint_sheets=None`` (default) keeps the
+    datasheet check off and the output byte-identical to before.
     """
+    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
     findings: list[Finding] = []
-    seen: set[str] = set()
+    domain = board_domain(pcb)
+
+    parse_loss = pcb.parse_loss or {}
+    critical_loss = int(parse_loss.get("critical_loss_count") or 0)
 
     def _add(finding: Finding) -> None:
-        fid = finding.finding_id
-        if fid in seen:  # defensive: ids must stay unique even on odd boards
-            n = 2
-            while f"{fid}#{n}" in seen:
-                n += 1
-            fid = f"{fid}#{n}"
-            finding = Finding(**{**finding.__dict__, "finding_id": fid})
-        seen.add(fid)
+        if critical_loss and finding.module != "PARSER":
+            finding = Finding(**{**finding.__dict__, "limitations": [
+                *finding.limitations,
+                f"KiCad 解析损失 {critical_loss} 个关键铜对象未转换"
+                f"（覆盖率 {parse_loss.get('parse_coverage_pct')}%），结论可能受影响",
+            ]})
+        # P2-1: identity = board domain + module/rule + stable object
+        # key.  The id producers below already exclude coordinates;
+        # the pre-Batch-E form is retained as legacy_finding_id.
+        legacy = finding.legacy_finding_id or finding.finding_id
+        finding = Finding(**{**finding.__dict__,
+                             "finding_id": f"{domain}|{finding.finding_id}",
+                             "legacy_finding_id": legacy})
         findings.append(finding)
 
     # --- M1: silkscreen audit (dicts, no dataclass) ---
@@ -168,7 +345,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:PAD_OVERLAP:{des}:{hit.get('pad', '')}", legacy_finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="PAD_OVERLAP",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印与焊盘重叠", detail=f"{des} 丝印压 {hit.get('pad', '')} 焊盘",
@@ -179,7 +356,7 @@ def collect_findings(
         des = str(hit["a"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:SILK_OVERLAP:{des}:{hit.get('b', '')}", legacy_finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="SILK_OVERLAP",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印互相重叠", detail=f"{hit.get('a')} 与 {hit.get('b')} 丝印重叠",
@@ -190,10 +367,10 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:NON_STANDARD_ANGLE:{des}", legacy_finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="NON_STANDARD_ANGLE",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°",
+            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°/180°/270° 正交朝向（C 类可读性建议）",
             severity="WARN", fixable=True, fix_command="silkscreen",
             before_state={**pose, "designator": des}, pcb_title=pcb.title,
         ))
@@ -201,7 +378,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:UNDERSIZED_TEXT:{des}", legacy_finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="UNDERSIZED_TEXT",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印字号过小",
@@ -214,7 +391,7 @@ def collect_findings(
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
         _add(Finding(
-            finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+            finding_id=f"M1:OUT_OF_BOARD:{des}", legacy_finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="OUT_OF_BOARD",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
             title="丝印超出板框", detail=f"{des} 丝印超出板框（{hit.get('detail', '')}）",
@@ -234,7 +411,7 @@ def collect_findings(
         if seg_b is not None:
             before["line_b"] = (seg_b.x1, seg_b.y1, seg_b.x2, seg_b.y2)
         _add(Finding(
-            finding_id=fid, module="M2", rule="RIGHT_ANGLE",
+            finding_id=fid, module="M2", rule="ACUTE_ANGLE" if issue.severity == "ACUTE" else "RIGHT_ANGLE",
             target_ids=(a, b),
             title="走线直角" if issue.severity == "RIGHT_ANGLE" else "走线锐角",
             detail=f"{issue.net_name} 在 ({issue.x:.1f}, {issue.y:.1f}) mil 处 {issue.angle_deg:.1f}°",
@@ -243,17 +420,31 @@ def collect_findings(
             unfixable_reason="T/Y 分叉拐点不可安全倒角" if issue.is_branch else "",
             fix_command=None if issue.is_branch else "chamfer",
             before_state=before, pcb_title=pcb.title,
+            evidence={"net_name": issue.net_name, "angle_deg": issue.angle_deg,
+                      "is_branch": issue.is_branch, "net_class": issue.net_class,
+                      "source": "rules"},
+            alert_class=("B" if issue.severity == "ACUTE" or issue.net_class in
+                         ("differential", "high_speed", "power") else "C"),
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x, "y_mil": issue.y, "net_name": issue.net_name},
         ))
 
     # --- M3: decoupling ---
-    decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+    decouple = audit_decoupling(
+        pcb,
+        max_dist_mm=max_decouple_mm,
+        max_gnd_via_dist_mm=max_gnd_via_mm,
+        constraint_sheets=constraint_sheets,
+        component_models=comp_models,
+        schematic_values=sch_values,
+    )
     for issue in decouple.issues:
         fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
         _add(Finding(
             finding_id=f"M3:{issue.ic_designator}:{issue.ic_pad_num}:{issue.issue_type}:{issue.nearest_cap or '-'}",
             module="M3", rule=issue.issue_type,
             target_ids=(issue.ic_designator, issue.nearest_cap or ""),
-            title="去耦电容距离偏大" if issue.issue_type in M3_VIA_ISSUE_TYPES else "去耦拓扑问题",
+            title=_M3_TITLES.get(issue.issue_type, f"去耦问题（{issue.issue_type}）"),
             detail=issue.detail or f"{issue.ic_designator}.{issue.ic_pad_num} {issue.issue_type}",
             severity=issue.severity, fixable=fixable,
             unfixable_reason="" if fixable else "该类去耦问题无自动修复器，仅建议",
@@ -264,6 +455,14 @@ def collect_findings(
                 "fix_designator": issue.nearest_cap or "",
             },
             pcb_title=pcb.title,
+            constraint_type=issue.constraint_type,
+            fix_permission=issue.fix_permission,
+            evidence={"power_net": issue.power_net, "distance_mm": issue.distance_mm,
+                      "gnd_via_distance_mm": issue.gnd_via_distance_mm,
+                      "routing_path": list(issue.routing_path), "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                      "designator": issue.ic_designator, "net_name": issue.power_net},
         ))
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
@@ -274,7 +473,7 @@ def collect_findings(
             continue
         _add(Finding(
             finding_id=f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
-            module="M4", rule="SKEW_OR_COUPLING",
+            module="M4", rule="UNROUTED" if pair.status != "WARN" else "SKEW_OR_COUPLING",
             target_ids=(pair.pos_net, pair.neg_net),
             title="差分对长度不匹配" if pair.status == "WARN" else "差分对未布通",
             detail=pair.reason or f"{pair.pos_net}/{pair.neg_net} skew {pair.skew_mm:.3f} mm",
@@ -285,15 +484,59 @@ def collect_findings(
                 "skew_mm": pair.skew_mm,
             },
             pcb_title=pcb.title,
+            evidence={"protocol": pair.protocol, "pos_net": pair.pos_net,
+                      "neg_net": pair.neg_net, "pos_length_mm": pair.pos_length_mm,
+                      "neg_length_mm": pair.neg_length_mm, "skew_mm": pair.skew_mm,
+                      "threshold_mm": pair.skew_threshold_mm,
+                      "threshold_source": pair.skew_threshold_source,
+                      "semantic_source": pair.source,
+                      "source": pair.source},
+            location={"pcb_title": pcb.title, "net_name": pair.pos_net,
+                      "paired_net_name": pair.neg_net},
+            confidence={"level": pair.semantic_confidence_level,
+                        "basis": pair.semantic_confidence_basis,
+                        "source": pair.source},
+        ))
+    for adj in diff_audit.semantic_adjudications:
+        if adj.get("decision") == "accepted":
+            continue
+        _add(Finding(
+            finding_id=f"M4:SEMANTIC_CANDIDATE:{adj.get('pos_net','')}:{adj.get('neg_net','')}",
+            module="M4", rule="SEMANTIC_CANDIDATE",
+            target_ids=(str(adj.get("pos_net") or ""), str(adj.get("neg_net") or "")),
+            title="LLM 语义候选未通过确定性证据门",
+            detail=str(adj.get("reason") or "语义候选证据不足"),
+            severity="WARN", fixable=False,
+            unfixable_reason="D 类语义候选不可自动修复",
+            before_state={"adjudication": adj.get("decision", "")},
+            pcb_title=pcb.title,
+            evidence={"source": adj.get("source", "llm"), "model": adj.get("model", ""),
+                      "adjudication": adj},
+            location={"pcb_title": pcb.title, "net_name": adj.get("pos_net", ""),
+                      "paired_net_name": adj.get("neg_net", "")},
+            confidence={"level": "unknown", "basis": "LLM 候选未经确定性证据准入",
+                        "source": str(adj.get("source") or "llm")},
+            requires_human_review=True,
         ))
 
     # --- M5: ground system ---
-    ground = check_ground_system(pcb, schematic, diff_pair_nets=diff_nets, timeout=timeout)
+    ground = check_ground_system(
+        pcb,
+        schematic,
+        diff_pair_nets=diff_nets,
+        timeout=timeout,
+        constraint_sheets=constraint_sheets,
+    )
     for issue in ground.issues:
+        if issue.finding_source == "summary_only":
+            continue
         fixable = issue.code in M5_VIA_ISSUE_CODES
         anchor = issue.designator or issue.net_name or ""
         _add(Finding(
-            finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
+            finding_id=(f"M5:{issue.code}:{anchor}"
+                        + (f":{issue.constraint_id}" if issue.constraint_id else "")
+                        + (f":{','.join(sorted(issue.related_caps))}" if issue.related_caps else "")),
+            legacy_finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
             module="M5", rule=issue.code,
             target_ids=(issue.designator,) if issue.designator else (issue.net_name,),
             title=issue.title, detail=issue.detail,
@@ -305,10 +548,23 @@ def collect_findings(
                 "net": issue.net_name, "fix_designator": issue.designator or "",
             },
             pcb_title=pcb.title,
+            constraint_type=issue.constraint_type,
+            fix_permission=issue.fix_permission,
+            alert_class=issue.alert_class,
+            requires_human_review=issue.requires_human_review,
+            evidence={"category": issue.category, "recommendation": issue.recommendation,
+                      "constraint_id": issue.constraint_id,
+                      "datasheet_ref": issue.datasheet_ref, "source": "rules",
+                      "half": issue.half, "related_caps": list(issue.related_caps),
+                      "related_designators": list(issue.related_designators)},
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                      "designator": issue.designator, "net_name": issue.net_name},
         ))
     for cross in ground.split_crossings:
         _add(Finding(
-            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
+            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}",
+            legacy_finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
             module="M5", rule=cross.kind,
             target_ids=(cross.line_id,),
             title="走线跨地分割", detail=cross.detail,
@@ -316,6 +572,9 @@ def collect_findings(
             unfixable_reason="跨分割走线无自动修复器，仅建议",
             before_state={"line_id": cross.line_id, "net": cross.net_name},
             pcb_title=pcb.title,
+            evidence={"line_id": cross.line_id, "net_name": cross.net_name, "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": getattr(cross, "layer_id", None),
+                      "x_mil": cross.x_mil, "y_mil": cross.y_mil, "net_name": cross.net_name},
         ))
     for mix in ground.domain_mixing:
         _add(Finding(
@@ -327,10 +586,46 @@ def collect_findings(
             unfixable_reason="域混排无自动修复器，仅建议",
             before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
             pcb_title=pcb.title,
+            evidence={"analog_item": mix.analog_item, "power_item": mix.power_item, "source": "rules"},
+            location={"pcb_title": pcb.title, "x_mil": getattr(mix, "x_mil", None),
+                      "y_mil": getattr(mix, "y_mil", None)},
         ))
 
+    for item in (ground.recognition_coverage or {}).get("unrecognized", []):
+        _add(Finding(
+            finding_id=f"RECOGNITION:UNRECOGNIZED_OBJECT:{item.get('kind')}:{item.get('id')}",
+            module="RECOGNITION", rule="UNRECOGNIZED_OBJECT",
+            target_ids=(str(item.get("id")),),
+            title="疑似对象未被启发式识别",
+            detail=f"{item.get('id')}：{item.get('reason')}",
+            severity="WARN", fixable=False,
+            unfixable_reason="识别信息不足，需人工确认对象类型/装配状态",
+            before_state={"recognition": item}, pcb_title=pcb.title,
+            evidence={"source": "rules", "recognition": item},
+            location={"pcb_title": pcb.title, "x_mil": item.get("x_mil"),
+                      "y_mil": item.get("y_mil"), "layer_id": item.get("layer_id"),
+                      "designator": item.get("id") if item.get("kind") == "component" else "",
+                      "net_name": item.get("id") if item.get("kind") == "net" else ""},
+        ))
+
+    if critical_loss:
+        _add(Finding(
+            finding_id="PARSER:KICAD_PARSE_LOSS",
+            module="PARSER", rule="KICAD_PARSE_LOSS",
+            target_ids=(pcb.title,),
+            title="KiCad 解析损失：关键铜对象未转换",
+            detail=(f"{critical_loss} 个关键对象未转换，解析覆盖率 "
+                    f"{parse_loss.get('parse_coverage_pct')}%；相关模块结论已附 limitations"),
+            severity="WARN", fixable=False,
+            unfixable_reason="解析信息不足，需人工核对源文件",
+            before_state={"critical_loss_count": critical_loss},
+            pcb_title=pcb.title,
+            evidence={"source": "rules", "parse_loss": parse_loss},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
     return FindingCollection(
-        findings=findings,
+        findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,
         pcb_path=str(pcb.pcb_path),
         fingerprint=pcb_fingerprint(pcb),
@@ -365,8 +660,18 @@ def validate_selection(
     ids are returned and excluded from the selection.
     """
     by_id = {f.finding_id: f for f in findings}
-    selected = set(selected_ids or [])
-    skipped = set(skipped_ids or [])
+    # Legacy (pre-Batch-E) ids resolve when unambiguous.
+    legacy_map: dict[str, str] = {}
+    for f in findings:
+        if f.legacy_finding_id and f.legacy_finding_id not in by_id:
+            if f.legacy_finding_id in legacy_map:
+                legacy_map[f.legacy_finding_id] = ""  # ambiguous
+            else:
+                legacy_map[f.legacy_finding_id] = f.finding_id
+    def _resolve(ids) -> set[str]:
+        return {legacy_map.get(i) or i for i in (ids or [])}
+    selected = _resolve(selected_ids)
+    skipped = _resolve(skipped_ids)
     unknown = sorted(i for i in selected | skipped if i not in by_id)
     unfixable = sorted(i for i in selected if i in by_id and not by_id[i].fixable)
     selection = Selection(selected={i for i in selected if i in by_id and by_id[i].fixable},

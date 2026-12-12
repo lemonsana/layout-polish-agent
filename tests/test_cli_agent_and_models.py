@@ -109,7 +109,7 @@ class TestCliAgentAndModels(unittest.TestCase):
         with mock.patch.dict(os.environ, env_patch, clear=False):
             with mock.patch("layout_polish.agent.llm_client.call_chat_completion", return_value=fake_pong):
                 with redirect_stdout(buf1):
-                    rc1 = cli_main(["test-model"])
+                    rc1 = cli_main(["test-model", "--allow-cloud-egress"])
         self.assertEqual(rc1, 0)
         res1 = json.loads(buf1.getvalue())
         self.assertTrue(res1["ok"])
@@ -141,7 +141,7 @@ class TestCliAgentAndModels(unittest.TestCase):
         with mock.patch.dict(os.environ, env_patch, clear=False):
             with mock.patch("layout_polish.agent.recommender.call_chat_completion", return_value=fake_adv):
                 with redirect_stdout(buf3):
-                    rc3 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3", "--vendor", "llm"])
+                    rc3 = cli_main(["advise", str(SAMPLES_DIR / "stm32f405_board"), "--focus", "M3", "--vendor", "llm", "--allow-cloud-egress"])
         self.assertEqual(rc3, 0)
         res3 = json.loads(buf3.getvalue())
         self.assertTrue(res3["ok"])

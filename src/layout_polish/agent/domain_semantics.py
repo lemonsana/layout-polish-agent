@@ -28,6 +28,7 @@ from layout_polish.agent.semantic import (
     extract_json_object,
 )
 from layout_polish.checkers.power_graph import GND_NET_RE, MIL_TO_MM, POWER_NET_RE
+from layout_polish.checkers.recognition import build_recognition_coverage, is_dnp
 from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel
 from layout_polish.parser.esch2_loader import SchComponent, SchematicModel
 
@@ -42,7 +43,7 @@ _DCDC_PART_RE = re.compile(
 )
 _LDO_PART_RE = re.compile(
     r"(?:^|[^A-Z0-9])("
-    r"TLV7\d{3}|LP5907|LP2985|AMS1117|LM1117|XC6206|XC6220|ME6211|ME6206|"
+    r"TLV7\d{3}|LP5907|LP2985|AMS1117|LM1117|XC6206|XC6220|ME6210|ME6211|ME6206|"
     r"RT9013|RT9193|AP2112|SPX3819|HT7[35]\d\d|SGM2[02]\d\d|LD1117|NCP1117|"
     r"AZ1117|TPS7\d{3}|MIC52\d\d|LM78\d\d|78L\d\d|LM317|MCP170\d|HT7333|CJ78\d\d"
     r")",
@@ -90,6 +91,8 @@ class PowerModuleCandidate:
     thermal_pad_nums: list[str] = field(default_factory=list)
     source: str = "rules"
     reason: str = ""
+    confidence_level: str = "medium"
+    confidence_basis: str = "模型/描述/拓扑确定性识别"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +112,8 @@ class PowerModuleCandidate:
             "thermal_pad_nums": list(self.thermal_pad_nums),
             "source": self.source,
             "reason": self.reason,
+            "confidence_level": self.confidence_level,
+            "confidence_basis": self.confidence_basis,
         }
 
 
@@ -121,6 +126,8 @@ class DomainSemanticsResult:
     clock_nets: set[str] = field(default_factory=set)
     source: str = "rules"
     notices: list[str] = field(default_factory=list)
+    adjudications: list[dict[str, Any]] = field(default_factory=list)
+    recognition_coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +138,8 @@ class DomainSemanticsResult:
             "switching_nets": sorted(self.switching_nets),
             "clock_nets": sorted(self.clock_nets),
             "notices": list(self.notices),
+            "adjudications": list(self.adjudications),
+            "recognition_coverage": dict(self.recognition_coverage),
         }
 
 
@@ -197,6 +206,8 @@ def _find_associated_caps(
     same_block: list[tuple[float, str]] = []
     nearby: list[tuple[float, str]] = []
     for des, comp in comp_by_des.items():
+        if is_dnp(comp, schematic.get_component(des) if schematic else None):
+            continue  # DNP cap is not return/decoupling evidence
         pair = _cap_nets(comp)
         if pair is None or pair[0] != target_net:
             continue
@@ -242,6 +253,8 @@ def _detect_power_modules(
         model, blob, block = _comp_blob(comp, sc)
         if _REGULATOR_EXCLUDE_RE.search(blob):
             continue
+        if re.search(r"(connector|socket|header|receptacle|连接器|插座|排针|端子)", blob, re.I):
+            continue  # connector masquerading as U/IC: coverage D, not a module
 
         low = blob.lower()
         # Gather pin semantics
@@ -316,15 +329,46 @@ def _detect_power_modules(
                     ),
                     None,
                 )
-                if catch is not None or "升压" in low or "boost" in low or (ind_other and ind_other == vin_net):
+                # Phase 4 (BSD defect 1): a diode on SW alone does not make
+                # a boost. Its other end decides: GND -> buck freewheeling
+                # diode (the buck's catch diode; vout is the inductor's
+                # other end, never the diode's). A power net -> boost
+                # rectifier (vout is the diode's other end). Any other net
+                # leaves the diode's role to the remaining boost signals
+                # (description, inductor VIN->SW): if the module is a boost
+                # on those grounds, the diode is its rectifier -- a boost
+                # output is often an anonymous $1N net, so the diode's other
+                # end is the output net whatever it is named -- and vout
+                # comes from the diode. If no boost signal fires, the module
+                # is a buck and an unclassified diode is not recorded (the
+                # ambiguity is not guessed). Before this fix any SW diode
+                # forced BOOST and set vout_net to the diode's other end --
+                # for the BSD buck that was GND, so output_caps was empty and
+                # the output half was never audited (verdict C "for the
+                # wrong reason").
+                catch_other = ""
+                if catch is not None:
+                    catch_other = next(
+                        (p.net_name for p in catch.pads if p.net_name and p.net_name != sw_net),
+                        "",
+                    )
+                catch_freewheeling = bool(catch is not None and catch_other and GND_NET_RE.match(catch_other))
+                catch_rectifier = bool(catch is not None and catch_other and POWER_NET_RE.match(catch_other))
+                boost_by_other = bool(
+                    "升压" in low or "boost" in low or (ind_other and ind_other == vin_net)
+                )
+                if catch_rectifier or boost_by_other:
                     topology = "BOOST"
-                    if catch is not None:
+                    if catch is not None and not catch_freewheeling:
                         diode_des = catch.designator
                         anchor_pts.append((catch.x, catch.y))
                         if not vout_net:
-                            vout_net = next((p.net_name for p in catch.pads if p.net_name and p.net_name != sw_net), "")
+                            vout_net = catch_other
                 else:
                     topology = "BUCK"
+                    if catch_freewheeling:
+                        diode_des = catch.designator
+                        anchor_pts.append((catch.x, catch.y))
                     if not vout_net:
                         vout_net = ind_other
             elif "升压" in low or "boost" in low:
@@ -494,6 +538,7 @@ def infer_domain_semantics(
     )
     source = "sch_rules" if schematic is not None else "rules"
     notices: list[str] = []
+    adjudications: list[dict[str, Any]] = []
 
     if endpoint is not None and comp_by_des:
         if not is_endpoint_configured(endpoint):
@@ -526,13 +571,76 @@ def infer_domain_semantics(
                         for des, dom_val in dom_map.items():
                             d_clean = str(des).strip()
                             v_clean = str(dom_val).strip().upper()
-                            # Never overwrite confirmed POWER_SWITCHING / POWER_LINEAR / ANALOG from deterministic rules
-                            if d_clean in comp_by_des and v_clean in _ALLOWED_DOMAINS and d_clean not in domains:
-                                domains[d_clean] = v_clean
+                            if d_clean not in comp_by_des or v_clean not in _ALLOWED_DOMAINS:
+                                adjudications.append({"kind": "component_domain", "designator": d_clean,
+                                    "candidate": v_clean, "source": endpoint.vendor,
+                                    "model": endpoint.model, "decision": "rejected",
+                                    "alert_class": "D", "reason": "对象不存在或功能域非法"})
+                                continue
+                            if d_clean in domains:
+                                if domains[d_clean] != v_clean:
+                                    adjudications.append({"kind": "component_domain", "designator": d_clean,
+                                        "candidate": v_clean, "rule_value": domains[d_clean],
+                                        "source": endpoint.vendor, "model": endpoint.model,
+                                        "decision": "rejected", "alert_class": "D",
+                                        "reason": "与确定性规则冲突，规则优先"})
+                                continue
+                            comp = comp_by_des[d_clean]
+                            sc = schematic.get_component(d_clean) if schematic is not None else None
+                            _model, blob, block = _comp_blob(comp, sc)
+                            nets = [pad.net_name for pad in comp.pads]
+                            module = next((m for m in modules if m.designator == d_clean), None)
+                            evidence = ""
+                            if v_clean == "POWER_SWITCHING" and module is not None and module.module_type == "DCDC":
+                                evidence = "确定性电源模块拓扑为 DCDC"
+                            elif v_clean == "POWER_LINEAR" and module is not None and module.module_type == "LDO":
+                                evidence = "确定性电源模块拓扑为 LDO"
+                            elif v_clean == "ANALOG" and (_ANALOG_IC_EXTRA_RE.search(blob) or _ANALOG_BLOCK_RE.search(block) or any(kw in blob.lower() for kw in _ANALOG_DESC_EXTRA_KW)):
+                                evidence = "型号/描述/功能框含模拟证据"
+                            elif v_clean == "DIGITAL" and any(_DIGITAL_BUS_NET_RE.match(n or "") or _CLOCK_NET_RE.match(n or "") for n in nets):
+                                evidence = "连接网络含数字总线/时钟证据"
+                            elif v_clean == "INTERFACE" and re.match(r"^(?:H|J|CN|USB|TYPE)", d_clean, re.I):
+                                evidence = "位号/器件类型为接口类"
+                            if not evidence:
+                                adjudications.append({"kind": "component_domain", "designator": d_clean,
+                                    "candidate": v_clean, "source": endpoint.vendor,
+                                    "model": endpoint.model, "decision": "candidate",
+                                    "alert_class": "D", "confidence_level": "unknown",
+                                    "reason": "缺少确定性功能域证据，未改变规则集合"})
+                                continue
+                            domains[d_clean] = v_clean
+                            adjudications.append({"kind": "component_domain", "designator": d_clean,
+                                "candidate": v_clean, "source": endpoint.vendor,
+                                "model": endpoint.model, "decision": "accepted",
+                                "alert_class": "B", "confidence_level": "medium",
+                                "reason": evidence})
                     for net in parsed.get("analog_nets") or []:
                         n_clean = str(net).strip()
-                        if n_clean in valid_nets and not GND_NET_RE.match(n_clean) and not POWER_NET_RE.match(n_clean):
-                            analog_nets.add(n_clean)
+                        if n_clean not in valid_nets or GND_NET_RE.match(n_clean) or POWER_NET_RE.match(n_clean):
+                            adjudications.append({"kind": "analog_net", "net": n_clean,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "rejected", "alert_class": "D",
+                                "reason": "网络不存在或为电源/地网"})
+                            continue
+                        connected = [c.designator for c in comp_by_des.values()
+                                     if any(pad.net_name == n_clean for pad in c.pads)]
+                        analog_evidence = (
+                            any(domains.get(d) == "ANALOG" for d in connected)
+                            or bool(re.search(r"(SENSE|ADC|AIN|VREF|ANALOG|OP_?OUT|I_?OUT)", n_clean, re.I))
+                        )
+                        if not analog_evidence:
+                            adjudications.append({"kind": "analog_net", "net": n_clean,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "candidate", "alert_class": "D",
+                                "confidence_level": "unknown",
+                                "reason": "缺少模拟器件连接或网络语义证据，未加入模拟集合"})
+                            continue
+                        analog_nets.add(n_clean)
+                        adjudications.append({"kind": "analog_net", "net": n_clean,
+                            "source": endpoint.vendor, "model": endpoint.model,
+                            "decision": "accepted", "alert_class": "B",
+                            "confidence_level": "medium",
+                            "reason": "模拟器件连接或网络语义证据通过确定性门"})
                 else:
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线规则结果。")
             except Exception as exc:
@@ -546,4 +654,6 @@ def infer_domain_semantics(
         clock_nets=clock_nets,
         source=source,
         notices=notices,
+        adjudications=adjudications,
+        recognition_coverage=build_recognition_coverage(pcb, schematic, modules, domains),
     )

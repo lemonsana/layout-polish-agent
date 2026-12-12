@@ -1,0 +1,236 @@
+{
+  "category": "ldo",
+  "constraints": [
+    {
+      "check": {
+        "type": "pin_net_match"
+      },
+      "confidence": "high",
+      "constraint_type": "MANDATORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-PIN-MAP",
+      "kind": "pin_net_match",
+      "original_evidence": "Pin assignment is package-dependent: SOT23-3: 1=VSS, 2=VOUT, 3=VIN; SOT89-3: 1=VSS, 2=VIN, 3=VOUT; SOT23: 1=VSS, 2=VOUT, 3=VIN; TO-92: 1=VSS, 2=VIN, 3=VOUT.",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Pin assignment is package-dependent: SOT23-3: 1=VSS, 2=VOUT, 3=VIN; SOT89-3: 1=VSS, 2=VIN, 3=VOUT; SOT23: 1=VSS, 2=VOUT, 3=VIN; TO-92: 1=VSS, 2=VIN, 3=VOUT. The checker accepts the board when the pins match ANY documented package variant, and flags a mismatch only when no variant fits.",
+      "source": {
+        "pages": "3",
+        "section": "PIN ASSIGNMENT (Pin Assignment table)"
+      },
+      "station": "pin_functions",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-ABS",
+      "kind": "reference_only",
+      "original_evidence": "VIN 18V; IOUT 700mA; VOUT Vss−0.3V to VOUT+0.3V; Pd SOT23-3 300mW / SOT89-3 500mW / SOT23 250mW / TO-92 500mW; operating temperature −25°C to +85°C; storage −40°C to +125°C",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Absolute maximum ratings: VIN 18V; IOUT 700mA; VOUT Vss−0.3V to VOUT+0.3V; Pd SOT23-3 300mW / SOT89-3 500mW / SOT23 250mW / TO-92 500mW; operating temperature −25°C to +85°C; storage −40°C to +125°C. Board files carry no net voltages, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "3",
+        "section": "ABSOLUTE MAXIMUM RATINGS"
+      },
+      "station": "abs_max",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": null,
+      "confidence": "high",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-REC-OP",
+      "kind": "reference_only",
+      "original_evidence": "Input voltage 2–18V; output voltage 1.5–5.0V; quiescent current 1.5µA typ; dropout (A33) 10mV @10mA / 100mV @100mA / 200mV @200mA (A30: 11/110/220mV; A50: 8/80/160mV); maximum output current 500mA at VIN=VOUT+1V",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Input voltage 2–18V; output voltage 1.5–5.0V; quiescent current 1.5µA typ; dropout (A33) 10mV @10mA / 100mV @100mA / 200mV @200mA (A30: 11/110/220mV; A50: 8/80/160mV); maximum output current 500mA at VIN=VOUT+1V; low ESR ceramic capacitor can be used. Board files carry no net voltages or load currents, so these are reference data, not checkable verdicts.",
+      "source": {
+        "pages": "1, 5",
+        "section": "FEATURES / ELECTRICAL CHARACTERISTICS (ME6210A33)"
+      },
+      "station": "recommended_op",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    },
+    {
+      "check": {
+        "basis": "test_condition",
+        "min_uF": 10.0,
+        "net_role": "input",
+        "type": "cap_value_min"
+      },
+      "confidence": "high",
+      "constraint_type": "RECOMMENDED",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-APP-CIN",
+      "kind": "cap_value_min",
+      "original_evidence": "Electrical Characteristics test condition for every variant: (VIN = VOUT+1.0V, CIN = COUT = 10µF, Ta=25°C).",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Electrical Characteristics test condition for every variant: (VIN = VOUT+1.0V, CIN = COUT = 10µF, Ta=25°C). No explicit minimum input capacitance is stated anywhere in the datasheet — 10µF is the test-condition value, not a stated minimum. The checker therefore warns (never errors) when the input capacitance is below 10µF, and says so in the finding text.",
+      "source": {
+        "pages": "4–5",
+        "section": "ELECTRICAL CHARACTERISTICS (header, all variants)"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": {
+        "basis": "test_condition",
+        "min_uF": 10.0,
+        "net_role": "output",
+        "type": "cap_value_min"
+      },
+      "confidence": "high",
+      "constraint_type": "RECOMMENDED",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-APP-COUT",
+      "kind": "cap_value_min",
+      "original_evidence": "Electrical Characteristics test condition for every variant: (VIN = VOUT+1.0V, CIN = COUT = 10µF, Ta=25°C).",
+      "provenance": "A",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "Electrical Characteristics test condition for every variant: (VIN = VOUT+1.0V, CIN = COUT = 10µF, Ta=25°C). No explicit minimum output capacitance is stated anywhere in the datasheet — 10µF is the test-condition value, not a stated minimum. The checker therefore warns (never errors) when the output capacitance is below 10µF, and says so in the finding text.",
+      "source": {
+        "pages": "4–5",
+        "section": "ELECTRICAL CHARACTERISTICS (header, all variants)"
+      },
+      "station": "typical_application",
+      "user_confirmed": false,
+      "verification_capability": "pcb_2d"
+    },
+    {
+      "check": null,
+      "confidence": "medium",
+      "constraint_type": "ADVISORY",
+      "enabled": true,
+      "fix_permission": "DETECT_ONLY",
+      "id": "ME6210-LAYOUT",
+      "kind": "reference_only",
+      "original_evidence": null,
+      "provenance": "B",
+      "related_components": [],
+      "related_nets": [],
+      "requirement": "No layout/placement section exists in the fetched datasheet text (V05, 12 pages): no placement rule, no minimum distance and no thermal-via guidance is stated. This constraint exists to record that the layout station was searched and found empty — do not invent a placement rule for this part.",
+      "source": {
+        "pages": "1–12",
+        "section": "(entire document searched; no layout section)"
+      },
+      "station": "layout",
+      "user_confirmed": false,
+      "verification_capability": "not_verifiable"
+    }
+  ],
+  "datasheet": {
+    "revision": "V05, www.microne.com.cn",
+    "title": "ME6210 — 500mA, Low Quiescent, Low Dropout LDO Linear Regulators",
+    "url": "https://www.ickey.cn/static-pf/datasheet/e7/01/67a3/e70167a35424f3e3238e9c369fa7e94f.pdf",
+    "vendor_site": "https://www.microne.com.cn"
+  },
+  "lcsc": null,
+  "manufacturer": "Nanjing Micro One Electronics Inc (Microne)",
+  "match_names": [
+    "ME6210"
+  ],
+  "model_pattern": "ME6210A\\d{2}(M3G|PG|M3)?",
+  "mpn": "ME6210",
+  "notes": [
+    "ME6210 is NOT in the M5 LDO part regex (_LDO_PART_RE lists ME6211 and ME6206, not ME6210) — see CONSTRAINT-SHEET.md. The M5 candidate path may never fire for a Lin Hai ME6210 unless the schematic description contains an LDO keyword; adding ME6210 to the regex needs a user decision + regression check.",
+    "The SOT23-3 vs SOT89-3 pin swap (pin 2/3 exchange VIN/VOUT) is the part's sharpest trap: a SOT89-3 footprint populated with a SOT23-3 pinout (or vice versa) swaps input and output. The pin_net_match check exists precisely for this.",
+    "Precautions section: ceramic capacitors plus an AC/DC supply can cause a switch-on voltage spike (up to ~30V when the supply is 15V) during testing; a 1Ω series resistor at the input avoids it. This is a test precaution, not a board design rule — recorded here, not checked.",
+    "Migrated to schema v2 on 2026-12-11 (CONSTRAINT-SYSTEM-GAPS.md): provenance A/B, constraint_type, verification_capability, confidence, original_evidence and fix_permission added per constraint; no values, thresholds or check parameters changed."
+  ],
+  "pin_maps": [
+    {
+      "package": "SOT23-3",
+      "pins": [
+        {
+          "name": "VSS",
+          "note": "Ground.",
+          "num": "1",
+          "role": "power_ground"
+        },
+        {
+          "name": "VOUT",
+          "note": "Output.",
+          "num": "2",
+          "role": "power_output"
+        },
+        {
+          "name": "VIN",
+          "note": "Input.",
+          "num": "3",
+          "role": "power_input"
+        }
+      ]
+    },
+    {
+      "package": "SOT89-3",
+      "pins": [
+        {
+          "name": "VSS",
+          "note": "Ground.",
+          "num": "1",
+          "role": "power_ground"
+        },
+        {
+          "name": "VIN",
+          "note": "Input.",
+          "num": "2",
+          "role": "power_input"
+        },
+        {
+          "name": "VOUT",
+          "note": "Output.",
+          "num": "3",
+          "role": "power_output"
+        }
+      ]
+    },
+    {
+      "package": "TO-92",
+      "pins": [
+        {
+          "name": "VSS",
+          "note": "Ground.",
+          "num": "1",
+          "role": "power_ground"
+        },
+        {
+          "name": "VIN",
+          "note": "Input.",
+          "num": "2",
+          "role": "power_input"
+        },
+        {
+          "name": "VOUT",
+          "note": "Output.",
+          "num": "3",
+          "role": "power_output"
+        }
+      ]
+    }
+  ],
+  "schema_version": 2,
+  "sheet_version": 1,
+  "thermal_pad": null
+}

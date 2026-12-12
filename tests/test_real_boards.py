@@ -68,7 +68,7 @@ class TestRealEprj3Boards(unittest.TestCase):
 
         silk = audit_silkscreen(pcb)
         self.assertGreater(len(silk.pad_overlaps), 0)
-        self.assertGreater(len(silk.non_standard_angles), 0)
+        self.assertEqual(len(silk.non_standard_angles), 0)  # P1-5 cardinal orientations standard
 
         angles = check_right_angles(pcb)
         self.assertGreater(len(angles), 0)

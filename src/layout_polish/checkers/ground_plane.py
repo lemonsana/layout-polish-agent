@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
 from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import MIL_TO_MM
 from layout_polish.checkers.power_plane import (
     DomainMixingIssue,
@@ -24,6 +25,7 @@ from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel
 
 if TYPE_CHECKING:
     from layout_polish.agent.llm_client import ModelEndpoint
+    from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
     from layout_polish.parser.esch2_loader import SchematicModel
 
 GND_CLASS_PATTERNS = {
@@ -31,6 +33,7 @@ GND_CLASS_PATTERNS = {
     "DGND": re.compile(r"^(DGND|GNDD|VSSD|D_GND|DIGITAL_GND)$", re.I),
     "PGND": re.compile(r"^(PGND|GNDP|P_GND|POWER_GND)$", re.I),
     "PE": re.compile(r"^(PE|FG|CHASSIS|SHIELD|EARTH|EGND)$", re.I),
+    "ISO": re.compile(r"^(ISO_?GND|GND_?ISO|ISOGND|GND_(PRI|SEC)|PRI_GND|SEC_GND)$", re.I),
     "GND": re.compile(r"^(GND|VSS|0V)$", re.I),
 }
 
@@ -50,6 +53,7 @@ class GroundAuditSummary:
     domain_zones: dict[str, dict[str, Any]] = field(default_factory=dict)
     semantic_source: str = "rules"
     notices: list[str] = field(default_factory=list)
+    recognition_coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,13 +69,26 @@ class GroundAuditSummary:
             "cross_ground_domain_count": sum(1 for c in self.split_crossings if c.kind == "CROSS_GROUND_DOMAIN"),
             "domain_mixing_count": len(self.domain_mixing),
             "issue_count": len(self.issues),
-            "error_count": sum(1 for i in self.issues if i.severity == "ERROR"),
+            "summary_only_issue_count": sum(
+                1 for i in self.issues if i.finding_source == "summary_only"
+            ),
+            "finding_issue_count": (
+                sum(1 for i in self.issues if i.finding_source != "summary_only")
+                + len(self.split_crossings) + len(self.domain_mixing)
+            ),
+            "error_count": (
+                sum(1 for i in self.issues
+                    if i.finding_source != "summary_only" and i.severity == "ERROR")
+                + sum(1 for c in self.split_crossings if c.severity == "ERROR")
+                + sum(1 for d in self.domain_mixing if d.severity == "ERROR")
+            ),
             "power_modules": [m.to_dict() for m in self.power_modules],
             "split_crossings": [c.to_dict() for c in self.split_crossings[:25]],
             "domain_mixing": [d.to_dict() for d in self.domain_mixing[:20]],
             "issues": [i.to_dict() for i in self.issues[:30]],
             "domain_zones": self.domain_zones,
             "notices": list(self.notices),
+            "recognition_coverage": dict(self.recognition_coverage),
         }
 
 
@@ -130,6 +147,33 @@ def _find_ground_components(all_gnd_names: set[str], edges: set[tuple[str, str]]
     return comps
 
 
+_ISOLATION_KEYWORDS = (
+    "optocoupler", "opto-isolator", "isolated", "isolation", "galvanic",
+    "光耦", "隔离", "变压器", "transformer",
+)
+
+
+def _isolation_intent_evidence(pcb, ground_nets, disconnected):
+    """Deterministic evidence that unbridged grounds may be intentional
+    isolation (P0-7): PE/earth/chassis or ISO-class nets in a disconnected
+    cluster, an isolation device touching two grounds, or a copper keepout
+    (possible isolation barrier). Returns a reason string or ""."""
+    pe_iso = {n for cls in ("PE", "ISO") for n in ground_nets.get(cls, [])}
+    hit = sorted(pe_iso & disconnected)
+    if hit:
+        return f"未汇接地网包含 PE/隔离类地网 {hit}"
+    for comp in pcb.components.values():
+        touched = {p.net_name for p in comp.pads}
+        if len(touched & disconnected) < 1:
+            continue
+        text = " ".join(str(v) for v in (comp.attrs or {}).values()).lower()
+        if any(k in text for k in _ISOLATION_KEYWORDS):
+            return f"器件 {comp.designator} 带隔离语义（光耦/隔离电源/变压器）"
+    if getattr(pcb, "keepout_regions", None):
+        return "板上有铜皮禁布区，可能是隔离带（证据不足以判定）"
+    return ""
+
+
 def check_ground_system(
     pcb: PcbModel,
     schematic: SchematicModel | None = None,
@@ -137,8 +181,20 @@ def check_ground_system(
     diff_pair_nets: set[str] | None = None,
     endpoint: ModelEndpoint | None = None,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> GroundAuditSummary:
-    """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing."""
+    """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing.
+
+    ``constraint_sheets`` / ``multilayer_config`` / ``role_table`` all
+    default to None (sheet check off, dispatch on defaults); the output
+    stays byte-identical unless a sheet matches or the board is a known
+    multilayer board (Phase 4 return-risk assessment then attaches).
+    """
+    # Phase 4 hook: dispatch keyed by the role table (never by inferred
+    # layer count); the table is built once here and handed to M5.
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(pcb, config=multilayer_config, role_table=role_table)
     ground_nets: dict[str, list[str]] = {}
     all_gnd_names: set[str] = set()
 
@@ -183,33 +239,54 @@ def check_ground_system(
 
     if len(all_gnd_names) > 1:
         gnd_clusters = _find_ground_components(all_gnd_names, connected_pairs)
-        if not connected_pairs:
-            msg = f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
-            warnings.append(msg)
-            issues.append(
-                GroundIssue(
+        disconnected = set(all_gnd_names) if not connected_pairs else (
+            set().union(*[c for c in gnd_clusters[1:]]) if len(gnd_clusters) > 1 else set()
+        )
+        if disconnected:
+            # P0-7: never order a conductive bridge across a possible
+            # isolation boundary. PE/ISO grounds, isolation devices or a
+            # possible barrier keepout downgrade this to a D-class
+            # human-review item with NO bridge instruction; only plain
+            # same-domain grounds (AGND/DGND/PGND/GND) keep the ERROR.
+            iso_reason = _isolation_intent_evidence(pcb, ground_nets, disconnected)
+            if iso_reason:
+                msg = (f"多地网络 {sorted(all_gnd_names)} 未发现导电单点汇接；{iso_reason}，"
+                       "可能是合法隔离结构，无法判定是否应汇接。")
+                warnings.append(msg)
+                issues.append(GroundIssue(
+                    code="GROUND_ISOLATION_INTENT_UNKNOWN",
+                    severity="WARN",
+                    category="MULTI_GROUND",
+                    title="多地未汇接：隔离意图未知，需人工确认",
+                    detail=msg,
+                    recommendation="请硬件工程师确认地系统类型（隔离/PE/机壳/同域分区）；"
+                                   "确认是同域分区前，不要跨隔离边界补 0Ω/磁珠桥接。",
+                    alert_class="D",
+                    requires_human_review=True,
+                ))
+            elif not connected_pairs:
+                msg = f"检测到多个独立地网络 {sorted(all_gnd_names)}，但未发现 0Ω 电阻/磁珠单点汇接器件，可能存在地浮空断路风险。"
+                warnings.append(msg)
+                issues.append(GroundIssue(
                     code="MISSING_SINGLE_POINT_BRIDGE",
                     severity="ERROR",
                     category="MULTI_GROUND",
                     title="多地系统缺少单点汇接器件",
                     detail=msg,
                     recommendation=f"在 {sorted(all_gnd_names)} 分界处就近放置 0Ω 电阻、磁珠或 Net-Tie 实现单点接地。",
-                )
-            )
-        elif len(gnd_clusters) > 1:
-            isolated = [sorted(c) for c in gnd_clusters]
-            msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
-            warnings.append(msg)
-            issues.append(
-                GroundIssue(
+                ))
+            else:
+                isolated = [sorted(c) for c in gnd_clusters]
+                msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
+                warnings.append(msg)
+                issues.append(GroundIssue(
                     code="MISSING_SINGLE_POINT_BRIDGE",
                     severity="ERROR",
                     category="MULTI_GROUND",
                     title="部分地网络未与主地单点汇接",
                     detail=msg,
                     recommendation="补充 0Ω 电阻或磁珠将孤立地网单点连接至系统主地。",
-                )
-            )
+                ))
         for pair, comps in bridge_objs_by_pair.items():
             if len(comps) >= 2:
                 max_sep = max(
@@ -265,12 +342,17 @@ def check_ground_system(
             high_speed_nets.add(net)
 
     # 4. Audit DCDC/LDO power modules
+    # Schematic values (capacitor/inductor values live only in the schematic;
+    # PCB components carry no "Value" attrs) feed the datasheet value checks.
+    schematic_values: dict[str, str] | None = None
+    if constraint_sheets is not None and schematic is not None:
+        schematic_values = {
+            des: sc.value for des, sc in schematic.components.items() if sc.value
+        }
     power_reports = audit_power_modules(
-        pcb,
-        semantics.power_modules,
-        gnd_indices_by_layer,
-        active_layers,
-        all_gnd_names,
+        pcb, semantics.power_modules, gnd_indices_by_layer, active_layers, all_gnd_names,
+        constraint_sheets=constraint_sheets, schematic_values=schematic_values,
+        role_table=_mtable, multilayer_config=_mcfg,
     )
     for pr in power_reports:
         issues.extend(pr.issues)
@@ -334,6 +416,7 @@ def check_ground_system(
                 y_mil=sc.y_mil,
                 layer_id=sc.layer_id,
                 net_name=sc.net_name,
+                finding_source="summary_only",
             )
         )
 
@@ -357,6 +440,7 @@ def check_ground_system(
                     y_mil=dm.y_mil,
                     designator=dm.analog_item if dm.analog_kind == "COMPONENT" else dm.power_module,
                     net_name=dm.analog_item if dm.analog_kind == "TRACK" else "",
+                    finding_source="summary_only",
                 )
             )
 
@@ -376,5 +460,6 @@ def check_ground_system(
         issues=issues,
         domain_zones=domain_zones,
         semantic_source=semantics.source,
-        notices=semantics.notices,
+        notices=list(semantics.notices) + ([n] if (n := dispatch_note(_mdispatch)) else []),
+        recognition_coverage=dict(semantics.recognition_coverage),
     )

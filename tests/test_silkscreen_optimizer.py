@@ -418,7 +418,7 @@ class TestSilkscreenSyntheticSolver(unittest.TestCase):
 
         before = audit_silkscreen(pcb)
         self.assertGreaterEqual(before.total_conflicts, 10)
-        self.assertGreaterEqual(len(before.non_standard_angles), 7)
+        self.assertGreaterEqual(len(before.non_standard_angles), 1)  # P1-5: 180/270 are standard; only non-cardinal counts
         self.assertGreaterEqual(len(before.undersized_text), 2)
         self.assertGreaterEqual(len(before.out_of_board), 1)
 
@@ -682,7 +682,7 @@ class TestSilkscreenRealBoards(unittest.TestCase):
                 cli=LIVE_CLI,
             )
             self.assertGreaterEqual(rep.before.total_conflicts, 15)
-            self.assertGreaterEqual(len(rep.before.non_standard_angles), 5)
+            self.assertEqual(len(rep.before.non_standard_angles), 0)  # P1-5: cardinal 180/270 no longer flagged
             self.assertEqual(rep.after.total_conflicts, 0)
             self.assertEqual(rep.after.total_issues, 0)
             self.assertEqual(rep.conflict_reduction_pct, 100.0)
@@ -716,10 +716,29 @@ class TestSilkscreenRealBoards(unittest.TestCase):
             argv = ["silkscreen", str(dst), "--out", str(out_json)]
             if LIVE_CLI is None:
                 argv.append("--no-validate")
+            pcb_bytes_before = (dst / "pcb" / "PCB1.epcb2").read_bytes()
 
+            # P0-1: real write-back without a preview execution token is
+            # refused (exit 1, zero writes).
             buf = io.StringIO()
             with redirect_stdout(buf):
                 code = cli_main(argv)
+            self.assertEqual(code, 1)
+            refused = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            # Preview issues the token; executing with it proceeds.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--dry-run"])
+            self.assertEqual(code, 0)
+            preview = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual((dst / "pcb" / "PCB1.epcb2").read_bytes(), pcb_bytes_before)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main([*argv, "--execution-token", preview["execution_token"]])
             self.assertEqual(code, 0)
 
             payload = json.loads(out_json.read_text(encoding="utf-8"))

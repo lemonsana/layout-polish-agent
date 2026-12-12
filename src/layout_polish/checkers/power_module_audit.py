@@ -1,33 +1,31 @@
 """M5 sub-engine: DCDC / LDO power-module GND return-plane & via auditing."""
-
 from __future__ import annotations
-
 import math
+from typing import Any
 
 from layout_polish.agent.domain_semantics import PowerModuleCandidate
+from layout_polish.checkers.constraint_checks_m5 import apply_module_sheet
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.copper_index import CopperLayerIndex, find_reference_layer
 from layout_polish.checkers.power_graph import MIL_TO_MM
 from layout_polish.checkers.power_plane_models import (
-    BBox,
-    GroundIssue,
-    PowerModuleReport,
-    _comp_pads_bbox,
-)
+    BBox, GroundIssue, PowerModuleReport, _comp_pads_bbox)
+from layout_polish.checkers.return_risk import attach_return_risks
 from layout_polish.optimizers.geometry2d import pad_world_aabb, point_to_segment_distance
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment, ViaItem
-
-
 def _power_issue(
     code: str, severity: str, title: str, detail: str, recommendation: str,
     *, x_mil: float | None = None, y_mil: float | None = None,
     layer_id: int | None = None, net_name: str = "", designator: str = "",
+    half: str = "", related_caps: list[str] | None = None,
+    related_designators: list[str] | None = None,
 ) -> GroundIssue:
     return GroundIssue(
         code=code, severity=severity, category="POWER_PLANE", title=title,
         detail=detail, recommendation=recommendation, x_mil=x_mil, y_mil=y_mil,
         layer_id=layer_id, net_name=net_name, designator=designator,
-    )
-
+        half=half, related_caps=list(related_caps or []),
+        related_designators=list(related_designators or []))
 
 def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
     x1, y1, x2, y2 = box
@@ -39,18 +37,12 @@ def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
     radius = math.hypot(x2 - x1, y2 - y1) * 0.5
     return point_to_segment_distance(cx, cy, tr.x1, tr.y1, tr.x2, tr.y2) <= radius
 
-
-def _nearest_gnd_via(
-    pads: list[PadWorld],
-    gnd_vias: list[ViaItem],
-    *,
-    within_mm: float = 3.0,
-) -> tuple[float | None, int]:
+def _nearest_gnd_via(pads: list[PadWorld], gnd_vias: list[ViaItem], *,
+                     within_mm: float = 3.0) -> tuple[float | None, int]:
     if not pads or not gnd_vias:
         return (None, 0)
     min_dists = [min(math.hypot(v.x - p.x, v.y - p.y) * MIL_TO_MM for p in pads) for v in gnd_vias]
     return (min(min_dists), sum(1 for d in min_dists if d <= within_mm))
-
 
 def _closest_pad_pair(pads_a: list[PadWorld], pads_b: list[PadWorld]) -> tuple[PadWorld, PadWorld, float] | None:
     best: tuple[PadWorld, PadWorld, float] | None = None
@@ -60,7 +52,6 @@ def _closest_pad_pair(pads_a: list[PadWorld], pads_b: list[PadWorld]) -> tuple[P
             if best is None or d_mm < best[2]:
                 best = (pa, pb, d_mm)
     return best
-
 
 def _corridor_has_split(
     pa: PadWorld,
@@ -92,7 +83,6 @@ def _corridor_has_split(
                 continue
             return (True, mid, g_mm)
     return (False, None, 0.0)
-
 
 def _append_coverage_issues(
     issues: list[GroundIssue], mod: PowerModuleCandidate, ic: ComponentItem,
@@ -157,7 +147,6 @@ def _append_coverage_issues(
             )
         )
 
-
 def _check_power_vias(
     pcb: PcbModel, comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
     mod: PowerModuleCandidate, ic: ComponentItem, ic_gnd_pads: list[PadWorld],
@@ -216,20 +205,28 @@ def _check_power_vias(
             if d_mm > cap_via_thr:
                 far_caps.append((cdes, d_mm, cg_pads[0]))
     cap_gnd_via_max = max(cap_dists) if cap_dists else None
-    if far_caps:
-        worst_c, worst_d, worst_pad = max(far_caps, key=lambda x: x[1])
-        cap_summary = "、".join(f"{cd}({d:.2f}mm)" for cd, d, _ in far_caps[:4])
+    # P2-2: one issue per far capacitor.  The old aggregate named the
+    # worst cap, so fixing it silently re-anchored the finding to the
+    # second-worst cap; per-cap issues keep identity and verification
+    # per object.  Return-risk consumes structured half/related_caps.
+    for cdes, d_mm, pad in sorted(far_caps, key=lambda x: x[0]):
+        half = ("both" if cdes in mod.input_caps and cdes in mod.output_caps
+                else "input" if cdes in mod.input_caps else "output")
         issues.append(
             _power_issue(
                 "FAR_CAP_GND_VIA", "WARN",
-                f"{mod.designator} 电源滤波电容地过孔偏远（最远 {worst_c} {worst_d:.2f}mm）",
-                f"{mod.designator} 关联电容 {cap_summary} 的 GND 焊盘距最近同网地过孔超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
-                f"在 {cap_summary} 的 GND 焊盘旁 1.5mm 内就近补打 {worst_pad.net_name} 过孔，使输入/输出电容地直接回流至地平面。",
-                x_mil=worst_pad.x, y_mil=worst_pad.y, layer_id=ic.layer_id, net_name=worst_pad.net_name, designator=worst_c,
+                f"{mod.designator} 滤波电容 {cdes} 地过孔偏远（{d_mm:.2f}mm）",
+                f"{mod.designator} 关联电容 {cdes} 的 GND 焊盘距最近同网地过孔 {d_mm:.2f}mm，"
+                f"超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
+                f"在 {cdes} 的 GND 焊盘旁 1.5mm 内就近补打 {pad.net_name} 过孔，"
+                "使该电容地直接回流至地平面。",
+                x_mil=pad.x, y_mil=pad.y, layer_id=ic.layer_id,
+                net_name=pad.net_name, designator=cdes,
+                half=half, related_caps=[cdes],
+                related_designators=[mod.designator, cdes],
             )
         )
     return ic_gnd_via_mm, vias_nearby, cap_gnd_via_max
-
 
 def _check_return_corridors(
     comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
@@ -253,10 +250,15 @@ def _check_return_corridors(
                 f"{mod.designator} 使用 {target_gnd}，但其滤波电容接入了不同地网络 {sorted(cap_gnd_nets)}，破坏高频电流就近回流。",
                 f"将 {mod.designator} 与其输入/输出滤波电容统一连接至同一功率参考地（如 {target_gnd}）。",
                 x_mil=ic.x, y_mil=ic.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                half="both", related_caps=[*mod.input_caps, *mod.output_caps],
+                related_designators=[mod.designator, *mod.input_caps, *mod.output_caps],
             )
         )
 
-    for label, pair in (("输入电容→芯片地", in_pair), ("芯片地→输出电容", out_pair)):
+    for half, label, pair, half_caps in (
+        ("input", "输入电容→芯片地", in_pair, mod.input_caps),
+        ("output", "芯片地→输出电容", out_pair, mod.output_caps),
+    ):
         if pair is None:
             continue
         pa, pb, dist_mm = pair
@@ -271,6 +273,8 @@ def _check_return_corridors(
                     f"{pa.designator}.{pa.pad_num} 到 {pb.designator}.{pb.pad_num} 之间的回流走廊在参考层与表层均存在约 {gap_mm:.2f}mm 无地铜皮阻断。",
                     f"清除 ({mx:.0f}, {my:.0f}) mil 附近参考层分割槽或直接在表层补铺局部 GND 铜皮连接 {pa.designator} 与 {pb.designator} 地焊盘。",
                     x_mil=mx, y_mil=my, layer_id=ref_layer or ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                    half=half, related_caps=list(half_caps),
+                    related_designators=[pa.designator, pb.designator],
                 )
             )
         elif dist_mm > (12.0 if is_dcdc else 15.0):
@@ -281,10 +285,11 @@ def _check_return_corridors(
                     f"{pa.designator} 到 {pb.designator} 地焊盘间距达 {dist_mm:.1f}mm，增大功率地环路电感。",
                     f"将 {pa.designator} 或 {pb.designator} 移近至 8mm 内，保证输入地→芯片地→输出地紧耦合。",
                     x_mil=pa.x, y_mil=pa.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                    half=half, related_caps=list(half_caps),
+                    related_designators=[pa.designator, pb.designator],
                 )
             )
     return (in_pair[2] if in_pair else None), (out_pair[2] if out_pair else None), return_ok
-
 
 def audit_power_modules(
     pcb: PcbModel,
@@ -292,8 +297,23 @@ def audit_power_modules(
     gnd_indices_by_layer: dict[int, CopperLayerIndex],
     active_layers: list[int],
     all_gnd_names: set[str],
+    constraint_sheets: ConstraintSheetStore | None = None,
+    schematic_values: dict[str, str] | None = None,
+    role_table: Any | None = None,
+    multilayer_config: Any | None = None,
 ) -> list[PowerModuleReport]:
-    """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity."""
+    """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity.
+
+    When ``constraint_sheets`` is given, every module whose model matches a
+    sheet is additionally checked against its datasheet constraints
+    (OUTPUT cap value, inductor value, bootstrap cap, catch diode, FB
+    clearance, loop area, thermal vias, tab copper area).  Default ``None``
+    = the sheet check is off and the output is byte-identical to before.
+
+    Phase 4: on known multilayer boards each report also carries the A/B/C
+    return-risk assessment (``return_risk``); on 2-layer boards nothing is
+    attached. ``role_table`` / ``multilayer_config`` avoid rebuilding them.
+    """
     comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
     gnd_layers = set(gnd_indices_by_layer.keys())
     reports: list[PowerModuleReport] = []
@@ -349,6 +369,17 @@ def audit_power_modules(
             comp_by_des, issues, mod, ic, ic_gnd_pads, target_gnd, all_gnd_names, ref_layer, ref_idx, same_idx, is_dcdc
         )
 
+        # Datasheet-constraint sheet (M5 subset), gated on the store.
+        sheet_mpn: str | None = None
+        ds_measurements: list[dict[str, Any]] = []
+        if constraint_sheets is not None:
+            sheet = constraint_sheets.get(mod.model)
+            if sheet is not None:
+                sheet_mpn, ds_measurements = apply_module_sheet(
+                    pcb, mod, ic, sheet, issues,
+                    values_by_des=schematic_values, gnd_names=all_gnd_names,
+                )
+
         status = "ERROR" if any(i.severity == "ERROR" for i in issues) else ("WARN" if issues else "OK")
         reports.append(
             PowerModuleReport(
@@ -362,6 +393,8 @@ def audit_power_modules(
                 input_to_ic_gnd_mm=in_to_ic_mm, ic_to_output_gnd_mm=ic_to_out_mm,
                 return_path_continuous=return_ok, ref_layer_intruding_nets=sorted(intruding),
                 status=status, issues=issues,
+                constraint_sheet_mpn=sheet_mpn, datasheet_measurements=ds_measurements,
             )
         )
+    attach_return_risks(reports, pcb, role_table=role_table, config=multilayer_config)
     return reports

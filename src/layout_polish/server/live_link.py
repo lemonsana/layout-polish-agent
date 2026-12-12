@@ -33,6 +33,7 @@ MAX_PUSHES = 20
 MAX_REQUESTS = 128
 MAX_NON_DONE_PER_PCB = 32
 CLAIM_TIMEOUT_S = 120.0
+REQUEST_TTL_S = 600.0
 
 
 def _empty_state() -> dict[str, Any]:
@@ -307,6 +308,7 @@ class LiveLinkStore:
                 "note": str(note or ""),
                 "status": "queued",
                 "queued_at": time.time(),
+                "expires_at": time.time() + REQUEST_TTL_S,
                 "delivered_at": None,
                 "result": None,
             }
@@ -315,6 +317,29 @@ class LiveLinkStore:
             self._evict_locked()
             self._save_locked()
             return copy.deepcopy(rec)
+
+    def active_apply(self, pcb_uuid: str) -> dict[str, Any] | None:
+        """The one applying batch for a board, if any (P1-11)."""
+        uuid = (pcb_uuid or "").strip()
+        with self._lock:
+            for rec in self._state["requests"].values():
+                if (rec.get("pcb_uuid") == uuid
+                        and rec.get("kind") == "apply"
+                        and rec.get("status") in ("queued", "delivered")):
+                    return copy.deepcopy(rec)
+            return None
+
+    def void_request(self, request_id: str, reason: str = "") -> bool:
+        """Void one not-yet-done request so a poller can never claim it."""
+        rid = (request_id or "").strip()
+        with self._lock:
+            rec = self._state["requests"].get(rid)
+            if rec is None or rec.get("status") == "done":
+                return False
+            rec["status"] = "void"
+            rec["void_reason"] = str(reason or "voided")
+            self._save_locked()
+            return True
 
     def count_non_done(self, pcb_uuid: str) -> int:
         """Number of requests for ``pcb_uuid`` not yet ``done``.
@@ -337,21 +362,33 @@ class LiveLinkStore:
         uuid = (pcb_uuid or "").strip()
         now = time.time()
         claimed: list[dict[str, Any]] = []
+        apply_claimed = False  # P1-11: one applying batch per board
         with self._lock:
             for rid in list(self._state["request_order"]):
                 rec = self._state["requests"].get(rid)
                 if rec is None or rec.get("pcb_uuid") != uuid:
                     continue
                 status = rec.get("status")
+                expires_at = rec.get("expires_at")
+                if status in ("queued", "delivered") and isinstance(expires_at, (int, float)) and now > float(expires_at):
+                    rec["status"] = "void"
+                    rec["void_reason"] = "expired"
+                    continue
+                if rec.get("kind") == "apply" and apply_claimed:
+                    continue  # queued behind the applying batch
                 if status == "queued":
                     rec["status"] = "delivered"
                     rec["delivered_at"] = now
                     claimed.append(copy.deepcopy(rec))
+                    if rec.get("kind") == "apply":
+                        apply_claimed = True
                 elif status == "delivered":
                     delivered_at = rec.get("delivered_at")
                     if isinstance(delivered_at, (int, float)) and now - float(delivered_at) > CLAIM_TIMEOUT_S:
                         rec["delivered_at"] = now
                         claimed.append(copy.deepcopy(rec))
+                        if rec.get("kind") == "apply":
+                            apply_claimed = True
             if claimed:
                 self._save_locked()
         return claimed

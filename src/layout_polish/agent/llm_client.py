@@ -35,22 +35,68 @@ DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_PROVIDER_NAME = "OpenAI-Compatible"
 RECOMMENDED_VENDOR = "llm"
 
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+# Only loopback counts as local for egress purposes (P1-12): LAN hosts,
+# *.local and 0.0.0.0 are non-local destinations and need confirmation.
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class LLMConfigError(ValueError):
     """Raised when required LLM environment variables are missing or malformed."""
 
 
+ALLOW_CWD_ENV_VAR = "LAYOUT_POLISH_ALLOW_CWD_ENV"
+ALLOW_INSECURE_HTTP_VAR = "LAYOUT_POLISH_ALLOW_INSECURE_HTTP"
+CONFIG_DIR_VAR = "LAYOUT_POLISH_CONFIG_DIR"
+
+
+def config_dir() -> Path:
+    """Trusted per-user config directory (P2-5)."""
+    override = os.environ.get(CONFIG_DIR_VAR, "").strip()
+    return Path(override).expanduser() if override else Path.home() / ".layout_polish"
+
+
 def default_env_file() -> Path:
-    """Return the local project `.env` path (gitignored)."""
-    return _REPO_ROOT / ".env"
+    """Trusted `.env` location.
+
+    In a dev checkout (pyproject + src layout) the repo-root `.env`
+    stays the location; installed builds use the per-user config dir.
+    The current working directory is never trusted by default.
+    """
+    if (_REPO_ROOT / "pyproject.toml").is_file() and (_REPO_ROOT / "src").is_dir():
+        return _REPO_ROOT / ".env"
+    return config_dir() / ".env"
+
+
+def env_file_security(env_path: Path | None = None) -> dict[str, Any]:
+    """Config source + permission state for doctor (never key values)."""
+    target = Path(env_path) if env_path is not None else default_env_file()
+    info: dict[str, Any] = {
+        "config_source": str(target),
+        "exists": target.is_file(),
+        "cwd_env_trusted": os.environ.get(ALLOW_CWD_ENV_VAR, "").strip().lower()
+        in ("1", "true", "yes"),
+        "plaintext_warning": ".env 为明文存储；请勿提交到 Git 或共享",
+    }
+    if target.is_file() and os.name != "nt":
+        mode = target.stat().st_mode & 0o777
+        info["permissions_octal"] = oct(mode)
+        info["permissions_ok"] = mode & 0o077 == 0
+        if not info["permissions_ok"]:
+            info["warning"] = "`.env` 权限过宽（组/其他可读），保存配置时会自动收紧为 0600"
+    return info
 
 
 def load_local_env(env_path: Path | None = None, *, override: bool = False) -> dict[str, str]:
     """Load simple KEY=VALUE lines from local `.env` into ``os.environ`` (stdlib only)."""
     loaded: dict[str, str] = {}
-    candidates = [env_path] if env_path is not None else [default_env_file(), Path.cwd() / ".env"]
+    if env_path is not None:
+        candidates = [env_path]
+    else:
+        candidates = [default_env_file()]
+        # P2-5: cwd `.env` can redirect the endpoint (and receive the
+        # key) -- only load it on explicit opt-in.
+        if os.environ.get(ALLOW_CWD_ENV_VAR, "").strip().lower() in ("1", "true", "yes"):
+            candidates.append(Path.cwd() / ".env")
     seen: set[str] = set()
     for p in candidates:
         if p is None:
@@ -103,6 +149,11 @@ def save_env_key(env_var: str, value: str, env_path: Path | None = None) -> Path
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
     if clean_val:
         os.environ[clean_key] = clean_val
     else:
@@ -120,7 +171,7 @@ def is_local_base_url(base_url: str) -> bool:
     except ValueError:
         return False
     host = (parsed.hostname or "").strip().lower()
-    return host in _LOCAL_HOSTS or host.endswith(".local")
+    return host in _LOCAL_HOSTS
 
 
 def infer_provider_label(base_url: str) -> str:
@@ -174,6 +225,11 @@ class ModelEndpoint:
     base_url: str = DEFAULT_LLM_BASE_URL
     api_key_env: str = ENV_LLM_API_KEY
     api_key: str = ""
+    # Egress gate stamp (P1-12): set only by egress.authorized_endpoint
+    # after manifest confirmation / explicit authorization.  The network
+    # exit refuses non-loopback calls without it.
+    egress_authorized: bool = False
+    egress_manifest_id: str = ""
 
     @property
     def is_local(self) -> bool:
@@ -193,6 +249,11 @@ DEFAULT_VENDOR_PRESETS: list[ModelEndpoint] = [
     ModelEndpoint("Ollama-Local", "qwen2.5:14b", "http://127.0.0.1:11434/v1"),
     ModelEndpoint("vLLM-Local", "Qwen/Qwen2.5-14B-Instruct", "http://127.0.0.1:8000/v1"),
 ]
+
+# Single fact source for preset count (P1-19): docs/UI are checked
+# against this, never the other way round.
+PRESET_COUNT = len(DEFAULT_VENDOR_PRESETS)
+PRESET_NAMES = tuple(p.vendor for p in DEFAULT_VENDOR_PRESETS)
 
 VENDOR_ALIASES: dict[str, str] = {
     "gemini": "Google-Gemini",
@@ -291,6 +352,19 @@ def validate_endpoint(endpoint: ModelEndpoint, *, require_api_key: bool = True) 
         raise LLMConfigError(
             f"{ENV_LLM_BASE_URL} 格式异常（当前值：{base_url!r}），"
             f"必须是以 http:// 或 https:// 开头的完整接口地址，例如 {DEFAULT_LLM_BASE_URL}"
+        )
+
+    # P2-6: plaintext HTTP to a non-loopback endpoint would expose the
+    # API key and payloads.  Refused unless the explicit insecure
+    # switch is set; even then the egress manifest confirmation (which
+    # shows transport=plaintext_http) and audit log still apply.
+    if (parsed.scheme == "http" and not is_local_base_url(base_url)
+            and os.environ.get(ALLOW_INSECURE_HTTP_VAR, "").strip().lower()
+            not in ("1", "true", "yes")):
+        raise LLMConfigError(
+            f"拒绝非本地明文 HTTP endpoint（{base_url}）：API Key 与工程派生数据会明文传输。"
+            f"请改用 HTTPS；确需例外时设置 {ALLOW_INSECURE_HTTP_VAR}=1，"
+            "且仍须通过出境清单确认并记入审计日志"
         )
 
     if not model or any(c in model for c in "\r\n"):
@@ -434,7 +508,13 @@ def _extract_http_error_detail(err: urllib.error.HTTPError) -> str:
 
 
 def probe_local_service(endpoint: ModelEndpoint, timeout: float = 2.0) -> tuple[bool, str]:
-    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama / vLLM) is reachable."""
+    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama / vLLM) is reachable.
+
+    Loopback only: probing a non-local endpoint would itself be egress
+    (it sends the API key header), so it is refused without a request.
+    """
+    if not endpoint.is_local:
+        return False, "non-local endpoint: probe refused (egress confirmation required)"
     validate_endpoint(endpoint, require_api_key=False)
     url = endpoint.base_url.rstrip("/") + "/models"
     headers = {"Accept": "application/json", "User-Agent": "LayoutPolish-Agent/0.1"}
@@ -524,8 +604,20 @@ def call_chat_completion(
     temperature: float = 0.1,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`)."""
+    """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`).
+
+    This is the sole LLM network exit.  Non-loopback destinations are
+    refused unless the endpoint carries an egress-authorization stamp
+    from the manifest gate (P1-12) -- zero requests are made otherwise.
+    """
     validate_endpoint(endpoint, require_api_key=True)
+    if not endpoint.is_local and not endpoint.egress_authorized:
+        from layout_polish.egress import (
+            EgressConfirmationRequired,
+            manifest_for_endpoint,
+        )
+        raise EgressConfirmationRequired(
+            manifest_for_endpoint(endpoint, purpose="generic_llm"))
     api_key = get_endpoint_api_key(endpoint)
 
     url = endpoint.base_url.rstrip("/") + "/chat/completions"
@@ -570,9 +662,41 @@ def call_chat_completion(
     return {"vendor": endpoint.vendor, "model": endpoint.model, "content": content, "usage": data.get("usage")}
 
 
-def test_endpoint(endpoint: ModelEndpoint, timeout: int = 20) -> dict[str, Any]:
-    """Run a lightweight connectivity ping against ``endpoint``."""
+def test_endpoint(
+    endpoint: ModelEndpoint,
+    timeout: int = 20,
+    *,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    entrypoint: str = "service",
+    consent_store: Any = None,
+) -> dict[str, Any]:
+    """Run a lightweight connectivity ping against ``endpoint``.
+
+    Even a probe contacts a non-local endpoint with the API key, so it
+    goes through the same egress gate (purpose=connectivity_test).
+    Raises EgressConfirmationRequired when unconfirmed.
+    """
     validate_endpoint(endpoint, require_api_key=True)
+    if not endpoint.is_local and not endpoint.egress_authorized:
+        from layout_polish.egress import (
+            EgressConfirmationRequired,
+            authorize_egress,
+            authorized_endpoint,
+            manifest_for_endpoint,
+        )
+        manifest = manifest_for_endpoint(
+            endpoint, purpose="connectivity_test",
+            project_fingerprint="no-project", counts={"requests": 1})
+        decision = authorize_egress(
+            manifest, explicit=allow_cloud_egress,
+            confirmation_ids=egress_confirmation_ids,
+            entrypoint=entrypoint, audit_log=audit_log,
+            consent_store=consent_store)
+        if not decision["allowed"]:
+            raise EgressConfirmationRequired(manifest)
+        endpoint = authorized_endpoint(endpoint, decision)
     t0 = time.perf_counter()
     res = call_chat_completion(
         endpoint,

@@ -213,6 +213,10 @@ class TestMultiVendorPresetsAndRedaction(unittest.TestCase):
             # Error message from call_chat_completion also scrubs leaked key
             ep = resolve_endpoint("llm")
             assert ep is not None
+            # P1-12: direct cloud calls need the egress stamp; this test
+            # exercises redaction on the authorized path.
+            from dataclasses import replace as _replace
+            ep = _replace(ep, egress_authorized=True)
             with mock.patch("urllib.request.urlopen", side_effect=OSError(f"failed with {fake_key}")):
                 with self.assertRaises(RuntimeError) as ctx:
                     call_chat_completion(ep, "sys", "usr")
@@ -363,6 +367,7 @@ class TestMultiModelEvalEndToEndMock(unittest.TestCase):
                                 "--tasks",
                                 "m4_implicit_diff_stm32,m1_pin_labels_usbhub",
                                 "--no-local-probe",
+                                "--allow-cloud-egress",
                                 "--md-out",
                                 str(cli_md),
                                 "--log-out",

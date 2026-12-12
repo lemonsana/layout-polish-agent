@@ -129,7 +129,7 @@ def audit_silkscreen(
             )
 
         norm_ang = round(it.angle) % 360
-        if norm_ang not in (0, 90):
+        if norm_ang not in (0, 90, 180, 270):  # all cardinal orientations are readable/standard
             non_standard_angles.append({"designator": it.designator, "angle": norm_ang, "x_mil": cx, "y_mil": cy})
 
         if it.font_size < min_font_size_mil or it.stroke_width < min_stroke_mil:
@@ -330,6 +330,7 @@ def optimize_silkscreen(
     dry_run: bool = False,
     validate: bool = True,
     allow_preexisting_errors: bool = True,
+    allow_active_session: bool = False,
     backup_dir: str | Path | None = None,
     cli: LcedaCli | None = None,
     lceda_bin: str | None = None,
@@ -491,6 +492,7 @@ def optimize_silkscreen(
             validate=validate,
             lenient=True,
             allow_preexisting_errors=allow_preexisting_errors,
+            allow_active_session=allow_active_session,
             cli=cli,
             lceda_bin=lceda_bin,
         )

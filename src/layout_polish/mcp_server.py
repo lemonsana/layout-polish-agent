@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from layout_polish import __version__, services
+from layout_polish.audit_log import AuditLog
 from layout_polish.agent.eval_matrix import run_multi_model_eval
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -27,7 +28,7 @@ from layout_polish.agent.llm_client import (
     resolve_endpoint,
     test_endpoint,
 )
-from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
 
 JSONRPC_VERSION = "2.0"
 PARSE_ERROR = -32700
@@ -130,16 +131,20 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
     p_lceda = {"type": "string", "description": "Optional path to lceda-pro executable."}
     p_vendor = {"type": "string", "default": "rules", "description": "Semantic backend: 'rules' (offline) or LLM vendor."}
     p_timeout = {"type": "integer", "default": 35, "description": "Timeout in seconds for optional LLM calls."}
+    p_egress = {"type": "boolean", "default": False,
+                "description": "Explicitly authorize sending project-derived data to a non-local model endpoint. Default false: unconfirmed egress falls back to offline rules and returns the egress manifest."}
     write_opts = {
         "dry_run": {"type": "boolean", "default": True, "description": "Preview without modifying disk (default: true)."},
         "validate": {"type": "boolean", "default": True, "description": "Run lceda-pro format validate gate after writeback."},
         "backup_dir": {"type": "string", "description": "Optional custom backup snapshot directory."},
         "lceda_bin": p_lceda,
+        "execution_token": {"type": "string", "description": "Token issued by the dry-run preview; required for real writes (binds fingerprint/params/ops)."},
+        "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow write without lceda-pro format validate (downgraded result)."},
     }
     audit_thresh = {
         "max_decouple_mm": {"type": "number", "default": 5.0},
         "max_gnd_via_mm": {"type": "number", "default": 3.0},
-        "max_skew_mm": {"type": "number", "default": 2.0},
+        "max_skew_mm": {"type": ["number", "null"], "description": "Explicit skew override in mm; omit/null = per-protocol threshold"},
         "board_margin_mil": {"type": "number", "default": 8.0},
         "vendor": p_vendor,
         "timeout": p_timeout,
@@ -157,7 +162,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "audit_pcb",
             "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane).",
-            {"project": p_proj, **audit_thresh},
+            {"project": p_proj, **audit_thresh, "allow_cloud_egress": p_egress},
             required=("project",),
             read_only=True,
         ),
@@ -186,7 +191,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "M1 schematic/AI semantic header & interface pin silkscreen generator (defaults to dry_run=true).",
             {
                 "project": p_proj, **write_opts, **silk_margins,
-                "vendor": p_vendor, "timeout": p_timeout,
+                "vendor": p_vendor, "timeout": p_timeout, "allow_cloud_egress": p_egress,
                 "designators": {"type": "array", "items": {"type": "string"}},
                 "font_size_mil": {"type": "number", "default": 35.0},
                 "min_font_size_mil": {"type": "number", "default": 31.5},
@@ -202,7 +207,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "project": p_proj, **write_opts,
                 "chamfer_mil": {"type": "number"},
                 "min_chamfer_mil": {"type": "number", "default": 4.0},
-                "min_clearance_mil": {"type": "number", "default": 6.0},
+                "min_clearance_mil": {"type": "number", "description": "Clearance threshold mil; omitted = design-rule/default resolution with source reported."},
                 "include_acute": {"type": "boolean", "default": True},
             },
             required=("project",),
@@ -216,7 +221,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "compare_after": {"type": "string", "description": "Optional post-optimization .eprj3/.epcb2 path."},
                 **board_sel,
                 "all_boards": {"type": "boolean", "description": "Generate reports for all boards in multi-PCB project."},
-                **audit_thresh,
+                **audit_thresh, "allow_cloud_egress": p_egress,
             },
             required=("project",),
         ),
@@ -226,7 +231,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             {
                 "project": p_proj,
                 "focus": {"type": "string", "enum": ["M2", "M3", "M4", "M5"], "default": "M3"},
-                **board_sel, **audit_thresh,
+                **board_sel, **audit_thresh, "allow_cloud_egress": p_egress,
             },
             required=("project",),
             read_only=True,
@@ -261,6 +266,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "report_out": {"type": "string"},
                 "vendor": p_vendor,
                 "timeout": p_timeout,
+                "allow_cloud_egress": p_egress,
                 "stop_on_error": {"type": "boolean", "default": True},
             },
             required=("project",),
@@ -272,7 +278,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "epro2": {"type": "string", "description": "Path to source .epro2 archive file."},
                 "output": {"type": "string", "description": "Destination .eprj3 project directory."},
                 "name": {"type": "string", "description": "Optional project name (defaults to output dir name)."},
-                "sanitize": {"type": "boolean", "default": True, "description": "Strip personal user/title metadata (default: true)."},
+                "sanitize": {"type": "boolean", "default": True, "description": "Strip identity metadata fail-closed (default: true; false = explicit retain-original, recorded)."},
+                "sanitize_tier": {"type": "string", "enum": ["local", "sharing"], "default": "local", "description": "local keeps device models/BOM for audit; sharing also strips free text/silkscreen/device identity."},
             },
             required=("epro2", "output"),
         ),
@@ -297,6 +304,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             {
                 "vendor": {"type": "string", "default": RECOMMENDED_VENDOR, "description": "Vendor preset name or 'llm' for .env config."},
                 "timeout": {"type": "integer", "default": 20, "description": "Request timeout in seconds (default: 20)."},
+                "allow_cloud_egress": p_egress,
             },
             read_only=True,
         ),
@@ -309,6 +317,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "samples_dir": {"type": "string", "description": "Optional samples directory (defaults to repo samples/)."},
                 "timeout": {"type": "integer", "default": 45, "description": "Per-request timeout in seconds (default: 45)."},
                 "probe_local": {"type": "boolean", "default": True, "description": "Probe local Ollama endpoint before running."},
+                "allow_cloud_egress": p_egress,
             },
             read_only=True,
         ),
@@ -320,6 +329,32 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON file path."},
                 "cpl_path": {"type": "string", "description": "Optional CPL pick-and-place CSV/TSV/JSON file path."},
                 **board_sel,
+                "cpl_pos_tol_mm": {"type": "number", "default": 1.5, "description": "Max allowed CPL-to-pad offset in mm (default: 1.5)."},
+                "rot_tol_deg": {"type": "number", "default": 5.0, "description": "Max allowed CPL rotation mismatch in deg (default: 5.0)."},
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "schematic_check",
+            "Read-only schematic-level audit (.esch2 as check subject: floating pins, dangling nets, pin-number sets, alias-aware sch/PCB net agreement, power-pin nets, unparseable R/C/L values) with PASS/WARN/FAIL/UNMEASURED status.",
+            {
+                "project": p_proj,
+                **board_sel,
+            },
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "bom_gate",
+            "Read-only BOM gate (hard pre-tapeout gate: designator/quantity/value/MPN/DNP checks reusing tapeout three-way comparison; missing external BOM is UNMEASURED, never PASS on self-consistency).",
+            {
+                "project": p_proj,
+                "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON file path."},
+                "cpl_path": {"type": "string", "description": "Optional CPL pick-and-place CSV/TSV/JSON file path."},
+                **board_sel,
+                "require_bom": {"type": "boolean", "default": False, "description": "Upgrade missing external BOM from UNMEASURED to FAIL."},
+                "strict": {"type": "boolean", "default": False, "description": "Upgrade PCB parts missing from CPL (G6) from WARN to FAIL."},
                 "cpl_pos_tol_mm": {"type": "number", "default": 1.5, "description": "Max allowed CPL-to-pad offset in mm (default: 1.5)."},
                 "rot_tol_deg": {"type": "number", "default": 5.0, "description": "Max allowed CPL rotation mismatch in deg (default: 5.0)."},
             },
@@ -343,6 +378,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "skip_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids the user actively skips."},
                 "request_id": {"type": "string", "description": "Idempotency key; resubmitting it returns the first result."},
                 "cancel_after": {"type": "integer", "description": "Cancel after N batches (rest are SKIPPED)."},
+                "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow disk write without lceda-pro format validate (default: refuse; result downgraded to APPLIED_UNVERIFIED_FORMAT)."},
             },
             required=("project",),
         ),
@@ -401,6 +437,7 @@ class McpServer:
     def __init__(self, *, lceda_bin: str | None = None, default_framing: str = "auto") -> None:
         self.lceda_bin = lceda_bin
         self.default_framing = default_framing
+        self.audit_log = AuditLog()
         self.initialized = False
         self.client_info: dict[str, Any] = {}
 
@@ -412,8 +449,17 @@ class McpServer:
         """Validate ``arguments`` and invoke the corresponding ``services`` function."""
         _validate_args_against_schema(name, arguments)
         args = {k: v for k, v in arguments.items() if v is not None}
+        if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
+                    "add_ground_vias", "run_selective_fix") and not bool(args.get("dry_run", True)):
+            args["require_execution_token"] = True
+        if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
+                    "add_ground_vias", "run_selective_fix", "run_workflow_pipeline"):
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("audit_entrypoint", "mcp")
 
         if name == "audit_pcb":
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.build_audit_report(args.pop("project"), **args)
         if name == "optimize_silkscreen":
             return services.run_silkscreen(
@@ -436,8 +482,12 @@ class McpServer:
             out = args.pop("out", None) or str(
                 Path(tempfile.gettempdir()) / "layout_polish_reports" / f"{Path(str(proj)).stem or 'board'}_mcp_report.html"
             )
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.run_report(proj, out=out, **args)
         if name == "advise_pcb":
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.run_advise(args.pop("project"), **args)
         if name == "validate_project":
             return services.run_validate(args.pop("project"), lceda_bin=self._effective_lceda(args))
@@ -462,13 +512,15 @@ class McpServer:
             )
         if name == "unpack_project":
             sanitize = bool(args.get("sanitize", True))
-            manifest = unpack_epro2_to_eprj3(
+            manifest, san_manifest = unpack_epro2_with_manifest(
                 epro2_path=args["epro2"],
                 output_dir=args["output"],
                 project_name=args.get("name"),
                 sanitize=sanitize,
+                sanitize_tier=str(args.get("sanitize_tier") or "local"),
             )
-            return {"ok": True, "manifest": str(manifest), "sanitize": sanitize}
+            return {"ok": True, "manifest": str(manifest), "sanitize": sanitize,
+                    "sanitization": san_manifest}
         if name == "add_ground_vias":
             return services.run_gnd_vias(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
@@ -480,7 +532,18 @@ class McpServer:
             if ep is None:
                 known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
                 raise ValueError(f"未知模型厂商：{vendor}（可选：{known}）")
-            res = test_endpoint(ep, timeout=timeout)
+            try:
+                res = test_endpoint(
+                    ep, timeout=timeout,
+                    allow_cloud_egress=bool(args.get("allow_cloud_egress", False)),
+                    audit_log=self.audit_log, entrypoint="mcp")
+            except Exception as exc:
+                manifest = getattr(exc, "manifest", None)
+                if manifest:
+                    return {"ok": False, "egress_confirmation_required": True,
+                            "egress_manifest": manifest, "error": str(exc),
+                            "vendor": ep.vendor, "model": ep.model}
+                raise
             return {
                 "ok": bool(res.get("ok", True)),
                 "vendor": str(res.get("vendor") or ep.vendor),
@@ -502,6 +565,8 @@ class McpServer:
                 log_out=None,
                 probe_local=bool(args.get("probe_local", True)),
                 reproduce_command="python -m layout_polish.cli eval-models",
+                allow_cloud_egress=bool(args.get("allow_cloud_egress", False)),
+                audit_log=self.audit_log, egress_entrypoint="mcp",
             )
             log = res["log"]
             compact_vendors = [
@@ -529,6 +594,10 @@ class McpServer:
             }
         if name == "tapeout_check":
             return services.run_tapeout_check(args.pop("project"), **args)
+        if name == "schematic_check":
+            return services.run_schematic_check(args.pop("project"), **args)
+        if name == "bom_gate":
+            return services.run_bom_gate(args.pop("project"), **args)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

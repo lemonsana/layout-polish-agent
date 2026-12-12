@@ -98,6 +98,9 @@ def is_ic_component(comp: ComponentItem) -> bool:
 def is_decoupling_cap(comp: ComponentItem) -> tuple[bool, str | None, PadWorld | None, PadWorld | None]:
     """Return `(True, power_net, power_pad, gnd_pad)` for a 2-pin power-to-ground capacitor."""
     des = comp.designator.strip().upper()
+    if any(str(comp.attrs.get(k) or "").strip().upper() in {"DNP", "DNI", "NP", "NM", "NO", "FALSE", "0"}
+           for k in ("Value", "Comment", "DNP", "Populate")):
+        return False, None, None, None  # DNP: not effective decoupling evidence
     if not des.startswith("C") or des.startswith(("CN", "CON", "CARD", "CR")) or len(comp.pads) != 2:
         return False, None, None, None
     p0, p1 = comp.pads[0], comp.pads[1]

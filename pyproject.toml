@@ -24,3 +24,10 @@ layout-polish-studio = "layout_polish.studio.launcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"layout_polish" = ["examples_manifest.json"]
+"layout_polish.checkers" = ["data/constraint_sheets/*.json"]
+"layout_polish.server" = ["static/*.html", "static/*.js", "static/*.css"]
+"layout_polish.studio" = ["web_dist/index.html", "web_dist/assets/*.js", "web_dist/assets/*.css"]
+"layout_polish.onsite" = ["SOP.md"]

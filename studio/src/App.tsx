@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UploadCloud } from "lucide-react";
 import { studioApi } from "./api/client";
 import { ContextDrawer } from "./components/ContextDrawer";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
-import { SettingsModal } from "./components/SettingsModal";
+import { SystemPanel } from "./components/SystemPanel";
+import { clamp01, useSpringDriver } from "./lib/motion";
 import type {
   ApplyResponse,
   BoardAudit,
@@ -32,6 +33,10 @@ const OPT_COMMAND_LABELS: Record<OptCommand, string> = {
   chamfer: "45° 倒角",
   "gnd-vias": "补打地过孔",
 };
+
+const DRAWER_W = 308;
+const DRAWER_OMEGA_OPEN = 13;
+const DRAWER_OMEGA_CLOSE = 20;
 
 function formatPreviewBanner(command: OptCommand, diff: DiffMeta): string {
   const s = diff.summary;
@@ -111,6 +116,23 @@ export function App() {
 
   const [models, setModels] = useState<ModelVendor[]>([]);
   const [selectedModel, setSelectedModel] = useState("rules");
+  // P1-12: never auto-switch to a cloud model (default on, persisted).
+  // A configured key is configuration, not consent to send project data.
+  const [neverAutoSwitchCloud, setNeverAutoSwitchCloud] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("lp_studio_never_auto_switch") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const handleNeverAutoSwitch = (next: boolean) => {
+    setNeverAutoSwitchCloud(next);
+    try {
+      localStorage.setItem("lp_studio_never_auto_switch", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  };
   const [adviseFocus, setAdviseFocus] = useState<"M2" | "M3" | "M4" | "M5">("M3");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([
     {
@@ -123,6 +145,21 @@ export function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const drawerSpring = useSpringDriver(drawerOpen ? DRAWER_W : 0, DRAWER_OMEGA_OPEN, (value) => {
+    const el = drawerRef.current;
+    if (!el) return;
+    el.style.width = `${value.toFixed(2)}px`;
+    el.style.opacity = String(clamp01(value / 120));
+  });
+
+  useEffect(() => {
+    drawerSpring.current?.setTarget(
+      drawerOpen ? DRAWER_W : 0,
+      drawerOpen ? DRAWER_OMEGA_OPEN : DRAWER_OMEGA_CLOSE
+    );
+  }, [drawerOpen, drawerSpring]);
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [validateNotice, setValidateNotice] = useState<string | null>(null);
@@ -140,8 +177,18 @@ export function App() {
     try {
       const res = await studioApi.getModels();
       setModels(res.models || []);
-      const rec = (res.models || []).find((m) => m.recommended && m.configured);
-      if (rec) setSelectedModel(rec.id);
+      // Recommendation is information only: auto-select solely when the
+      // user explicitly turned "never auto-switch" off.
+      let neverAuto = true;
+      try {
+        neverAuto = localStorage.getItem("lp_studio_never_auto_switch") !== "0";
+      } catch {
+        neverAuto = true;
+      }
+      if (!neverAuto) {
+        const rec = (res.models || []).find((m) => m.recommended && m.configured);
+        if (rec) setSelectedModel(rec.id);
+      }
     } catch {
       // handled by health
     }
@@ -281,11 +328,18 @@ export function App() {
     setBusy(true);
     setBannerError(null);
     try {
-      const res = await studioApi.importEpro2(filename, b64, false);
+      const res = await studioApi.importEpro2(filename, b64, true);
       const entry = res.project;
       setProjects((prev) => [entry, ...prev.filter((p) => p.path !== entry.path)]);
       setSelectedProject(entry.path);
       setSelectedSnapshot(null);
+      const san = (res.unpack as { sanitization?: { total?: number; tier?: string } })
+        ?.sanitization;
+      if (san) {
+        setValidateNotice(
+          `导入已脱敏（${san.tier || "local"} 层级，移除/替换 ${san.total ?? 0} 处标识字段）`
+        );
+      }
       await loadBoard(entry.path, null, null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -375,6 +429,15 @@ export function App() {
         options,
         model: selectedModel,
         pcb_index: pcbIndex,
+        execution_token:
+          (lastPreview as unknown as {
+            execution_token?: string;
+            result?: { execution_token?: string };
+          } | null)?.execution_token ??
+          (lastPreview as unknown as {
+            result?: { execution_token?: string };
+          } | null)?.result?.execution_token ??
+          null,
       });
       setLastApply(res);
       setGeometry(res.geometry);
@@ -401,7 +464,7 @@ export function App() {
       const cmpPath = selectedSnapshot
         ? snapshots.find((s) => s.id === selectedSnapshot)?.path
         : undefined;
-      await studioApi.generateReport(selectedProject, cmpPath, true);
+      await studioApi.generateReport(selectedProject, cmpPath, true, selectedModel);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -604,21 +667,23 @@ export function App() {
       {/* Razor-thin top progress indicator when busy */}
       {busy && (
         <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-[2px] overflow-hidden bg-white/10">
-          <div className="h-full w-1/3 animate-pulse bg-amber-400" />
+          <div className="lp-busy-bar h-full w-1/3 bg-amber-400" />
         </div>
       )}
 
       {/* Floating error toast */}
       {bannerError && (
-        <div className="studio-glass fixed left-1/2 top-3 z-50 flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
-          <span className="truncate">{bannerError}</span>
-          <button
-            type="button"
-            onClick={() => setBannerError(null)}
-            className="shrink-0 font-medium underline"
-          >
-            关闭
-          </button>
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-50 flex justify-center px-4">
+          <div className="studio-glass lp-toast pointer-events-auto flex max-w-lg items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
+            <span className="truncate">{bannerError}</span>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              className="shrink-0 font-medium underline"
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 
@@ -651,7 +716,7 @@ export function App() {
 
       {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
       <aside className="pointer-events-auto absolute bottom-3 left-3 top-3 z-30 flex items-stretch">
-        <div className="studio-glass flex h-full rounded-2xl transition-all duration-200">
+        <div className="studio-glass flex h-full rounded-2xl">
           <FloatingRail
             activeTab={activeTab}
             drawerOpen={drawerOpen}
@@ -659,18 +724,12 @@ export function App() {
             onSelectTab={handleSelectRailTab}
             onOpenFolder={() => void handleOpenFolder()}
             onImportEpro2={() => void handleImportEpro2Click()}
-            onOpenSettings={() => setSettingsOpen(true)}
             theme={theme}
             onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            bridgeOnline={bridgeOnline}
             issueCount={issueCount}
           />
 
-          <div
-            className={`shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-out ${
-              drawerOpen ? "w-[308px] opacity-100" : "w-0 opacity-0"
-            }`}
-          >
+          <div ref={drawerRef} className="shrink-0 overflow-hidden">
           <ContextDrawer
             open={drawerOpen}
             activeTab={activeTab}
@@ -705,6 +764,8 @@ export function App() {
             models={models}
             selectedModel={selectedModel}
             onSelectModel={setSelectedModel}
+            neverAutoSwitchCloud={neverAutoSwitchCloud}
+            onChangeNeverAutoSwitchCloud={handleNeverAutoSwitch}
             adviseFocus={adviseFocus}
             onChangeAdviseFocus={setAdviseFocus}
             chatHistory={chatHistory}
@@ -722,11 +783,12 @@ export function App() {
         </div>
       </aside>
 
-      <SettingsModal
+      <SystemPanel
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onOpenChange={setSettingsOpen}
         models={models}
         onRefreshModels={loadModels}
+        bridgeOnline={bridgeOnline}
       />
 
       {dragOver && (

@@ -161,6 +161,13 @@ export interface OverlayItem {
   designator?: string;
   layer_id?: number | null;
   auto_chamferable?: boolean;
+  alert_class?: "A" | "B" | "C" | "D";
+  confidence?: { level: string; basis: string; source: string };
+  evidence?: Record<string, unknown>;
+  location?: Record<string, unknown>;
+  limitations?: string[];
+  requires_human_review?: boolean;
+  fixable?: boolean;
 }
 
 export interface StudioGeometry {
@@ -271,6 +278,22 @@ export interface BoardAudit {
   recommendations: RecommendationItem[];
 }
 
+export interface EgressManifest {
+  manifest_id: string;
+  purpose: string;
+  purpose_label?: string;
+  destination_origin?: string;
+  destinations?: string[];
+  vendor?: string;
+  model?: string;
+  categories?: string[];
+  fields?: string[];
+  counts?: Record<string, number>;
+  items?: string[];
+  sanitization?: string;
+  transport?: string;
+}
+
 export interface GeometryBundleResponse {
   ok: boolean;
   project: string;
@@ -284,6 +307,9 @@ export interface GeometryBundleResponse {
   snapshots: SnapshotItem[];
   compare_geometry: StudioGeometry | null;
   notices: string[];
+  egress_confirmation_required?: boolean;
+  egress_manifest?: EgressManifest | null;
+  egress_rejected?: boolean;
 }
 
 export interface DiffMeta {
@@ -352,9 +378,73 @@ export interface PreviewResponse {
   before_geometry: StudioGeometry;
   after_geometry: StudioGeometry;
   diff_meta: DiffMeta;
+  /** Provenance diff view: exactly the ops this preview generated.
+   * Rendered from the repair log, never inferred from two board states. */
+  diff_view?: DiffView;
   has_changes?: boolean;
   elapsed_ms: number;
   notices: string[];
+}
+
+/** Provenance diff view (ECO Diff 视图, schema layout-polish-diff-view-v1).
+ * One entry per op the repair pipeline itself logged; before/after
+ * values come from the op's own fields. Coverage is stated in the
+ * payload: ONLY changes made through LayoutPolish repairs in this
+ * session are shown. Manual edits in EDA are NOT shown here. */
+export interface DiffViewEntry {
+  kind: "moved" | "modified" | "added";
+  op: string;
+  object: string;
+  target_id: string;
+  command: string;
+  finding_id: string | null;
+  status: string;
+  status_detail: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  detail: string;
+}
+
+export interface DiffViewGroup {
+  kind: "finding" | "command" | "orphan";
+  finding_id?: string | null;
+  module?: string;
+  rule?: string;
+  title?: string;
+  detail?: string;
+  command?: string;
+  label?: string;
+  finding_ids?: string[];
+  status: string;
+  status_detail: string;
+  entries: DiffViewEntry[];
+}
+
+export interface DiffView {
+  schema: string;
+  source: "provenance";
+  mode: "preview" | "applied" | "selective";
+  command: string | null;
+  title: string;
+  summary: {
+    moved: number;
+    modified: number;
+    added: number;
+    removed: number;
+    total_ops: number;
+    findings_total: number;
+    by_status: Record<string, number>;
+  };
+  groups: DiffViewGroup[];
+  unrenderable: unknown[];
+  unrendered_keys: string[];
+  coverage: {
+    source: string;
+    covers: string;
+    not_covered: string;
+    inferred: boolean;
+    removed_note: string;
+  };
 }
 
 /** One canvas pushed from JLCEDA Pro via POST /api/live/link/pushes. */
@@ -374,6 +464,16 @@ export interface LivePush {
 
 /** Honest apply states returned by the Live Canvas link mailbox. Never
  * display "applied" unless the state is APPLIED_VERIFIED. */
+/** P1-8: what an applied result actually verified. Connectivity/DRC/
+ * electrical function are never self-verified by LayoutPolish. */
+export interface VerificationScope {
+  label: string;
+  levels: Record<string, string>;
+  verified?: string[];
+  not_verified: string[];
+  note?: string;
+}
+
 export type LiveLinkState =
   | "APPLIED_VERIFIED"
   | "APPLIED_UNVERIFIED"
@@ -431,6 +531,8 @@ export interface ApplyResponse {
   project: string;
   pcb_index: number;
   summary: Record<string, unknown>;
+  /** Provenance diff view for what this apply actually wrote back. */
+  diff_view?: DiffView;
   geometry: StudioGeometry;
   audit: BoardAudit;
   snapshots: SnapshotItem[];
@@ -487,4 +589,34 @@ export interface ChatMessage {
   content: string;
   meta?: string;
   pendingAction?: ChatPendingAction;
+}
+
+export interface BundledExample {
+  slug: string;
+  name: string;
+  path: string;
+  origin: string;
+}
+
+export interface DownloadableExample {
+  slug: string;
+  name: string;
+  layers: number;
+  license: string;
+  attribution: string;
+  source_url: string;
+  pinned_commit: string;
+  archive_bytes: number;
+  status: "not_downloaded" | "downloaded" | "stale" | "partial";
+  path: string;
+  engine_parse: string;
+  engine_headline: string;
+  notes: string;
+}
+
+export interface ExamplesListResponse {
+  ok: boolean;
+  cache_dir: string;
+  bundled: BundledExample[];
+  downloadable: DownloadableExample[];
 }

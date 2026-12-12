@@ -430,6 +430,14 @@ class PcbModel:
     # Declared physical stackup (LAYER_PHYS + PREFERENCE); Stack() means the
     # file carried no usable stackup records (completeness "unknown").
     stackup: Stackup = field(default_factory=Stackup)
+    # Design-rule summaries parsed from RULE records (P2-3).  The
+    # safeSpacing matrix axis semantics are not documented in-file, so
+    # values are recorded but NOT consumed as a clearance threshold
+    # unless a caller explicitly sets ``chamfer_clearance_mil``.
+    design_rules: dict[str, Any] = field(default_factory=dict)
+    # Structured parse-loss report (P2-4, KiCad adapter); {} = no loss
+    # information / native format.
+    parse_loss: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -863,6 +871,36 @@ def _on_pcb_string(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dic
         )
 
 
+def _on_pcb_rule(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
+    """Record a RULE summary; never guess safeSpacing axis semantics."""
+    import json as _json
+
+    try:
+        key = _json.loads(rec_id) if rec_id.startswith("[") else rec_id
+    except Exception:
+        key = rec_id
+    category = key[1] if isinstance(key, list) and len(key) > 1 else ""
+    name = key[2] if isinstance(key, list) and len(key) > 2 else str(key)
+    ctx = data.get("ruleContext") or {}
+    entry: dict[str, Any] = {
+        "category": str(category), "name": str(name),
+        "rule_state": data.get("ruleState"), "unit": ctx.get("unit"),
+    }
+    if category == "SAFE":
+        values: set[float] = set()
+        for layer in ctx.get("safeSpacing") or []:
+            for row in (layer.get("content") or []):
+                for v in row or []:
+                    try:
+                        values.add(float(v))
+                    except (TypeError, ValueError):
+                        pass
+        entry["safe_spacing_values_mil"] = sorted(values)
+        entry["axis_semantics"] = "unverified_not_consumed"
+    rules = model.design_rules.setdefault("rules", [])
+    rules.append(entry)
+
+
 def _apply_pcb_record(
     model: PcbModel, state: _PcbLoadState, rec_type: str, rec_id: str, data: dict[str, Any]
 ) -> None:
@@ -901,6 +939,8 @@ def _apply_pcb_record(
         _on_pcb_poly(model, state, rec_id, data)
     elif rec_type == "STRING":
         _on_pcb_string(model, state, rec_id, data)
+    elif rec_type == "RULE":
+        _on_pcb_rule(model, state, rec_id, data)
 
 
 def _finalize_board_outlines(model: PcbModel, state: _PcbLoadState) -> None:

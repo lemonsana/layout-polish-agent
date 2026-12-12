@@ -27,19 +27,35 @@ from layout_polish.agent.intent import (
 )
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
-from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
+from layout_polish.checkers.bom_gate import audit_bom_gate
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
+from layout_polish.checkers.multilayer_config import MultilayerConfig, load_multilayer_config
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.checkers.schematic import audit_schematic
 from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, token_hash
+from layout_polish.egress import (
+    authorize_egress,
+    authorized_endpoint,
+    manifest_for_endpoint,
+)
+from layout_polish.execution_token import fingerprint_paths, issue_token, ops_hash, verify_token
+from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
+from layout_polish.verification import attach_scope, verification_scope
+from layout_polish.write_lease import (
+    LeaseBusy, LeaseExpiredUnknown, acquire_lease, claim_request,
+)
 from layout_polish.selective import (
     Finding,
     FindingCollection,
@@ -55,6 +71,304 @@ from layout_polish.selective import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
+                require_execution_token):
+    """P0-1 binding + gate. Returns (binding, refusal_dict_or_None)."""
+    clean_opts = {k: v for k, v in dict(binding_opts).items()
+                  if k not in ("validate", "dry_run", "execution_token",
+                               "require_execution_token")}
+    binding = {
+        "kind": command,
+        "fingerprint": fingerprint_paths([p.pcb_path for p in pcbs]),
+        "boards": [p.title for p in pcbs],
+        "opts": clean_opts,
+    }
+    if dry_run:
+        return binding, None
+    if require_execution_token or execution_token:
+        ok, code = verify_token(execution_token, binding)
+        if not ok:
+            return binding, {
+                "ok": False, "error_code": code,
+                "error": f"未改盘：执行令牌校验失败（{code}）——批准的预演与当前工程/参数不一致，请重新预演确认。",
+                "board_count": 0, "boards": [],
+            }
+    return binding, None
+
+
+def _attach_execution_token(result, binding):
+    result["execution_token"] = issue_token({**binding, "ops_hash": ops_hash(result)})
+    result["ops_hash"] = ops_hash(result)
+    return result
+
+
+# ---- P1-7 persistent audit log integration -------------------------------
+# Entry points (CLI/MCP/server) pass ``audit_log`` (AuditLog | path | True
+# for the per-user default) plus ``audit_entrypoint`` /
+# ``audit_authorization`` through opts. Direct library calls without an
+# audit log stay unaudited (tests, embedding); every shipped entry point
+# supplies one. A configured-but-unwritable log refuses the write before
+# any disk change (fail-closed); a finish-record failure downgrades the
+# result so nothing unaudited is reported verified.
+
+def _pop_audit_opts(opts: dict[str, Any]) -> dict[str, Any]:
+    raw = opts.pop("audit_log", None)
+    log: AuditLog | None
+    if raw is None or raw is False:
+        log = None
+    elif isinstance(raw, AuditLog):
+        log = raw
+    elif raw is True:
+        log = AuditLog()
+    else:
+        log = AuditLog(raw)
+    return {
+        "log": log,
+        "entrypoint": str(opts.pop("audit_entrypoint", "service") or "service"),
+        "authorization": opts.pop("audit_authorization", None),
+    }
+
+
+def _egress_gate(endpoint, *, purpose: str, pcbs, allow_cloud_egress: bool = False,
+                 egress_confirmation_ids=None, audit_log=None,
+                 entrypoint: str = "service", consent_store=None):
+    """P1-12 gate: (endpoint_or_None, egress_info).
+
+    Unconfirmed non-local egress falls back to offline rules (endpoint
+    None) and reports the manifest + reason; it never sends first and
+    asks later.  ``audit_log`` may be an AuditLog, True (default log),
+    a path, or None (default log for non-local decisions).
+    """
+    if endpoint is None:
+        return None, {"status": "offline_rules", "manifest": None}
+    counts = {
+        "boards": len(pcbs or []),
+        "components": sum(len(getattr(b, "components", {}) or {}) for b in (pcbs or [])),
+        "nets": sum(len(getattr(b, "nets", []) or []) for b in (pcbs or [])),
+    }
+    fingerprint = fingerprint_paths([b.pcb_path for b in (pcbs or [])]) if pcbs else "no-project"
+    manifest = manifest_for_endpoint(
+        endpoint, purpose=purpose, project_fingerprint=fingerprint, counts=counts)
+    if manifest["is_local"]:
+        return endpoint, {"status": "loopback", "manifest": manifest,
+                          "consent_source": "loopback"}
+    log = None
+    if isinstance(audit_log, AuditLog):
+        log = audit_log
+    elif audit_log is True:
+        log = AuditLog()
+    elif audit_log:
+        log = AuditLog(audit_log)
+    decision = authorize_egress(
+        manifest, explicit=bool(allow_cloud_egress),
+        confirmation_ids=egress_confirmation_ids,
+        entrypoint=entrypoint, audit_log=log, consent_store=consent_store)
+    if decision["allowed"]:
+        return authorized_endpoint(endpoint, decision), {
+            "status": "authorized", "manifest": manifest,
+            "consent_source": decision["consent_source"]}
+    return None, {
+        "status": "confirmation_required_fallback_rules",
+        "manifest": manifest,
+        "consent_source": decision["consent_source"],
+        "reason": decision["reason"],
+        "notice": ("云端数据出境未确认，已回退离线 rules，未发送任何工程数据到 "
+                   f"{manifest['destination_origin']}。确认 egress 清单后重试，"
+                   "或在 CLI/MCP 显式传 allow_cloud_egress。"),
+        **({"audit_error": decision["audit_error"]} if decision.get("audit_error") else {}),
+    }
+
+
+def _audit_boards_before(pcbs) -> list[dict[str, Any]]:
+    return [{
+        "pcb_title": p.title,
+        "pcb_path": str(p.pcb_path),
+        "sha256_before": file_sha256(p.pcb_path),
+    } for p in pcbs]
+
+
+def _audit_begin(audit: dict[str, Any], command: str, pcbs, *,
+                 request_id: str | None, execution_token: str | None,
+                 finding_ids: list[str] | None = None,
+                 dry_run: bool = False, live: bool = False,
+                 binding: dict[str, Any] | None = None):
+    """Append execution_started (or authorization_issued for previews).
+
+    Returns (context_or_None, refusal_or_None)."""
+    log: AuditLog | None = audit.get("log")
+    if log is None:
+        return None, None
+    fingerprint = fingerprint_paths([p.pcb_path for p in pcbs])
+    ctx = {
+        "log": log, "command": command, "fingerprint": fingerprint,
+        "request_id": request_id or uuid.uuid4().hex,
+        "entrypoint": audit.get("entrypoint", "service"),
+        "boards_before": _audit_boards_before(pcbs),
+        "finding_ids": sorted(finding_ids or []),
+        "token_hash": token_hash(execution_token),
+        "binding": binding or {},
+        "dry_run": dry_run, "live": live,
+    }
+    authorization = audit.get("authorization") or {
+        "mode": "execution_token" if execution_token else "explicit_entrypoint",
+        "entrypoint": ctx["entrypoint"],
+    }
+    ctx["authorization"] = authorization
+    if dry_run or live:
+        return ctx, None
+    try:
+        log.prune()
+        log.append({
+            "event_type": "execution_started",
+            "request_id": ctx["request_id"],
+            "command": command,
+            "entrypoint": ctx["entrypoint"],
+            "project_fingerprint": fingerprint,
+            "finding_ids": ctx["finding_ids"],
+            "execution_token_hash": ctx["token_hash"],
+            "ops_hash": (binding or {}).get("ops_hash"),
+            "human_authorization": authorization,
+            "boards_before": ctx["boards_before"],
+            "dry_run": dry_run, "live": live,
+            "status": "PREVIEW" if (dry_run or live) else "STARTED",
+        })
+    except AuditLogError as exc:
+        return None, {
+            "ok": False, "error_code": "AUDIT_LOG_UNAVAILABLE",
+            "error": f"未改盘：审计日志不可写，拒绝未审计写操作（{exc}）",
+            "board_count": 0, "boards": [],
+        }
+    return ctx, None
+
+
+def _board_audit_summary(board: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
+    wb = board.get("writeback") if isinstance(board.get("writeback"), dict) else {}
+    actions = board.get("applied_actions") or board.get("applied") or board.get("placed") or []
+    results = board.get("results") or []
+    return {
+        "pcb_title": board.get("pcb_title") or before.get("pcb_title"),
+        "pcb_path": board.get("pcb_path") or before.get("pcb_path"),
+        "sha256_before": before.get("sha256_before"),
+        "sha256_after": file_sha256(board.get("pcb_path") or before.get("pcb_path") or ""),
+        "changed": bool(wb.get("changed")) if wb else None,
+        "snapshot_path": wb.get("snapshot_path") or (
+            (board.get("snapshot_paths") or [None])[0]),
+        "format_validation": board.get("format_validation") or (
+            "lceda-pro" if wb.get("validated") else None),
+        "format_ok": wb.get("format_ok"),
+        "rolled_back": bool(wb.get("rolled_back")) if wb else False,
+        "field_diff": actions,
+        "results": [
+            {k: r.get(k) for k in ("finding_id", "legacy_finding_id", "status", "batch",
+                                   "verification_scope", "not_verified")}
+            for r in results if isinstance(r, dict)
+        ],
+        "authorization_violation": bool(board.get("authorization_violation")),
+        "ok": board.get("ok"),
+        "error_code": board.get("error_code"),
+        "status": board.get("status"),
+        "transaction_status": board.get("transaction_status"),
+        "verification_scope": board.get("verification_scope"),
+        "not_verified": board.get("not_verified"),
+    }
+
+
+def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Append execution_finished; on failure downgrade verified claims."""
+    if ctx is None:
+        return result
+    boards = result.get("boards") or []
+    summaries = [
+        _board_audit_summary(b, ctx["boards_before"][i] if i < len(ctx["boards_before"]) else {})
+        for i, b in enumerate(boards) if isinstance(b, dict)
+    ]
+    statuses = [r.get("status") for s in summaries for r in s["results"]]
+    final_status = (
+        "STATE_UNKNOWN" if "STATE_UNKNOWN" in statuses or result.get("transaction_status") == "STATE_UNKNOWN"
+        else "PARTIAL" if result.get("transaction_status") == "PARTIAL"
+        else "APPLIED_VERIFIED" if statuses and all(
+            s in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for s in statuses)
+        else "COMPLETED" if result.get("ok", True) and not result.get("error_code")
+        else "FAILED"
+    )
+    unchanged = [s["pcb_title"] for s in summaries
+                 if s["sha256_before"] and s["sha256_before"] == s["sha256_after"]]
+    event = {
+        "event_type": "execution_finished",
+        "request_id": ctx["request_id"],
+        "command": ctx["command"],
+        "entrypoint": ctx["entrypoint"],
+        "project_fingerprint": ctx["fingerprint"],
+        "finding_ids": ctx["finding_ids"],
+        "execution_token_hash": ctx["token_hash"],
+        "ops_hash": result.get("ops_hash") or ctx["binding"].get("ops_hash"),
+        "human_authorization": ctx["authorization"],
+        "boards": summaries,
+        "unchanged_boards": unchanged,
+        "snapshot_paths": [s["snapshot_path"] for s in summaries if s["snapshot_path"]],
+        "rollback": {
+            "rolled_back_boards": [s["pcb_title"] for s in summaries if s["rolled_back"]],
+            "transaction_status": result.get("transaction_status"),
+            "rollback_result": result.get("rollback_result"),
+        },
+        "transaction": result.get("transaction"),
+        "verification_scope": result.get("verification_scope"),
+        "not_verified": result.get("not_verified"),
+        "reconcile_required": final_status == "STATE_UNKNOWN",
+        "status": final_status,
+        "ok": bool(result.get("ok", True)) and not result.get("error_code"),
+        "error_code": result.get("error_code"),
+    }
+    try:
+        stored = ctx["log"].append(event)
+    except AuditLogError as exc:
+        result["audit_error"] = str(exc)
+        result["ok"] = False
+        for board in boards:
+            if isinstance(board, dict):
+                board["ok"] = False
+                for r in board.get("results") or []:
+                    if isinstance(r, dict) and r.get("status") == "APPLIED_VERIFIED":
+                        r["status"] = "APPLIED_UNVERIFIED"
+                        r["detail"] = (str(r.get("detail") or "")
+                                       + "；审计日志写入失败，未审计结果不计入 verified")
+        return result
+    result["audit"] = {
+        "request_id": ctx["request_id"],
+        "project_fingerprint": ctx["fingerprint"],
+        "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
+        "event_hash": stored.get("event_hash"),
+    }
+    return result
+
+
+def _audit_preview(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Record the issued token hash + ops hash for a preview."""
+    if ctx is None:
+        return result
+    try:
+        ctx["log"].append({
+            "event_type": "authorization_issued",
+            "request_id": ctx["request_id"],
+            "command": ctx["command"],
+            "entrypoint": ctx["entrypoint"],
+            "project_fingerprint": ctx["fingerprint"],
+            "finding_ids": ctx["finding_ids"],
+            "execution_token_hash": token_hash(result.get("execution_token")),
+            "ops_hash": result.get("ops_hash"),
+            "human_authorization": ctx["authorization"],
+            "status": "PREVIEW",
+        })
+    except AuditLogError as exc:
+        result["audit_error"] = str(exc)
+    result["audit"] = {
+        "request_id": ctx["request_id"],
+        "project_fingerprint": ctx["fingerprint"],
+        "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
+    }
+    return result
+
+
 def resolve_pcbs(target: str | Path) -> tuple[str, list[PcbModel]]:
     """Accept an `.eprj3` directory / `.eprj3` file / single `.epcb2` and return `(name, pcbs)`."""
     name, pcbs, _sch = resolve_project_models(target)
@@ -63,12 +377,26 @@ def resolve_pcbs(target: str | Path) -> tuple[str, list[PcbModel]]:
 
 def resolve_project_models(target: str | Path) -> tuple[str, list[PcbModel], SchematicModel | None]:
     """Accept `.eprj3` directory / `.eprj3` file / `.epcb2` (or `.epcb2.bak`) and return `(name, pcbs, schematic)`."""
+    name, _proj, pcbs, schematic = _resolve_project_models(target)
+    return name, pcbs, schematic
+
+
+def _resolve_project_models(
+    target: str | Path,
+) -> tuple[str, Eprj3Project | None, list[PcbModel], SchematicModel | None]:
+    """Like :func:`resolve_project_models` but also returns the loaded project.
+
+    Callers that audit per board need the project object to resolve each
+    board's own schematic sheet (:func:`_board_schematic`) instead of the
+    merged one. A single ``.epcb2`` target has no project (``None``) and no
+    schematic.
+    """
     path = Path(target)
     lower_name = path.name.lower()
     if path.is_file() and (lower_name.endswith(".epcb2") or lower_name.endswith(".epcb2.bak")):
-        return path.stem, [load_pcb_file(path)], None
+        return path.stem, None, [load_pcb_file(path)], None
     proj = load_eprj3_project(path)
-    return proj.name, proj.pcbs, proj.schematic
+    return proj.name, proj, proj.pcbs, proj.schematic
 
 
 def build_audit_report(
@@ -76,12 +404,19 @@ def build_audit_report(
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     vendor: str = "rules",
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
@@ -95,6 +430,13 @@ def build_audit_report(
         timeout=timeout,
         pcb_index=pcb_index,
         pcb_title=pcb_title,
+        constraint_sheets=constraint_sheets,
+        multilayer_config=multilayer_config,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log,
+        egress_entrypoint=egress_entrypoint,
+        consent_store=consent_store,
     )
 
 
@@ -103,12 +445,19 @@ def build_audit_report_for_project(
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     vendor: str = "rules",
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -119,6 +468,13 @@ def build_audit_report_for_project(
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="audit_semantics", pcbs=proj.pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint,
+        consent_store=consent_store)
+    mcfg = _resolve_multilayer_config_arg(multilayer_config)
     target_pcbs = (
         [p for _idx, p in _select_pcbs_for_report(proj.pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
         if proj.pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip()))
@@ -131,25 +487,47 @@ def build_audit_report_for_project(
         "schematic_count": len(proj.schematics),
         "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
         "boards": [],
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
     }
     for pcb in target_pcbs:
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
-        decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+        # Per-board schematic (onsite pipeline pairing): multi-board
+        # projects repeat designators across boards (main-board U1 is
+        # AT7456E, top-board U1 is ME6210), and the merged schematic keeps
+        # only the first sheet's component -- so model resolution, and the
+        # M3/M5 datasheet checks built on it, would use the wrong chip.
+        # _board_schematic falls back to the merged schematic when the
+        # board does not pair, so single-board projects are byte-identical.
+        board_sch = _board_schematic(proj, pcb)
+        comp_models, sch_values = _schematic_model_maps(board_sch, constraint_sheets)
+        decouple = audit_decoupling(
+            pcb,
+            max_dist_mm=max_decouple_mm,
+            max_gnd_via_dist_mm=max_gnd_via_mm,
+            constraint_sheets=constraint_sheets,
+            component_models=comp_models,
+            schematic_values=sch_values,
+            multilayer_config=mcfg,
+        )
         diff_audit = audit_diff_pairs(
             pcb,
-            schematic=proj.schematic,
+            schematic=board_sch,
             warn_skew_mm=max_skew_mm,
             endpoint=endpoint,
             timeout=timeout,
+            multilayer_config=mcfg,
         )
         diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
         gnd = check_ground_system(
             pcb,
-            proj.schematic,
+            board_sch,
             diff_pair_nets=diff_nets,
             endpoint=endpoint,
             timeout=timeout,
+            constraint_sheets=constraint_sheets,
+            multilayer_config=mcfg,
         )
         board_summary = {
             "pcb_title": pcb.title,
@@ -173,10 +551,194 @@ def build_audit_report_for_project(
             "M4_diff_pairs": [d.to_dict() for d in diff_audit.pairs],
             "M4_diff_pair_audit": diff_audit.to_dict(),
             "M5_ground_system": gnd.to_dict(),
+            "parse_loss": pcb.parse_loss or None,
+            "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
         }
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
     return report
+
+
+# --- P1-9 transaction semantics -------------------------------------------
+def _transaction_begin(pcbs: list, request_id: str | None) -> dict[str, Any]:
+    """Snapshot manifest for every target board before any write."""
+    import hashlib as _hl
+    import shutil as _sh
+    import uuid as _uuid
+    entries = []
+    txn_id = (request_id or _uuid.uuid4().hex[:12]).replace("/", "_")
+    for pcb in pcbs:
+        path = Path(pcb.pcb_path)
+        if not path.is_file():
+            continue
+        backup_dir = path.parent / ".layout_polish_backups" / f"txn_{txn_id}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / path.name
+        _sh.copy2(path, backup)
+        entries.append({
+            "pcb_title": pcb.title, "path": str(path),
+            "sha256_before": _hl.sha256(path.read_bytes()).hexdigest(),
+            "backup_path": str(backup),
+        })
+    return {"transaction_id": txn_id, "manifest": entries}
+
+
+def _transaction_rollback(txn: dict[str, Any]) -> dict[str, Any]:
+    """Reverse-order compensating rollback; verify hashes restored."""
+    import hashlib as _hl
+    rolled, unknown = [], []
+    for entry in reversed(txn.get("manifest") or []):
+        path = Path(entry["path"])
+        try:
+            current = _hl.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            current = None
+        if current == entry["sha256_before"]:
+            continue
+        try:
+            path.write_bytes(Path(entry["backup_path"]).read_bytes())
+            restored = _hl.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            restored = None
+        if restored == entry["sha256_before"]:
+            rolled.append(entry["pcb_title"])
+        else:
+            unknown.append({"pcb_title": entry["pcb_title"], "path": entry["path"],
+                            "backup_path": entry["backup_path"]})
+    return {"rolled_back_boards": rolled, "unknown_boards": unknown}
+
+
+def _selective_transaction_finish(
+    result: dict[str, Any], txn: dict[str, Any] | None,
+    *, keep_partial_success: bool,
+) -> dict[str, Any]:
+    """Explicit partial-success terminal state (P1-9).
+
+    Default is all-or-nothing: authorization violation or a FAILED item
+    after some boards/batches already wrote triggers compensating
+    rollback of every changed board. Keeping a partial success is only
+    possible when declared up front (bound into the execution token).
+    BLOCKED/SKIPPED items alone are a declared partial success, not a
+    critical failure.
+    """
+    boards = [b for b in result.get("boards") or [] if isinstance(b, dict)]
+    applied, failed, blocked = [], [], []
+    critical = False
+    for board in boards:
+        if board.get("authorization_violation") or board.get("error_code"):
+            critical = True
+        for r in board.get("results") or []:
+            status = str(r.get("status") or "")
+            if status.startswith("APPLIED"):
+                applied.append(r.get("finding_id"))
+            elif status == "FAILED":
+                failed.append(r.get("finding_id"))
+                critical = True
+            elif status in ("BLOCKED", "SKIPPED"):
+                blocked.append(r.get("finding_id"))
+    state = "COMMITTED"
+    rollback: dict[str, Any] = {"rolled_back_boards": [], "unknown_boards": []}
+    if critical and applied and not keep_partial_success and txn is not None:
+        rollback = _transaction_rollback(txn)
+        if rollback["unknown_boards"]:
+            state = "ROLLBACK_FAILED_STATE_UNKNOWN"
+            result["ok"] = False
+            result["error_code"] = "STATE_UNKNOWN"
+            result["reconcile_required"] = True
+        else:
+            state = "ROLLED_BACK"
+            result["ok"] = False
+            result["error_code"] = "PARTIAL_FAILURE_ROLLED_BACK"
+            for board in boards:
+                for r in board.get("results") or []:
+                    if str(r.get("status") or "").startswith("APPLIED"):
+                        r["status"] = "ROLLED_BACK"
+                        r["detail"] = (str(r.get("detail") or "")
+                                       + "；因同批关键失败已整批回滚，未保留部分成功")
+                        scope = verification_scope("ROLLBACK_VERIFIED")
+                        r["verification_scope"] = scope
+                        r["not_verified"] = scope["not_verified"]
+                board["ok"] = False
+    elif critical and applied and keep_partial_success:
+        state = "PARTIAL_SUCCESS_KEPT"
+        result["ok"] = False
+    elif critical:
+        state = "FAILED_NO_CHANGES" if not applied else "PARTIAL_SUCCESS_KEPT"
+        result["ok"] = False
+    elif blocked and applied:
+        state = "PARTIAL_SUCCESS"
+    result["transaction"] = {
+        "mode": "keep_partial_success" if keep_partial_success else "all_or_nothing",
+        "state": state,
+        "applied": applied if state != "ROLLED_BACK" else [],
+        "rolled_back": applied if state == "ROLLED_BACK" else [],
+        "failed": failed,
+        "blocked_or_skipped": blocked,
+        "unknown": rollback["unknown_boards"],
+        "rolled_back_boards": rollback["rolled_back_boards"],
+        "manifest": (txn or {}).get("manifest") or [],
+        "transaction_id": (txn or {}).get("transaction_id"),
+    }
+    return result
+
+
+def _lease_key(pcbs: list) -> str:
+    return "|".join(sorted(str(Path(p.pcb_path).resolve()) for p in pcbs))
+
+
+def _acquire_write_lease(pcbs: list, command: str, token: str | None):
+    """(lease, refusal) — cross-process exclusion for disk writes."""
+    from layout_polish.audit_log import token_hash as _th
+    try:
+        lease = acquire_lease(_lease_key(pcbs), holder=command,
+                              token_hash=_th(token or ""))
+        return lease, None
+    except LeaseBusy as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_BUSY",
+            "error": "同一工程已有写事务在其他进程执行，未改盘；请等待其完成",
+            "lease_holder": {k: exc.holder.get(k) for k in ("holder", "pid", "acquired_at")},
+            "boards": [], "board_count": 0,
+        }
+    except LeaseExpiredUnknown as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_EXPIRED_STATE_UNKNOWN",
+            "error": "写租约已过期，持有者可能在写盘中途崩溃；拒绝自动接管，"
+                     "请先核对工程状态（reconcile）后再重试",
+            "reconcile_required": True,
+            "lease_holder": {k: exc.holder.get(k) for k in ("holder", "pid", "acquired_at")},
+            "boards": [], "board_count": 0,
+        }
+    except OSError as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_UNAVAILABLE",
+            "error": f"写租约不可用，未改盘：{exc}",
+            "boards": [], "board_count": 0,
+        }
+
+
+def _lease_release(lease, value):
+    if lease is not None:
+        lease.release()
+    return value
+
+
+def _board_schematic_status(proj, pcb):
+    """(schematic, pairing_status) for one board.
+
+    pairing_status: "none" (no schematic), "paired" (own sheet),
+    "single-board" (merged == the only sheet), or
+    "unpaired-merged-fallback" (multi-board, no paired sheet: model
+    resolution would come from another board's components -- P0-5).
+    """
+    if proj is None or proj.schematic is None:
+        return None, "none"
+    sheet, _pairing = pair_schematic(pcb, list(proj.schematics or []))
+    if sheet is not None:
+        return sheet, "paired"
+    if len(proj.pcbs) <= 1:
+        return proj.schematic, "single-board"
+    return proj.schematic, "unpaired-merged-fallback"
 
 
 def run_pin_labels(
@@ -190,33 +752,72 @@ def run_pin_labels(
     **opts: Any,
 ) -> dict[str, Any]:
     """M1 `.esch2` + AI semantic header/interface pin silkscreen labeling & safe writeback."""
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
     dry_run = bool(opts.pop("dry_run", False))
-    reports = [
-        generate_pin_labels(
-            pcb,
-            schematic,
-            designators=designators,
-            endpoint=endpoint,
-            dry_run=dry_run,
-            lceda_bin=lceda_bin,
-            **opts,
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _allow_egress = bool(opts.pop("allow_cloud_egress", False))
+    _egress_ids = opts.pop("egress_confirmation_ids", None)
+    _egress_entrypoint = opts.pop("egress_entrypoint", None)
+    _consent_store = opts.pop("consent_store", None)
+    _audit = _pop_audit_opts(opts)
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="pin_labels", pcbs=pcbs,
+        allow_cloud_egress=_allow_egress, egress_confirmation_ids=_egress_ids,
+        audit_log=_audit.get("log"),
+        entrypoint=_egress_entrypoint or _audit.get("entrypoint", "service"),
+        consent_store=_consent_store)
+    effective_vendor = vendor if endpoint is not None else "rules"
+    _binding, _refusal = _token_gate(
+        "pin-labels", pcbs, {"vendor": effective_vendor, "designators": designators, **opts},
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "pin-labels", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    reports = []
+    for pcb in pcbs:
+        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+        if pairing == "unpaired-merged-fallback" and not dry_run:
+            reports.append({
+                "pcb_title": pcb.title, "schematic_pairing": pairing,
+                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图写标脚（dry-run 可预览）",
+            })
+            continue
+        rep = generate_pin_labels(
+            pcb, board_sch, designators=designators, endpoint=endpoint,
+            dry_run=dry_run, lceda_bin=lceda_bin, **opts,
         ).to_dict()
-        for pcb in pcbs
-    ]
-    return {
+        rep["schematic_pairing"] = pairing
+        reports.append(rep)
+    result = {
         "project": name,
-        "vendor": vendor,
+        "vendor": effective_vendor,
+        "requested_vendor": vendor,
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
         "has_schematic": schematic is not None,
         "dry_run": dry_run,
         "board_count": len(reports),
         "boards": reports,
     }
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_silkscreen(
@@ -232,8 +833,29 @@ def run_silkscreen(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
+    _binding, _refusal = _token_gate(
+        "silkscreen", pcbs, dict(opts), dry_run=dry_run,
+        execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "silkscreen", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_chamfer(
@@ -249,8 +871,29 @@ def run_chamfer(
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
+    _binding, _refusal = _token_gate(
+        "chamfer", pcbs, dict(opts), dry_run=dry_run,
+        execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "chamfer", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_gnd_vias(
@@ -262,15 +905,46 @@ def run_gnd_vias(
     **opts: Any,
 ) -> dict[str, Any]:
     """M3/M5 collision-safe capacitor & power-module GND via placement (`dry_run=True` previews)."""
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
-    reports = [
-        place_gnd_vias(pcb, schematic=schematic, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict()
-        for pcb in pcbs
-    ]
-    return {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    _tok = opts.pop("execution_token", None)
+    _req = bool(opts.pop("require_execution_token", False))
+    opts.pop("allow_unvalidated_write", None)
+    _audit = _pop_audit_opts(opts)
+    _binding, _refusal = _token_gate(
+        "gnd-vias", pcbs, dict(opts),
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+    if _refusal is not None:
+        return {"project": name, "dry_run": dry_run, **_refusal}
+    _actx, _aref = _audit_begin(_audit, "gnd-vias", pcbs, request_id=None,
+                                execution_token=_tok, dry_run=dry_run, binding=_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    reports = []
+    for pcb in pcbs:
+        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+        if pairing == "unpaired-merged-fallback" and not dry_run:
+            reports.append({
+                "pcb_title": pcb.title, "schematic_pairing": pairing,
+                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图加地过孔（dry-run 可预览）",
+            })
+            continue
+        rep = place_gnd_vias(pcb, schematic=board_sch, dry_run=dry_run,
+                             lceda_bin=lceda_bin, **opts).to_dict()
+        rep["schematic_pairing"] = pairing
+        reports.append(rep)
+    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+    if dry_run:
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def list_findings(
@@ -278,29 +952,40 @@ def list_findings(
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
 ) -> dict[str, Any]:
     """List every M1-M5 finding with a stable finding_id (read-only).
 
     This is the selection source for :func:`run_selective_fix`: users pick
-    finding_ids from this output, never from free text.
+    finding_ids from this output, never from free text. ``constraint_sheets``
+    (default None = off) adds advice-only ``DS_*`` findings for chips whose
+    model matches a sheet; it never changes the existing findings.
     """
-    name, pcbs, schematic = resolve_project_models(target)
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     boards = [
         collect_findings(
             pcb,
-            schematic,
+            # Per-board schematic: designators repeat across boards and the
+            # merged schematic keeps only the first sheet's component, so
+            # the merged one misresolves chips on every board but the first
+            # (Lin Hai: main-board connector U4 read as an ME6210 LDO, U5
+            # as an NDP23511KC DCDC). Falls back to the merged schematic
+            # when the board does not pair, so single-board projects are
+            # byte-identical.
+            _board_schematic(proj, pcb) if proj is not None else schematic,
             max_decouple_mm=max_decouple_mm,
             max_gnd_via_mm=max_gnd_via_mm,
             max_skew_mm=max_skew_mm,
             board_margin_mil=board_margin_mil,
             timeout=timeout,
+            constraint_sheets=constraint_sheets,
         ).to_dict()
         for pcb in pcbs
     ]
@@ -328,19 +1013,19 @@ _OPTIMIZER_OPTS: dict[str, frozenset[str]] = {
     "chamfer": frozenset({
         "chamfer_mil", "min_chamfer_mil", "min_remaining_mil", "min_clearance_mil",
         "board_margin_mil", "keepout_margin_mil", "min_seg_mil", "include_acute",
-        "validate", "allow_preexisting_errors", "backup_dir",
+        "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
     "silkscreen": frozenset({
         "pad_margin_mil", "silk_margin_mil", "board_margin_mil", "mounting_hole_margin_mil",
         "use_solder_mask_expansion", "min_font_size_mil", "min_stroke_mil",
         "target_font_size_mil", "target_stroke_mil", "allow_adaptive_font_shrink",
         "preferred_angle_deg", "max_search_radius_mil", "sa_iterations", "seed",
-        "repack_all", "validate", "allow_preexisting_errors", "backup_dir",
+        "repack_all", "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
     "gnd-vias": frozenset({
         "max_gnd_via_mm", "max_offset_mm", "via_diameter_mil", "hole_diameter_mil",
         "fanout_width_mil", "min_clearance_mil", "board_margin_mil",
-        "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir",
+        "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
 }
 
@@ -367,8 +1052,10 @@ def _action_finding_ids(command: str, action: dict[str, Any], findings: list[Fin
     if command == "chamfer":
         line_ids = action.get("line_ids") or []
         if len(line_ids) == 2:
-            fid = f"M2:{min(line_ids)}:{max(line_ids)}"
-            return [fid] if fid in selected else []
+            wanted = {str(line_ids[0]), str(line_ids[1])}
+            return [f.finding_id for f in findings
+                    if f.module == "M2" and set(f.target_ids) == wanted
+                    and f.finding_id in selected]
         return []
     designator = str(action.get("designator") or "")
     if not designator:
@@ -479,7 +1166,12 @@ def _run_selective_board(
     results: dict[str, dict[str, Any]] = {}
 
     def _record(fid: str, status: str, detail: str, batch: str | None = None) -> None:
-        results[fid] = {"finding_id": fid, "status": status, "detail": detail, "batch": batch}
+        scope = verification_scope(status, format_validation=format_validation, live=live)
+        results[fid] = {"finding_id": fid,
+                        "legacy_finding_id": by_id[fid].legacy_finding_id if fid in by_id else "",
+                        "status": status, "detail": detail,
+                        "batch": batch, "verification_scope": scope,
+                        "not_verified": scope["not_verified"]}
 
     # Unfixable items the user explicitly selected are BLOCKED, never queued.
     if not select_all_fixable_flag:
@@ -533,6 +1225,7 @@ def _run_selective_board(
     started_batch_ids: set[str] = set()
     # action finding_id -> applied action dict (for post-fix verification)
     applied_by_finding: dict[str, dict[str, Any]] = {}
+    pour_unverified_ids: set[str] = set()
     applied_action_by_finding: dict[str, tuple[str, dict[str, Any]]] = {}
     canvas_ops_batches: list[dict[str, Any]] = []
 
@@ -575,6 +1268,18 @@ def _run_selective_board(
             batches_done += 1
             continue
         batch_info["report_summary"] = report.get("summary") or {}
+        if command == "chamfer" and report.get("pour_rebuild_status") not in (
+                None, "NOT_REQUIRED"):
+            batch_info["pour_rebuild_status"] = report["pour_rebuild_status"]
+            pour_unverified_ids.update(batch_ids)
+        _wb = report.get("writeback") if isinstance(report.get("writeback"), dict) else {}
+        batch_info["writeback"] = {
+            k: _wb.get(k) for k in (
+                "snapshot_path", "changed", "validated", "format_ok",
+                "rolled_back", "file_sha256_before", "file_sha256_after")
+        } if _wb else None
+        if _wb.get("snapshot_path"):
+            board.setdefault("snapshot_paths", []).append(_wb["snapshot_path"])
         if live:
             ops = report.get("canvas_ops") or {}
             if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
@@ -604,8 +1309,12 @@ def _run_selective_board(
                 if command == "chamfer":
                     lids = skip.get("line_ids") or []
                     if len(lids) == 2:
-                        skipped_reasons[f"M2:{min(lids)}:{max(lids)}"] = (
-                            f"{skip.get('reason_code')}: {skip.get('detail')}")
+                        wanted = {str(lids[0]), str(lids[1])}
+                        for f in baseline.findings:
+                            if (f.module == "M2" and set(f.target_ids) == wanted
+                                    and f.finding_id in batch_ids):
+                                skipped_reasons[f.finding_id] = (
+                                    f"{skip.get('reason_code')}: {skip.get('detail')}")
                 else:
                     des = str(skip.get("designator") or "")
                     for f in findings_for_designator(baseline.findings, des, command):
@@ -630,6 +1339,10 @@ def _run_selective_board(
         for fid in executable:
             if fid not in results:
                 _record(fid, "APPLIED_UNVERIFIED", "已生成待应用 canvas_ops，待画布应用后对账确认", batch=by_id[fid].fix_command)
+        board["applied_actions"] = [
+            {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+             "action": applied_action_by_finding[fid][1]}
+            for fid in sorted(applied_action_by_finding)]
         board["results"] = [results[fid] for fid in sorted(results)]
         board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
         if registry_key:
@@ -646,6 +1359,10 @@ def _run_selective_board(
                             batch=by_id[fid].fix_command)
                 else:
                     _record(fid, "FAILED", "dry-run 预演未生成修复动作", batch=by_id[fid].fix_command)
+        board["applied_actions"] = [
+            {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+             "action": applied_action_by_finding[fid][1]}
+            for fid in sorted(applied_action_by_finding)]
         board["results"] = [results[fid] for fid in sorted(results)]
         board["ok"] = not board["authorization_violation"] and all(b.get("ok", True) for b in board["batches"])
         return board
@@ -663,8 +1380,18 @@ def _run_selective_board(
             continue
         cmd, action = applied_action_by_finding.get(fid, (finding.fix_command or "", {}))
         if cmd and action and _expected_state_found(cmd, action, verify_pcb):
-            _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",
-                    batch=finding.fix_command)
+            if format_validation != "lceda-pro":
+                _record(fid, "APPLIED_UNVERIFIED_FORMAT",
+                        "修复后重新检查原问题已解决，但未做官方 format validate，不计入 verified",
+                        batch=finding.fix_command)
+            elif fid in pour_unverified_ids:
+                _record(fid, "APPLIED_UNVERIFIED",
+                        "修复后原问题已解决，但受影响铺铜重建状态未验证"
+                        "（需在 EDA 重建铺铜后重读核对），不计入 verified",
+                        batch=finding.fix_command)
+            else:
+                _record(fid, "APPLIED_VERIFIED", "修复后重新检查，原问题已解决且目标对象状态与预期一致",
+                        batch=finding.fix_command)
         else:
             _record(fid, "APPLIED_UNVERIFIED", "原问题已消失，但目标对象状态与预期修复动作对不上，未敢认定成功",
                     batch=finding.fix_command)
@@ -681,8 +1408,12 @@ def _run_selective_board(
         if touched:
             board["regressions"].append({"finding_id": fid, "title": new_finding.title, "detail": new_finding.detail})
             for s in executable:
-                if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") == "APPLIED_VERIFIED":
+                if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT"):
                     results[s]["status"] = "APPLIED_UNVERIFIED"
+                    _scope = verification_scope("APPLIED_UNVERIFIED",
+                                                format_validation=format_validation)
+                    results[s]["verification_scope"] = _scope
+                    results[s]["not_verified"] = _scope["not_verified"]
                     results[s]["detail"] += f"；注意：修复引入了同目标新问题 {fid}"
     for fid in sorted(baseline_ids - verify_ids):
         if fid in selection.selected:
@@ -719,9 +1450,14 @@ def _run_selective_board(
             "finding_id": fid, "detail": "未选中的问题在修复后消失，但无共享动作解释——存在未授权修改",
         })
 
+    board["applied_actions"] = [
+        {"finding_id": fid, "command": applied_action_by_finding[fid][0],
+         "action": applied_action_by_finding[fid][1]}
+        for fid in sorted(applied_action_by_finding)]
     board["results"] = [results[fid] for fid in sorted(results)]
     board["ok"] = not board["authorization_violation"] and all(
-        r["status"] in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for r in board["results"]
+        r["status"] in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT", "SKIPPED", "BLOCKED")
+        for r in board["results"]
         if r["finding_id"] in selection.selected
     )
     if registry_key:
@@ -747,10 +1483,14 @@ def run_selective_fix(
     pcb_title: str | None = None,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
     baseline: FindingCollection | list[FindingCollection] | None = None,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    allow_unvalidated_write: bool = False,
+    execution_token: str | None = None,
+    require_execution_token: bool = False,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -779,26 +1519,46 @@ def run_selective_fix(
         raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
     if request_id is None:
         request_id = uuid.uuid4().hex
-    # Format validation needs the lceda-pro binary. When the caller did not
-    # say otherwise, probe for the binary: present -> validate as usual;
-    # absent (e.g. Linux offline) -> skip ONLY the official validation step
-    # (snapshot backup + atomic LF writeback still apply) and say so loudly.
-    # This mirrors the existing offline test practice (validate=False when
-    # LIVE_CLI is None); it never fabricates a validation result.
+    _audit = _pop_audit_opts(opts)
+    keep_partial_success = bool(opts.pop("keep_partial_success", False))
+    # P0-3 fail-closed: a disk write without the official format gate is
+    # only allowed on explicit opt-in (allow_unvalidated_write), and its
+    # per-item status is then downgraded to APPLIED_UNVERIFIED_FORMAT.
+    # Missing lceda-pro must never silently degrade to an unvalidated write.
     validation_note = ""
-    if "validate" not in opts:
-        try:
-            from layout_polish.bridge.lceda_cli import LcedaCli
+    allow_unvalidated_write = bool(
+        allow_unvalidated_write or opts.pop("allow_unvalidated_write", False))
+    if not dry_run and not live:
+        validate_requested = bool(opts.get("validate", True))
+        validator_available = False
+        if validate_requested:
+            try:
+                from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 
-            LcedaCli(executable=lceda_bin)  # raises FileNotFoundError when missing
-            opts["validate"] = True
-        except Exception:
+                LcedaCli(executable=lceda_bin)  # raises when missing
+                validator_available = True
+            except Exception:
+                validator_available = False
+        if not validator_available:
+            if not allow_unvalidated_write:
+                return {
+                    "ok": False,
+                    "error_code": "FORMAT_VALIDATOR_UNAVAILABLE",
+                    "error": "未改盘：未找到 lceda-pro，无法完成官方 format validate；"
+                             "默认拒绝无校验写盘。显式 allow_unvalidated_write"
+                             "（CLI: --allow-unvalidated-write）才可继续，结果将降级为未验证。",
+                    "dry_run": dry_run, "live": live, "request_id": request_id,
+                    "board_count": 0, "boards": [],
+                    "notices": ["FORMAT_VALIDATOR_UNAVAILABLE: zero writes"],
+                }
             opts["validate"] = False
             validation_note = (
-                "离线环境：未找到 lceda-pro，跳过官方格式校验"
-                "（写回仍经快照备份 + 原子 LF 落盘）；真机格式校验待用户电脑开机后补做"
+                "显式允许无校验写盘（allow_unvalidated_write）：未做官方 format validate，"
+                "逐项状态降级为 APPLIED_UNVERIFIED_FORMAT，不计入 verified"
             )
-    name, pcbs, schematic = resolve_project_models(target)
+        else:
+            opts["validate"] = True
+    name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     audit_opts = {
@@ -807,6 +1567,7 @@ def run_selective_fix(
         "max_skew_mm": max_skew_mm,
         "board_margin_mil": board_margin_mil,
         "timeout": timeout,
+        "constraint_sheets": constraint_sheets,
     }
     # Optional pre-collected baseline (the UI flow: list findings -> user
     # picks -> execute against THAT baseline). A list must align with the
@@ -821,28 +1582,94 @@ def run_selective_fix(
         baselines = list(baseline)
     else:
         baselines = [None] * len(pcbs)
-    boards = [
-        _run_selective_board(
-            pcb,
-            schematic,
-            finding_ids=_split_ids(finding_ids),
-            select_all_fixable_flag=select_all_fixable,
-            skip_ids=_split_ids(skip_ids),
-            dry_run=dry_run,
-            live=live,
-            request_id=request_id,
-            cancel_after=cancel_after,
-            cancel_check=cancel_check,
-            lceda_bin=lceda_bin,
-            audit_opts=audit_opts,
-            optimizer_opts=opts,
-            format_validation="lceda-pro" if opts.get("validate", True) else "skipped-offline-no-lceda-pro",
-            validation_note=validation_note,
-            baseline_override=baselines[idx],
-        )
-        for idx, pcb in enumerate(pcbs)
-    ]
-    return {
+    _sel_binding, _sel_refusal = _token_gate(
+        "selective-fix", pcbs,
+        {
+            "finding_ids": sorted(_split_ids(finding_ids)),
+            "select_all_fixable": bool(select_all_fixable),
+            "skip_ids": sorted(_split_ids(skip_ids)),
+            "pcb_index": pcb_index, "pcb_title": pcb_title,
+            "audit_opts": {k: v for k, v in audit_opts.items()
+                           if k != "constraint_sheets"},
+            "optimizer_opts": {k: v for k, v in opts.items() if k != "validate"},
+            "allow_unvalidated_write": bool(allow_unvalidated_write),
+            "keep_partial_success": keep_partial_success,
+        },
+        dry_run=dry_run or live, execution_token=execution_token,
+        require_execution_token=require_execution_token and not live)
+    if _sel_refusal is not None:
+        return {"project": name, "dry_run": dry_run, "live": live,
+                "request_id": request_id, **_sel_refusal}
+    _claim = None
+    _lease = None
+    if not dry_run and not live:
+        _claim_key = "|".join([
+            str(request_id), _lease_key(pcbs),
+            ",".join(sorted(_split_ids(finding_ids))),
+            str(bool(select_all_fixable)),
+        ])
+        _claim, _existing = claim_request(_claim_key)
+        if _claim is None:
+            if (_existing or {}).get("state") == "COMPLETED":
+                cached = dict((_existing or {}).get("result") or {})
+                cached["idempotent_replay"] = True
+                for _b in cached.get("boards") or []:
+                    if isinstance(_b, dict):
+                        _b["replayed"] = True
+                return cached
+            return {"project": name, "dry_run": dry_run, "live": live,
+                    "request_id": request_id, "ok": False,
+                    "error_code": "REQUEST_IN_PROGRESS",
+                    "error": "相同 request_id 已在执行（或状态未知），未重复执行",
+                    "boards": [], "board_count": 0}
+        _lease, _lease_refusal = _acquire_write_lease(
+            pcbs, "selective-fix", execution_token)
+        if _lease_refusal is not None:
+            _claim.abandon()
+            return {"project": name, "dry_run": dry_run, "live": live,
+                    "request_id": request_id, **_lease_refusal}
+    _actx, _aref = _audit_begin(
+        _audit, "selective-fix", pcbs, request_id=request_id,
+        execution_token=execution_token,
+        finding_ids=_split_ids(finding_ids), dry_run=dry_run, live=live,
+        binding=_sel_binding)
+    if _aref is not None:
+        return {"project": name, "dry_run": dry_run, "live": live,
+                "request_id": request_id, **_aref}
+    _txn = None if (dry_run or live) else _transaction_begin(pcbs, request_id)
+    try:
+        boards = [
+            _run_selective_board(
+                pcb,
+                # Same per-board schematic as list_findings: the baseline,
+                # fresh and verify collect_findings calls inside all share
+                # this one schematic, so they agree by construction and the
+                # precheck never sees a stale-baseline false BLOCKED.
+                _board_schematic(proj, pcb) if proj is not None else schematic,
+                finding_ids=_split_ids(finding_ids),
+                select_all_fixable_flag=select_all_fixable,
+                skip_ids=_split_ids(skip_ids),
+                dry_run=dry_run,
+                live=live,
+                request_id=request_id,
+                cancel_after=cancel_after,
+                cancel_check=cancel_check,
+                lceda_bin=lceda_bin,
+                audit_opts=audit_opts,
+                optimizer_opts=opts,
+                format_validation="lceda-pro" if opts.get("validate", True) else "unvalidated-explicit-opt-in",
+                validation_note=validation_note,
+                baseline_override=baselines[idx],
+            )
+            for idx, pcb in enumerate(pcbs)
+        ]
+    except Exception:
+        if _claim is not None:
+            _claim.abandon("STATE_UNKNOWN")
+        if _lease is not None:
+            _lease.release()
+        raise
+    result = {
         "project": name,
         "dry_run": dry_run,
         "live": live,
@@ -851,6 +1678,76 @@ def run_selective_fix(
         "boards": boards,
         "notices": [validation_note] if validation_note else [],
     }
+    if dry_run or live:
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
+    result = _selective_transaction_finish(
+        result, _txn, keep_partial_success=keep_partial_success)
+    final = _audit_finish(_actx, attach_scope(result))
+    if _claim is not None:
+        _claim.finish(final)
+    if _lease is not None:
+        _lease.release()
+    return final
+
+
+def _resolve_multilayer_config_arg(
+    value: MultilayerConfig | str | Path | None,
+) -> MultilayerConfig | None:
+    """Normalise the ``multilayer_config`` argument of the service entries.
+
+    ``None`` = defaults; a ``MultilayerConfig`` is used as-is; a path is
+    loaded from JSON (``load_multilayer_config`` raises
+    ``MultilayerConfigError`` on a missing/invalid file, so a bad config
+    fails loudly instead of silently degrading the audit).
+    """
+    if value is None or isinstance(value, MultilayerConfig):
+        return value
+    if isinstance(value, (str, Path)):
+        config, _status = load_multilayer_config(value)
+        return config
+    raise TypeError(f"multilayer_config must be a MultilayerConfig, a path or None, got {type(value).__name__}")
+
+
+def _board_schematic(proj: Eprj3Project, pcb: PcbModel) -> SchematicModel | None:
+    """The schematic sheet for one PCB: its paired sheet when the project
+    pairs by designator set, else the merged project schematic.
+
+    Multi-board projects repeat designators across boards, and the merged
+    schematic keeps only the first sheet's component per designator, so
+    model resolution (and the M3/M5 datasheet checks built on it) would use
+    the wrong chip -- e.g. on Lin Hai the main board's connector U4 was
+    read as an ME6210 LDO and the power board's buck U1 as an LDO. Pairing
+    per board fixes that. Single-board and unpaired projects fall back to
+    the merged schematic and are byte-identical.
+    """
+    if proj.schematic is None:
+        return None
+    sheet, _pairing = pair_schematic(pcb, list(proj.schematics or []))
+    return sheet if sheet is not None else proj.schematic
+
+
+def _schematic_model_maps(
+    schematic: SchematicModel | None,
+    constraint_sheets: ConstraintSheetStore | None,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Build (component_models, schematic_values) from a schematic.
+
+    Returns (None, None) when no constraint store is passed, so the
+    datasheet check stays fully off.  Models come from the schematic
+    (``display_model``: part_number -> device_title -> symbol_title ->
+    value); PCB components carry no model attrs.  Values are the schematic
+    ``value`` strings ("10uF", "22uH") feeding the cap/inductor value
+    checks.
+    """
+    if constraint_sheets is None or schematic is None:
+        return None, None
+    comp_models = {
+        des: sc.display_model for des, sc in schematic.components.items()
+    }
+    sch_values = {
+        des: sc.value for des, sc in schematic.components.items() if sc.value
+    }
+    return comp_models, sch_values
 
 
 def _audit_single_snapshot(
@@ -859,20 +1756,33 @@ def _audit_single_snapshot(
     *,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     endpoint: Any = None,
     timeout: int = 35,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> BoardAuditSnapshot:
+    mcfg = _resolve_multilayer_config_arg(multilayer_config)
     silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
     angles = check_right_angles(pcb)
-    decouple = audit_decoupling(pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm)
+    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
+    decouple = audit_decoupling(
+        pcb,
+        max_dist_mm=max_decouple_mm,
+        max_gnd_via_dist_mm=max_gnd_via_mm,
+        constraint_sheets=constraint_sheets,
+        component_models=comp_models,
+        schematic_values=sch_values,
+        multilayer_config=mcfg,
+    )
     diff_audit = audit_diff_pairs(
         pcb,
         schematic=schematic,
         warn_skew_mm=max_skew_mm,
         endpoint=endpoint,
         timeout=timeout,
+        multilayer_config=mcfg,
     )
     diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
     gnd = check_ground_system(
@@ -881,6 +1791,8 @@ def _audit_single_snapshot(
         diff_pair_nets=diff_nets,
         endpoint=endpoint,
         timeout=timeout,
+        constraint_sheets=constraint_sheets,
+        multilayer_config=mcfg,
     )
     return BoardAuditSnapshot(
         pcb=pcb,
@@ -1046,20 +1958,26 @@ def run_report(
     compare_after: str | Path | None = None,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     vendor: str = "rules",
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     all_boards: bool | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Generate standalone SVG/HTML diagnostic/comparison report(s) with multi-PCB support."""
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
 
-    proj_name, before_pcbs, before_sch = resolve_project_models(target)
+    proj_name, before_proj, before_pcbs, before_sch = _resolve_project_models(target)
     if not before_pcbs:
         raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
 
@@ -1070,16 +1988,23 @@ def run_report(
         all_boards=all_boards,
     )
 
+    after_proj: Eprj3Project | None = None
     after_pcbs: list[PcbModel] | None = None
     after_sch: SchematicModel | None = None
     if compare_after is not None:
-        after_name, after_pcbs, after_sch = resolve_project_models(compare_after)
+        after_name, after_proj, after_pcbs, after_sch = _resolve_project_models(compare_after)
         if not after_pcbs:
             raise FileNotFoundError(f"对比目标 {compare_after} 中未找到 PCB 文件")
         if before_sch is None and after_sch is not None:
             before_sch = after_sch
             proj_name = after_name
 
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="audit_semantics", pcbs=before_pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint,
+        consent_store=consent_store)
     out_path = Path(out)
     audit_kw = {
         "max_decouple_mm": max_decouple_mm,
@@ -1088,25 +2013,35 @@ def run_report(
         "board_margin_mil": board_margin_mil,
         "endpoint": endpoint,
         "timeout": timeout,
+        "multilayer_config": multilayer_config,
     }
 
     if len(selected) == 1:
         b_idx, before_pcb = selected[0]
-        before_snap = _audit_single_snapshot(before_pcb, before_sch, **audit_kw)
+        # Per-board schematic (same pattern as build_audit_report_for_project):
+        # the merged schematic misresolves repeated designators across boards
+        # (Lin Hai main-board connector U4 read as an ME6210 LDO). Single-board
+        # and unpaired projects fall back to the merged schematic and are
+        # byte-identical. The compare-after board pairs against its own project.
+        before_board_sch = _board_schematic(before_proj, before_pcb) if before_proj is not None else before_sch
+        before_snap = _audit_single_snapshot(before_pcb, before_board_sch, **audit_kw)
         after_snap: BoardAuditSnapshot | None = None
         if after_pcbs is not None:
             after_pcb = _match_after_pcb(b_idx, before_pcb, after_pcbs)
-            after_snap = _audit_single_snapshot(
-                after_pcb,
-                after_sch if after_sch is not None else before_sch,
-                **audit_kw,
+            after_board_sch = (
+                _board_schematic(after_proj, after_pcb)
+                if after_proj is not None
+                else (after_sch if after_sch is not None else before_sch)
             )
+            after_snap = _audit_single_snapshot(after_pcb, after_board_sch, **audit_kw)
         res = generate_html_report(project_name=proj_name, before=before_snap, out_path=out_path, after=after_snap)
         payload = res.to_dict()
         payload["pcb_count"] = len(before_pcbs)
         payload["selected_pcb_index"] = b_idx
         payload["multi_board"] = False
         payload["boards"] = [{**res.to_dict(), "pcb_index": b_idx}]
+        payload["egress"] = egress_info
+        payload["notices"] = [egress_info["notice"]] if egress_info.get("notice") else []
         return payload
 
     # Multi-PCB project: emit one standalone report per board + an index HTML summary at `out`
@@ -1114,15 +2049,17 @@ def run_report(
     suffix = out_path.suffix or ".html"
     stem = out_path.stem or "layout_polish_report"
     for b_idx, before_pcb in selected:
-        before_snap = _audit_single_snapshot(before_pcb, before_sch, **audit_kw)
+        before_board_sch = _board_schematic(before_proj, before_pcb) if before_proj is not None else before_sch
+        before_snap = _audit_single_snapshot(before_pcb, before_board_sch, **audit_kw)
         after_snap = None
         if after_pcbs is not None:
             after_pcb = _match_after_pcb(b_idx, before_pcb, after_pcbs)
-            after_snap = _audit_single_snapshot(
-                after_pcb,
-                after_sch if after_sch is not None else before_sch,
-                **audit_kw,
+            after_board_sch = (
+                _board_schematic(after_proj, after_pcb)
+                if after_proj is not None
+                else (after_sch if after_sch is not None else before_sch)
             )
+            after_snap = _audit_single_snapshot(after_pcb, after_board_sch, **audit_kw)
         slug = _slugify_board_name(before_pcb.title, f"pcb{b_idx + 1}")
         board_out = out_path.parent / f"{stem}_board{b_idx + 1}_{slug}{suffix}"
         res = generate_html_report(project_name=proj_name, before=before_snap, out_path=board_out, after=after_snap)
@@ -1159,6 +2096,8 @@ def run_report(
         "multi_board": True,
         "pcb_count": len(before_pcbs),
         "board_count": len(board_reports),
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
         "before_metrics": before_totals,
         "after_metrics": after_totals,
         "delta_metrics": delta_totals,
@@ -1175,9 +2114,14 @@ def run_advise(
     pcb_title: str | None = None,
     max_decouple_mm: float = 5.0,
     max_gnd_via_mm: float = 3.0,
-    max_skew_mm: float = 2.0,
+    max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Generate zero-hallucination M2-M5 remediation advice for a target PCB board."""
     focus_u = focus.strip().upper()
@@ -1211,9 +2155,19 @@ def run_advise(
             raise ValueError(f"未找到匹配的 PCB 板卡：{pcb_title}")
         chosen_idx = found
 
+    _name, _proj, _pcbs, _sch = _resolve_project_models(target)
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="advise", pcbs=_pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint,
+        consent_store=consent_store)
     advice = generate_focused_advice(boards[chosen_idx], focus_u, endpoint=endpoint, timeout=timeout)
+    if egress_info.get("notice"):
+        advice = {**advice, "notices": [egress_info["notice"], *(advice.get("notices") or [])]}
     return {
         "ok": True,
+        "egress": egress_info,
         "project": report["project"],
         "pcb_index": chosen_idx,
         "pcb_title": boards[chosen_idx]["pcb_title"],
@@ -1300,6 +2254,9 @@ def run_workflow_pipeline(
     stop_on_error: bool = True,
     timeout: int = 35,
     backup_dir: str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    **audit_opts: Any,
 ) -> dict[str, Any]:
     """Execute a multi-step LayoutPolish workflow sequentially with automatic before/after snapshot capture."""
     resolved_steps, planned_obj = _normalize_workflow_steps(plan=plan, instruction=instruction, steps=steps)
@@ -1311,6 +2268,13 @@ def run_workflow_pipeline(
     notices: list[str] = []
     if planned_obj is not None and planned_obj.errors:
         notices.extend(planned_obj.errors)
+    _egress_kw = {
+        "allow_cloud_egress": bool(audit_opts.pop("allow_cloud_egress", allow_cloud_egress)),
+        "egress_confirmation_ids": audit_opts.pop(
+            "egress_confirmation_ids", egress_confirmation_ids),
+        "audit_log": audit_opts.get("audit_log"),
+        "egress_entrypoint": str(audit_opts.get("audit_entrypoint") or "workflow"),
+    }
 
     has_real_write_before_report = False
     seen_real_write = False
@@ -1345,7 +2309,7 @@ def run_workflow_pipeline(
                         target_path,
                         vendor=str(opts.pop("vendor", vendor)),
                         timeout=int(opts.pop("timeout", timeout)),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "silkscreen":
                     res = run_silkscreen(
@@ -1354,7 +2318,7 @@ def run_workflow_pipeline(
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -1367,7 +2331,9 @@ def run_workflow_pipeline(
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         timeout=int(opts.pop("timeout", timeout)),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts,
+                           "allow_cloud_egress": _egress_kw["allow_cloud_egress"],
+                           "egress_confirmation_ids": _egress_kw["egress_confirmation_ids"]},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -1378,7 +2344,7 @@ def run_workflow_pipeline(
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         lceda_bin=lceda_bin,
-                        **opts,
+                        **{**audit_opts, **opts},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -1403,7 +2369,7 @@ def run_workflow_pipeline(
                         pcb_index=opts.pop("pcb_index", pcb_index),
                         pcb_title=opts.pop("pcb_title", pcb_title),
                         all_boards=opts.pop("all_boards", all_boards),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "advise":
                     res = run_advise(
@@ -1413,7 +2379,7 @@ def run_workflow_pipeline(
                         pcb_index=opts.pop("pcb_index", pcb_index),
                         pcb_title=opts.pop("pcb_title", pcb_title),
                         timeout=int(opts.pop("timeout", timeout)),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "validate":
                     res = run_validate(target_path, lceda_bin=lceda_bin)
@@ -1547,6 +2513,95 @@ def run_tapeout_check(
     return report.to_dict()
 
 
+def _project_dir_for_target(target_path: Path) -> Path:
+    """Directory searched for BOM/CPL sidecar files for a project target."""
+    if target_path.is_dir():
+        return target_path
+    if target_path.suffix.lower() == ".eprj3":
+        return target_path.parent
+    if target_path.parent.name.lower() == "pcb":
+        return target_path.parent.parent
+    return target_path.parent
+
+
+def run_schematic_check(
+    target: str | Path,
+    *,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """Schematic-level audit (S1/S2/S3/S4/S5/S7) for one board of a project.
+
+    Uses the board's own paired schematic sheet (``_board_schematic``),
+    not the merged project schematic, so multi-board projects audit each
+    board against its own sheet.
+    """
+    target_path = Path(target)
+    name, proj, pcbs, _merged = _resolve_project_models(target_path)
+    if not pcbs:
+        raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
+    selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
+    _idx, pcb = selected[0]
+    schematic = _board_schematic(proj, pcb) if proj is not None else None
+    return audit_schematic(schematic, pcb, project_name=name).to_dict()
+
+
+def run_bom_gate(
+    target: str | Path,
+    *,
+    bom_path: str | Path | None = None,
+    cpl_path: str | Path | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    require_bom: bool = False,
+    strict: bool = False,
+    cpl_pos_tol_mm: float = 1.5,
+    rot_tol_deg: float = 5.0,
+) -> dict[str, Any]:
+    """BOM gate (G1-G7) for one board; missing external BOM is UNMEASURED.
+
+    Unlike ``run_tapeout_check`` this resolves the board's own paired
+    schematic sheet, so value/MPN comparison uses the right sheet on
+    multi-board projects.
+    """
+    target_path = Path(target)
+    name, proj, pcbs, _merged = _resolve_project_models(target_path)
+    if not pcbs:
+        raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
+    selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
+    _idx, pcb = selected[0]
+    schematic = _board_schematic(proj, pcb) if proj is not None else None
+    report = audit_bom_gate(
+        pcb,
+        schematic,
+        project_name=name,
+        project_dir=_project_dir_for_target(target_path),
+        bom_path=bom_path,
+        cpl_path=cpl_path,
+        require_bom=require_bom,
+        strict=strict,
+        cpl_pos_tol_mm=cpl_pos_tol_mm,
+        rot_tol_deg=rot_tol_deg,
+    )
+    return report.to_dict()
+
+
+def _doctor_config_info() -> dict[str, Any]:
+    """Config source + endpoint origin for doctor (P2-5; no key values)."""
+    from layout_polish.agent.llm_client import env_file_security, resolve_llm_endpoint
+    from layout_polish.egress import endpoint_origin
+
+    info = env_file_security()
+    try:
+        ep = resolve_llm_endpoint()
+        info["endpoint_origin"] = endpoint_origin(ep.base_url)
+        info["endpoint_is_local"] = ep.is_local
+        info["model"] = ep.model
+    except Exception:
+        info["endpoint_origin"] = ""
+    return info
+
+
 def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
     """Probe the local JLCEDA Pro CLI bridge (connection, run mode, sessions)."""
     try:
@@ -1554,12 +2609,18 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
         doc_res = cli.doctor()
         mode_res = cli.mode_query()
         sess_res = cli.session_list()
+        from layout_polish.bridge.lceda_cli import assess_cli_version, parse_cli_version
+
         return {
             "executable": cli.executable,
             "ok": doc_res.ok,
             "doctor": doc_res.value if doc_res.ok else doc_res.error,
             "mode": mode_res.value if mode_res.ok else mode_res.error,
             "sessions": sess_res.value if sess_res.ok else sess_res.error,
+            "compatibility": assess_cli_version(
+                parse_cli_version(doc_res.value) if doc_res.ok else None),
+            "compatibility_matrix": compatibility_matrix(),
+            "config": _doctor_config_info(),
         }
     except FileNotFoundError as exc:
         return {
@@ -1571,6 +2632,9 @@ def run_doctor(*, lceda_bin: str | None = None) -> dict[str, Any]:
             "doctor": None,
             "mode": None,
             "sessions": None,
+            "compatibility": None,
+            "compatibility_matrix": compatibility_matrix(),
+            "config": _doctor_config_info(),
         }
 
 

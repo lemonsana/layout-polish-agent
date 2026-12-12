@@ -94,6 +94,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from layout_polish.checkers.copper_index import deduplicate_layer_regions
+from layout_polish.checkers.multilayer_config import MultilayerConfig
 from layout_polish.checkers.power_graph import GND_NET_RE, MIL_TO_MM, POWER_NET_RE
 from layout_polish.checkers.role_overrides import (
     LAYER_ROLES,
@@ -398,6 +399,7 @@ def _decide_role(
     stats: dict[str, Any],
     board_area_mil2: float,
     diagonal_mil: float,
+    role_thresholds: dict[str, float] | None = None,
 ) -> tuple[str, list[str]]:
     """Decide one layer's role from its pour + track evidence. Returns (role, notes).
 
@@ -407,7 +409,18 @@ def _decide_role(
     width is evidence for the reviewer, not a decision input (a wide
     power trace can run on a ground layer, and a whole power board can
     route at 0.254 mm -- see DESIGN §13.4/§13.5).
+
+    `role_thresholds` (Phase 4, config separation) overrides the module
+    constants below with the values from a `MultilayerConfig`; when
+    omitted the constants apply, so the defaults are byte-for-byte the
+    values the code uses today.
     """
+    thr = role_thresholds or {}
+    pour_significant = thr.get("pour_significant_frac", POUR_SIGNIFICANT_FRAC)
+    pour_dominant = thr.get("pour_dominant_share", POUR_DOMINANT_SHARE)
+    power_single_share = thr.get("power_single_net_share", POWER_SINGLE_NET_SHARE)
+    connected_frac = thr.get("connected_frac", CONNECTED_FRAC)
+    pour_present = thr.get("pour_present_frac", POUR_PRESENT_FRAC)
     notes: list[str] = []
     pours = stats["pours"]
     total_pour = sum(net["area_mil2"] for net in pours.values())
@@ -437,30 +450,30 @@ def _decide_role(
     if not has_copper:
         return "UNKNOWN", notes + ["no pours and no tracks on this layer"]
     if routing:
-        if 15 <= layer_id <= 46 and gnd_share >= POUR_DOMINANT_SHARE and gnd_frac >= POUR_SIGNIFICANT_FRAC:
+        if 15 <= layer_id <= 46 and gnd_share >= pour_dominant and gnd_frac >= pour_significant:
             return "MIXED_GND_ROUTING", notes
-        if total_frac >= POUR_PRESENT_FRAC:
+        if total_frac >= pour_present:
             return "MIXED_SIGNAL_POUR", notes
         return "SIGNAL", notes
-    if total_frac < POUR_PRESENT_FRAC:
+    if total_frac < pour_present:
         return "SIGNAL", notes + ["routing below significance threshold and no significant pour"]
-    if gnd_share >= POUR_DOMINANT_SHARE and gnd_frac >= POUR_SIGNIFICANT_FRAC:
+    if gnd_share >= pour_dominant and gnd_frac >= pour_significant:
         largest_cc = max(net["largest_component_frac"] for name, net in pours.items() if _is_ground_net(name))
-        if largest_cc >= CONNECTED_FRAC:
+        if largest_cc >= connected_frac:
             return "GROUND_PLANE", notes
         return "GROUND_PLANE_CUT", notes + [
-            f"largest GND connected island is {largest_cc:.2f} of GND fill (< {CONNECTED_FRAC})"
+            f"largest GND connected island is {largest_cc:.2f} of GND fill (< {connected_frac})"
         ]
-    if pwr_share >= POUR_DOMINANT_SHARE and pwr_frac >= POUR_SIGNIFICANT_FRAC:
+    if pwr_share >= pour_dominant and pwr_frac >= pour_significant:
         pwr_nets = {name: net for name, net in pours.items() if _is_power_net(name)}
         largest_share = max(net["area_mil2"] for net in pwr_nets.values()) / total_pour
-        if largest_share >= POWER_SINGLE_NET_SHARE:
+        if largest_share >= power_single_share:
             return "POWER_PLANE", notes
         return "SPLIT_POWER", notes + [
             f"largest power net holds {largest_share:.2f} of pour area "
-            f"(< {POWER_SINGLE_NET_SHARE}); {len(pwr_nets)} power nets share the layer"
+            f"(< {power_single_share}); {len(pwr_nets)} power nets share the layer"
         ]
-    if gnd_frac >= POUR_PRESENT_FRAC and pwr_frac >= POUR_PRESENT_FRAC:
+    if gnd_frac >= pour_present and pwr_frac >= pour_present:
         return "MIXED_POWER_GND", notes
     return "UNKNOWN", notes + ["pour mix matches no role rule; evidence recorded, no guess made"]
 
@@ -609,6 +622,7 @@ def identify_layer_roles(
     switching_nets: set[str] | None = None,
     clock_nets: set[str] | None = None,
     role_overrides: RoleOverrideFile | None = None,
+    config: MultilayerConfig | None = None,
 ) -> LayerRoleTable:
     """Build the read-only layer-role table for one PCB.
 
@@ -622,6 +636,11 @@ def identify_layer_roles(
     reported role is the human role; machine inference still runs and any
     disagreement is emitted in `table.role_disagreements`. With
     `role_overrides=None` the output is identical to the Phase 2/3 baseline.
+
+    `config` (optional, Phase 4): a `MultilayerConfig` whose
+    role thresholds drive `_decide_role`. With `config=None` the module
+    constants apply, so the output is identical to the Phase 2/3
+    baseline.
     """
     stackup = pcb.stackup if isinstance(pcb.stackup, Stackup) else Stackup()
     notes: list[str] = []
@@ -656,11 +675,23 @@ def identify_layer_roles(
             notes.append(f"layer {lid} is used by tracks/pours but is not in the declared stackup")
 
     layers: dict[int, LayerRoleEntry] = {}
+    # Phase 4 config separation: thresholds come from the config when one
+    # is given, else the module constants (identical values).
+    role_thresholds: dict[str, float] | None = None
+    if config is not None:
+        role_thresholds = {
+            "pour_significant_frac": config.pour_significant_frac,
+            "pour_dominant_share": config.pour_dominant_share,
+            "power_single_net_share": config.power_single_net_share,
+            "connected_frac": config.connected_frac,
+            "pour_present_frac": config.pour_present_frac,
+        }
     for lid in table_layers:
         stats = _layer_stats(pcb, lid)
         role, role_notes = _decide_role(
             layer_id=lid, declared=lid in declared_set, stats=stats,
             board_area_mil2=board_area, diagonal_mil=diagonal,
+            role_thresholds=role_thresholds,
         )
         evidence: dict[str, Any] = {
             "pour_by_net": {

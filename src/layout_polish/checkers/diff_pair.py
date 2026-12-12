@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.common import is_power_or_gnd_net as _is_power_or_gnd_net, pt_key as _pt_key_2d, seg_param as _seg_param_coords
+from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.optimizers.geometry2d import (
     point_to_segment_distance,
     segment_intersection_point,
@@ -81,6 +82,20 @@ def resolve_skew_threshold_mm(
             if k.strip().upper() == proto_u:
                 return float(v)
     return PROTOCOL_SKEW_THRESHOLDS_MM.get(proto_u, DEFAULT_SKEW_THRESHOLD_MM)
+
+
+def skew_threshold_source(
+    protocol: str,
+    warn_skew_mm: float | None = None,
+    protocol_thresholds_mm: dict[str, float] | None = None,
+) -> str:
+    """Where the effective skew threshold came from: explicit/custom/protocol/default."""
+    if warn_skew_mm is not None:
+        return "explicit"
+    proto_u = (protocol or "").strip().upper()
+    if protocol_thresholds_mm and any(k.strip().upper() == proto_u for k in protocol_thresholds_mm):
+        return "custom"
+    return "protocol" if proto_u in PROTOCOL_SKEW_THRESHOLDS_MM else "default"
 
 
 def resolve_coupling_threshold_mm(
@@ -166,6 +181,7 @@ class DiffPairReport:
     source: str = "rules"
     reason: str = ""
     skew_threshold_mm: float = DEFAULT_SKEW_THRESHOLD_MM
+    skew_threshold_source: str = "default"
     pos_raw_length_mm: float = 0.0
     neg_raw_length_mm: float = 0.0
     pos_stub_length_mm: float = 0.0
@@ -180,6 +196,8 @@ class DiffPairReport:
     end_to_end_skew_mm: float = 0.0
     end_to_end_status: str = ""
     coupling: DiffPairCouplingMetrics | None = None
+    semantic_confidence_level: str = "high"
+    semantic_confidence_basis: str = "确定性命名/器件引脚规则"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -190,8 +208,11 @@ class DiffPairReport:
             "neg_length_mm": round(self.neg_length_mm, 3),
             "skew_mm": round(self.skew_mm, 3),
             "skew_threshold_mm": round(self.skew_threshold_mm, 3),
+            "skew_threshold_source": self.skew_threshold_source,
             "status": self.status,
             "source": self.source,
+            "semantic_confidence_level": self.semantic_confidence_level,
+            "semantic_confidence_basis": self.semantic_confidence_basis,
             "pos_raw_length_mm": round(self.pos_raw_length_mm, 3),
             "neg_raw_length_mm": round(self.neg_raw_length_mm, 3),
             "pos_stub_length_mm": round(self.pos_stub_length_mm, 3),
@@ -222,6 +243,7 @@ class DiffPairAuditResult:
     semantic_source: str = "rules"
     notices: list[str] = field(default_factory=list)
     end_to_end_chains: list[dict[str, Any]] = field(default_factory=list)
+    semantic_adjudications: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -236,6 +258,7 @@ class DiffPairAuditResult:
             "pairs": [p.to_dict() for p in self.pairs],
             "end_to_end_chains": list(self.end_to_end_chains),
             "excluded_analog_pairs": [e.to_dict() for e in self.excluded_analog_pairs],
+            "semantic_adjudications": list(self.semantic_adjudications),
             "notices": self.notices,
         }
 
@@ -854,8 +877,22 @@ def audit_diff_pairs(
     aggregate_series: bool = False,
     endpoint: ModelEndpoint | None = None,
     timeout: int = 35,
+    multilayer_config: Any | None = None,
+    role_table: Any | None = None,
 ) -> DiffPairAuditResult:
-    """Audit differential pairs for copper-graph main-path length skew & parallel coupling."""
+    """Audit differential pairs for copper-graph main-path length skew & parallel coupling.
+
+    Phase 4 hook: the multilayer dispatch runs at this entry (keyed by
+    the role table, never by inferred layer count). On the legacy 2-layer
+    route the dispatch records nothing and the audit is unchanged; on
+    multilayer / unsupported / unknown routes a dispatch note is appended
+    to `notices`. No multilayer-specific M4 branch exists yet -- the hook
+    is the routing decision, recorded for the branches to come.
+    """
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
+        pcb, config=multilayer_config, role_table=role_table
+    )
+    _dnote = dispatch_note(_mdispatch)
     segs_by_net = _collect_copper_segments_by_net(pcb)
     rule_pairs = _find_diff_pairs_by_rules(pcb.nets)
 
@@ -868,7 +905,7 @@ def audit_diff_pairs(
     excluded_keys = {frozenset((e.pos_net, e.neg_net)) for e in (sem.excluded_analog_pairs if sem else [])}
 
     # Build deduplicated candidate list: (protocol, pos_net, neg_net, source, reason)
-    final_entries: list[tuple[str, str, str, str, str]] = []
+    final_entries: list[tuple[str, str, str, str, str, str, str]] = []
     seen_keys: set[frozenset[str]] = set()
 
     for proto, p, n in rule_pairs:
@@ -876,7 +913,7 @@ def audit_diff_pairs(
         if key in excluded_keys or key in seen_keys:
             continue
         seen_keys.add(key)
-        final_entries.append((proto, p, n, "rules", ""))
+        final_entries.append((proto, p, n, "rules", "", "high", "确定性命名规则"))
 
     if sem is not None:
         for sp in sem.implicit_pairs:
@@ -884,13 +921,13 @@ def audit_diff_pairs(
             if key in excluded_keys or key in seen_keys:
                 continue
             seen_keys.add(key)
-            final_entries.append((sp.protocol, sp.pos_net, sp.neg_net, sp.source, sp.reason))
+            final_entries.append((sp.protocol, sp.pos_net, sp.neg_net, sp.source, sp.reason, sp.confidence_level, sp.confidence_basis))
 
     for proto, p, n in (extra_pairs or []):
         key = frozenset((p, n))
         if key not in seen_keys:
             seen_keys.add(key)
-            final_entries.append((proto, p, n, "manual", "用户显式指定差分对"))
+            final_entries.append((proto, p, n, "manual", "用户显式指定差分对", "high", "人工指定"))
 
     path_cache: dict[str, _NetPathSummary] = {}
 
@@ -905,7 +942,7 @@ def audit_diff_pairs(
     end_to_end_chains: list[dict[str, Any]] = []
     emitted_chain_keys: set[frozenset[str]] = set()
 
-    for proto, pos_net, neg_net, source, reason in final_entries:
+    for proto, pos_net, neg_net, source, reason, sem_level, sem_basis in final_entries:
         threshold_mm = resolve_skew_threshold_mm(proto, warn_skew_mm, protocol_thresholds_mm)
         p_chain, n_chain, series_comps = _trace_series_chain(pos_net, neg_net, res_hops)
         chain_sig = frozenset(p_chain + n_chain)
@@ -942,6 +979,7 @@ def audit_diff_pairs(
                     "end_to_end_neg_length_mm": round(e2e_neg_mm, 3),
                     "end_to_end_skew_mm": round(e2e_skew_mm, 3),
                     "skew_threshold_mm": round(threshold_mm, 3),
+                    "skew_threshold_source": skew_threshold_source(proto, warn_skew_mm, protocol_thresholds_mm),
                     "status": e2e_status,
                 }
             )
@@ -996,6 +1034,7 @@ def audit_diff_pairs(
                 source=source,
                 reason=reason,
                 skew_threshold_mm=threshold_mm,
+                skew_threshold_source=skew_threshold_source(proto, warn_skew_mm, protocol_thresholds_mm),
                 pos_raw_length_mm=raw_p,
                 neg_raw_length_mm=raw_n,
                 pos_stub_length_mm=stub_p,
@@ -1010,6 +1049,8 @@ def audit_diff_pairs(
                 end_to_end_skew_mm=e2e_skew_mm if series_comps else skew,
                 end_to_end_status=e2e_status if series_comps else status,
                 coupling=coupling,
+                semantic_confidence_level=sem_level,
+                semantic_confidence_basis=sem_basis,
             )
         )
 
@@ -1017,8 +1058,9 @@ def audit_diff_pairs(
         pairs=reports,
         excluded_analog_pairs=list(sem.excluded_analog_pairs) if sem else [],
         semantic_source=sem.source if sem else "rules",
-        notices=list(sem.notices) if sem else [],
+        notices=(list(sem.notices) if sem else []) + ([_dnote] if _dnote is not None else []),
         end_to_end_chains=end_to_end_chains,
+        semantic_adjudications=list(sem.adjudications) if sem else [],
     )
 
 

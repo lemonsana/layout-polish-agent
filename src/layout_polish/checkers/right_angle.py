@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,7 @@ class CornerIssue:
     severity: str  # "ACUTE" (<82°) or "RIGHT_ANGLE" (82°..95°)
     line_ids: tuple[str, str]
     is_branch: bool = False  # True when degree >= 3 (T/Y-branch acute junction, not auto-chamferable)
+    net_class: str = "signal"  # power|ground|differential|high_speed|signal
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -33,7 +35,21 @@ class CornerIssue:
             "line_ids": list(self.line_ids),
             "is_branch": self.is_branch,
             "auto_chamferable": not self.is_branch,
+            "net_class": self.net_class,
         }
+
+
+def classify_net(net_name: str) -> str:
+    u = net_name.upper()
+    if re.match(r"^(GND|AGND|DGND|PGND|VSS|0V)(?:$|_|\d)", u):
+        return "ground"
+    if re.match(r"^([+-]?(?:3V3|5V|12V|24V|1V8)|VCC|VDD|VBUS|VIN|VBAT|AVCC|AVDD|DVCC|DVDD)(?:$|_|\d)", u):
+        return "power"
+    if re.search(r"(?:_P|_N|\+|-|DP\d*|DM\d*|CAN_?H|CAN_?L|TX[+-]|RX[+-])$", u) or u.startswith(("USB_D", "ETH_", "HDMI")):
+        return "differential"
+    if re.search(r"(CLK|MCLK|BCLK|SD_?SCK|RGMII|SGMII|PCIE|LVDS)", u):
+        return "high_speed"
+    return "signal"
 
 
 def _is_on_pad_or_via(
@@ -67,9 +83,15 @@ def check_right_angles(
     # Map (layer_id, net_name, vertex_key) -> list of (TrackSegment, outgoing_dx, outgoing_dy, vx, vy)
     vertex_map: dict[tuple[int, str, tuple[int, int]], list[tuple[TrackSegment, float, float, float, float]]] = {}
 
+    seen_geometry: set[tuple[Any, ...]] = set()
     for seg in pcb.tracks:
         if not seg.net_name or seg.length < min_seg_mil:
             continue
+        geom = (seg.layer_id, seg.net_name,
+                tuple(sorted((_pt_key(seg.x1, seg.y1), _pt_key(seg.x2, seg.y2)))))
+        if geom in seen_geometry:
+            continue  # duplicate copper segment: one physical corner, not two
+        seen_geometry.add(geom)
         dx = seg.x2 - seg.x1
         dy = seg.y2 - seg.y1
         k1 = (seg.layer_id, seg.net_name, _pt_key(seg.x1, seg.y1))
@@ -80,6 +102,16 @@ def check_right_angles(
     all_pads: list[PadWorld] = [p for c in pcb.components.values() for p in c.pads] if ignore_pad_via_hubs else []
     issues: list[CornerIssue] = []
     seen_pairs: set[tuple[str, str]] = set()
+    seen_vertex_angle: set[tuple[int, str, tuple[int, int], str, int]] = set()
+    pour_index_by_layer: dict[int, Any] = {}
+
+    def _in_same_net_pour(layer_id: int, net_name: str, x: float, y: float) -> bool:
+        if not any(p.layer_id == layer_id and p.net_name == net_name for p in pcb.pours):
+            return False
+        if layer_id not in pour_index_by_layer:
+            from layout_polish.checkers.copper_index import CopperLayerIndex
+            pour_index_by_layer[layer_id] = CopperLayerIndex(pcb, layer_id)
+        return pour_index_by_layer[layer_id].net_at_point(x, y) == net_name
 
     for (layer_id, net_name, _vk), entries in vertex_map.items():
         # Skip T-junctions / star pads (degree >= 3) from pure right-angle bend warnings
@@ -90,6 +122,8 @@ def check_right_angles(
         vx0, vy0 = entries[0][3], entries[0][4]
         if ignore_pad_via_hubs and _is_on_pad_or_via(vx0, vy0, layer_id, all_pads, pcb.vias):
             continue
+        if _in_same_net_pour(layer_id, net_name, vx0, vy0):
+            continue  # corner enclosed in same-net pour copper is not a trace bend
         is_tee = n >= 3
         for i in range(n):
             seg_a, ax, ay, vx, vy = entries[i]
@@ -108,7 +142,12 @@ def check_right_angles(
                     continue
                 cos_val = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
                 angle = math.degrees(math.acos(cos_val))
+                vkey = (layer_id, net_name, _pt_key(vx, vy),
+                        "ACUTE" if angle < 82.0 else "RIGHT_ANGLE", round(angle))
                 if angle < 82.0:
+                    if vkey in seen_vertex_angle:
+                        continue
+                    seen_vertex_angle.add(vkey)
                     seen_pairs.add(pair_key)
                     issues.append(
                         CornerIssue(
@@ -120,9 +159,13 @@ def check_right_angles(
                             severity="ACUTE",
                             line_ids=pair_key,
                             is_branch=is_tee,
+                            net_class=classify_net(net_name),
                         )
                     )
                 elif not is_tee and 82.0 <= angle <= 95.0:
+                    if vkey in seen_vertex_angle:
+                        continue
+                    seen_vertex_angle.add(vkey)
                     seen_pairs.add(pair_key)
                     issues.append(
                         CornerIssue(
@@ -134,6 +177,7 @@ def check_right_angles(
                             severity="RIGHT_ANGLE",
                             line_ids=pair_key,
                             is_branch=False,
+                            net_class=classify_net(net_name),
                         )
                     )
 

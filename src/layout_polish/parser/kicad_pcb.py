@@ -136,6 +136,49 @@ class KicadParseReport:
     unconverted_nested: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
+    def loss_report(self) -> dict[str, Any]:
+        """Structured parse loss (P2-4): what was not converted, how
+        much, which checkers it can affect, and whether it is critical
+        (copper objects whose absence can change conclusions)."""
+        critical_kinds = {
+            "arc_track_not_converted", "pad_missing_geometry",
+            "segment_missing_geometry", "segment_unknown_layer",
+            "segment_missing_net", "via_missing_geometry",
+            "via_missing_layers", "via_unknown_layers", "via_missing_net",
+            "zone_missing_net_or_layer", "zone_bad_outline",
+            "zone_without_filled_polygon", "footprint_missing_at",
+        }
+        module_map = {
+            "arc_track_not_converted": ["M2", "M4", "M5"],
+            "pad_missing_geometry": ["M3", "M5"],
+            "custom_pad_primitives_not_converted": ["M3", "M5"],
+        }
+        entries = []
+        critical_total = 0
+        for kind, count in sorted(self.skipped.items()):
+            critical = kind in critical_kinds
+            if critical:
+                critical_total += count
+            entries.append({
+                "kind": kind, "count": count, "critical": critical,
+                "affected_modules": module_map.get(
+                    kind, ["M2", "M3", "M4", "M5"] if critical else []),
+            })
+        for kind, count in sorted(self.unparsed_top_level.items()):
+            entries.append({"kind": f"unparsed_top_level:{kind}", "count": count,
+                            "critical": False, "affected_modules": []})
+        converted_copper = sum(self.converted.get(k, 0)
+                               for k in ("segments", "vias", "zones", "pads"))
+        denom = converted_copper + critical_total
+        return {
+            "source": "kicad",
+            "entries": entries,
+            "critical_loss_count": critical_total,
+            "converted_copper_objects": converted_copper,
+            "parse_coverage_pct": round(100.0 * converted_copper / denom, 2) if denom else 100.0,
+            "warnings": list(self.warnings),
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "source_name": self.source_name,
@@ -151,6 +194,7 @@ class KicadParseReport:
             "unparsed_top_level": dict(self.unparsed_top_level),
             "unconverted_nested": dict(self.unconverted_nested),
             "warnings": list(self.warnings),
+            "loss_report": self.loss_report(),
         }
 
 
@@ -714,6 +758,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
         layers=layers_table,
         active_copper_layers=ordered_copper,
         stackup=stackup,
+        parse_loss=report.loss_report(),
     )
     return model, report
 
