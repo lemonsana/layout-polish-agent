@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
 from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
 from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
-from layout_polish.checkers.power_graph import MIL_TO_MM
+from layout_polish.checkers.power_graph import MIL_TO_MM, POWER_NET_RE
 from layout_polish.checkers.power_plane import (
     DomainMixingIssue,
     GroundIssue,
@@ -338,7 +338,13 @@ def check_ground_system(
     semantics = infer_domain_semantics(pcb, schematic, endpoint=endpoint, timeout=timeout)
     high_speed_nets = set(diff_pair_nets or set())
     for net in pcb.nets:
-        if re.match(r"^(?:USB|DP\d*|DM\d*|CAN[HL_]|485_|ETH_|TX[+-]|RX[+-])", net, re.I):
+        # Power rails (USB1_VBUS_FUSED, VBUS1, +5V...) match the ^USB
+        # prefix but are DC power, not high-speed signals.
+        if (
+            not POWER_NET_RE.match(net)
+            and "VBUS" not in net.upper()
+            and re.match(r"^(?:USB|DP\d*|DM\d*|CAN[HL_]|485_|ETH_|TX[+-]|RX[+-])", net, re.I)
+        ):
             high_speed_nets.add(net)
 
     # 4. Audit DCDC/LDO power modules

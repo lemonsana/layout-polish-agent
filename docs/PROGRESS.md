@@ -367,3 +367,18 @@
 - `agent/ablation.py` + `scripts/run_ablation.py` 适配今天代码：接 egress manifest 门禁（非本地未授权零请求、不写报告，`--allow-cloud-egress` 显式授权）；`response_format` 参数丢弃（main 唯一网络出口无此参）。
 - `eval_tasks.py` 仅取 analog_nets 护栏提示词增量。
 - 丢弃记录：`multi_model_eval.{md,json}` 分支版（预设 12→10 倒退、Gemini 0/8 为网络 502 故障跑、DeepSeek 8/8 与 main 已登记口径冲突，main 版保留）；`llm_client.py` 分支全部改动（早于 egress 门禁：dedicated key env / NO_PROXY 改写 / response_format 降级重试均不移植）；`eval_matrix.py` 分支改动（`--all-presets` 依赖被丢的 llm_client 件，且报告模板含 `.env` 明文命令示例，不取）。
+
+## 分支集成 Stage 2(b)（2026-12-12 · 4 类误报修复 hunk 级移植，本地提交未推送）
+
+- Stage 2(a) 验证：`92c1b1d` 全量 826 测试 OK（skipped=17），三 gate 过。
+- 四修复在 main 均不存在（非已演进），全部移植到今天代码，保留 A/B/C/D 与 dedupe 语义，无阈值改动：
+  1. 反焊盘洞（`split_plane_audit._is_via_antipad_void`：gap≤1.8mm + 过孔/通孔焊盘 + 两侧 28/44mil 同网铜连续才豁免；2.54mm 真槽缝保留）+ 同域直流电源轨（GENERAL+POWER_NET_RE，适配补 `VBUS` 子串判据与 ground_plane 对齐）不报跨分割。
+  2. 逻辑门/负载开关误报 DCDC（`_REGULATOR_EXCLUDE_RE` 增 SN74/74HC/74LVC/CD74/TPS229/AP228/RT974 + 「负载开关/逻辑门」描述词）；附带 LDO 位号召回（`LDO\d+` 位号 + 无型号文本）。
+  3. VBUS/电源轨误归 HIGH_SPEED（`ground_plane` 过滤 POWER_NET_RE 与含 VBUS 网络）。
+  4. 晶振差分误配（XTAL/OSC/X\d* 前缀屏蔽）+ GPIO/SCL/SDA/UART/BOOT/RST/EN 数字网归类 + analog_nets 电源网护栏（提示词 + `_NON_ANALOG_POWER_NET_RE` 拒绝，保留今天 adjudication 结构）。
+- 真板数字前后（引擎直查 `check_ground_system`，非报告截断 25 条口径；前=92c1b1d，后=本批）：
+  stm32 跨分割 48→40（ERROR 18→15）；current 54→46（14→13）；usb_hub 70→51（29→23）；
+  RA6E2 PCB1 22→20（4→3，3V3 电源轨误报消除）且电源模块 0→LDO1(LDO) 检出。
+  M4 差分对四板不变。减少项均为电源轨/反焊盘误报，未见真信号跨分割被吞（槽缝单测护栏）。
+- 测试：`tests/test_official_boards_and_ablation.py` 适配版 8 项（删 eprj3_example 入仓断言与 llm_client 硬化测试，新增逻辑门/负载开关与 VBUS 轨两项）。
+- 钉住数字更新（同批）：林海主控 findings 76→68、电源板 12→10、电源板 m5_issues 7→5、USB 跨分割 70→51；均为上述误报消除，测试注释已标注来源，非放宽检查。

@@ -18,7 +18,7 @@ class TestReviewQueue(unittest.TestCase):
         snap = services._audit_single_snapshot(pcb, project.schematic)
         overlays = _build_overlays(pcb, ground_audit=snap.ground, diff_audit=snap.diff_audit)
         splits = [o for o in overlays if o["id"].startswith("M5-split-")]
-        self.assertGreater(len(snap.ground.split_crossings), 60)
+        self.assertEqual(len(snap.ground.split_crossings), 51)  # Stage2b: 70 -19 电源轨/VBUS/反焊盘误报
         self.assertEqual(len(splits), len(snap.ground.split_crossings))
         for item, crossing in zip(splits, snap.ground.split_crossings):
             self.assertEqual(item["ref_layer_id"], crossing.ref_layer_id)

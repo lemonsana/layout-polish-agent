@@ -295,6 +295,11 @@ def _find_diff_pairs_by_rules(nets: list[str]) -> list[tuple[str, str, str]]:
                 # Avoid matching "+3V3" or "+5V"
                 if pos_suf == "+" and not prefix:
                     continue
+                # Crystal nets (XTAL_P/N, OSC_P/N, X1_P/N) are not diff pairs.
+                if proto == "HIGH_SPEED" and (
+                    "XTAL" in upper or "OSC" in upper or re.match(r"^X\d*$", prefix, re.I)
+                ):
+                    continue
                 cand = prefix + neg_suf
                 for target in net_set:
                     if target != n and target not in used and target.upper() == cand.upper():

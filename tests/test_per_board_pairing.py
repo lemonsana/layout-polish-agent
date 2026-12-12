@@ -119,7 +119,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         LDO and its 0.0% L15 ref-layer ERROR surface."""
         payload = services.list_findings(self.manifest)
         main = _board(payload, MAIN_TITLE)
-        self.assertEqual(main["total"], 76)  # Batch B dedupe 73 + Batch E P2-2 FAR_CAP逐电容拆分 +3
+        self.assertEqual(main["total"], 68)  # 76 -8 Stage2b 电源轨/反焊盘跨分割误报消除
         lows = _m5_low_ref(main)
         anchors = {f["finding_id"].split(":")[2] for f in lows}
         self.assertNotIn("U4", anchors)
@@ -141,7 +141,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         buck too (28.4% ERROR) -- never an LDO."""
         payload = services.list_findings(self.manifest)
         power = _board(payload, POWER_TITLE)
-        self.assertEqual(power["total"], 12)  # Batch B P1-2 M5 dedupe
+        self.assertEqual(power["total"], 10)  # 12 -2 Stage2b 电源轨/反焊盘误报消除
         lows = {f["finding_id"].split(":")[2]: f for f in _m5_low_ref(power)}
         self.assertEqual(set(lows), {"U1", "U4"})
         self.assertIn("DCDC 芯片 U1", lows["U1"]["detail"])
@@ -361,7 +361,7 @@ class TestRunReportPairingLinhai(unittest.TestCase):
         by_title = {b["board_title"]: b for b in payload["boards"]}
         power = by_title[POWER_TITLE]
         self.assertEqual(power["before_metrics"]["m5_power_modules"], 5)
-        self.assertEqual(power["before_metrics"]["m5_issues"], 7)
+        self.assertEqual(power["before_metrics"]["m5_issues"], 5)  # 7 -2 Stage2b 误报消除
 
 
 if __name__ == "__main__":

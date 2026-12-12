@@ -9,9 +9,53 @@ from layout_polish.checkers.copper_index import (
     find_reference_layer,
     stitch_net_tracks_to_polylines,
 )
-from layout_polish.checkers.power_graph import MIL_TO_MM
+from layout_polish.checkers.power_graph import MIL_TO_MM, POWER_NET_RE
 from layout_polish.checkers.power_plane_models import SplitPlaneCrossing
 from layout_polish.parser.eprj3_loader import PcbModel
+
+
+def _is_via_antipad_void(
+    pcb: PcbModel,
+    ref_idx: CopperLayerIndex,
+    same_net: str,
+    start_pt: tuple[float, float],
+    end_pt: tuple[float, float],
+    gap_mm: float,
+) -> bool:
+    """True when a small same-net reference void is merely a via/TH antipad.
+
+    Real plane splits/slots break copper laterally across the trace's
+    perpendicular flanks or exceed 1.8 mm; a localized antipad keeps
+    continuous same-net copper on both flanks beside the cutout and has
+    a via or through-hole pad (layer 12) at the void.
+    """
+    if gap_mm > 1.8:
+        return False
+    dx = end_pt[0] - start_pt[0]
+    dy = end_pt[1] - start_pt[1]
+    gap_mil = math.hypot(dx, dy)
+    if gap_mil < 1e-6:
+        return False
+    mx = 0.5 * (start_pt[0] + end_pt[0])
+    my = 0.5 * (start_pt[1] + end_pt[1])
+    search_r = gap_mil * 0.65 + 22.0
+    has_hole = any(math.hypot(v.x - mx, v.y - my) <= search_r for v in pcb.vias)
+    if not has_hole:
+        has_hole = any(
+            pad.layer_id == 12 and math.hypot(pad.x - mx, pad.y - my) <= search_r
+            for comp in pcb.components.values()
+            for pad in comp.pads
+        )
+    if not has_hole:
+        return False
+    nx = -dy / gap_mil
+    ny = dx / gap_mil
+    for dist_mil in (28.0, 44.0):
+        left_net = ref_idx.net_at_point(mx + nx * dist_mil, my + ny * dist_mil)
+        right_net = ref_idx.net_at_point(mx - nx * dist_mil, my - ny * dist_mil)
+        if left_net == same_net and right_net == same_net:
+            return True
+    return False
 
 
 def _classify_signal(
@@ -132,6 +176,17 @@ def audit_split_plane_crossings(
                             )
                         )
                     else:
+                        # Same-domain DC power rails are not signal return
+                        # paths; crossing a same-net void is not a split FP.
+                        if sig_cls == "GENERAL" and (POWER_NET_RE.match(net_name) or "VBUS" in net_name.upper()):
+                            i += 2
+                            continue
+                        if _is_via_antipad_void(
+                            pcb, ref_idx, cur.net_name,
+                            void_run.start_pt, void_run.end_pt, gap_mm,
+                        ):
+                            i += 2
+                            continue
                         min_gap = (
                             0.45
                             if sig_cls in ("SWITCHING", "HIGH_SPEED")
