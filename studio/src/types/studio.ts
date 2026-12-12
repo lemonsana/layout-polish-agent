@@ -161,6 +161,11 @@ export interface OverlayItem {
   designator?: string;
   layer_id?: number | null;
   auto_chamferable?: boolean;
+  ref_layer_id?: number;
+  signal_class?: string;
+  from_ground?: string;
+  to_ground?: string | null;
+  gap_mm?: number;
   alert_class?: "A" | "B" | "C" | "D";
   confidence?: { level: string; basis: string; source: string };
   evidence?: Record<string, unknown>;
@@ -256,6 +261,7 @@ export interface BoardAudit {
     pos_length_mm: number;
     neg_length_mm: number;
     skew_mm: number;
+    coupling?: { coupling_status: string };
     status: string;
     source: string;
   }>;

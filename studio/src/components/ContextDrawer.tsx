@@ -21,6 +21,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { evidenceFor, groupCrossings } from "../review";
 import type {
   ApplyResponse,
   BoardAudit,
@@ -282,6 +283,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
+  const [groupSplits, setGroupSplits] = useState(true);
   const [alertClassFilter, setAlertClassFilter] = useState<"ALL" | "A" | "B" | "C" | "D">("ALL");
 
   // Optimize parameters
@@ -318,6 +320,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
       return true;
     });
   }, [overlays, activeModule, severityFilter, alertClassFilter]);
+  const reviewGroups = useMemo(() => groupSplits ? groupCrossings(filteredOverlays)
+    : filteredOverlays.map((item) => [item]), [groupSplits, filteredOverlays]);
+
+  const locateEvidence = (item: OverlayItem) => {
+    if (!layers.overlays) onChangeLayers({ ...layers, overlays: true });
+    if (activeModule !== "ALL" && activeModule !== item.module) onChangeActiveModule(item.module);
+    onSelectOverlay(item);
+  };
 
   const handleAddPath = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -384,14 +394,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const m1 = audit?.M1_silkscreen_audit;
   const m2 = audit?.M2_right_acute_angles;
   const m3 = audit?.M3_decoupling_audit;
-  const m4 = audit?.M4_diff_pair_audit;
+  const diffWarnings = audit?.M4_diff_pairs.filter((d) => d.status !== "OK" || d.coupling?.coupling_status === "WARN").length;
   const m5 = audit?.M5_ground_system;
 
   const cards: Array<{ id: ModuleId; label: string; value: string; warn: boolean }> = [
     { id: "M1", label: "丝印", value: m1 ? `${m1.total_conflict_count}` : "-", warn: Boolean(m1 && m1.total_conflict_count > 0) },
     { id: "M2", label: "拐角", value: m2 ? `${m2.total}` : "-", warn: Boolean(m2 && m2.total > 0) },
     { id: "M3", label: "去耦", value: m3 ? `${m3.issue_count}` : "-", warn: Boolean(m3 && m3.issue_count > 0) },
-    { id: "M4", label: "差分", value: m4 ? `${m4.warn_count}` : "-", warn: Boolean(m4 && m4.warn_count > 0) },
+    { id: "M4", label: "差分", value: String(diffWarnings ?? "-"), warn: Boolean(diffWarnings) },
     { id: "M5", label: "地网", value: m5 ? `${m5.issue_count}` : "-", warn: Boolean(m5 && m5.issue_count > 0) },
   ];
 
@@ -590,7 +600,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 M1–M5 工程体检
               </span>
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                {filteredOverlays.length} 项
+                {groupSplits && `${reviewGroups.length} 组 · `}{filteredOverlays.length} 项
               </span>
             </div>
             <div className="grid grid-cols-5 gap-1">
@@ -657,6 +667,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             </div>
           </div>
 
+          {(activeModule === "ALL" || activeModule === "M5") && Boolean(m5?.split_crossing_count) && (
+            <label className="flex items-center gap-2 px-3 pt-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+              <input type="checkbox" checked={groupSplits} onChange={(e) => setGroupSplits(e.target.checked)} />
+              合并同网络、同层的跨缝点
+            </label>
+          )}
           <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
             {filteredOverlays.length === 0 ? (
               <div className="flex h-40 flex-col items-center justify-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -664,13 +680,35 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 <span>当前范围无告警</span>
               </div>
             ) : (
-              filteredOverlays.map((ov) => {
+              reviewGroups.map((group) => {
+                const ov = group[0];
+                if (group.length > 1) {
+                  return (
+                    <details key={ov.id} className="border-b border-black/10 py-1 dark:border-white/10">
+                      <summary className="cursor-pointer break-words p-2 text-xs leading-relaxed">
+                        <strong>{ov.net}</strong> · L{ov.layer_id} 参考 L{ov.ref_layer_id} · {group.length} 处跨缝
+                        <div className="pl-3 text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {ov.from_ground} → {ov.to_ground || "空洞"} · 最大缝宽 {Math.max(...group.map((o) => o.gap_mm ?? 0))} mm
+                        </div>
+                      </summary>
+                      {group.map((item) => (
+                        <button key={item.id} type="button" onClick={() => locateEvidence(item)}
+                          aria-pressed={selectedOverlay?.id === item.id}
+                          className="w-full rounded-md p-2 text-left text-[11px] leading-relaxed hover:bg-black/5 aria-pressed:bg-amber-400/15 dark:hover:bg-white/10">
+                          <Crosshair className="mr-1 inline h-3 w-3" />{item.x}, {item.y} mil · {item.gap_mm} mm · {item.alert_class} 类
+                          <div className="break-words text-zinc-500 dark:text-zinc-400">{item.detail}</div>
+                        </button>
+                      ))}
+                      <p className="px-2 pb-2 text-[10px] text-zinc-500">{ov.limitations?.join("；")}</p>
+                    </details>
+                  );
+                }
                 const selected = selectedOverlay?.id === ov.id;
                 return (
                   <button
                     key={ov.id}
                     type="button"
-                    onClick={() => onSelectOverlay(ov)}
+                    onClick={() => locateEvidence(ov)}
                     className={`w-full rounded-xl border p-2.5 text-left transition ${
                       selected
                         ? "border-zinc-900 bg-black/[0.08] dark:border-zinc-300 dark:bg-white/[0.11]"
@@ -1212,7 +1250,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
 
           <div className="space-y-2">
             <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              引擎自动整改优先级
+              整改顺序 · {recommendations.length} 项建议
             </div>
             {recommendations.length === 0 ? (
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -1228,6 +1266,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     ? rec.action
                     : `${rec.module} 整改建议`);
                 const buttonLabel = actionObj?.button_label;
+                const evidence = evidenceFor(rec, overlays);
 
                 return (
                   <div
@@ -1236,7 +1275,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   >
                     <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400">
                       <span className="font-semibold">
-                        {rec.priority} · {rec.module}
+                        {rec.priority} · {rec.priority === "P0" ? "优先核查" : rec.priority === "P1" ? "风险复核" : "后续处理"} · {rec.module}
                       </span>
                       {rec.mode && (
                         <span className="rounded bg-black/[0.06] px-1.5 py-0.5 text-[9px] uppercase dark:bg-white/[0.08]">
@@ -1250,6 +1289,22 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
                       {rec.reason}
                     </div>
+                    {evidence.length > 0 && (
+                      <details className="mt-1.5 border-t border-black/10 pt-1.5 dark:border-white/10">
+                        <summary className="cursor-pointer text-[11px] font-medium">相关证据 · {evidence.length} 项</summary>
+                        <div className="mt-1 max-h-48 overflow-y-auto">
+                          {evidence.map((item) => (
+                            <button key={item.id} type="button" disabled={item.x == null || item.y == null || busy}
+                              onClick={() => locateEvidence(item)} aria-pressed={selectedOverlay?.id === item.id}
+                              className="block w-full break-words rounded-md px-1 py-1.5 text-left text-[11px] hover:bg-black/5 aria-pressed:bg-amber-400/15 dark:hover:bg-white/10">
+                              {item.x == null || item.y == null ? "无坐标 · " : <LocateFixed className="mr-1 inline h-3 w-3" />}
+                              {item.title}
+                              <div className="mt-0.5 text-zinc-500 dark:text-zinc-400">{item.detail}</div>
+                            </button>
+                          ))}
+                        </div>
+                      </details>
+                    )}
                     {actionObj && buttonLabel && (
                       <button
                         type="button"

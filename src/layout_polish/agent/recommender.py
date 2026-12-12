@@ -53,7 +53,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "fix_m1_silkscreen",
                 "module": "M1",
-                "priority": "P0" if silk_conflicts > 0 else "P1",
+                "priority": "P1" if silk.get("pad_overlap_count") or silk.get("out_of_board_count") else "P2",
                 "mode": "auto",
                 "title": (
                     f"自动重排丝印，消除 {silk_conflicts} 处空间冲突"
@@ -93,7 +93,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "fix_m2_chamfer",
                 "module": "M2",
-                "priority": "P0" if include_acute else "P1",
+                "priority": "P2",
                 "mode": "auto",
                 "title": title,
                 "reason": reason,
@@ -111,7 +111,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "advise_m2_angles",
                 "module": "M2",
-                "priority": "P1",
+                "priority": "P2",
                 "mode": "manual",
                 "title": f"人工复核 {branch_cnt or ang_total} 处分叉锐角（酸蚀陷阱）",
                 "reason": "当前无自由 2 线直角拐点，检出项均为 3 线以上 T/Y 型分叉锐角，不宜自动切角；建议改为 90° T 型引出或补充泪滴。",
@@ -147,15 +147,15 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
                 }
             )
         top_tags = [f"{_DECOUPLE_CN.get(k, k)} {v}" for k, v in counts.items()]
-        severe = int(counts.get("REVERSED_ORDER") or 0) + int(counts.get("MISSING_CAP") or 0)
+        disconnected = int(counts.get("UNROUTED") or 0)
         recs.append(
             {
                 "id": "advise_m3_decoupling",
                 "module": "M3",
-                "priority": "P0" if severe > 0 else "P1",
+                "priority": "P0" if disconnected else "P1",
                 "mode": "manual",
                 "title": f"整改 {dec_cnt} 处芯片去耦电容布局与走线拓扑",
-                "reason": "发现 " + " · ".join(top_tags) + "；需在 PCB 中调整电源走线顺序或就近补打地过孔。",
+                "reason": ("先核查未布线的供电支路。" if disconnected else "核对器件手册与实际供电路径。") + " · ".join(top_tags),
                 "action": {
                     "kind": "advise",
                     "focus": "M3",
@@ -173,7 +173,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "advise_m4_diff_pair",
                 "module": "M4",
-                "priority": "P0",
+                "priority": "P1",
                 "mode": "manual",
                 "title": f"调整 {len(bad_diffs)} 组差分对等长（最多超出阈值 {skew - limit:g} mm）",
                 "reason": f"{worst['pos_net']}/{worst['neg_net']} 长度差 {skew:g} mm，阈值 {limit:g} mm，建议复核短线补偿空间。",
@@ -198,10 +198,22 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             "action": {"kind": "advise", "focus": "M4", "button_label": "生成布线建议"},
         })
 
+    coupling = [d for d in diffs if (d.get("coupling") or {}).get("coupling_status") == "WARN"]
+    if coupling:
+        recs.append({
+            "id": "advise_m4_coupling",
+            "module": "M4",
+            "priority": "P1",
+            "mode": "manual",
+            "title": f"复核 {len(coupling)} 组差分对的并行耦合",
+            "reason": "、".join(f"{d['pos_net']}/{d['neg_net']}" for d in coupling) + " 存在间距或并行度风险，未做 SI 仿真。",
+            "action": {"kind": "advise", "focus": "M4", "button_label": "查看差分整改建议"},
+        })
+
     # 5. M5 Ground system, power return-plane, split-plane crossing & domain mixing
     gnd_warnings = gnd.get("warnings") or []
     gnd_issues = gnd.get("issues") or []
-    gnd_errors = int(gnd.get("error_count") or 0)
+    broken_return = any(i.get("code") == "RETURN_PATH_BROKEN" for i in gnd_issues)
     if gnd_issues or gnd_warnings:
         m5_summary_parts = []
         if gnd.get("power_module_count"):
@@ -215,7 +227,7 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             {
                 "id": "advise_m5_ground",
                 "module": "M5",
-                "priority": "P0" if gnd_errors > 0 else "P1",
+                "priority": "P0" if broken_return else "P1",
                 "mode": "manual",
                 "title": (
                     f"处理 {len(gnd_issues) or len(gnd_warnings)} 项地回流平面、跨分割与电源/模拟分区问题"
@@ -250,7 +262,9 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
             }
         )
 
-    return recs
+    # Review order is independent of confidence and never authorizes a write.
+    order = {"M4": 0, "M5": 1, "M3": 2, "M1": 3, "M2": 4, "CLI": 5}
+    return sorted(recs, key=lambda r: (r["priority"], order[r["module"]], r["mode"]))
 
 
 def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str, list[str], dict[str, Any]]:
@@ -308,22 +322,24 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
         return "去耦电容拓扑整改方案", steps, {"counts_by_type": dec.get("counts_by_type"), "samples": samples[:10]}
 
     if focus_u == "M4":
-        diffs = [d for d in (board.get("M4_diff_pairs") or []) if d.get("status") != "OK"]
+        diffs = [d for d in (board.get("M4_diff_pairs") or []) if d.get("status") != "OK"
+                 or (d.get("coupling") or {}).get("coupling_status") == "WARN"]
         steps = []
         for d in diffs:
-            pos_l = float(d.get("pos_length_mm") or 0.0)
-            neg_l = float(d.get("neg_length_mm") or 0.0)
-            shorter = d.get("pos_net") if pos_l < neg_l else d.get("neg_net")
+            nets = f"{d['pos_net']}/{d['neg_net']}"
             if d.get("status") == "UNROUTED":
                 steps.append(f"【未布线】{d.get('pos_net')} / {d.get('neg_net')}：请成对平行布线，保持等距并尽量减少换层。")
-            else:
+            elif d.get("status") == "WARN":
+                skew, limit = d["skew_mm"], d["skew_threshold_mm"]
                 steps.append(
-                    f"【线长超差 {d.get('skew_mm')}mm】{d.get('pos_net')}（{pos_l}mm）/ {d.get('neg_net')}（{neg_l}mm）："
-                    f"在较短的 {shorter} 上靠近失配端增加约 {d.get('skew_mm')}mm 的蛇形绕线（幅度 ≥ 3 倍线宽），使长度差控制在 2mm 以内。"
+                    f"【线长超差】{nets} 长度差 {skew:g} mm，阈值 {limit:g} mm，超出 {skew - limit:g} mm。"
+                    "核对接口时序要求，再评估短线补偿空间。"
                 )
+            if (d.get("coupling") or {}).get("coupling_status") == "WARN":
+                steps.append(f"【耦合风险】{nets}：复核分叉位置、走线间距和并行长度。等长不能替代耦合检查。")
         if not steps:
-            steps.append("当前所有已识别差分对均满足等长要求。")
-        return "差分对等长整改方案", steps, {"diff_pairs": diffs}
+            steps.append("已识别差分对未检出线长或耦合告警。" if board.get("M4_diff_pairs") else "未识别到差分对，无法判断等长与耦合。")
+        return "差分对连通、等长与耦合整改方案", steps, {"diff_pairs": diffs}
 
     if focus_u == "M5":
         gnd = board.get("M5_ground_system") or {}

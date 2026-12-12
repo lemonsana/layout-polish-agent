@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **最新交接（2026-12-12 · 整改队列，已暂停）**：GitHub `main` 已推至 `2a6fb03`，Windows / Ubuntu [CI 均通过](https://github.com/lemonsana/layout-polish-agent/actions/runs/48941517285)。后续整改队列仅在 `codex/release-ready` 本地提交，未发布。继续时请使用此工作树，不覆盖原工作区。`agent/recommender.py` 按风险排序、按差分对阈值给建议，单列耦合告警；`studio/geometry.py` 保留全部跨缝点，`studio/src/review.ts`、`ContextDrawer.tsx`、类型与构建产物支持分组和证据定位。`tests/test_review_queue.py` 与 `tests/test_real_boards.py` 覆盖回归，离线 811 项中 738 通过、73 跳过，前端构建和新鲜度检查通过。尚未做 GUI 联动复测，旧便携包不含本轮功能。等用户更新后再继续。
+
 > **2026-12-12 交付复核**　基于远程 `9dcdfce` 恢复 13 个补丁，树哈希 `23b3c91bd8a14d5023b2f8047e765d1e12a41874`。Windows 交付修复和 M4 建议修正已在 `codex/release-ready` 提交，运行时基线 `748d4b6`。本轮未发布 GitHub Release。下方日期较早的记录仅供追溯。
 
 > **当前状态（2026-12-11，Batch E 收口）**：MCP 工具 18 个；模型预设以代码为准共 **10 家**（已实测 2 家，其余 8 家未实测，多模型复测延期约一个月）——下文历史条目中「12 家预设」是当时记录、已被核实更正，勿当现状引用。兼容矩阵：`lceda-pro` 声称最低 V4.1.70，实机验证 V4.1.123/V4.1.128。6/8 层为 KiCad 离线首跑、无人工真值。声称—证据对照见 [CLAIMS.md](./CLAIMS.md)，证据包见 [../evidence/README.md](../evidence/README.md)。历史条目保留原样以便追溯，不回写。

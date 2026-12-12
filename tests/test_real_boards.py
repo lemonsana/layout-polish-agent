@@ -130,10 +130,10 @@ class TestRealEprj3Boards(unittest.TestCase):
             dict(status="UNROUTED", pos_net="C+", neg_net="C-", skew_mm=15, skew_threshold_mm=2),
         ]
         recs = build_board_recommendations({"M4_diff_pairs": pairs})
-        self.assertIn("B+/B-", recs[0]["reason"])
-        self.assertIn("超出阈值 2 mm", recs[0]["title"])
-        self.assertIn("未布线", recs[1]["title"])
-        self.assertIn("C+/C-", recs[1]["reason"])
+        self.assertIn("未布线", recs[0]["title"])
+        self.assertIn("C+/C-", recs[0]["reason"])
+        self.assertIn("B+/B-", recs[1]["reason"])
+        self.assertIn("超出阈值 2 mm", recs[1]["title"])
 
     def test_case_4_invalid_project_path_error_handling(self) -> None:
         """Case 4 (Abnormal boundary): non-existent `.eprj3` path raises FileNotFoundError cleanly."""

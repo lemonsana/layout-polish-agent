@@ -181,9 +181,11 @@ def _build_overlays(
                         "module": "M4",
                         "severity": "ERROR" if pair.status == "UNROUTED" else "WARN",
                         "kind": f"DIFF_{pair.status}",
-                        "title": f"{pair.pos_net}/{pair.neg_net} ({pair.protocol}) Skew={pair.skew_mm:.3f}mm",
-                        "detail": pair.reason
-                        or f"P={pair.pos_length_mm:.2f}mm, N={pair.neg_length_mm:.2f}mm, 阈值={pair.skew_threshold_mm:.2f}mm",
+                        "title": f"{pair.pos_net}/{pair.neg_net} ({pair.protocol}) "
+                        + ("未布线" if pair.status == "UNROUTED" else f"长度差 {pair.skew_mm:.3f} mm"),
+                        "detail": ("请先确认两侧连通。" if pair.status == "UNROUTED" else
+                                   f"阈值 {pair.skew_threshold_mm:g} mm，超出 {pair.skew_mm - pair.skew_threshold_mm:.3f} mm。")
+                        + (pair.reason or ""),
                         "x": focus_x,
                         "y": focus_y,
                         "net": pair.pos_net,
@@ -212,7 +214,7 @@ def _build_overlays(
                     "layer_id": pm.layer_id,
                 }
             )
-        for idx, sc in enumerate(ground_audit.split_crossings[:60]):
+        for idx, sc in enumerate(ground_audit.split_crossings):
             overlays.append(
                 {
                     "id": f"M5-split-{idx}",
@@ -231,6 +233,11 @@ def _build_overlays(
                     ],
                     "net": sc.net_name,
                     "layer_id": sc.layer_id,
+                    "ref_layer_id": sc.ref_layer_id,
+                    "signal_class": sc.signal_class,
+                    "from_ground": sc.from_ground,
+                    "to_ground": sc.to_ground,
+                    "gap_mm": round(sc.gap_mm, 3),
                 }
             )
         for idx, dm in enumerate(ground_audit.domain_mixing[:30]):
@@ -498,7 +505,7 @@ def serialize_pcb_geometry(
     diff_nets: dict[str, str] = {}
     if diff_audit is not None:
         for pair in diff_audit.pairs:
-            tag = "WARN" if pair.status == "WARN" else "OK"
+            tag = "WARN" if pair.status != "OK" or (pair.coupling and pair.coupling.coupling_status == "WARN") else "OK"
             diff_nets[pair.pos_net] = tag
             diff_nets[pair.neg_net] = tag
 
