@@ -216,5 +216,63 @@ class TestVerificationScope(BatchCTestBase):
             self.assertIn("APPLIED_VERIFIED_LOCAL", text, rel)
 
 
+class TestPartialSuccess(BatchCTestBase):
+    def _run_with_fake_board(self, board, *, keep=False, violation=False):
+        target = self.fixable_m2(board)
+        pcb_file = load_eprj3_project(board).pcbs[0].pcb_path
+        before = hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest()
+        orig = services._run_selective_board
+
+        def fake(pcb, schematic, **kwargs):
+            # Simulate: first batch wrote, second batch failed.
+            Path(pcb.pcb_path).write_bytes(Path(pcb.pcb_path).read_bytes() + b"\n")
+            return {
+                "pcb_title": pcb.title, "ok": False,
+                "authorization_violation": violation,
+                "results": [
+                    {"finding_id": target, "status": "APPLIED_VERIFIED",
+                     "detail": "ok", "batch": "chamfer"},
+                    {"finding_id": "M1:fake", "status": "FAILED",
+                     "detail": "boom", "batch": "silkscreen"},
+                ],
+                "batches": [], "applied_actions": [],
+            }
+
+        services._run_selective_board = fake
+        try:
+            res = services.run_selective_fix(
+                board, validate=False, allow_unvalidated_write=True,
+                finding_ids=[target], request_id="txn-1",
+                keep_partial_success=keep)
+        finally:
+            services._run_selective_board = orig
+        after = hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest()
+        return res, before, after, target
+
+    def test_mid_batch_failure_rolls_back_whole_transaction(self) -> None:
+        board = self.copy_board()
+        res, before, after, target = self._run_with_fake_board(board)
+        self.assertEqual(after, before)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["transaction"]["state"], "ROLLED_BACK")
+        self.assertEqual(res["transaction"]["rolled_back"], [target])
+        self.assertEqual(res["boards"][0]["results"][0]["status"], "ROLLED_BACK")
+        self.assertTrue(res["transaction"]["manifest"][0]["backup_path"])
+
+    def test_keep_partial_only_when_declared_up_front(self) -> None:
+        board = self.copy_board()
+        res, before, after, target = self._run_with_fake_board(board, keep=True)
+        self.assertNotEqual(after, before)
+        self.assertEqual(res["transaction"]["state"], "PARTIAL_SUCCESS_KEPT")
+        self.assertEqual(res["transaction"]["applied"], [target])
+        self.assertFalse(res["ok"])
+
+    def test_authorization_violation_rolls_back(self) -> None:
+        board = self.copy_board()
+        res, before, after, _t = self._run_with_fake_board(board, violation=True)
+        self.assertEqual(after, before)
+        self.assertEqual(res["transaction"]["state"], "ROLLED_BACK")
+
+
 if __name__ == "__main__":
     unittest.main()

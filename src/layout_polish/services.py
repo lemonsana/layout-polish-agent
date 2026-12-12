@@ -253,6 +253,7 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
             "transaction_status": result.get("transaction_status"),
             "rollback_result": result.get("rollback_result"),
         },
+        "transaction": result.get("transaction"),
         "verification_scope": result.get("verification_scope"),
         "not_verified": result.get("not_verified"),
         "reconcile_required": final_status == "STATE_UNKNOWN",
@@ -473,6 +474,129 @@ def build_audit_report_for_project(
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
     return report
+
+
+# --- P1-9 transaction semantics -------------------------------------------
+def _transaction_begin(pcbs: list, request_id: str | None) -> dict[str, Any]:
+    """Snapshot manifest for every target board before any write."""
+    import hashlib as _hl
+    import shutil as _sh
+    import uuid as _uuid
+    entries = []
+    txn_id = (request_id or _uuid.uuid4().hex[:12]).replace("/", "_")
+    for pcb in pcbs:
+        path = Path(pcb.pcb_path)
+        if not path.is_file():
+            continue
+        backup_dir = path.parent / ".layout_polish_backups" / f"txn_{txn_id}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / path.name
+        _sh.copy2(path, backup)
+        entries.append({
+            "pcb_title": pcb.title, "path": str(path),
+            "sha256_before": _hl.sha256(path.read_bytes()).hexdigest(),
+            "backup_path": str(backup),
+        })
+    return {"transaction_id": txn_id, "manifest": entries}
+
+
+def _transaction_rollback(txn: dict[str, Any]) -> dict[str, Any]:
+    """Reverse-order compensating rollback; verify hashes restored."""
+    import hashlib as _hl
+    rolled, unknown = [], []
+    for entry in reversed(txn.get("manifest") or []):
+        path = Path(entry["path"])
+        try:
+            current = _hl.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            current = None
+        if current == entry["sha256_before"]:
+            continue
+        try:
+            path.write_bytes(Path(entry["backup_path"]).read_bytes())
+            restored = _hl.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            restored = None
+        if restored == entry["sha256_before"]:
+            rolled.append(entry["pcb_title"])
+        else:
+            unknown.append({"pcb_title": entry["pcb_title"], "path": entry["path"],
+                            "backup_path": entry["backup_path"]})
+    return {"rolled_back_boards": rolled, "unknown_boards": unknown}
+
+
+def _selective_transaction_finish(
+    result: dict[str, Any], txn: dict[str, Any] | None,
+    *, keep_partial_success: bool,
+) -> dict[str, Any]:
+    """Explicit partial-success terminal state (P1-9).
+
+    Default is all-or-nothing: authorization violation or a FAILED item
+    after some boards/batches already wrote triggers compensating
+    rollback of every changed board. Keeping a partial success is only
+    possible when declared up front (bound into the execution token).
+    BLOCKED/SKIPPED items alone are a declared partial success, not a
+    critical failure.
+    """
+    boards = [b for b in result.get("boards") or [] if isinstance(b, dict)]
+    applied, failed, blocked = [], [], []
+    critical = False
+    for board in boards:
+        if board.get("authorization_violation") or board.get("error_code"):
+            critical = True
+        for r in board.get("results") or []:
+            status = str(r.get("status") or "")
+            if status.startswith("APPLIED"):
+                applied.append(r.get("finding_id"))
+            elif status == "FAILED":
+                failed.append(r.get("finding_id"))
+                critical = True
+            elif status in ("BLOCKED", "SKIPPED"):
+                blocked.append(r.get("finding_id"))
+    state = "COMMITTED"
+    rollback: dict[str, Any] = {"rolled_back_boards": [], "unknown_boards": []}
+    if critical and applied and not keep_partial_success and txn is not None:
+        rollback = _transaction_rollback(txn)
+        if rollback["unknown_boards"]:
+            state = "ROLLBACK_FAILED_STATE_UNKNOWN"
+            result["ok"] = False
+            result["error_code"] = "STATE_UNKNOWN"
+            result["reconcile_required"] = True
+        else:
+            state = "ROLLED_BACK"
+            result["ok"] = False
+            result["error_code"] = "PARTIAL_FAILURE_ROLLED_BACK"
+            for board in boards:
+                for r in board.get("results") or []:
+                    if str(r.get("status") or "").startswith("APPLIED"):
+                        r["status"] = "ROLLED_BACK"
+                        r["detail"] = (str(r.get("detail") or "")
+                                       + "；因同批关键失败已整批回滚，未保留部分成功")
+                        scope = verification_scope("ROLLBACK_VERIFIED")
+                        r["verification_scope"] = scope
+                        r["not_verified"] = scope["not_verified"]
+                board["ok"] = False
+    elif critical and applied and keep_partial_success:
+        state = "PARTIAL_SUCCESS_KEPT"
+        result["ok"] = False
+    elif critical:
+        state = "FAILED_NO_CHANGES" if not applied else "PARTIAL_SUCCESS_KEPT"
+        result["ok"] = False
+    elif blocked and applied:
+        state = "PARTIAL_SUCCESS"
+    result["transaction"] = {
+        "mode": "keep_partial_success" if keep_partial_success else "all_or_nothing",
+        "state": state,
+        "applied": applied if state != "ROLLED_BACK" else [],
+        "rolled_back": applied if state == "ROLLED_BACK" else [],
+        "failed": failed,
+        "blocked_or_skipped": blocked,
+        "unknown": rollback["unknown_boards"],
+        "rolled_back_boards": rollback["rolled_back_boards"],
+        "manifest": (txn or {}).get("manifest") or [],
+        "transaction_id": (txn or {}).get("transaction_id"),
+    }
+    return result
 
 
 def _board_schematic_status(proj, pcb):
@@ -1220,6 +1344,7 @@ def run_selective_fix(
     if request_id is None:
         request_id = uuid.uuid4().hex
     _audit = _pop_audit_opts(opts)
+    keep_partial_success = bool(opts.pop("keep_partial_success", False))
     # P0-3 fail-closed: a disk write without the official format gate is
     # only allowed on explicit opt-in (allow_unvalidated_write), and its
     # per-item status is then downgraded to APPLIED_UNVERIFIED_FORMAT.
@@ -1292,6 +1417,7 @@ def run_selective_fix(
                            if k != "constraint_sheets"},
             "optimizer_opts": {k: v for k, v in opts.items() if k != "validate"},
             "allow_unvalidated_write": bool(allow_unvalidated_write),
+            "keep_partial_success": keep_partial_success,
         },
         dry_run=dry_run or live, execution_token=execution_token,
         require_execution_token=require_execution_token and not live)
@@ -1306,6 +1432,7 @@ def run_selective_fix(
     if _aref is not None:
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_aref}
+    _txn = None if (dry_run or live) else _transaction_begin(pcbs, request_id)
     boards = [
         _run_selective_board(
             pcb,
@@ -1342,6 +1469,8 @@ def run_selective_fix(
     }
     if dry_run or live:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
+    result = _selective_transaction_finish(
+        result, _txn, keep_partial_success=keep_partial_success)
     return _audit_finish(_actx, attach_scope(result))
 
 

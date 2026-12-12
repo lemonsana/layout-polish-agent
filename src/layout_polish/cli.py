@@ -204,6 +204,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             timeout=args.timeout,
             validate=not args.no_validate,
             allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
+            keep_partial_success=bool(getattr(args, "keep_partial_success", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
             **_audit_kwargs(),
@@ -868,6 +869,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁（等价显式允许无校验写盘，结果降级未验证）")
     _add_execution_token_arg(p_sf)
     p_sf.add_argument("--allow-unvalidated-write", action="store_true", help="无 lceda-pro 时显式允许无校验写盘（默认拒绝；结果降级 APPLIED_UNVERIFIED_FORMAT）")
+    p_sf.add_argument("--keep-partial-success", action="store_true", help="预先声明保留部分成功（默认整批回滚；该声明绑定进 execution token）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
