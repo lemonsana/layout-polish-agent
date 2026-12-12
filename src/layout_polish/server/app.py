@@ -327,7 +327,8 @@ class BridgeBackend:
         note = str(payload.get("note") or "")
         state = str(payload.get("state") or "APPLIED_VERIFIED").strip()
         res = self.live_state_store.reconcile(
-            pcb_uuid, snapshot_id, confirmed_by, note=note, state=state
+            pcb_uuid, snapshot_id, confirmed_by, note=note, state=state,
+            evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else None,
         )
         if res.get("ok"):
             batch_id = str(res.get("batch_id") or "")
@@ -567,6 +568,12 @@ class BridgeBackend:
         uuid = (pcb_uuid or "").strip()
         if not uuid:
             raise ValueError("live link poll 需要 pcb_uuid")
+        # P1-10: re-check freeze at claim time; a frozen board's queued
+        # apply requests must not be claimed until reconciled.
+        frozen = self.live_state_store.get_frozen(uuid)
+        if frozen is not None:
+            return {"ok": True, "pcb_uuid": uuid, "requests": [],
+                    "frozen": frozen, "error_code": "BOARD_FROZEN"}
         return {"ok": True, "pcb_uuid": uuid, "requests": self.live_link.poll_requests(uuid)}
 
     def live_link_record_result(self, payload: dict[str, Any]) -> dict[str, Any]:

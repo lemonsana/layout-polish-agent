@@ -165,6 +165,7 @@ class LiveSnapshot:
             "stats": dict(self.stats),
             "warnings": list(self.warnings),
             "created_at": round(self.created_at, 3),
+            "content_hash": self.content_hash,
             "already_exists": bool(self.already_exists),
             # Item 9 (E12): live-side stackup/roles/topology are explicitly
             # "unknown" -- see LIVE_MULTILAYER_UNKNOWN above. A copy is

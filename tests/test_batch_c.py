@@ -340,5 +340,72 @@ class TestConcurrency(BatchCTestBase):
         self.assertIsNone(store.active_apply("pcb-2"))
 
 
+class TestReconcileEvidence(BatchCTestBase):
+    def _store(self):
+        from types import SimpleNamespace
+        from layout_polish.server.live_state import LiveStateStore
+        snaps = {
+            "snap-1": SimpleNamespace(created_at=time.time() + 100,
+                                      active_pcb_uuid="pcb-1",
+                                      content_hash="b" * 64),
+            "snap-wrong": SimpleNamespace(created_at=time.time() + 100,
+                                          active_pcb_uuid="pcb-OTHER",
+                                          content_hash="b" * 64),
+        }
+        store = LiveStateStore(base_dir=self.td / "state",
+                               snapshot_getter=snaps.get)
+        store.record_batch("b1", "pcb-1", "a" * 64, "STATE_UNKNOWN", {})
+        store.freeze("pcb-1", "b1", "unknown")
+        return store
+
+    def _ev(self, **kw):
+        from layout_polish.server.live_state import build_reconcile_evidence
+        base = dict(pcb_uuid="pcb-1", batch_id="b1", ops_hash="a" * 64,
+                    canvas_inventory_hash="c" * 64, snapshot_id="snap-1",
+                    before_fingerprint="d" * 64, after_fingerprint="b" * 64,
+                    confirmed_by="user")
+        base.update(kw)
+        return build_reconcile_evidence(**base)
+
+    def test_no_evidence_token_holder_cannot_unfreeze(self) -> None:
+        store = self._store()
+        res = store.reconcile("pcb-1", "snap-1", "user")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "RECONCILE_EVIDENCE_INCOMPLETE")
+        self.assertIn("ops_hash", res["missing"])
+        self.assertIsNotNone(store.get_frozen("pcb-1"))
+
+    def test_wrong_board_snapshot_rejected(self) -> None:
+        store = self._store()
+        res = store.reconcile("pcb-1", "snap-wrong", "user",
+                              evidence=self._ev(snapshot_id="snap-wrong"))
+        self.assertFalse(res["ok"])
+        self.assertIn("snapshot_board_identity", res["missing"])
+        self.assertIsNotNone(store.get_frozen("pcb-1"))
+
+    def test_wrong_ops_hash_and_replay(self) -> None:
+        store = self._store()
+        res = store.reconcile("pcb-1", "snap-1", "user",
+                              evidence=self._ev(ops_hash="e" * 64))
+        self.assertFalse(res["ok"])
+        self.assertIn("ops_hash_mismatch", res["missing"])
+        ok = store.reconcile("pcb-1", "snap-1", "user", evidence=self._ev())
+        self.assertTrue(ok["ok"], ok)
+        self.assertIsNone(store.get_frozen("pcb-1"))
+        replay = store.reconcile("pcb-1", "snap-1", "user", evidence=self._ev())
+        self.assertFalse(replay["ok"])
+
+    def test_poll_rechecks_freeze(self) -> None:
+        from layout_polish.server.app import BridgeBackend
+        backend = BridgeBackend(live_snapshot_dir=self.td / "snap")
+        backend.live_link.submit_request(
+            request_id="r1", kind="apply", pcb_uuid="pcb-1",
+            snapshot_id="s1", canvas_ops={"batch_id": "b1"})
+        backend.live_state_store.freeze("pcb-1", "b1", "unknown")
+        res = backend.live_link_poll_requests("pcb-1")
+        self.assertEqual(res["requests"], [])
+        self.assertEqual(res["error_code"], "BOARD_FROZEN")
+
+
 if __name__ == "__main__":
     unittest.main()
