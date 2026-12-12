@@ -454,6 +454,15 @@ def _check_cpl_placement(
             "reason": f"CPL 文件缺少必要列：{', '.join(missing_cols)}",
         }
     assert des_col and x_col and y_col and rot_col
+    if not rows:
+        # Header-only CPL is missing data, not evidence of placement:
+        # UNMEASURED, never a vacuous PASS (DEF-BOM-01).
+        return {
+            "status": STATUS_UNMEASURED,
+            "cpl_file": str(cpath),
+            "checked_count": 0,
+            "reason": "CPL 文件无数据行（仅表头），无法核对贴片坐标，判为 UNMEASURED",
+        }
 
     comp_by_des = {
         (c.designator or "").strip(): c

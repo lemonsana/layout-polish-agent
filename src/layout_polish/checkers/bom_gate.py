@@ -268,6 +268,8 @@ def _check_bom_values(
     rows: list[_BomRow], schematic: SchematicModel | None, dnp_des: set[str]
 ) -> dict[str, Any]:
     """G3: BOM nominal value vs schematic value, R/C/L only."""
+    if not rows:
+        return {"status": STATUS_UNMEASURED, "reason": "外部 BOM 无数据行，无法核对值"}
     if schematic is None:
         return {"status": STATUS_UNMEASURED, "reason": "未加载原理图，无法核对 BOM 值"}
     mismatches: list[dict[str, Any]] = []
@@ -337,6 +339,8 @@ def _check_bom_mpn(
     dnp_des: set[str],
 ) -> dict[str, Any]:
     """G4: BOM manufacturer part number vs schematic part_number."""
+    if not rows:
+        return {"status": STATUS_UNMEASURED, "reason": "外部 BOM 无数据行，无法核对型号"}
     if cols["mpn"] is None:
         return {"status": STATUS_UNMEASURED, "reason": "BOM 缺少型号列（MPN/Part Number/型号）"}
     if schematic is None:
