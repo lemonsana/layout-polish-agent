@@ -32,3 +32,6 @@
 | USB HUB 差分建议 | 样本 + 异常边界测试 | `tests/test_real_boards.py` 实测 DP2/DM2 长度差 8.757 mm，阈值 2 mm，超出 6.757 mm。未布线项单列。 |
 | demo video | **未录制** | 仅脚本 `docs/demo-video-script.md` |
 | 自动更新 | **无** | 侧载 `.eext` 手动重导入，见 `docs/UPGRADE.md`；`check-update` 只比对版本 |
+| 官方参考板 RA6E2（Apache-2.0，repo-only 入仓）体检数字 | 真板离线（入仓样本）+ 分支历史原生 DRC | `samples/official_ref/NOTICE.md`；哈希入 evidence manifest（`official-ref-ra6e2`）；原生 DRC 0 违例为分支机器历史记录，待实机复核；不入 wheel、不在示例板 opt-in 清单 |
+| `eprj3_example` 官方格式示例 | **未入仓·许可未核实** | 上游无 LICENSE；仅引用条目见 `samples/official_ref/NOTICE.md`，分支期数字本仓不可复现 |
+| G0 vs G2 消融 Macro-F1（G2=100%） | 样本（单模型、3 自研板、真值引擎自算） | `docs/benchmarks/ablation_g0_vs_g2.md` 口径横幅；构造必然，非独立真值准确率，不得单独作标题 |

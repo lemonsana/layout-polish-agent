@@ -357,3 +357,13 @@
 - 丢弃记录：分支 `ci.yml`（main CI 更新）；分支 `README.md` 整版（main 为今天版本，仅取增量）；`tests/test_mcp_server.py` 的 `discover_executable` mock（main 已有同等 mock）；`tests/test_esch2_and_semantics.py` 的无 CLI 跳过断言改动（弱化 `format_ok`/无头打开断言，与今天语义冲突，丢弃；如后续 CI 需要无 `lceda-pro` 环境再单独评估）。
 - `mcp-config` 实测：claude/codex/cursor/generic 四 client 输出均为合法 JSON，`command`/`args`/`env.PYTHONPATH`/`PYTHONUTF8` 指向当前包，codex 附 TOML 片段，`--lceda-bin` 全局参数位置正确。
 - 验证：三道 gate（`check_docs` / `check_evidence` / `check_frontend_freshness`）通过；全量套件 824 项 OK（skipped=17；基线 820 + 新增 test_mcp_config 4 项，新鲜度失败已由 `084caed` 修复）。PNG 为二进制，本地提交可，snapshot 推送法无法携带，推送时需另行处理。
+
+## 分支集成 Stage 2(a)（2026-12-12 · feat/drc-gate-eval-t6 样本+评测文档，本地提交未推送）
+
+- 基线 `3dc137d`（824 测试 OK，skipped=17，三 gate 过）。优先级：今天 main 胜出。
+- RA6E2 入仓 `samples/official_ref/ra6e2_eprj3/`（Apache-2.0 核实，repo-only 例外：不入 wheel、不进 examples_manifest bundled/downloadable，6 块 opt-in 政策不变）；脱敏复核通过（owner/user 字段全空、无个人路径）；`evidence/manifest.json` 新增 `official-ref-ra6e2` 条目（PCB1.epcb2 SHA-256 `95e445c1…ebfb8e`），policy 句同步注明唯一例外。
+- `eprj3_example` **未入仓**：上游 `easyeda/easyeda-eprj3-format` 无 LICENSE，分支 NOTICE 的 MIT 声称无依据已更正；`samples/official_ref/NOTICE.md` 改为引用条目（上游 URL、未核实状态、手动获取法）。
+- 评测文档入仓并降口径：`official_boards_eval.md`、`ablation_g0_vs_g2.{md,json}` 顶部加口径横幅（分支历史实测/单模型 3 自研板/G2 真值引擎自算 100% 为构造必然、不得单独作标题）；CLAIMS.md 登记 3 行。
+- `agent/ablation.py` + `scripts/run_ablation.py` 适配今天代码：接 egress manifest 门禁（非本地未授权零请求、不写报告，`--allow-cloud-egress` 显式授权）；`response_format` 参数丢弃（main 唯一网络出口无此参）。
+- `eval_tasks.py` 仅取 analog_nets 护栏提示词增量。
+- 丢弃记录：`multi_model_eval.{md,json}` 分支版（预设 12→10 倒退、Gemini 0/8 为网络 502 故障跑、DeepSeek 8/8 与 main 已登记口径冲突，main 版保留）；`llm_client.py` 分支全部改动（早于 egress 门禁：dedicated key env / NO_PROXY 改写 / response_format 降级重试均不移植）；`eval_matrix.py` 分支改动（`--all-presets` 依赖被丢的 llm_client 件，且报告模板含 `.env` 明文命令示例，不取）。
