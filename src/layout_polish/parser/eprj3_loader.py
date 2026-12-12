@@ -409,6 +409,7 @@ class ComponentItem:
     silkscreen: SilkscreenItem | None = None
     outline_graphics: list[FootprintGraphic] = field(default_factory=list)
     outline_bbox: tuple[float, float, float, float] | None = None
+    locked: bool = False
 
 
 @dataclass
@@ -671,6 +672,7 @@ def _on_pcb_component(model: PcbModel, state: _PcbLoadState, rec_id: str, data: 
         y=float(data.get("y", 0.0) or 0.0),
         angle=float(data.get("angle", 0.0) or 0.0),
         attrs=dict(data.get("attrs") or {}),
+        locked=bool(data.get("locked", False)),
     )
 
 

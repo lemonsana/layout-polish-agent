@@ -311,6 +311,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
 
   const [chatInput, setChatInput] = useState("");
+  const chatEnd = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (activeTab === "ai") chatEnd.current?.scrollIntoView({ block: "end" });
+  }, [chatHistory, activeTab]);
 
   const filteredOverlays = useMemo(() => {
     return overlays.filter((o) => {
@@ -868,7 +872,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             {!confirmApplyOpen ? (
               <button
                 type="button"
-                disabled={!projectLoaded || busy}
+                disabled={!projectLoaded || busy || Boolean(lastPreview?.write_scope)}
                 onClick={() => setConfirmApplyOpen(true)}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-black/[0.12] bg-black/[0.03] px-3 py-2 text-xs font-medium text-zinc-800 transition hover:bg-black/[0.07] disabled:opacity-45 dark:border-white/[0.14] dark:bg-white/[0.05] dark:text-zinc-100 dark:hover:bg-white/[0.1]"
               >
@@ -883,7 +887,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || Boolean(lastPreview?.write_scope)}
                     onClick={async () => {
                       setConfirmApplyOpen(false);
                       await onRunApply(optCommand, currentOptions());
@@ -1119,6 +1123,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             {chatHistory.map((m) => {
               const pa = m.pendingAction;
               const diffSummary = pa?.preview?.diff_meta?.summary;
+              const scope = pa?.preview?.write_scope;
+              const current = pa?.preview && pa.preview === lastPreview &&
+                pa.preview.project === selectedProject && pa.preview.pcb_index === pcbIndex;
               return (
                 <div
                   key={m.id}
@@ -1132,6 +1139,26 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   <div className="whitespace-pre-wrap">{m.content}</div>
                   {pa && (
                     <div className="mt-2 space-y-1.5 rounded-lg border border-black/[0.08] bg-black/[0.03] p-2 dark:border-white/[0.1] dark:bg-black/25">
+                      {scope && (
+                        <div className="space-y-1 break-words text-[11px] leading-relaxed">
+                          <div className="flex items-center gap-1 font-medium">
+                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            仅位号丝印 · {pa.preview?.before_geometry.pcb_title}
+                          </div>
+                          <details>
+                            <summary className="cursor-pointer">允许 {scope.allowed.length} 个位号</summary>
+                            <div className="max-h-24 overflow-y-auto font-mono">{scope.allowed.join("、")}</div>
+                          </details>
+                          <div className="max-h-24 overflow-y-auto font-medium">{pa.applied ? "已调整" : "拟调整"}：{scope.changed.join("、") || "无"}</div>
+                          <div className="text-zinc-600 dark:text-zinc-400">不改：{scope.protected.join("、")}</div>
+                          {pa.preview?.diff_view && pa.hasChanges && (
+                            <details>
+                              <summary className="cursor-pointer">逐项差异</summary>
+                              <div className="max-h-52 overflow-y-auto"><DiffViewPanel view={pa.preview.diff_view} /></div>
+                            </details>
+                          )}
+                        </div>
+                      )}
                       {diffSummary && (
                         <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-zinc-600 dark:text-zinc-400">
                           {diffSummary.moved_count > 0 && <span>挪动位号 {diffSummary.moved_count}</span>}
@@ -1154,6 +1181,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                           <Check className="h-3.5 w-3.5" />
                           已安全写回磁盘 (.epcb2)
                         </div>
+                      ) : pa.hasChanges && !current ? (
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">预演已失效，请重新提交要求。</p>
                       ) : pa.hasChanges ? (
                         <div className="flex items-center gap-1.5">
                           <button
@@ -1163,7 +1192,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                             className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-emerald-500 disabled:opacity-45"
                           >
                             <ShieldCheck className="h-3.5 w-3.5" />
-                            确认安全写回
+                            {scope ? `确认写回 ${scope.changed.length} 项` : "确认安全写回"}
                           </button>
                           {pa.preview && (
                             <button
@@ -1181,12 +1210,13 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 </div>
               );
             })}
+            <div ref={chatEnd} />
           </div>
 
           <div className="flex flex-wrap gap-1 border-t border-black/[0.05] px-2.5 pt-2 dark:border-white/[0.06]">
             {(
               [
-                ["重排丝印", "帮我重排丝印"],
+                ["仅改丝印", "只改丝印，不动走线"],
                 ["排针标脚", "帮我给排针标脚"],
                 ["45°倒角", "帮我做45度倒角"],
                 ["补地过孔", "帮我给电容补打地过孔"],

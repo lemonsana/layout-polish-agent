@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **最新进度（2026-12-12 · 聊天范围）**：`codex/release-ready` 已在 `a395218` 整改队列上增加单板位号丝印范围、只读建议与预演确认。Windows 真机环境全套 820 项，749 通过、71 跳过，无失败。GitHub `main` 仍为 `2a6fb03`，下方暂停记录为历史状态。
+
 > **最新交接（2026-12-12 · 整改队列，已暂停）**：GitHub `main` 已推至 `2a6fb03`，Windows / Ubuntu [CI 均通过](https://github.com/lemonsana/layout-polish-agent/actions/runs/48941517285)。后续整改队列仅在 `codex/release-ready` 本地提交，未发布。继续时请使用此工作树，不覆盖原工作区。`agent/recommender.py` 按风险排序、按差分对阈值给建议，单列耦合告警；`studio/geometry.py` 保留全部跨缝点，`studio/src/review.ts`、`ContextDrawer.tsx`、类型与构建产物支持分组和证据定位。`tests/test_review_queue.py` 与 `tests/test_real_boards.py` 覆盖回归，离线 811 项中 738 通过、73 跳过，前端构建和新鲜度检查通过。尚未做 GUI 联动复测，旧便携包不含本轮功能。等用户更新后再继续。
 
 > **2026-12-12 交付复核**　基于远程 `9dcdfce` 恢复 13 个补丁，树哈希 `23b3c91bd8a14d5023b2f8047e765d1e12a41874`。Windows 交付修复和 M4 建议修正已在 `codex/release-ready` 提交，运行时基线 `748d4b6`。本轮未发布 GitHub Release。下方日期较早的记录仅供追溯。
@@ -332,9 +334,16 @@
 - **推荐下一会话开场**：
   > 「先看 `docs/PROGRESS.md` 和 `docs/architecture.md`，我们推进队列第 1 项（P0 · T2 & T4）：实现 `.esch2` 原理图网表解析并接入多厂商 LLM 语义层，完成排针/接口功能丝印自动生成写回与隐式命名隐藏差分对识别，补充真实工程与构造测试。」
 
-## 最新交接摘要（2026-12-12 · Windows 交付复验）
+## 交接摘要（2026-12-12 · Windows 交付复验）
 
 - 分支 `codex/release-ready`。13 个补丁按顺序恢复，作者显示名采用 GitHub 用户名。保留原始补丁包，未更改原工作区的源码或发布远端。
 - `93c15b6` 涉及 `.gitattributes`、CI、`scripts/build_studio_exe.py`、`scripts/check_wheel.py`、`cli.py` 和 Windows/示例下载测试。`748d4b6` 修正 `agent/recommender.py` 和 `tests/test_real_boards.py` 的差分建议。`d3db538` 隔离 wheel 安装，统一 `tests/_test_helpers.py` 与三组写回测试的临时会话打开、回收和断言。
 - `README.md`、`ACCEPTANCE.md` 与 `docs/CLAIMS.md` 已同步本次测量和限制。全新克隆离线 735 通过、73 跳过，真机环境全套 737 通过、71 跳过，两轮均无失败。证据、前端和文档检查通过。Windows CLI 管道读取 JSON 时可用 `python -X utf8 -m layout_polish.cli` 明确输出编码。
 - 下一会话先核对现有桥接，确认不会打断使用中的服务，再验证本轮 Studio 与插件联动。随后从故障板和整改板开始冻结工程基准，区分板级人工真值、注入案例与未覆盖项。未运行付费模型或远程 CI。
+
+## 最新交接摘要（2026-12-12 · Studio 限定位号整改）
+
+- `agent/chat_scope.py` 解析本次中文限定要求，`parser/eprj3_loader.py` 保留器件锁，`server/app.py` 在聊天路由前解析位号并复核预演操作，`services.py` 为批量预演绑定目标文件路径摘要。范围仅覆盖单板位号丝印，未实现跨轮继承、区域或位号范围表达式。
+- `studio/src/App.tsx`、`components/ContextDrawer.tsx`、`types/studio.ts` 和前端构建产物已同步。每条聊天预演使用自己的令牌，旧消息无法借用新预演确认。浏览器已验证 USB HUB 双位号预演、逐项差异和无效位号拒绝。
+- `tests/test_chat_scope.py` 的 9 项测试及全量套件已运行。临时副本实际写回通过格式校验，验证结果见 `ACCEPTANCE.md`。已重建本地便携 ZIP，未替换使用中的旧桥接或上传发布包。
+- 后续建议优先做按网络或器件限定的只读诊断与追问，保持跨轮写回默认不授权。继续使用 `codex/release-ready`，不要覆盖原工作区。

@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from layout_polish import __version__, services
+from layout_polish.agent.chat_scope import parse_chat_scope, resolve_silk_targets, silk_scope_preview
 from layout_polish.audit_log import AuditLog, AuditLogError, token_hash as _audit_token_hash
 from layout_polish.agent.eval_matrix import (
     DEFAULT_LOG_OUT,
@@ -1402,6 +1403,7 @@ class BridgeBackend:
         model_id: str | None = None,
         include_studio_preview: bool = False,
         pcb_index: int | None = None,
+        review_others: bool = False,
     ) -> dict[str, Any]:
         command = intent.command
         assert command is not None
@@ -1433,7 +1435,7 @@ class BridgeBackend:
         effective_dry_run = bool((dry_run or is_live) and writes)
         exec_notices = list(notices)
         exec_opts = dict(intent.options)
-        if pcb_index is not None and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
+        if pcb_index is not None and command in ("audit", "silkscreen", "pin-labels", "chamfer", "gnd-vias"):
             exec_opts.setdefault("pcb_index", pcb_index)
         t0 = time.perf_counter()
         result = self.execute(
@@ -1471,6 +1473,9 @@ class BridgeBackend:
                 is_dry_run=effective_dry_run,
                 exec_notices=exec_notices,
             )
+        write_scope = None
+        if command == "silkscreen" and effective_dry_run and "only_designators" in exec_opts:
+            write_scope = silk_scope_preview(result, exec_opts["only_designators"])
         has_canvas_ops = False
         if writes and isinstance(result, dict):
             for b in result.get("boards") or []:
@@ -1502,6 +1507,11 @@ class BridgeBackend:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": exec_notices + intent.errors,
         }
+        review_board = None
+        if write_scope is not None:
+            resp["write_scope"] = write_scope
+            resp["pending_write"] = bool(has_canvas_ops and not is_live)
+            resp["reply"] += f" 允许调整 {len(write_scope['allowed'])} 个位号的丝印，不改走线、过孔或铺铜。"
         if (
             include_studio_preview
             and writes
@@ -1515,6 +1525,7 @@ class BridgeBackend:
                 board_res = boards[0]
                 canvas_ops = board_res.get("canvas_ops") or {}
                 geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+                review_board = geom_bundle["audit"]
                 before_geom = geom_bundle["geometry"]
                 after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
                 resp["studio_preview"] = {
@@ -1523,6 +1534,8 @@ class BridgeBackend:
                     "project": resolved,
                     "pcb_index": geom_bundle["pcb_index"],
                     "options": dict(intent.options),
+                    "execution_token": result.get("execution_token"),
+                    "write_scope": write_scope,
                     "result": result,
                     "summary": board_res.get("summary") or {},
                     "canvas_ops": canvas_ops,
@@ -1535,6 +1548,18 @@ class BridgeBackend:
                     "elapsed_ms": resp["elapsed_ms"],
                     "notices": list(resp["notices"]),
                 }
+        if write_scope is not None and review_others:
+            if review_board is None:
+                target = live_snap.manifest_path if live_snap else resolved
+                review_board = services.build_audit_report(target, vendor="rules", pcb_index=pcb_index)["boards"][0]
+            notes = [r for r in review_board["recommendations"] if r["module"] in ("M2", "M3", "M4", "M5")]
+            resp["review_notes"] = [{"module": r["module"], "priority": r["priority"],
+                                     "title": r["title"], "reason": r["reason"]} for r in notes]
+            resp["reply"] += "\n原板其他问题（仅建议）：" + ("" if notes else "未发现其他整改项。")
+            for note in notes[:3]:
+                resp["reply"] += f"\n{note['priority']} · {note['module']} {note['title']}"
+            if len(notes) > 3:
+                resp["reply"] += f"\n另有 {len(notes) - 3} 项，详见诊断报告。"
         if live_snap is not None:
             resp["live_snapshot_id"] = live_snap.snapshot_id
             resp["live_snapshot"] = live_snap.to_public_dict()
@@ -1646,6 +1671,34 @@ class BridgeBackend:
         notices: list[str] = []
         confirm_ids = self._egress_ids(payload.get("egress_confirmation_ids"))
 
+        scope = parse_chat_scope(message)
+        if scope is not None:
+            project = self.resolve_project(payload.get("project"), None)
+            options: dict[str, Any] = {}
+            reason = scope.reason
+            index = payload.get("pcb_index")
+            live = self._resolve_live_snapshot(project) if project else None
+            if index is None and live is not None:
+                index = live.active_pcb_index
+            if scope.command == "silkscreen":
+                pcbs = self._project_pcbs(live.manifest_path if live else project) if project else None
+                if not pcbs or (index is None and len(pcbs) != 1):
+                    reason = "请先选择一块 PCB，再限定丝印范围。"
+                else:
+                    index = int(index or 0)
+                    if not 0 <= index < len(pcbs):
+                        raise ValueError("所选 PCB 序号超出工程范围。")
+                    try:
+                        options["only_designators"] = resolve_silk_targets(pcbs[index], scope.targets)
+                    except ValueError as exc:
+                        reason = str(exc)
+            if reason:
+                return {"ok": True, "reply": reason, "command": None, "pending_write": False,
+                        "pending_live_apply": False, "intent": Intent(None).to_dict(), "notices": []}
+            return self._respond(Intent(scope.command, options=options), project, True, notices,
+                                 model_id=RULES_MODEL_ID, pcb_index=int(index) if index is not None else None,
+                                 review_others=scope.review,
+                                 include_studio_preview=bool(payload.get("include_studio_preview")))
         if message.startswith("/"):
             intent = parse_slash_command(message)
         elif model_id != RULES_MODEL_ID:
@@ -1971,7 +2024,9 @@ class BridgeBackend:
                                    dry_run=True, model_id=model_id, notices=[])
         if isinstance(preview_res, dict) and preview_res.get("egress_confirmation_required"):
             return {**preview_res, "project": resolved, "result": preview_res}
-        ok_tok, code_tok = _verify_token(str(token), {"ops_hash": _ops_hash(preview_res)})
+        if command == "silkscreen" and "only_designators" in raw_opts:
+            silk_scope_preview(preview_res, raw_opts["only_designators"])
+        ok_tok, code_tok = _verify_token(str(token), {"kind": command, "ops_hash": _ops_hash(preview_res)})
         if not ok_tok:
             return {"ok": False, "error_code": code_tok,
                     "error": f"未改盘：批准的预演与当前重算不一致（{code_tok}），请重新预演。",
@@ -1993,6 +2048,8 @@ class BridgeBackend:
             model_id=model_id,
             notices=notices,
         )
+        if res.get("ok") is False:
+            return {**res, "command": command, "project": resolved}
         self._used_token_nonces.add(_nonce(str(token)))
         self._annotate_writeback_warnings(
             command,

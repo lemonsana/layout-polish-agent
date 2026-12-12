@@ -374,6 +374,9 @@ export interface DiffMeta {
 
 export interface PreviewResponse {
   ok: boolean;
+  execution_token?: string;
+  result?: { execution_token?: string };
+  write_scope?: { allowed: string[]; changed: string[]; protected: string[] } | null;
   command: OptCommand;
   project: string;
   pcb_index: number;

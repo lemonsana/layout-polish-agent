@@ -47,7 +47,7 @@ from layout_polish.egress import (
     authorized_endpoint,
     manifest_for_endpoint,
 )
-from layout_polish.execution_token import fingerprint_paths, issue_token, ops_hash, verify_token
+from layout_polish.execution_token import canonical_hash, fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
@@ -79,6 +79,7 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
                                "require_execution_token")}
     binding = {
         "kind": command,
+        "targets_hash": canonical_hash([str(Path(p.pcb_path).resolve()) for p in pcbs]),
         "fingerprint": fingerprint_paths([p.pcb_path for p in pcbs]),
         "boards": [p.title for p in pcbs],
         "opts": clean_opts,

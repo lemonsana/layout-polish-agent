@@ -134,7 +134,7 @@ export function App() {
       id: "welcome",
       role: "assistant",
       content:
-        "我是 LayoutPolish AI 副驾驶。可直接说「帮我重排丝印」「排针标脚」「45°倒角」「补打地过孔」，我会自动在右侧画布弹出拉杆对比预演，并在消息内提供一键「确认安全写回」按钮。",
+        "这次想检查哪些问题？需要改板时，可以限定到具体位号，例如「只改 R1、C1 的丝印，不动走线」。",
     },
   ]);
 
@@ -397,9 +397,15 @@ export function App() {
 
   const handleRunApply = async (
     command: OptCommand,
-    options: Record<string, unknown>
+    options: Record<string, unknown>,
+    preview: PreviewResponse | null = lastPreview
   ): Promise<ApplyResponse | null> => {
     if (!selectedProject) return null;
+    if (!preview || preview !== lastPreview || preview.project !== selectedProject ||
+        preview.pcb_index !== pcbIndex || preview.command !== command) {
+      setBannerError("当前工程或预演已更换，请重新预演后确认。");
+      return null;
+    }
     setBusy(true);
     setBannerError(null);
     try {
@@ -409,16 +415,9 @@ export function App() {
         options,
         model: selectedModel,
         pcb_index: pcbIndex,
-        execution_token:
-          (lastPreview as unknown as {
-            execution_token?: string;
-            result?: { execution_token?: string };
-          } | null)?.execution_token ??
-          (lastPreview as unknown as {
-            result?: { execution_token?: string };
-          } | null)?.result?.execution_token ??
-          null,
+        execution_token: preview.execution_token ?? preview.result?.execution_token ?? null,
       });
+      setLastPreview(null);
       setLastApply(res);
       setGeometry(res.geometry);
       setAudit(res.audit);
@@ -500,6 +499,11 @@ export function App() {
 
   const handleChatPrompt = async (msg: string) => {
     if (!msg.trim() || busy) return;
+    setLastPreview(null);
+    setCompareBefore(null);
+    setCompareAfter(null);
+    setDiffMeta(null);
+    setViewportMode("inspect");
     const stamp = Date.now();
     setChatHistory((prev) => [...prev, { id: `${stamp}-u`, role: "user", content: msg }]);
     setBusy(true);
@@ -544,7 +548,7 @@ export function App() {
         id: `${Date.now()}-a`,
         role: "assistant",
         content: reply,
-        meta: selectedModel,
+        meta: pendingAction?.preview?.write_scope ? "本地范围检查" : selectedModel,
         pendingAction,
       },
     ]);
@@ -552,7 +556,7 @@ export function App() {
 
   const handleApplyFromChat = async (messageId: string, action: ChatPendingAction) => {
     if (!selectedProject || busy) return;
-    const res = await handleRunApply(action.command, action.options);
+    const res = await handleRunApply(action.command, action.options, action.preview ?? null);
     if (!res) return;
     setChatHistory((prev) => [
       ...prev.map((m) =>
