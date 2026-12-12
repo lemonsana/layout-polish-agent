@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **最新进度（2026-12-12 · Stage 3-1 T7 引擎提取）**：自 `feat/studio-sync-t7`（基线 2026-12-07）提取 SMT 基础库平替顾问（`checkers/smt_catalog.py` 静态目录快照 2026-12-07 + `smt_parse.py` 几何严校验 + `smt_cost.py`）与交互装配位号图（`report/assembly_{data,svg,html,drawing}.py`），适配当前 main：多板工程走 `board_select` 配对原理图、未配对只用 PCB 属性并标注`schematic_pairing`（不用 merged 原理图）；目录时效/provenance 进输出，条件组不计节省；装配图默认写当前目录、MCP 要求显式 `out`。CLI `smt-cost`/`assembly` + MCP `analyze_smt_cost`（只读）/`generate_assembly_drawing`（只写 out 文件），MCP 18→20。Studio 前端接线与 Live Sync 安全版为后续两步。
+
 > **最新进度（2026-12-12 · 聊天范围）**：`codex/release-ready` 已在 `a395218` 整改队列上增加单板位号丝印范围、只读建议与预演确认。Windows 真机环境全套 820 项，749 通过、71 跳过，无失败。GitHub `main` 仍为 `2a6fb03`，下方暂停记录为历史状态。
 
 > **最新交接（2026-12-12 · 整改队列，已暂停）**：GitHub `main` 已推至 `2a6fb03`，Windows / Ubuntu [CI 均通过](https://github.com/lemonsana/layout-polish-agent/actions/runs/48941517285)。后续整改队列仅在 `codex/release-ready` 本地提交，未发布。继续时请使用此工作树，不覆盖原工作区。`agent/recommender.py` 按风险排序、按差分对阈值给建议，单列耦合告警；`studio/geometry.py` 保留全部跨缝点，`studio/src/review.ts`、`ContextDrawer.tsx`、类型与构建产物支持分组和证据定位。`tests/test_review_queue.py` 与 `tests/test_real_boards.py` 覆盖回归，离线 811 项中 738 通过、73 跳过，前端构建和新鲜度检查通过。尚未做 GUI 联动复测，旧便携包不含本轮功能。等用户更新后再继续。

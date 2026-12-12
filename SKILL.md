@@ -2,7 +2,7 @@
 name: layout-polish
 description: >-
   Audit and selectively repair JLCEDA Pro (.eprj3 / .epcb2 / .epro2) PCB layouts via the
-  LayoutPolish zero-dependency MCP Server (18 tools) or CLI. Covers M1 collision-free
+  LayoutPolish zero-dependency MCP Server (20 tools) or CLI. Covers M1 collision-free
   silkscreen relayout & schematic pin-label generation, M2 45-degree chamfering, M3
   decoupling BFS topology, M4 implicit diff-pair skew, M5 power/ground return-plane
   redline diagnostics, schematic/BOM/tapeout gates, and selective repair that only
@@ -46,7 +46,7 @@ description: >-
 
 ---
 
-## 3. MCP 18 工具清单与安全门禁（对齐 `mcp_server.py` 的 `TOOL_DEFINITIONS`）
+## 3. MCP 20 工具清单与安全门禁（对齐 `mcp_server.py` 的 `TOOL_DEFINITIONS`）
 
 ### 只读工具（`readOnlyHint=true`）
 
@@ -62,6 +62,7 @@ description: >-
 | `tapeout_check` | 轻量三方投板对照（原理图/PCB/BOM/CPL），三态 PASS/FAIL/UNMEASURED，不解析 Gerber | `bom_path`、`cpl_path`、位置/角度容差 |
 | `test_model` | 探测 OpenAI 兼容 LLM endpoint 连通性（不暴露 Key） | `vendor`、`allow_cloud_egress` |
 | `eval_models` | 多厂商 LLM 评测矩阵（脱敏报告） | `vendors`、`tasks`、`allow_cloud_egress` |
+| `analyze_smt_cost` | SMT 扩展库阻容基础库平替建议：英制 0402/0603/0805 焊盘几何严校验 + 静态目录快照（2026-12-07，非实时数据） | `pcb_index`/`pcb_title`；节省为估算，换料前人工核实库别/封装/引脚 |
 
 ### 写回 / 编排工具（默认 `dry_run=true`，真实写回需执行令牌，见 §5）
 
@@ -75,6 +76,7 @@ description: >-
 | `run_workflow_pipeline` | 串联 `audit -> silkscreen -> pin-labels -> chamfer -> report` | **默认 `dry_run=true`**；`steps`、`instruction`、`stop_on_error` |
 | `generate_report` | 生成独立零 CDN HTML5+SVG 红线诊断/前后对比报告（写报告文件，不改工程） | `out`、`compare_after`、`pcb_index`、`pcb_title`、`all_boards` |
 | `unpack_project` | 把 `.epro2` 云端归档解包为 `.eprj3` 目录（默认脱敏） | `epro2`、`output`、`sanitize`、`sanitize_tier` |
+| `generate_assembly_drawing` | 离线交互式焊接装配位号图 SVG/HTML（底面镜像、1 脚标记、分组清单；只写 `out` 一个文件，不改工程） | `out`（必填）、`side`、`format`；可视化辅助，非生产签核 |
 
 > **`.epro2` 归档前置处理**：除 `unpack_project` 外，MCP 工具面向 `.eprj3` 目录 / `.eprj3` 清单 / `.epcb2` 单板。用户只有 `.epro2` 时先 `unpack_project`（或 CLI `python -m layout_polish.cli unpack path/to/board.epro2 -o path/to/board_eprj3`），解包默认脱敏。
 

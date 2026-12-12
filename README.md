@@ -30,7 +30,7 @@ python scripts/run_demo.py --skip-validate
 
 [三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md)
 
-可通过 Studio、嘉立创插件、CLI 或 **18 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
+可通过 Studio、嘉立创插件、CLI 或 **20 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
 
 在 Claude Code / Codex / Cursor 等 AI 宿主里用：`python -m layout_polish.cli mcp-config --client claude --skill-path` 导出可直接粘贴的 MCP 配置，配合用户态 Skill [SKILL.md](./SKILL.md)（或 [skills/layout-polish/SKILL.md](./skills/layout-polish/SKILL.md)）零额外 API Key 挂载，默认离线 rules、dry_run 预演后才写回。
 
@@ -137,7 +137,9 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **可视化红线报告 `report`**：零依赖 SVG/HTML 诊断报告，可双击打开；支持 `--compare-after` 生成整改前后对比视图。
 - **多厂商大模型横向评测 `eval-models`**：10 家 OpenAI 兼容厂商预设，同一提交、同一 3 套真实工程、8 项结构化任务横评（缺省只测当前 `.env` 单 endpoint），已实测 Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL。
 - **`.epro2` 规范解包**：云端导出的 `.epro2` 一键转为标准 `.eprj3` 目录，严格遵循官方 Y 轴翻转规范，默认自动脱敏。
-- **18 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
+- **20 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
+- **SMT 基础库平替建议 `smt-cost`**：扩展库 0402/0603/0805 阻容按实测焊盘几何严校验英制封装后匹配基础库件，估算每组省下的扩展库换料费；目录为 2026-12-07 静态快照（非实时立创数据），节省为估算、换料前须人工核实库别/封装/引脚，条件匹配（精密/耐压/近值）不计入节省。
+- **焊接装配位号图 `assembly`**：离线零外链交互 SVG/HTML，底面自动水平镜像且位号正向可读、1 脚极性点、按值/封装分组焊接清单，可浏览器打印存 PDF；可视化辅助，非生产签核。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
 - **ECO Diff 视图**：见上节，修复会话的操作日志渲染，`POST /api/studio/diff`。
 - **安全底线**：任何写回先建可回滚快照，写回后调 `lceda-pro format validate` 校验；缺 CLI 时默认拒绝写盘并返回结构化错误（`FORMAT_VALIDATOR_UNAVAILABLE`，零写入）；只有显式 `--allow-unvalidated-write` 才允许无校验写盘，且逐项状态降级为 `APPLIED_UNVERIFIED_FORMAT` 不计入 verified，不悄悄写坏你的板子。

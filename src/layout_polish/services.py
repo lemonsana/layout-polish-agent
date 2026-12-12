@@ -37,6 +37,7 @@ from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.multilayer_config import MultilayerConfig, load_multilayer_config
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.checkers.schematic import audit_schematic
+from layout_polish.checkers.smt_cost import analyze_project_smt_cost
 from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
@@ -53,6 +54,7 @@ from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.epcb2_writer import restore_snapshot
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
+from layout_polish.report.assembly_drawing import generate_assembly_drawing
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
 from layout_polish.verification import attach_scope, verification_scope
 from layout_polish.write_lease import (
@@ -2914,3 +2916,34 @@ def discover_projects(
                 if not m.parent.name.startswith("_"):
                     add(m, "samples")
     return found
+
+
+def run_smt_cost(
+    target: str | Path,
+    *,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """Read-only SMT Extended-to-Basic savings advisor (static catalog
+    snapshot, zero egress; savings are estimates for human verification)."""
+    return analyze_project_smt_cost(target, pcb_index=pcb_index, pcb_title=pcb_title)
+
+
+def run_assembly(
+    target: str | Path,
+    *,
+    out: str | Path | None = None,
+    side: str = "both",
+    format: str | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+) -> dict[str, Any]:
+    """Export an offline interactive SVG/HTML assembly drawing.
+
+    Writes exactly one file at ``out`` (or cwd when omitted); never
+    modifies the project.  Visualization only, not manufacturing sign-off.
+    """
+    return generate_assembly_drawing(
+        target, out=out, side=side, format=format,
+        pcb_index=pcb_index, pcb_title=pcb_title,
+    )

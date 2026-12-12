@@ -382,6 +382,25 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
             required=("project",),
         ),
+        _tool(
+            "analyze_smt_cost",
+            "Read-only SMT Extended-to-Basic passive savings advisor: strict physical imperial 0402/0603/0805 verification against a dated bundled Basic-Part catalog snapshot (zero egress; savings are estimates requiring human verification of library class/footprint/pinout).",
+            {"project": p_proj, **board_sel},
+            required=("project",),
+            read_only=True,
+        ),
+        _tool(
+            "generate_assembly_drawing",
+            "Export an offline interactive SVG/HTML soldering assembly drawing (mirrored bottom view, Pin-1 markers, grouped checklist) to the explicit out path; writes that one file only, never modifies the project. Visualization aid, not a manufacturing sign-off.",
+            {
+                "project": p_proj,
+                "out": {"type": "string", "description": "Required output .html or .svg file path."},
+                "side": {"type": "string", "enum": ["top", "bottom", "both"], "default": "both"},
+                "format": {"type": "string", "enum": ["html", "svg"]},
+                **board_sel,
+            },
+            required=("project", "out"),
+        ),
     ]
 
 
@@ -525,6 +544,10 @@ class McpServer:
             return services.run_gnd_vias(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
+        if name == "analyze_smt_cost":
+            return services.run_smt_cost(args.pop("project"), **args)
+        if name == "generate_assembly_drawing":
+            return services.run_assembly(args.pop("project"), **args)
         if name == "test_model":
             vendor = str(args.get("vendor") or RECOMMENDED_VENDOR)
             timeout = int(args.get("timeout", 20))

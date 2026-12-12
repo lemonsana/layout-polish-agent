@@ -10,7 +10,7 @@
 
 | 声称 | 证据等级 | 依据 |
 | :--- | :--- | :--- |
-| MCP 工具 18 个 | 自动测试 | 代码 `mcp_server.TOOL_DEFINITIONS`，`scripts/check_docs.py` 校验文档计数 |
+| MCP 工具 20 个 | 自动测试 | 代码 `mcp_server.TOOL_DEFINITIONS`，`scripts/check_docs.py` 校验文档计数 |
 | 模型预设 10 家、已实测 2 家（Gemini 8/8、DeepSeek 7/8），其余 8 家未实测 | 样本（固定 3 板 8 任务） | `docs/benchmarks/multi_model_eval_log.json`（哈希入 evidence manifest）；缺省只测当前 `.env` 单 endpoint |
 | `lceda-pro` 声称最低 V4.1.70；实机验证 V4.1.123 / V4.1.128；其余未验证 | 真机（两版本） | `bridge/lceda_cli.py` 兼容矩阵单一事实源；低于最低版写回拒绝，未验证版警告放行 |
 | 扩展 `engines.eda ^3.2.0` 与 EDA 产品版本是两条轴 | 自动测试 | extension manifest + doctor 兼容矩阵输出 |
@@ -37,3 +37,5 @@
 | G0 vs G2 消融 Macro-F1（G2=100%） | 样本（单模型、3 自研板、真值引擎自算） | `docs/benchmarks/ablation_g0_vs_g2.md` 口径横幅；构造必然，非独立真值准确率，不得单独作标题 |
 | 原生 DRC 门禁 `--verify-drc`（chamfer/gnd-vias/silkscreen/pin-labels） | 自动测试（mock）+ **待实机** | 隔离临时副本 `PCB_Drc.checkDetailed()` 前后比对、零新增违例、失败快照回滚+SHA-256 校验；仅升级 verification_scope 的 `drc` 一项，连通性/电气功能仍未验证；实机通道需 `LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1`，本 VM 无 lceda-pro 未实测；selective-fix 未接此门禁 |
 | audit CI 门禁 `--fail-on error/warn` 退出码 0/1/2/3 | 自动测试 | 默认 none 恒 0；2=参数/环境错误，3=解析失败 |
+| SMT 基础库平替节省估算（`smt-cost`/`analyze_smt_cost`） | 样本 + 自动测试 | 3 样本实测：stm32/current 各 1 组可直替（估算省 ¥20/组）、usb 0 组；目录为 2026-12-07 静态快照、非实时立创数据，输出含 `catalog_snapshot_date`/provenance；条件组不计节省；换料前人工核实库别/封装/引脚 |
+| 焊接装配位号图（`assembly`/`generate_assembly_drawing`） | 自动测试 | 离线零外链 SVG/HTML、底面镜像位号正向、1 脚标记、分组清单；可视化辅助，非生产签核，未真机打印验证 |

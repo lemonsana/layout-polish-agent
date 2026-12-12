@@ -764,6 +764,35 @@ def cmd_mcp_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_smt_cost(args: argparse.Namespace) -> int:
+    try:
+        payload = services.run_smt_cost(
+            args.project, pcb_index=args.pcb_index, pcb_title=args.pcb_title,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)}, args.out)
+        return 1
+    _emit(payload, args.out)
+    return 0
+
+
+def cmd_assembly(args: argparse.Namespace) -> int:
+    try:
+        payload = services.run_assembly(
+            args.project,
+            out=args.out,
+            side=args.side,
+            format=args.format,
+            pcb_index=args.pcb_index,
+            pcb_title=args.pcb_title,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    _emit(payload)
+    return 0
+
+
 def cmd_eval_models(args: argparse.Namespace) -> int:
     try:
         rc, payload = run_eval_from_args(args, reproduce_command="python -m layout_polish.cli eval-models")
@@ -1326,6 +1355,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc = sub.add_parser("mcp-config", help="导出各主流 AI 宿主可直接粘贴的 mcpServers JSON 配置")
     add_mcp_config_arguments(p_mc)
     p_mc.set_defaults(func=cmd_mcp_config)
+
+    p_smt = sub.add_parser("smt-cost", help="只读分析立创 SMT 扩展库阻容基础库平替（静态目录快照，严谨校验英制封装，节省为估算需人工核实）")
+    p_smt.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_smt.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
+    p_smt.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
+    p_smt.add_argument("--out", default=None, help="可选：将 JSON 分析结果写入指定文件")
+    p_smt.set_defaults(func=cmd_smt_cost)
+
+    p_asm = sub.add_parser("assembly", help="导出离线交互式焊接装配位号图 SVG/HTML（底面自动镜像；可视化辅助，非生产签核）")
+    p_asm.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_asm.add_argument("--out", default=None, help="输出 .html 或 .svg 文件路径（默认写当前目录，不写工程目录）")
+    p_asm.add_argument("--side", choices=["top", "bottom", "both"], default="both", help="导出面别：top / bottom / both（默认 both）")
+    p_asm.add_argument("--format", choices=["html", "svg"], default=None, help="导出格式（默认按 --out 后缀或 html）")
+    p_asm.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
+    p_asm.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
+    p_asm.set_defaults(func=cmd_assembly)
 
     return p
 

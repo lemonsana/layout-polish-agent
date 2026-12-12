@@ -124,7 +124,7 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 20)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
         for write_tool in (
@@ -143,6 +143,11 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertIs(tool_by_name["eval_models"]["annotations"]["readOnlyHint"], True)
         self.assertIs(tool_by_name["tapeout_check"]["annotations"]["readOnlyHint"], True)
         self.assertIs(tool_by_name["list_findings"]["annotations"]["readOnlyHint"], True)
+        self.assertIs(tool_by_name["analyze_smt_cost"]["annotations"]["readOnlyHint"], True)
+        # Assembly export writes exactly the explicit out file: not read-only,
+        # and out is required so it can never default into a project dir.
+        self.assertIs(tool_by_name["generate_assembly_drawing"]["annotations"]["readOnlyHint"], False)
+        self.assertIn("out", tool_by_name["generate_assembly_drawing"]["inputSchema"]["required"])
 
     def test_content_length_framing_roundtrip_with_utf8(self) -> None:
         in_stream = io.BytesIO(
