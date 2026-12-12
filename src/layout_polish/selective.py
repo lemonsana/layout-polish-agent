@@ -322,13 +322,25 @@ def collect_findings(
 
     parse_loss = pcb.parse_loss or {}
     critical_loss = int(parse_loss.get("critical_loss_count") or 0)
+    net_resolution = parse_loss.get("net_resolution") or {}
+    unresolved_net_ids = list(net_resolution.get("unresolved_net_ids") or [])
+    conflicting_net_ids = list(net_resolution.get("conflicting_net_ids") or [])
+    net_degraded = bool(unresolved_net_ids or conflicting_net_ids)
+    silkscreen_coverage = parse_loss.get("silkscreen") or {}
 
     def _add(finding: Finding) -> None:
+        extra_limitations = []
         if critical_loss and finding.module != "PARSER":
-            finding = Finding(**{**finding.__dict__, "limitations": [
-                *finding.limitations,
+            extra_limitations.append(
                 f"KiCad 解析损失 {critical_loss} 个关键铜对象未转换"
-                f"（覆盖率 {parse_loss.get('parse_coverage_pct')}%），结论可能受影响",
+                f"（覆盖率 {parse_loss.get('parse_coverage_pct')}%），结论可能受影响")
+        if net_degraded and finding.module != "PARSER":
+            extra_limitations.append(
+                f"{len(unresolved_net_ids) + len(conflicting_net_ids)} 个 numeric net "
+                "无唯一声明名（合成身份保留），基于 net 名的语义检查对这些网受限")
+        if extra_limitations:
+            finding = Finding(**{**finding.__dict__, "limitations": [
+                *finding.limitations, *extra_limitations,
             ]})
         # P2-1: identity = board domain + module/rule + stable object
         # key.  The id producers below already exclude coordinates;
@@ -608,6 +620,46 @@ def collect_findings(
                       "net_name": item.get("id") if item.get("kind") == "net" else ""},
         ))
 
+    if net_degraded:
+        _add(Finding(
+            finding_id="PARSER:NET_NAME_UNRESOLVED",
+            module="PARSER", rule="NET_NAME_UNRESOLVED",
+            target_ids=(pcb.title,),
+            title="KiCad numeric net 名称未解析：语义检查降级",
+            detail=(
+                f"numeric net 引用 {net_resolution.get('numeric_refs')} 处，"
+                f"已解析 {net_resolution.get('resolved_refs')} 处；"
+                f"无声明名 net id {unresolved_net_ids}，"
+                f"声明名冲突 net id {conflicting_net_ids}。"
+                "这些网以合成身份 __unresolved_net_<id>__ 保留，"
+                "电源/地/差分等基于 net 名的语义检查对它们不适用，"
+                "相关模块零命中不等于无问题"),
+            severity="WARN", fixable=False,
+            unfixable_reason="源文件缺少唯一 net 名声明，需人工核对源文件",
+            before_state={"net_resolution": net_resolution},
+            pcb_title=pcb.title,
+            evidence={"source": "rules", "net_resolution": net_resolution},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
+    if silkscreen_coverage.get("degraded"):
+        _add(Finding(
+            finding_id="PARSER:SILKSCREEN_NOT_CONVERTED",
+            module="PARSER", rule="SILKSCREEN_NOT_CONVERTED",
+            target_ids=(pcb.title,),
+            title="KiCad 丝印未转换：M1 不适用",
+            detail=(
+                f"文件含 {silkscreen_coverage.get('candidate_total')} 个丝印文本对象"
+                f"（{silkscreen_coverage.get('candidates')}），适配器未转换，"
+                "M1 丝印审计未运行；M1 零命中不等于丝印无冲突"),
+            severity="WARN", fixable=False,
+            unfixable_reason="KiCad 丝印转换未实现，需人工在源 EDA 中核对丝印",
+            before_state={"silkscreen": silkscreen_coverage},
+            pcb_title=pcb.title,
+            evidence={"source": "rules", "silkscreen": silkscreen_coverage},
+            location={"pcb_title": pcb.title},
+            requires_human_review=True,
+        ))
     if critical_loss:
         _add(Finding(
             finding_id="PARSER:KICAD_PARSE_LOSS",

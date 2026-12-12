@@ -28,9 +28,23 @@ silently dropped):
   custom copper shape does not (4 pads on the ErdemA33 board).
 
 Honest limits, recorded in the report rather than guessed:
-- KiCad files carry NO top-level net list (verified on the ErdemA33
-  board): `pcb.nets` is the set of net names seen on segments, vias,
-  zones and pads.
+- Net identity: KiCad >= 8 writes `(net "<name>")` references verbatim.
+  KiCad <= 7 writes numeric references `(net <id>)` plus declarations
+  `(net <id> "<name>")` (top level), `(net <id> "<name>")` on pads and
+  `(net_name "<name>")` on zones; the adapter builds an id -> name map
+  from those file-stated declarations and resolves every numeric
+  reference (segment / via / zone / pad) through it. A numeric id with
+  no declaration, or with conflicting names, is NEVER guessed: it keeps
+  a clearly-marked synthetic identity (`__unresolved_net_<id>__`) and is
+  counted in `report.net_resolution`, which `selective.collect_findings`
+  surfaces as a PARSER D-class degradation notice (semantic checks
+  limited) instead of silent false-clean output. Net id 0 is KiCad's
+  declared unconnected net and resolves to `""`. `pcb.nets` remains the
+  set of resolved net names seen on segments, vias, zones and pads.
+- Silkscreen text (`gr_text` / `fp_text` / Reference properties) is NOT
+  converted, so M1 does not apply to KiCad input: candidates are counted
+  in `report.silkscreen` and surfaced as a PARSER D-class coverage
+  notice; M1 = 0 on a KiCad board must never read as "no conflicts".
 - KiCad coordinates are millimetres, Y-down in the file. The adapter
   scales mm -> mil and preserves file coordinates verbatim (no Y flip):
   every module fed from here (role identification, cross-layer topology)
@@ -89,8 +103,9 @@ _METADATA_TOP_LEVEL = frozenset(
 _SEGMENT_FIELDS = frozenset({"start", "end", "width", "layer", "net", "uuid"})
 _VIA_FIELDS = frozenset({"at", "size", "drill", "layers", "layers_locked", "net", "uuid", "type", "remove_unused_layers", "zone_layer"})
 _ZONE_FIELDS = frozenset(
-    {"net", "layer", "uuid", "priority", "polygon", "filled_polygon",
-     "hatch", "connect_pads", "min_thickness", "fill", "tstamp", "locked"}
+    {"net", "net_name", "layer", "layers", "uuid", "priority", "polygon",
+     "filled_polygon", "hatch", "connect_pads", "min_thickness", "fill",
+     "tstamp", "locked"}
 )
 _FOOTPRINT_FIELDS = frozenset(
     {"layer", "uuid", "at", "descr", "tags", "property", "path", "sheetname",
@@ -130,6 +145,8 @@ class KicadParseReport:
     copper_layer_map: dict[str, int] = field(default_factory=dict)
     layer_order_source: str = "unknown"  # "stackup" | "layers-list"
     net_list_present: bool = False
+    net_resolution: dict[str, Any] = field(default_factory=dict)
+    silkscreen: dict[str, Any] = field(default_factory=dict)
     converted: dict[str, int] = field(default_factory=dict)
     skipped: dict[str, int] = field(default_factory=dict)
     unparsed_top_level: dict[str, int] = field(default_factory=dict)
@@ -177,6 +194,8 @@ class KicadParseReport:
             "converted_copper_objects": converted_copper,
             "parse_coverage_pct": round(100.0 * converted_copper / denom, 2) if denom else 100.0,
             "warnings": list(self.warnings),
+            "net_resolution": dict(self.net_resolution),
+            "silkscreen": dict(self.silkscreen),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -189,6 +208,8 @@ class KicadParseReport:
             "copper_layer_map": dict(self.copper_layer_map),
             "layer_order_source": self.layer_order_source,
             "net_list_present": self.net_list_present,
+            "net_resolution": dict(self.net_resolution),
+            "silkscreen": dict(self.silkscreen),
             "converted": dict(self.converted),
             "skipped": dict(self.skipped),
             "unparsed_top_level": dict(self.unparsed_top_level),
@@ -227,6 +248,108 @@ def _single_atom(node: list | None) -> str | None:
     if node is None or len(node) < 2 or not isinstance(node[1], str):
         return None
     return node[1]
+
+
+def _net_id(atom: str | None) -> int | None:
+    """Numeric net id atom -> int, else None (named-net reference)."""
+    if atom is None or not atom.isdigit():
+        return None
+    return int(atom)
+
+
+class _NetResolver:
+    """KiCad <= 7 numeric net id -> declared name; never guesses.
+
+    Declarations are collected from every file-stated source: top-level
+    `(net <id> "<name>")`, pad `(net <id> "<name>")` and zone
+    `(net <id>) (net_name "<name>")`. Duplicate declarations with the
+    same name are fine; conflicting names for one id, or a referenced id
+    with no declaration, resolve to a synthetic identity and are counted
+    so the degradation is reported (PARSER D-class), not silent.
+    Named references (KiCad >= 8 `(net "<name>")`) pass through verbatim.
+    """
+
+    def __init__(self, root: list) -> None:
+        self._names: dict[int, set[str]] = {}
+        self.declaration_count = 0
+        self.numeric_refs = 0
+        self.resolved_refs = 0
+        self.named_refs = 0
+        self.unconnected_refs = 0
+        self.unresolved_ids: set[int] = set()
+        self.conflicting_ids: set[int] = set()
+        for node in sx.children(root, "net"):
+            self._declare(node)
+        for node in sx.children(root, "zone"):
+            net_node = sx.first_child(node, "net")
+            name = _single_atom(sx.first_child(node, "net_name"))
+            nid = _net_id(_single_atom(net_node))
+            if nid is not None and name:
+                self._add(nid, name)
+        for head in ("footprint", "module"):
+            for fp in sx.children(root, head):
+                for pad in sx.children(fp, "pad"):
+                    self._declare(sx.first_child(pad, "net"))
+
+    def _add(self, nid: int, name: str) -> None:
+        self._names.setdefault(nid, set()).add(name)
+        self.declaration_count += 1
+
+    def _declare(self, net_node: list | None) -> None:
+        if net_node is None or len(net_node) < 3:
+            return
+        nid = _net_id(net_node[1] if isinstance(net_node[1], str) else None)
+        if nid is not None and isinstance(net_node[2], str) and net_node[2]:
+            self._add(nid, net_node[2])
+
+    def resolve(self, net_node: list | None,
+                net_name_node: list | None = None) -> str | None:
+        """Net node -> model net name; None only when the node is absent."""
+        if net_node is None or len(net_node) < 2 or not isinstance(net_node[1], str):
+            return None
+        atom = net_node[1]
+        nid = _net_id(atom)
+        if nid is None:
+            self.named_refs += 1
+            return atom
+        self.numeric_refs += 1
+        if nid == 0:
+            # KiCad's declared unconnected net; a non-empty declared name
+            # for id 0 contradicts the format and is reported, not used.
+            self.unconnected_refs += 1
+            if self._names.get(0):
+                self.conflicting_ids.add(0)
+            return ""
+        inline = None
+        if len(net_node) >= 3 and isinstance(net_node[2], str) and net_node[2]:
+            inline = net_node[2]
+        if inline is None and net_name_node is not None:
+            inline = _single_atom(net_name_node) or None
+        names = set(self._names.get(nid, ()))
+        if inline:
+            names.add(inline)
+        if len(names) == 1:
+            self.resolved_refs += 1
+            return next(iter(names))
+        if len(names) > 1:
+            self.conflicting_ids.add(nid)
+        else:
+            self.unresolved_ids.add(nid)
+        return f"__unresolved_net_{nid}__"
+
+    def summary(self) -> dict[str, Any]:
+        degraded = bool(self.unresolved_ids or self.conflicting_ids)
+        return {
+            "declaration_count": self.declaration_count,
+            "declared_net_ids": len(self._names),
+            "numeric_refs": self.numeric_refs,
+            "resolved_refs": self.resolved_refs,
+            "named_refs": self.named_refs,
+            "unconnected_refs": self.unconnected_refs,
+            "unresolved_net_ids": sorted(self.unresolved_ids),
+            "conflicting_net_ids": sorted(self.conflicting_ids),
+            "degraded": degraded,
+        }
 
 
 def _rotate_local_to_world(
@@ -374,12 +497,12 @@ def _pts_mil(pts_node: list | None) -> list[tuple[float, float]]:
     return out
 
 
-def _convert_segment(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> TrackSegment | None:
+def _convert_segment(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> TrackSegment | None:
     start = _xy_atoms(sx.first_child(node, "start"))
     end = _xy_atoms(sx.first_child(node, "end"))
     width = _as_float(_single_atom(sx.first_child(node, "width")))
     layer_name = _single_atom(sx.first_child(node, "layer"))
-    net = _single_atom(sx.first_child(node, "net"))
+    net = nets.resolve(sx.first_child(node, "net"))
     if start is None or end is None or width is None:
         _warn(report, f"segment #{idx}: missing start/end/width, skipped")
         _bump(report.skipped, "segment_missing_geometry")
@@ -405,12 +528,12 @@ def _convert_segment(node: list, idx: int, copper_map: dict[str, int], report: K
     )
 
 
-def _convert_via(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> ViaItem | None:
+def _convert_via(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> ViaItem | None:
     at = _xy_atoms(sx.first_child(node, "at"))
     size = _as_float(_single_atom(sx.first_child(node, "size")))
     drill = _as_float(_single_atom(sx.first_child(node, "drill")))
     layers = sx.child_atoms(node, "layers")
-    net = _single_atom(sx.first_child(node, "net"))
+    net = nets.resolve(sx.first_child(node, "net"))
     if at is None or size is None or drill is None:
         _warn(report, f"via #{idx}: missing at/size/drill, skipped")
         _bump(report.skipped, "via_missing_geometry")
@@ -467,8 +590,8 @@ def _copper_names_in_order(copper_map: dict[str, int]) -> list[str]:
     return sorted(copper_map, key=lambda n: (0 if copper_map[n] == 1 else (2 if copper_map[n] == 2 else 1), copper_map[n]))
 
 
-def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> CopperPour | None:
-    net = _single_atom(sx.first_child(node, "net"))
+def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> CopperPour | None:
+    net = nets.resolve(sx.first_child(node, "net"), sx.first_child(node, "net_name"))
     layer_name = _single_atom(sx.first_child(node, "layer"))
     if net is None or layer_name is None or layer_name not in copper_map:
         _warn(report, f"zone #{idx}: missing net/layer or non-copper layer {layer_name!r}, skipped")
@@ -506,7 +629,7 @@ def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: Kica
 
 def _convert_pad(
     node: list, comp: ComponentItem, fp_x: float, fp_y: float, fp_angle: float,
-    bottom: bool, copper_map: dict[str, int], report: KicadParseReport,
+    bottom: bool, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver,
 ) -> PadWorld | None:
     pad_num = node[1] if len(node) >= 2 and isinstance(node[1], str) else ""
     pad_type = node[2] if len(node) >= 3 and isinstance(node[2], str) else ""
@@ -550,7 +673,7 @@ def _convert_pad(
         designator=comp.designator,
         pad_id=uuid,
         pad_num=pad_num,
-        net_name=_single_atom(sx.first_child(node, "net")) or "",
+        net_name=nets.resolve(sx.first_child(node, "net")) or "",
         layer_id=layer_id,
         x=wx * MM_TO_MIL,
         y=wy * MM_TO_MIL,
@@ -563,7 +686,7 @@ def _convert_pad(
     )
 
 
-def _convert_footprint(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport) -> ComponentItem | None:
+def _convert_footprint(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> ComponentItem | None:
     layer_name = _single_atom(sx.first_child(node, "layer"))
     at = _xy_atoms(sx.first_child(node, "at"))
     if at is None:
@@ -601,7 +724,7 @@ def _convert_footprint(node: list, idx: int, copper_map: dict[str, int], report:
             continue
         h = sx.head(child)
         if h == "pad":
-            pad = _convert_pad(child, comp, at[0], at[1], fp_angle, bottom, copper_map, report)
+            pad = _convert_pad(child, comp, at[0], at[1], fp_angle, bottom, copper_map, report, nets)
             if pad is not None:
                 comp.pads.append(pad)
         elif h in _FOOTPRINT_NON_COPPER:
@@ -609,6 +732,43 @@ def _convert_footprint(node: list, idx: int, copper_map: dict[str, int], report:
         elif h not in _FOOTPRINT_FIELDS:
             _bump(report.unconverted_nested, h or "?")
     return comp
+
+
+_SILK_LAYERS = frozenset({"F.SilkS", "B.SilkS"})
+
+
+def _silkscreen_coverage(root: list) -> dict[str, Any]:
+    """Count silkscreen text candidates the adapter does NOT convert.
+
+    M1 audits component designators; KiCad carries them as `fp_text
+    reference` (<= 7) or a Reference `property` (>= 8), plus standalone
+    `gr_text`. None are converted (anchor/justify/font semantics differ
+    from the EDA model and M1 findings are fixable/writeback-shaped, so
+    a half conversion would manufacture findings). Counting them lets
+    the audit say "M1 not applicable" instead of a false-clean zero.
+    """
+    counts = {"gr_text": 0, "fp_text": 0, "reference_property": 0}
+    for node in sx.children(root, "gr_text"):
+        if _single_atom(sx.first_child(node, "layer")) in _SILK_LAYERS:
+            counts["gr_text"] += 1
+    for head in ("footprint", "module"):
+        for fp in sx.children(root, head):
+            for child in fp[1:]:
+                if not isinstance(child, list):
+                    continue
+                h = sx.head(child)
+                if h == "fp_text" and _single_atom(sx.first_child(child, "layer")) in _SILK_LAYERS:
+                    counts["fp_text"] += 1
+                elif h == "property" and len(child) >= 2 and child[1] == "Reference":
+                    counts["reference_property"] += 1
+    total = sum(counts.values())
+    return {
+        "candidates": counts,
+        "candidate_total": total,
+        "converted": 0,
+        "m1_applicable": False,
+        "degraded": total > 0,
+    }
 
 
 def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[PcbModel, KicadParseReport]:
@@ -639,6 +799,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
             f"general thickness {report.thickness_mm} mm != stackup total {report.stackup_total_mm:.6f} mm",
         )
 
+    resolver = _NetResolver(root)
     nets: list[str] = []
     seen_nets: set[str] = set()
 
@@ -649,7 +810,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     tracks: list[TrackSegment] = []
     for idx, node in enumerate(sx.children(root, "segment")):
-        seg = _convert_segment(node, idx, copper_map, report)
+        seg = _convert_segment(node, idx, copper_map, report, resolver)
         if seg is not None:
             tracks.append(seg)
             _note_net(seg.net_name)
@@ -660,7 +821,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     vias: list[ViaItem] = []
     for idx, node in enumerate(sx.children(root, "via")):
-        via = _convert_via(node, idx, copper_map, report)
+        via = _convert_via(node, idx, copper_map, report, resolver)
         if via is not None:
             vias.append(via)
             _note_net(via.net_name)
@@ -671,7 +832,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     pours: list[CopperPour] = []
     for idx, node in enumerate(sx.children(root, "zone")):
-        pour = _convert_zone(node, idx, copper_map, report)
+        pour = _convert_zone(node, idx, copper_map, report, resolver)
         if pour is not None:
             pours.append(pour)
             _note_net(pour.net_name)
@@ -685,7 +846,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     components: dict[str, ComponentItem] = {}
     for idx, node in enumerate(sx.children(root, "footprint")):
-        comp = _convert_footprint(node, idx, copper_map, report)
+        comp = _convert_footprint(node, idx, copper_map, report, resolver)
         if comp is not None:
             components[comp.comp_id] = comp
             for pad in comp.pads:
@@ -700,7 +861,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
         if not isinstance(node, list):
             continue
         h = sx.head(node)
-        if h in ("segment", "via", "zone", "footprint") or h in _METADATA_TOP_LEVEL:
+        if h in ("segment", "via", "zone", "footprint", "net") or h in _METADATA_TOP_LEVEL:
             continue
         if h == "gr_rect":
             layer = _single_atom(sx.first_child(node, "layer"))
@@ -732,8 +893,19 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
     if not outline:
         _warn(report, "no Edge.Cuts outline converted; board area will fall back to tracks/components bbox")
 
-    # Top-level (net ...) list: KiCad 8 writes nets by reference only.
+    # Top-level (net <id> "<name>") declarations: KiCad <= 7 only;
+    # KiCad >= 8 writes named references and no declaration list.
     report.net_list_present = sx.first_child(root, "net") is not None
+    report.net_resolution = resolver.summary()
+    report.silkscreen = _silkscreen_coverage(root)
+    if report.net_resolution["degraded"]:
+        _warn(
+            report,
+            "numeric net ids without a unique declared name: "
+            f"unresolved={report.net_resolution['unresolved_net_ids']} "
+            f"conflicting={report.net_resolution['conflicting_net_ids']}; "
+            "semantic (name-based) checks are limited for those nets",
+        )
 
     layers_table: dict[int, dict[str, Any]] = {}
     for name, lid in copper_map.items():
