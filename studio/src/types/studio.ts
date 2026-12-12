@@ -1,7 +1,7 @@
 export type ThemeMode = "dark" | "light";
-export type ViewportMode = "inspect" | "split" | "side-by-side";
+export type ViewportMode = "inspect" | "split" | "side-by-side" | "onion";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
-export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "report";
+export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "t7" | "report";
 export type OptCommand = "silkscreen" | "pin-labels" | "chamfer" | "gnd-vias";
 
 export interface ProjectEntry {
@@ -628,4 +628,81 @@ export interface ExamplesListResponse {
   cache_dir: string;
   bundled: BundledExample[];
   downloadable: DownloadableExample[];
+}
+
+export interface SmtBasicPart {
+  category: "R" | "C";
+  package: "0402" | "0603" | "0805";
+  value_label: string;
+  lcsc_part: string;
+  mpn: string;
+  spec: string;
+  tolerance_pct: number;
+  voltage_v?: number | null;
+  dielectric?: string;
+}
+
+export interface SmtReplacementGroup {
+  group_key: string;
+  category: "R" | "C";
+  package: string;
+  value_label: string;
+  current_lcsc: string;
+  current_mpn: string;
+  current_spec: string;
+  recommended_basic: SmtBasicPart;
+  match_kind: "EXACT" | "PRECISION_REVIEW" | "VOLTAGE_DOWNGRADE" | "NEAR_VALUE";
+  designators: string[];
+  quantity: number;
+  savings_cny: number;
+  warning?: string | null;
+}
+
+export interface SmtCostResponse {
+  ok: boolean;
+  project: string;
+  pcb_title: string;
+  pcb_index?: number;
+  schematic_pairing?: string;
+  total_components: number;
+  skipped_zero_pad_count: number;
+  ignored_marks: Array<{ designator: string; reason: string }>;
+  package_mismatch_skips: Array<{ designator: string; reason: string }>;
+  basic_passive_groups: number;
+  extended_passive_groups: number;
+  replaceable_group_count: number;
+  replaceable_component_count: number;
+  fee_per_group_cny: number;
+  estimated_savings_cny: number;
+  // Dated static catalog snapshot: staleness is part of the contract.
+  catalog_snapshot_date: string;
+  catalog_provenance: string;
+  savings_basis: string;
+  replaceable_groups: SmtReplacementGroup[];
+  conditional_groups: SmtReplacementGroup[];
+  unmatched_extended_passives: Array<{
+    category: string;
+    package: string;
+    value_label: string;
+    current_lcsc: string;
+    designators: string[];
+  }>;
+}
+
+export interface AssemblyExportResponse {
+  ok: boolean;
+  project: string;
+  pcb_title: string;
+  schematic_pairing?: string;
+  format: "html" | "svg";
+  side: "top" | "bottom" | "both";
+  output_path: string;
+  bytes: number;
+  group_count: number;
+  top_components: number;
+  bottom_components: number;
+  scope: string;
+  report_id: string;
+  report_url: string;
+  download_url: string;
 }

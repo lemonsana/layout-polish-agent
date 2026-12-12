@@ -7,7 +7,10 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -20,8 +23,24 @@ from layout_polish import cli  # noqa: E402
 from layout_polish.checkers.smt_cost import analyze_project_smt_cost  # noqa: E402
 from layout_polish.mcp_server import TOOL_SCHEMA_MAP, McpServer  # noqa: E402
 from layout_polish.report.assembly_drawing import generate_assembly_drawing  # noqa: E402
+from layout_polish.server.app import BridgeBackend, create_server  # noqa: E402
+from layout_polish.server.lifecycle import TOKEN_HEADER  # noqa: E402
 
 SAMPLES_DIR = ROOT / "samples"
+
+
+def _http_request(base_url, path, *, method="GET", payload=None, headers=None):
+    hdrs = dict(headers or {})
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(base_url + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read()
 
 
 def _log_line(rec_type: str, rec_id: str, ticket: int, inner: dict | None) -> str:
@@ -276,6 +295,65 @@ class TestT7AssemblyDrawing(unittest.TestCase):
             self.assertTrue(mcp_svg.is_file())
             self.assertEqual(mcp_res["format"], "svg")
             self.assertIn("not a manufacturing sign-off", mcp_res["scope"])
+
+
+class TestT7StudioHttpEndpoints(unittest.TestCase):
+    def test_http_smt_cost_and_assembly_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            backend = BridgeBackend(
+                samples_dirs=[SAMPLES_DIR],
+                report_dir=tmp_dir / "reports",
+                studio_workspace_dir=tmp_dir / "ws",
+                live_snapshot_dir=tmp_dir / "live",
+            )
+            httpd = create_server("127.0.0.1", 0, backend=backend, write_state=False)
+            try:
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                hdrs = {TOKEN_HEADER: httpd.session_token}
+
+                # Token required.
+                st, _, _ = _http_request(
+                    base, "/api/studio/smt-cost", method="POST",
+                    payload={"project": str(SAMPLES_DIR / "stm32f405_board")},
+                )
+                self.assertEqual(st, 401)
+
+                st, _, body = _http_request(
+                    base, "/api/studio/smt-cost", method="POST",
+                    payload={"project": str(SAMPLES_DIR / "stm32f405_board")},
+                    headers=hdrs,
+                )
+                self.assertEqual(st, 200)
+                data = json.loads(body.decode("utf-8"))
+                self.assertEqual(data["estimated_savings_cny"], 20)
+                self.assertEqual(data["catalog_snapshot_date"], "2026-12-07")
+
+                st, _, body = _http_request(
+                    base, "/api/studio/assembly-export", method="POST",
+                    payload={"project": str(SAMPLES_DIR / "stm32f405_board"),
+                             "side": "bottom", "format": "svg"},
+                    headers=hdrs,
+                )
+                self.assertEqual(st, 200)
+                exp = json.loads(body.decode("utf-8"))
+                self.assertEqual(exp["format"], "svg")
+                # Export lands in the report dir, never the project dir.
+                self.assertTrue(str(tmp_dir / "reports") in exp["output_path"])
+
+                st, resp_hdrs, svg_bytes = _http_request(
+                    base, exp["download_url"], headers=hdrs,
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("image/svg+xml", resp_hdrs.get("Content-Type", ""))
+                self.assertIn("attachment;", resp_hdrs.get("Content-Disposition", ""))
+                self.assertIn(b"BOTTOM VIEW (MIRRORED)", svg_bytes)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                backend.cleanup()
 
 
 if __name__ == "__main__":

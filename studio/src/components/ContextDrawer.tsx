@@ -21,6 +21,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
 import type {
   ApplyResponse,
@@ -1254,6 +1255,15 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             </button>
           </form>
         </div>
+      )}
+
+      {/* Tab: SMT 降本与装配图 (display wiring only; engine via API) */}
+      {activeTab === "t7" && (
+        <T7ToolsPanel
+          project={selectedProject}
+          pcbIndex={pcbIndex}
+          projectLoaded={projectLoaded}
+        />
       )}
 
       {/* Tab 6: Report & Recommendations */}

@@ -2094,6 +2094,75 @@ class BridgeBackend:
         """
         return {"ok": True, "diff_view": build_diff_view_from_payload(payload)}
 
+    # ---- Studio T7 tools (SMT advisor + assembly drawing) --------------
+    def _resolve_studio_target(
+        self, project: str | None, pcb_index: int | None = None
+    ) -> tuple[str, Path, int | None]:
+        """Resolve a Studio project ref (disk path or ``live:<id>``) to a
+        filesystem target plus effective PCB index (live snapshots pin
+        their active board unless the caller overrides)."""
+        resolved = self.resolve_project(project, None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+        live_snap = self._resolve_live_snapshot(resolved)
+        target_path = Path(live_snap.manifest_path) if live_snap is not None else Path(resolved)
+        eff_idx = live_snap.active_pcb_index if (live_snap is not None and pcb_index is None) else pcb_index
+        return resolved, target_path, eff_idx
+
+    @staticmethod
+    def _payload_pcb_index(payload: dict[str, Any]) -> int | None:
+        raw = payload.get("pcb_index")
+        if raw in (None, ""):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"pcb_index 非法：{raw}") from exc
+
+    def studio_smt_cost(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST/GET /api/studio/smt-cost — read-only SMT savings advisor
+        (static catalog snapshot; see checkers/smt_catalog provenance)."""
+        resolved, target_path, eff_idx = self._resolve_studio_target(
+            str(payload.get("project") or "").strip() or None,
+            self._payload_pcb_index(payload),
+        )
+        res = services.run_smt_cost(target_path, pcb_index=eff_idx)
+        return {**res, "project": resolved,
+                "pcb_index": res.get("selected_pcb_index", eff_idx or 0)}
+
+    def studio_assembly_export(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/assembly-export — write the assembly drawing
+        into the report directory and register it for /reports/<token>
+        preview/download.  Never writes into the project directory."""
+        resolved, target_path, eff_idx = self._resolve_studio_target(
+            str(payload.get("project") or "").strip() or None,
+            self._payload_pcb_index(payload),
+        )
+        side = str(payload.get("side") or "both").strip().lower()
+        if side not in ("top", "bottom", "both"):
+            raise ValueError(f"side 非法：{side}（支持 top / bottom / both）")
+        fmt = str(payload.get("format") or "html").strip().lower()
+        if fmt not in ("html", "svg"):
+            raise ValueError(f"format 非法：{fmt}（支持 html / svg）")
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        stamp = int(time.time() * 1000)
+        safe_stem = "".join(
+            ch if ch.isalnum() or ch in ("_", "-") else "_"
+            for ch in Path(target_path).stem
+        )[:48] or "board"
+        out_path = self.report_dir / f"{safe_stem}_{side}_{stamp}_assembly.{fmt}"
+        res = services.run_assembly(
+            target_path, out=out_path, side=side, format=fmt, pcb_index=eff_idx,
+        )
+        token = self._register_report(Path(res["output_path"]))
+        return {
+            **res,
+            "project": resolved,
+            "report_id": token,
+            "report_url": f"/reports/{token}",
+            "download_url": f"/reports/{token}?download=1",
+        }
+
     def studio_examples(self) -> dict[str, Any]:
         """GET /api/studio/examples — bundled three + six opt-in
         downloadable boards with local status. Offline, no download."""
@@ -2353,11 +2422,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "report not found"})
             return
         body = target.read_bytes()
+        qs = parse_qs(urlparse(self.path).query)
+        force_dl = (qs.get("download") or ["0"])[0].lower() in ("1", "true", "yes")
+        ctype = ("image/svg+xml; charset=utf-8" if target.suffix.lower() == ".svg"
+                 else "text/html; charset=utf-8")
         self.send_response(HTTPStatus.OK)
         self._cors()
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if force_dl:
+            safe_name = target.name.replace('"', "").replace("\\", "_")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
         self.end_headers()
         self.wfile.write(body)
 
@@ -2462,6 +2538,14 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_studio_geometry()
         elif path == "/api/studio/snapshots":
             self._handle_studio_snapshots()
+        elif path == "/api/studio/smt-cost":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            proj_arg = (qs.get("project") or [""])[0] or None
+            pcb_raw = (qs.get("pcb_index") or [None])[0]
+            self._dispatch(lambda: self._backend.studio_smt_cost(
+                {"project": proj_arg, "pcb_index": pcb_raw}))
         elif path.startswith("/reports/"):
             if not self._token_ok(allow_query_token=True):
                 return
@@ -2553,6 +2637,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
+            "/api/studio/smt-cost": lambda: self._backend.studio_smt_cost(payload),
+            "/api/studio/assembly-export": lambda: self._backend.studio_assembly_export(payload),
             "/api/studio/examples/fetch": lambda: self._backend.studio_examples_fetch(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),

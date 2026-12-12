@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **最新进度（2026-12-12 · Stage 3-2 Studio 前端接线）**：T7 工具进当前 Studio：图标栏新增「SMT 降本与装配图」页（`T7ToolsPanel`，显示接线 only，引擎走 `POST /api/studio/smt-cost` 与 `/api/studio/assembly-export`，导出落 report 目录经 `/reports/<token>` 预览/下载）；视口新增底面镜像（位号反补偿正向 + BOTTOM VIEW (MIRRORED) 徽标、光标/聚焦坐标镜像校正）与洋葱皮对比（旧丝印红灰/新丝印黄绿/位移矢量）。分支 web_dist 未采用，`npm run build`（tsc 干净）重建 + freshness manifest 更新。插件三份副本不加 T7 UI：SMT/装配图为 Studio 显示面，插件经 API 即可达，避免三份副本再增一面（维护规则）。Live Sync 安全版为下一步。
+
 > **最新进度（2026-12-12 · Stage 3-1 T7 引擎提取）**：自 `feat/studio-sync-t7`（基线 2026-12-07）提取 SMT 基础库平替顾问（`checkers/smt_catalog.py` 静态目录快照 2026-12-07 + `smt_parse.py` 几何严校验 + `smt_cost.py`）与交互装配位号图（`report/assembly_{data,svg,html,drawing}.py`），适配当前 main：多板工程走 `board_select` 配对原理图、未配对只用 PCB 属性并标注`schematic_pairing`（不用 merged 原理图）；目录时效/provenance 进输出，条件组不计节省；装配图默认写当前目录、MCP 要求显式 `out`。CLI `smt-cost`/`assembly` + MCP `analyze_smt_cost`（只读）/`generate_assembly_drawing`（只写 out 文件），MCP 18→20。Studio 前端接线与 Live Sync 安全版为后续两步。
 
 > **最新进度（2026-12-12 · 聊天范围）**：`codex/release-ready` 已在 `a395218` 整改队列上增加单板位号丝印范围、只读建议与预演确认。Windows 真机环境全套 820 项，749 通过、71 跳过，无失败。GitHub `main` 仍为 `2a6fb03`，下方暂停记录为历史状态。

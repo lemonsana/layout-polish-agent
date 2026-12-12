@@ -1,5 +1,6 @@
 import type {
   ApplyResponse,
+  AssemblyExportResponse,
   EgressManifest,
   GeometryBundleResponse,
   LiveLinkApplyPayload,
@@ -12,6 +13,7 @@ import type {
   PreviewResponse,
   ExamplesListResponse,
   ProjectEntry,
+  SmtCostResponse,
   SnapshotItem,
 } from "../types/studio";
 
@@ -405,6 +407,34 @@ class StudioApiClient {
     return this.request("/api/studio/examples/fetch", {
       method: "POST",
       body: JSON.stringify({ slug, confirm: true }),
+    });
+  }
+
+  async reportUrlWithToken(reportPath: string): Promise<string> {
+    const token = await this.ensureToken();
+    const sep = reportPath.includes("?") ? "&" : "?";
+    return `${this.url(reportPath)}${sep}token=${encodeURIComponent(token)}`;
+  }
+
+  async getSmtCost(project: string, pcbIndex?: number | null): Promise<SmtCostResponse> {
+    return this.request("/api/studio/smt-cost", {
+      method: "POST",
+      body: JSON.stringify({
+        project,
+        ...(pcbIndex != null ? { pcb_index: pcbIndex } : {}),
+      }),
+    });
+  }
+
+  async exportAssembly(payload: {
+    project: string;
+    side?: "top" | "bottom" | "both";
+    format?: "html" | "svg";
+    pcb_index?: number | null;
+  }): Promise<AssemblyExportResponse> {
+    return this.request("/api/studio/assembly-export", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   }
 

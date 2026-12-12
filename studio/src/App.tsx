@@ -717,6 +717,7 @@ export function App() {
         onSelectOverlay={handleSelectOverlay}
         focusTrigger={focusTrigger}
         loading={busy}
+        drawerOpen={drawerOpen}
       />
 
       {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
