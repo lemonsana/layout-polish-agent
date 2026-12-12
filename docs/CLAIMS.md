@@ -25,7 +25,7 @@
 | 6/8 层角色/事件/缝合数字 | 离线首跑，无人工真值 | KiCad 板（antmicro 6L、pinguz97 8L）哈希入 manifest；数字钉在 `tests/test_kicad_6l8l.py`；29 板语料逐板 headline 钉在 `tests/corpus_pins_v2.json`（引擎 a8206e7，opt-in 复跑比对） |
 | KiCad ≤7 numeric-net 板语义检查（M3/M4/M5/层角色/缝合） | 离线逐板测量，无人工真值 | `(net <id>)` 按文件声明名解析（a8206e7）；无声明/冲突 id 以合成身份保留并报 PARSER D 类，不猜名；KiCad 丝印未转换，M1 不适用并报 PARSER D 类，M1=0 不等于无冲突 |
 | BSD 板回流不完整（LDO 断开、buck 跨分割） | 真板离线 | 外部真板审计；M5 计数含 FAR_CAP 逐电容拆分口径 |
-| ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log；`POST /api/studio/diff`，已接 preview/apply 内嵌呈现，未真机核对 |
+| ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log（live canvas_ops / 磁盘 applied_actions），不读第二版板子、不做跨版本对象匹配（跨版本语义 diff 为 L0 明确不做）；`POST /api/studio/diff`，已接 preview/apply 内嵌呈现，provenance 链接板指纹/快照/写回哈希，未真机核对 |
 | 约束单 3 张试点（MP1584EN/AMS1117-3.3/ME6210） | 自动测试 + datasheet 出处 | schema v2 出处等级；STM32 单待人工复核未收录 |
 | 原理图检查/BOM 门禁判级 | 样本 + 真板离线 + 变异测试 | 林海 5 板 0 发现、BSD U7 脱节；缺外部 BOM 判 UNMEASURED |
 | wheel 安装可用（static/web_dist/SOP/约束单齐全） | 自动测试（CI venv 冒烟） | `scripts/check_wheel.py`；Windows GUI 打开待实机 |

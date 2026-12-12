@@ -50,10 +50,10 @@
 | 埋孔（buried via）跨度 | **L1** | 仅合成用例（declared_layers）；语料 0 个 buried 实例 | 真实文件实例（任一格式） |
 | M6c 缝合规则 | **L1** | 13 个单元测试 + 语料 verdict 计数；无生产消费者，审计报告不呈现 | 接入报告/检查链并有样本对照 |
 | 原理图 S1–S5/S7 | L3 | 林海 482 次比对 0 不一致；BSD 真实检出 U7；无配对原理图板有伪影风险（已知未决） | 伪影二选一落地 + 更多真板 |
-| BOM 门禁 G1–G7 | L2 | 合成 BOM/CPL 自洽跑；缺外部文件判 UNMEASURED；无真实外部 BOM 独立验证 | 一份真实外部 BOM/CPL 独立验证 |
+| BOM 门禁 G1–G7 | L2 | 样本派生 BOM/CPL（标注 derived/synthetic）+ 损坏变体（缺件/重复位号/位号不一致/封装不符/CPL 出板框/旋转 180° 与非正交/缺 BOM/缺 CPL/空 CPL）判定测试；缺数据判 UNMEASURED、自洽永不 PASS；无真实工厂 BOM/CPL 独立验证 | 一份真实外部 BOM/CPL 独立验证 |
 | 约束单引擎（出处/冲突） | L3 | 真板 DS 链路真跑 + 1 真实 WARN；随仓仅 3 张 | 约束单覆盖扩至常用器件并经人工复核 |
 | onsite 约束单管线 | L2 | 离线管线 + 诚实 not_found；提取靠 agent SOP 非确定性解析 | 提取结果人工复核闭环记录 |
-| ECO Diff（op-log 视图） | L2 | 24 个测试 + preview/apply 内嵌；未真机 | 真机修复流程中呈现并核对 |
+| ECO Diff（op-log 视图） | L2 | diff_view 24 测试 + ECO closure 测试（磁盘 applied_actions 渲染、provenance 链接快照/写回哈希、未选不变性、回滚/STATE_UNKNOWN）；preview/apply 内嵌；未真机 | 真机修复流程中呈现并核对 |
 | 跨版本语义 diff | **L0（明确不做）** | 设计决定：不复制状态匹配语义 diff 算法 | 不适用（决定变更需重新登记） |
 | 选择性修复（磁盘路径） | **L4** | 第 5 轮隔离板 + Batch A 实机隔离副本；只修选中、未选中零改动 | — |
 | Live Canvas 事务/回滚/冻结 | L4（单批次） | 第 4 轮真机；多批次/双队列未验 | 多批次失败回滚实机 |
@@ -68,6 +68,15 @@
 | 叠层模板自动比对 | **L0 未实现** | 只解析工程内叠层；模板代码仅逐字记录 | 实现后按 L1 起登记 |
 | FP/FN 分类合成测试（M1–M5） | L1 | `tests/test_fp_fn_taxonomy.py` 合成标注用例（正常/确定错误/边界/合法特殊意图/缺数据/不可判定）；合成真值非真实板真值 | 真实板逐 finding 标注集（见下） |
 | 29 板语料回归 pins | L2 | `tests/corpus_pins_v2.json` 钉 a8206e7 逐板 headline（findings 按类、UNKNOWN 层数）；opt-in 复跑比对，缺缓存诚实 skip | 语料扩板或人工真值标注后更新 pins 并记录 delta 原因 |
+
+## ECO Diff 范围（三种 diff 不得混称）
+
+| 类型 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| op-log / provenance diff（本次修复操作日志渲染） | 已实现，L2 | `diff_view.py`：live 路径渲染 canvas_ops，磁盘选择性修复渲染 applied_actions；before/after 取自操作记录自身字段，归属只按记录内键精确匹配；FAILED/BLOCKED/SKIPPED 零条目保留状态；payload 自声明覆盖边界（`coverage.inferred=false`），provenance 链接板指纹、快照路径与写回前后 SHA-256 |
+| before/after 状态 diff（修复前后板状态对比） | 部分，无独立产品面 | preview/apply 的几何 diff_meta + 逐项后验独立重读（重跑检查器、未选 finding 消失检测）存在；没有独立的「状态 diff 视图」，不得把 op-log 视图称作状态对比 |
+| 跨版本语义 diff（两版工程对象匹配推断变更） | **L0（明确不做）** | 设计决定：不复制 eprj3-lens 式状态匹配语义 diff 算法；ECO Diff 不覆盖 EDA 内手工改动或其他会话改动，重新审计才能看到 |
+
 
 ## 尚未建立的证据（结构性空白）
 

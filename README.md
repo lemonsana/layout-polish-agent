@@ -83,7 +83,7 @@ python scripts/run_demo.py --skip-validate
 
 - 修复做完，Diff 视图按 `finding_id` 分组展示本次修复会话自己的操作日志：改了什么、改前值、改后值、逐条验证状态，一目了然。
 - 只渲染本次修复的操作日志；FAILED / BLOCKED / SKIPPED 的项永远不会看起来像已应用；你在嘉立创里手动改的东西不在这份 Diff 里，覆盖范围如实说明。
-- 不读第二版板子、不做跨版本对象匹配，算法与 eprj3-lens 的状态匹配语义 Diff 完全不同。目前通过 `POST /api/studio/diff` 提供，尚未接进 Studio 的选择性修复流程。
+- 不读第二版板子、不做跨版本对象匹配，算法与 eprj3-lens 的状态匹配语义 Diff 完全不同。通过 `POST /api/studio/diff` 提供，并已内嵌 Studio preview/apply 呈现；磁盘选择性修复的 Diff 由本次会话记录的 applied_actions 渲染，带板指纹/快照/写回哈希链接。未真机核对。
 
 ### 新增：数据手册约束单（按芯片查手册，不靠记忆）
 

@@ -99,6 +99,11 @@ def _empty_view(mode: str, command: str | None) -> dict[str, Any]:
         "unrenderable": [],
         "unrendered_keys": [],
         "coverage": dict(_COVERAGE),
+        # Traceable linkage to the repair session's own records
+        # (board fingerprint / snapshot paths / writeback hashes),
+        # copied verbatim from the board record when present. Empty
+        # means the caller supplied no linkage -- never invented.
+        "provenance": {},
     }
 
 
@@ -236,12 +241,127 @@ def _status_of(fid: str, results: dict[str, dict[str, Any]]) -> tuple[str, str]:
     return str(rec.get("status") or UNKNOWN_STATUS), str(rec.get("detail") or "")
 
 
+def _render_applied_action(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Render one disk-path ``applied_actions`` record as a diff entry.
+
+    The disk selective-fix path records optimizer actions (with their
+    own before/after fields) instead of ``canvas_ops_batches`` (live
+    only). Rendering them here keeps the ECO view non-empty for disk
+    repairs without touching execution-token binding, which hashes the
+    service result. Attribution is the record's own ``finding_id`` --
+    exact key, no inference. Unknown/malformed records return None and
+    are reported as unrenderable by the caller, never dropped.
+    """
+    if not isinstance(record, dict):
+        return None
+    command = str(record.get("command") or "")
+    action = record.get("action")
+    if not isinstance(action, dict):
+        return None
+    if command == "silkscreen":
+        before, after = action.get("from"), action.get("to")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        des = str(action.get("designator") or "")
+        moved = (before.get("x_mil"), before.get("y_mil"), before.get("angle_deg")) != (
+            after.get("x_mil"), after.get("y_mil"), after.get("angle_deg"))
+        return {
+            "kind": "moved" if moved else "modified",
+            "op": "applied_action:silkscreen",
+            "object": des,
+            "target_id": str(action.get("attr_id") or ""),
+            "command": command,
+            "before": dict(before),
+            "after": dict(after),
+            "detail": (
+                f"{des} 丝印 ({before.get('x_mil')}, {before.get('y_mil')})"
+                f" → ({after.get('x_mil')}, {after.get('y_mil')})"
+            ),
+        }
+    if command == "chamfer":
+        if not action.get("line_ids"):
+            return None
+        return {
+            "kind": "modified",
+            "op": "applied_action:chamfer",
+            "object": str(action.get("net") or ""),
+            "target_id": str(action.get("chamfer_line_id") or ""),
+            "command": command,
+            "before": {
+                "corner_mil": action.get("corner_mil"),
+                "line_ids": list(action.get("line_ids") or []),
+                "original_angle_deg": action.get("original_angle_deg"),
+            },
+            "after": {
+                "chamfer_line_id": action.get("chamfer_line_id"),
+                "p1_mil": action.get("p1_mil"),
+                "p2_mil": action.get("p2_mil"),
+                "chamfer_setback_mil": action.get("chamfer_setback_mil"),
+            },
+            "detail": (
+                f"走线 {action.get('net') or ''} 拐角 {action.get('corner_mil')}"
+                f" 倒角切距 {action.get('chamfer_setback_mil')}mil"
+            ),
+        }
+    if command == "gnd-vias":
+        if not action.get("via_id"):
+            return None
+        des = str(action.get("designator") or "")
+        pad = str(action.get("pad_num") or "")
+        return {
+            "kind": "added",
+            "op": "applied_action:gnd-vias",
+            "object": f"{des}-{pad}" if des and pad else des,
+            "target_id": str(action.get("via_id") or ""),
+            "command": command,
+            "before": {
+                "pad_mil": action.get("pad_mil"),
+                "before_dist_mm": action.get("before_dist_mm"),
+            },
+            "after": {
+                "via_id": action.get("via_id"),
+                "via_mil": action.get("via_mil"),
+                "via_diameter_mil": action.get("via_diameter_mil"),
+                "hole_diameter_mil": action.get("hole_diameter_mil"),
+                "after_dist_mm": action.get("after_dist_mm"),
+                "net": action.get("net"),
+            },
+            "detail": (
+                f"新增地过孔 {action.get('net') or 'GND'} @ {action.get('via_mil')}"
+                f"（{des}-{pad}）"
+            ),
+        }
+    return None
+
+
+def _board_provenance(board: dict[str, Any]) -> dict[str, Any]:
+    """Verbatim linkage fields from a selective-fix board record."""
+    prov: dict[str, Any] = {}
+    if board.get("fingerprint"):
+        prov["board_fingerprint_sha256"] = board["fingerprint"]
+    if board.get("snapshot_paths"):
+        prov["snapshot_paths"] = list(board["snapshot_paths"])
+    writebacks = []
+    for batch in board.get("batches") or []:
+        if isinstance(batch, dict) and isinstance(batch.get("writeback"), dict):
+            wb = {k: v for k, v in batch["writeback"].items() if v is not None}
+            if wb:
+                writebacks.append({"command": batch.get("command"), **wb})
+    if writebacks:
+        prov["writebacks"] = writebacks
+    if isinstance(board.get("transaction"), dict):
+        prov["transaction"] = board["transaction"]
+    return prov
+
+
 def build_selective_diff_view(
     findings: list[dict[str, Any]] | None,
     results: list[dict[str, Any]] | None,
     op_batches: list[dict[str, Any]] | None,
     *,
     source_label: str = "selective-fix",
+    applied_actions: list[dict[str, Any]] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Diff view for one selective-fix session, from its own records.
 
@@ -289,6 +409,33 @@ def build_selective_diff_view(
                 for o in owners:
                     if o not in batch_owners[cmd]:
                         batch_owners[cmd].append(o)
+
+    # Disk-path fallback: no canvas_ops were recorded (live only), so
+    # render the optimizer applied_actions the session itself logged.
+    # Only when zero op entries exist -- live sessions carry both and
+    # must not double-count the same change.
+    if not attributed and not batch_entries and applied_actions:
+        for record in applied_actions:
+            entry = _render_applied_action(record)
+            if entry is None:
+                unrenderable.append(record)
+                continue
+            fid = str(record.get("finding_id") or "")
+            if fid and fid in by_id:
+                entry["finding_id"] = fid
+                status, detail = _status_of(fid, results_by_id)
+                entry["status"] = status
+                entry["status_detail"] = detail
+                attributed.setdefault(fid, []).append(entry)
+            else:
+                entry["finding_id"] = None
+                entry["status"] = UNKNOWN_STATUS
+                entry["status_detail"] = "applied_action 的 finding_id 不在本次会话 finding 记录中，归属到批次组"
+                cmd = entry["command"]
+                batch_entries.setdefault(cmd, []).append(entry)
+                batch_owners.setdefault(cmd, [])
+                if fid and fid not in batch_owners[cmd]:
+                    batch_owners[cmd].append(fid)
 
     # Batch-level entries inherit the owning findings' status when they
     # agree; mixed owners -> MIXED. This is arithmetic on the log, not
@@ -366,6 +513,8 @@ def build_selective_diff_view(
     view["groups"] = groups
     view["unrenderable"] = unrenderable
     view["unrendered_keys"] = sorted(unrendered_keys)
+    if provenance:
+        view["provenance"] = dict(provenance)
     return view
 
 
@@ -387,6 +536,8 @@ def build_selective_diff_view_from_board(
         board.get("results"),
         board.get("canvas_ops_batches"),
         source_label=source_label,
+        applied_actions=board.get("applied_actions"),
+        provenance=_board_provenance(board),
     )
 
 
@@ -431,4 +582,6 @@ def build_diff_view_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         payload.get("results"),
         payload.get("canvas_ops_batches"),
         source_label=str(payload.get("source_label") or "selective-fix"),
+        applied_actions=payload.get("applied_actions"),
+        provenance=payload.get("provenance") if isinstance(payload.get("provenance"), dict) else None,
     )
