@@ -1490,7 +1490,7 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       setLinkTone("success");
       setLinkMessage(
         kind === "apply"
-          ? "已应用到嘉立创画布并校验通过"
+          ? "已应用到嘉立创画布并通过本地校验（仅目标对象/几何；连通性、DRC、电气功能未验证）"
           : "已在嘉立创画布中定位"
       );
     } else if (state === "APPLIED_UNVERIFIED") {

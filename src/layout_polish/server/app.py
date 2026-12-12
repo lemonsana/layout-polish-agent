@@ -88,6 +88,7 @@ from layout_polish.server.live_snapshot import (
 )
 from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
 from layout_polish.server.live_state import LiveStateStore
+from layout_polish.verification import verification_scope as _verification_scope
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
@@ -357,6 +358,11 @@ class BridgeBackend:
             raise ValueError("apply-report 需要 batch_id / pcb_uuid / state")
         result = payload.get("result")
         result_dict = result if isinstance(result, dict) else {}
+        if not isinstance(result_dict.get("verification_scope"), dict):
+            result_dict["verification_scope"] = _verification_scope(
+                state, live=True,
+                pours_verified=result_dict.get("poursVerified"))
+            result_dict["not_verified"] = result_dict["verification_scope"]["not_verified"]
         entry = self.live_state_store.record_batch(
             batch_id,
             pcb_uuid,
@@ -575,6 +581,10 @@ class BridgeBackend:
         if not isinstance(result.get("ok"), bool) or not isinstance(result.get("state"), str) or not result["state"]:
             raise ValueError("live link 结果需要 ok（bool）与 state（str）")
         state = str(result["state"])
+        if not isinstance(result.get("verification_scope"), dict):
+            result["verification_scope"] = _verification_scope(
+                state, live=True, pours_verified=result.get("poursVerified"))
+            result["not_verified"] = result["verification_scope"]["not_verified"]
         stored = self.live_link.record_result(request_id, result)
         # record_result is idempotent, so side effects below run only on
         # the first (non-done) recording; a replay must not re-freeze or

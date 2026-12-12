@@ -2063,6 +2063,8 @@ var edaEsbuildExportName = (function () {
 			poursRebuilt: counts.rebuilt_pours > 0,
 			poursVerified: poursVerified,
 			verificationScope: poursVerified ? "geometry+pour-fills" : "geometry-only",
+			verification_scope: { label: "APPLIED_VERIFIED_LOCAL", levels: { local_finding: "verified", geometry: poursVerified ? "verified" : "partial", format: "not_verified", connectivity: "not_verified", drc: "not_verified", electrical_function: "not_verified" }, not_verified: ["format", "connectivity", "drc", "electrical_function"] },
+			not_verified: ["format", "connectivity", "drc", "electrical_function"],
 			skipped: skippedOps,
 			batchId: batchId,
 			pcbUuid: pcbUuid,

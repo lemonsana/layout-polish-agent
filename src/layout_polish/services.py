@@ -47,6 +47,7 @@ from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
+from layout_polish.verification import attach_scope, verification_scope
 from layout_polish.selective import (
     Finding,
     FindingCollection,
@@ -548,8 +549,8 @@ def run_pin_labels(
         "boards": reports,
     }
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(result, _binding))
-    return _audit_finish(_actx, result)
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _audit_finish(_actx, attach_scope(result))
 
 
 def run_silkscreen(
@@ -581,8 +582,8 @@ def run_silkscreen(
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(result, _binding))
-    return _audit_finish(_actx, result)
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _audit_finish(_actx, attach_scope(result))
 
 
 def run_chamfer(
@@ -614,8 +615,8 @@ def run_chamfer(
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(result, _binding))
-    return _audit_finish(_actx, result)
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _audit_finish(_actx, attach_scope(result))
 
 
 def run_gnd_vias(
@@ -660,8 +661,8 @@ def run_gnd_vias(
         reports.append(rep)
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(result, _binding))
-    return _audit_finish(_actx, result)
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
+    return _audit_finish(_actx, attach_scope(result))
 
 
 def list_findings(
@@ -881,7 +882,10 @@ def _run_selective_board(
     results: dict[str, dict[str, Any]] = {}
 
     def _record(fid: str, status: str, detail: str, batch: str | None = None) -> None:
-        results[fid] = {"finding_id": fid, "status": status, "detail": detail, "batch": batch}
+        scope = verification_scope(status, format_validation=format_validation, live=live)
+        results[fid] = {"finding_id": fid, "status": status, "detail": detail,
+                        "batch": batch, "verification_scope": scope,
+                        "not_verified": scope["not_verified"]}
 
     # Unfixable items the user explicitly selected are BLOCKED, never queued.
     if not select_all_fixable_flag:
@@ -1106,6 +1110,10 @@ def _run_selective_board(
             for s in executable:
                 if targets & {str(t) for t in by_id[s].target_ids} and results.get(s, {}).get("status") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT"):
                     results[s]["status"] = "APPLIED_UNVERIFIED"
+                    _scope = verification_scope("APPLIED_UNVERIFIED",
+                                                format_validation=format_validation)
+                    results[s]["verification_scope"] = _scope
+                    results[s]["not_verified"] = _scope["not_verified"]
                     results[s]["detail"] += f"；注意：修复引入了同目标新问题 {fid}"
     for fid in sorted(baseline_ids - verify_ids):
         if fid in selection.selected:
@@ -1333,8 +1341,8 @@ def run_selective_fix(
         "notices": [validation_note] if validation_note else [],
     }
     if dry_run or live:
-        return _audit_preview(_actx, _attach_execution_token(result, _sel_binding))
-    return _audit_finish(_actx, result)
+        return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
+    return _audit_finish(_actx, attach_scope(result))
 
 
 def _resolve_multilayer_config_arg(

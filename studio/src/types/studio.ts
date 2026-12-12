@@ -445,6 +445,16 @@ export interface LivePush {
 
 /** Honest apply states returned by the Live Canvas link mailbox. Never
  * display "applied" unless the state is APPLIED_VERIFIED. */
+/** P1-8: what an applied result actually verified. Connectivity/DRC/
+ * electrical function are never self-verified by LayoutPolish. */
+export interface VerificationScope {
+  label: string;
+  levels: Record<string, string>;
+  verified?: string[];
+  not_verified: string[];
+  note?: string;
+}
+
 export type LiveLinkState =
   | "APPLIED_VERIFIED"
   | "APPLIED_UNVERIFIED"

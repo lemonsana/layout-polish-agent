@@ -2073,7 +2073,7 @@
         // (geometry+pour-fills); otherwise the scope stays
         // geometry-only and poursVerified stays false.
         const poursVerified = Boolean(rebuildPours && pourRebuildCheck && pourRebuildCheck.ok && !pourRebuildCheck.unverified);
-        const result = { ok: true, state: "APPLIED_VERIFIED", verified: true, groupId, groupName, counts, poursRebuilt: counts.rebuilt_pours > 0, poursVerified: poursVerified, verificationScope: poursVerified ? "geometry+pour-fills" : "geometry-only", skipped: skippedOps, batchId, pcbUuid, payloadHash };
+        const result = { ok: true, state: "APPLIED_VERIFIED", verified: true, groupId, groupName, counts, poursRebuilt: counts.rebuilt_pours > 0, poursVerified: poursVerified, verificationScope: poursVerified ? "geometry+pour-fills" : "geometry-only", verification_scope: { label: "APPLIED_VERIFIED_LOCAL", levels: { local_finding: "verified", geometry: poursVerified ? "verified" : "partial", format: "not_verified", connectivity: "not_verified", drc: "not_verified", electrical_function: "not_verified" }, not_verified: ["format", "connectivity", "drc", "electrical_function"] }, not_verified: ["format", "connectivity", "drc", "electrical_function"], skipped: skippedOps, batchId, pcbUuid, payloadHash };
         if (batchIdDerived) result.batchIdDerived = true;
         if (pourRebuildCheck && pourRebuildCheck.degeneratePours && pourRebuildCheck.degeneratePours.length) {
           result.degeneratePours = pourRebuildCheck.degeneratePours;

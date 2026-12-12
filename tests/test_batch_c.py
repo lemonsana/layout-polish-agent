@@ -180,5 +180,41 @@ class TestAuditLogSelective(BatchCTestBase):
         self.assertGreaterEqual(len(files), 2)
 
 
+class TestVerificationScope(BatchCTestBase):
+    def test_scope_never_claims_drc_or_connectivity(self) -> None:
+        from layout_polish.verification import verification_scope
+        scope = verification_scope("APPLIED_VERIFIED", format_validation="lceda-pro")
+        self.assertEqual(scope["label"], "APPLIED_VERIFIED_LOCAL")
+        self.assertEqual(scope["levels"]["format"], "verified")
+        for level in ("connectivity", "drc", "electrical_function"):
+            self.assertEqual(scope["levels"][level], "not_verified")
+            self.assertIn(level, scope["not_verified"])
+        # Only explicit external evidence may raise them.
+        raised = verification_scope("APPLIED_VERIFIED", drc_verified=True)
+        self.assertEqual(raised["levels"]["drc"], "verified")
+
+    def test_selective_result_carries_scope_everywhere(self) -> None:
+        board = self.copy_board()
+        target = self.fixable_m2(board)
+        res = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="scope-1")
+        item = res["boards"][0]["results"][0]
+        self.assertIn(item["status"], ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT"))
+        self.assertEqual(item["verification_scope"]["label"],
+                         "APPLIED_VERIFIED_LOCAL_FORMAT_UNVERIFIED")
+        self.assertIn("drc", item["not_verified"])
+        self.assertIn("connectivity", res["not_verified"])
+        self.assertNotEqual(res["verification_scope"]["levels"]["drc"], "verified")
+
+    def test_frontend_copies_carry_not_verified(self) -> None:
+        for rel in ("src/layout_polish/server/static/app.js",
+                    "extensions/layout-polish-eext/dist/index.js",
+                    "extensions/layout-polish-eext/iframe/index.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+            self.assertIn("not_verified", text, rel)
+            self.assertIn("APPLIED_VERIFIED_LOCAL", text, rel)
+
+
 if __name__ == "__main__":
     unittest.main()
