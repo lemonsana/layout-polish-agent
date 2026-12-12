@@ -51,9 +51,9 @@ def _fixture_manifest(archive: bytes, **overrides) -> dict:
         "notes": "fixture",
     }
     entry.update(overrides)
-    # Pad to a valid 6-board manifest (4/4/6/6/8/8) around the fixture.
+    # Pad to a valid 29-board manifest (4Lx10/6Lx10/8Lx9) around the fixture.
     others = []
-    for i, layers in enumerate([4, 6, 6, 8, 8]):
+    for i, layers in enumerate([4] * 9 + [6] * 10 + [8] * 9):
         other = dict(entry)
         other["slug"] = f"fixture-other-{i}"
         other["layers"] = layers
@@ -73,22 +73,42 @@ class TestManifest(unittest.TestCase):
     def test_real_manifest_shape(self) -> None:
         manifest = load_manifest()
         downloadable = manifest["downloadable"]
-        self.assertEqual(len(downloadable), 6)
-        self.assertEqual(sorted(e["layers"] for e in downloadable), [4, 4, 6, 6, 8, 8])
+        self.assertEqual(len(downloadable), 29)
+        self.assertEqual(
+            sorted(e["layers"] for e in downloadable),
+            [4] * 10 + [6] * 10 + [8] * 9)
         self.assertTrue(all(e["default_download"] is False for e in downloadable))
         self.assertEqual(len(manifest["bundled"]), 3)
         slugs = {e["slug"] for e in downloadable}
-        self.assertEqual(
-            slugs,
+        self.assertEqual(len(slugs), 29)
+        # Original six remain; 2026-12-13 credibility extension added 23.
+        self.assertTrue(
             {"minif405-hd", "glasgow-revc3", "antmicro-sodimm",
-             "ss-handheld", "zynqpcb", "jetson-nano-baseboard"},
-        )
+             "ss-handheld", "zynqpcb", "jetson-nano-baseboard"} <= slugs)
+        # Jetson Orin was index-listed as 6L; direct stackup read = 8L.
+        orin = next(e for e in downloadable if e["slug"] == "antmicro-jetson-orin")
+        self.assertEqual(orin["layers"], 8)
+        # CM5 Carrier Rev2 (weakest) was swapped out for verified reserves.
+        self.assertNotIn("cm5-carrier-rev2", slugs)
+        self.assertTrue({"upico", "antmicro-snapdragon-845"} <= slugs)
+        for entry in downloadable:
+            self.assertRegex(entry["archive_sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(entry["pinned_commit"], r"^[0-9a-f]{40}$")
+            self.assertGreater(entry["archive_bytes"], 0)
+            self.assertGreater(entry["extracted_bytes"], 0)
+            self.assertIn(entry["engine_parse"], ("ok", "failed", "pending"))
         # SS Handheld must never extract the GPL rtl/ tree.
         ss = next(e for e in downloadable if e["slug"] == "ss-handheld")
         self.assertFalse(any(p.startswith("rtl") for p in ss["include"]))
         # zynqPCB parse failure is honestly labeled, not hidden.
         zynq = next(e for e in downloadable if e["slug"] == "zynqpcb")
         self.assertEqual(zynq["engine_parse"], "failed")
+        # ULX3S CC-BY-SA footprint subtree must never be extracted.
+        ulx3s = next(e for e in downloadable if e["slug"] == "ulx3s")
+        self.assertIn("footprints/esp8266/", ulx3s["exclude"])
+        # BMS KiCad-library-exception texts must travel with the download.
+        bms = next(e for e in downloadable if e["slug"] == "bms-cmu-bq79616")
+        self.assertIn("LICENSES/", bms["include"])
 
     def test_list_status_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,7 +236,7 @@ class TestStudioBackend(unittest.TestCase):
             )
             listing = backend.studio_examples()
             self.assertEqual(len(listing["bundled"]), 3)
-            self.assertEqual(len(listing["downloadable"]), 6)
+            self.assertEqual(len(listing["downloadable"]), 29)
             refused = backend.studio_examples_fetch({"slug": "minif405-hd"})
             self.assertTrue(refused["confirmation_required"])
             self.assertFalse((Path(tmp) / "examples" / "minif405-hd").exists())

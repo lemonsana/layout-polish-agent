@@ -2338,7 +2338,7 @@ class BridgeBackend:
         return {"ok": True, "command": cmd.to_dict()}
 
     def studio_examples(self) -> dict[str, Any]:
-        """GET /api/studio/examples — bundled three + six opt-in
+        """GET /api/studio/examples — bundled three + 29 opt-in
         downloadable boards with local status. Offline, no download."""
         from layout_polish.examples_fetch import list_examples
 

@@ -3,7 +3,7 @@ import { Download, Loader2, PackageCheck } from "lucide-react";
 import { studioApi } from "../api/client";
 import type { DownloadableExample, ExamplesListResponse } from "../types/studio";
 
-/** 示例板面板：自绘三块随软件打包；六块第三方板可选下载，默认不下载。
+/** 示例板面板：自绘三块随软件打包；第三方板可选下载，默认不下载。
  * 下载前弹窗展示许可/署名/体积；失败（哈希不匹配/网络）如实报错。 */
 export const ExamplesPanel: React.FC<{ open: boolean }> = ({ open }) => {
   const [data, setData] = useState<ExamplesListResponse | null>(null);
@@ -60,7 +60,7 @@ export const ExamplesPanel: React.FC<{ open: boolean }> = ({ open }) => {
     <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
       <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
         <PackageCheck className="h-3.5 w-3.5 text-zinc-500" />
-        示例板（自绘三块随软件打包；第三方六块可选下载，默认不下载）
+        示例板（自绘三块随软件打包；第三方可选下载，默认不下载）
       </div>
       {error && <div className="text-xs text-red-600 dark:text-red-400">{error}</div>}
       {data && (

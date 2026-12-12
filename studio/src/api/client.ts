@@ -399,7 +399,7 @@ class StudioApiClient {
     });
   }
 
-  // ---- 示例板：自绘三块打包，六块第三方可选下载（默认不下载） ----
+  // ---- 示例板：自绘三块打包，29 块第三方可选下载（默认不下载） ----
 
   async getExamples(): Promise<ExamplesListResponse> {
     return this.request("/api/studio/examples");

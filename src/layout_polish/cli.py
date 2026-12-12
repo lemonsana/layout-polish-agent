@@ -96,7 +96,7 @@ def cmd_check_update(args: argparse.Namespace) -> int:
 
 
 def cmd_examples(args: argparse.Namespace) -> int:
-    """Example boards: bundled three + six opt-in downloads (default off).
+    """Example boards: bundled three + 29 opt-in downloads (default off).
 
     ``list``/``status`` are offline.  ``fetch`` shows license,
     attribution and size first and requires explicit confirmation
@@ -956,7 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ex = sub.add_parser(
         "examples",
-        help="示例板：自绘三块随软件打包；六块第三方板可选下载（默认不下载，下载前展示许可/署名/体积并需确认）")
+        help="示例板：自绘三块随软件打包；29 块第三方板可选下载（4L×10/6L×10/8L×9）（默认不下载，下载前展示许可/署名/体积并需确认）")
     p_ex_sub = p_ex.add_subparsers(dest="examples_action", required=True)
     for _action, _help in (("list", "列出打包示例与可下载示例（离线）"),
                            ("status", "查看可下载示例的本地下载状态（离线）")):

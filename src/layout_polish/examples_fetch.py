@@ -1,6 +1,8 @@
 """Opt-in downloadable third-party example boards.
 
-Policy (user decision 2026-12-11): all six third-party example boards
+Policy (user decision 2026-12-11, extended 2026-12-13): all 29 third-party
+boards (4L x10, 6L x10, 8L x9; every archive download-verified, layer
+count read directly from the .kicad_pcb stackup/layers section)
 are opt-in downloads, default NOT downloaded; only the author's own
 three drawn boards ship bundled (``samples/``).  Fetching is always an
 explicit user action -- never automatic, never on startup -- matching
@@ -39,8 +41,9 @@ HTTP_TIMEOUT_S = 120
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
 MAX_EXTRACTED_FILES = 10000
 PERMISSIVE_LICENSES = frozenset(
-    {"MIT", "Apache-2.0", "Apache-2.0 OR 0BSD", "0BSD", "BSD-3-Clause",
-     "CC-BY-4.0", "CERN-OHL-P-2.0"}
+    {"MIT", "Apache-2.0", "Apache-2.0 OR 0BSD", "Apache-2.0 OR MIT",
+     "MIT (modified, logo-preservation condition)", "0BSD",
+     "BSD-3-Clause", "CC-BY-4.0", "CERN-OHL-P-2.0"}
 )
 
 # opener(url) -> binary stream; injectable for offline tests.
@@ -70,11 +73,12 @@ def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
 
 def _validate_manifest(data: dict[str, Any]) -> None:
     downloadable = data.get("downloadable")
-    if not isinstance(downloadable, list) or len(downloadable) != 6:
-        raise ExampleFetchError("manifest_invalid", "manifest downloadable 必须恰好 6 块")
+    if not isinstance(downloadable, list) or len(downloadable) != 29:
+        raise ExampleFetchError("manifest_invalid", "manifest downloadable 必须恰好 29 块")
     layers = sorted(int(entry["layers"]) for entry in downloadable)
-    if layers != [4, 4, 6, 6, 8, 8]:
-        raise ExampleFetchError("manifest_invalid", f"层数分布应为 4/4/6/6/8/8，实际 {layers}")
+    if layers != [4] * 10 + [6] * 10 + [8] * 9:
+        raise ExampleFetchError(
+            "manifest_invalid", f"层数分布应为 4Lx10/6Lx10/8Lx9，实际 {layers}")
     slugs: set[str] = set()
     for entry in downloadable:
         slug = str(entry["slug"])
@@ -92,6 +96,14 @@ def _validate_manifest(data: dict[str, Any]) -> None:
             raise ExampleFetchError("manifest_invalid", f"{slug} archive_sha256 非法")
         if not str(entry["archive_url"]).startswith("https://"):
             raise ExampleFetchError("manifest_invalid", f"{slug} archive_url 必须 https")
+        pinned = str(entry["pinned_commit"])
+        if len(pinned) != 40 or any(c not in "0123456789abcdef" for c in pinned):
+            raise ExampleFetchError("manifest_invalid", f"{slug} pinned_commit 非法")
+        if int(entry["archive_bytes"]) <= 0 or int(entry["extracted_bytes"]) <= 0:
+            raise ExampleFetchError("manifest_invalid", f"{slug} 体积必须为正")
+        if entry.get("engine_parse") not in ("ok", "failed", "pending"):
+            raise ExampleFetchError(
+                "manifest_invalid", f"{slug} engine_parse 非法：{entry.get('engine_parse')}")
 
 
 def _entry(manifest: dict[str, Any], slug: str) -> dict[str, Any]:
@@ -132,7 +144,7 @@ def list_examples(
     cache_dir: str | Path | None = None,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Offline list/status: bundled three + six downloadable. No network."""
+    """Offline list/status: bundled three + 29 downloadable. No network."""
     manifest = manifest or load_manifest()
     cache = Path(cache_dir) if cache_dir else default_cache_dir()
     downloadable = []
