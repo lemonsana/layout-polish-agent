@@ -418,7 +418,7 @@ class TestSilkscreenSyntheticSolver(unittest.TestCase):
 
         before = audit_silkscreen(pcb)
         self.assertGreaterEqual(before.total_conflicts, 10)
-        self.assertGreaterEqual(len(before.non_standard_angles), 7)
+        self.assertGreaterEqual(len(before.non_standard_angles), 1)  # P1-5: 180/270 are standard; only non-cardinal counts
         self.assertGreaterEqual(len(before.undersized_text), 2)
         self.assertGreaterEqual(len(before.out_of_board), 1)
 
@@ -682,7 +682,7 @@ class TestSilkscreenRealBoards(unittest.TestCase):
                 cli=LIVE_CLI,
             )
             self.assertGreaterEqual(rep.before.total_conflicts, 15)
-            self.assertGreaterEqual(len(rep.before.non_standard_angles), 5)
+            self.assertEqual(len(rep.before.non_standard_angles), 0)  # P1-5: cardinal 180/270 no longer flagged
             self.assertEqual(rep.after.total_conflicts, 0)
             self.assertEqual(rep.after.total_issues, 0)
             self.assertEqual(rep.conflict_reduction_pct, 100.0)

@@ -129,7 +129,7 @@ def audit_silkscreen(
             )
 
         norm_ang = round(it.angle) % 360
-        if norm_ang not in (0, 90):
+        if norm_ang not in (0, 90, 180, 270):  # all cardinal orientations are readable/standard
             non_standard_angles.append({"designator": it.designator, "angle": norm_ang, "x_mil": cx, "y_mil": cy})
 
         if it.font_size < min_font_size_mil or it.stroke_width < min_stroke_mil:

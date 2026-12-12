@@ -286,7 +286,7 @@ def collect_findings(
             finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
             module="M1", rule="NON_STANDARD_ANGLE",
             target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°",
+            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°/180°/270° 正交朝向（C 类可读性建议）",
             severity="WARN", fixable=True, fix_command="silkscreen",
             before_state={**pose, "designator": des}, pcb_title=pcb.title,
         ))
@@ -337,7 +337,10 @@ def collect_findings(
             fix_command=None if issue.is_branch else "chamfer",
             before_state=before, pcb_title=pcb.title,
             evidence={"net_name": issue.net_name, "angle_deg": issue.angle_deg,
-                      "is_branch": issue.is_branch, "source": "rules"},
+                      "is_branch": issue.is_branch, "net_class": issue.net_class,
+                      "source": "rules"},
+            alert_class=("B" if issue.severity == "ACUTE" or issue.net_class in
+                         ("differential", "high_speed", "power") else "C"),
             location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
                       "x_mil": issue.x, "y_mil": issue.y, "net_name": issue.net_name},
         ))

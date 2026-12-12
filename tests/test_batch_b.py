@@ -208,3 +208,43 @@ class TestP14Recognition(unittest.TestCase):
         self.assertFalse(is_decoupling_cap(comps["C2"])[0])  # DNP not evidence
         dnp = next(u for u in cov["unrecognized"] if u["id"] == "C2")
         self.assertTrue(dnp["dnp"])
+
+
+class TestP15M2M1(unittest.TestCase):
+    def test_in_pour_and_duplicate_vertex_and_net_class(self):
+        from pathlib import Path
+
+        from layout_polish.checkers.right_angle import check_right_angles, classify_net
+        from layout_polish.parser.eprj3_loader import CopperPour, PcbModel, TrackSegment
+
+        def seg(i, net, x1, y1, x2, y2):
+            return TrackSegment(str(i), net, 1, x1, y1, x2, y2, 10)
+        tracks = [
+            seg(1, "GND", 0, 0, 500, 0), seg(2, "GND", 500, 0, 500, 500),      # in-pour
+            seg(3, "SIG", 0, 1000, 500, 1000), seg(4, "SIG", 500, 1000, 500, 1500),
+            seg(5, "SIG", 0, 1000, 500, 1000), seg(6, "SIG", 500, 1000, 500, 1500),  # dup vertex
+        ]
+        pour = CopperPour("p1", "GND", 1, "GND", None,
+                          filled_regions=[([(-100, -100), (1000, -100), (1000, 1000), (-100, 1000)], [])])
+        pcb = PcbModel(Path("x"), "fixture", tracks=tracks, pours=[pour],
+                       nets=["GND", "SIG"])
+        issues = check_right_angles(pcb)
+        self.assertEqual(len(issues), 1)  # in-pour skipped, duplicate vertex deduped
+        self.assertEqual(issues[0].net_class, "signal")
+        self.assertEqual(classify_net("USB_D+"), "differential")
+        self.assertEqual(classify_net("+5V"), "power")
+
+    def test_cardinal_silkscreen_angles_standard(self):
+        from pathlib import Path
+
+        from layout_polish.optimizers.silkscreen import audit_silkscreen
+        from layout_polish.parser.eprj3_loader import ComponentItem, PcbModel, SilkscreenItem
+
+        comps = {}
+        for i, ang in enumerate((0, 90, 180, 270, 45)):
+            des = f"R{i + 1}"
+            silk = SilkscreenItem(f"a{i}", des, des, 3, i * 1000.0, 0, ang, 40, 6, True)
+            comps[des] = ComponentItem(des, des, "", 1, i * 1000.0, 0, 0, {}, [], silk)
+        pcb = PcbModel(Path("x"), "fixture", components=comps)
+        report = audit_silkscreen(pcb)
+        self.assertEqual([h["designator"] for h in report.non_standard_angles], ["R5"])
