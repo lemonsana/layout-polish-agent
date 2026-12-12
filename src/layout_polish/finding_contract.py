@@ -44,6 +44,11 @@ _RULE_SEMANTICS: dict[tuple[str, str], tuple[str, str, tuple[str, ...], bool]] =
     ("M5", "SW_NODE_SPLIT_CROSSING"): ("B", "high", ("2D 参考层几何确定；开关噪声影响未仿真",), False),
     ("M5", "REF_PLANE_SLOT_CROSSING"): ("B", "high", ("2D 参考层几何确定；不等于完整电气回流结论",), False),
     ("M5", "DOMAIN_MIXING"): ("B", "medium", ("功能域分类含语义启发式；混排影响需人工复核",), True),
+    # Actual producer kinds (domain_mixing_audit); previously
+    # unregistered, so they fell to D/unknown despite a measured
+    # distance + recommendation (DEF-COH-01).
+    ("M5", "UNIFIED_GND_ANALOG_POWER_MIX"): ("B", "medium", ("模拟/开关电源距离为几何测量；耦合影响取决于电路与叠层，未仿真",), True),
+    ("M5", "DOMAIN_ZONE_OVERLAP"): ("B", "medium", ("功能域包络重叠为几何测量；分区策略需结合系统设计人工复核",), True),
     ("M5", "RETURN_PATH_BROKEN"): ("A", "high", ("回流走廊断裂由解析铜几何确定；不声明电气安全",), False),
     ("M5", "RETURN_PATH_SPLIT"): ("B", "high", ("参考层分割为 2D 几何证据；实际回流阻抗未测量",), False),
     ("M5", "LONG_GND_RETURN_LOOP"): ("B", "medium", ("回路长度为几何代理量；电感/噪声未仿真",), False),

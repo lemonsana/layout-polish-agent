@@ -598,7 +598,11 @@ def collect_findings(
             unfixable_reason="域混排无自动修复器，仅建议",
             before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
             pcb_title=pcb.title,
-            evidence={"analog_item": mix.analog_item, "power_item": mix.power_item, "source": "rules"},
+            evidence={"analog_item": mix.analog_item, "power_item": mix.power_item,
+                      "analog_kind": getattr(mix, "analog_kind", ""),
+                      "distance_mm": getattr(mix, "distance_mm", None),
+                      "recommendation": getattr(mix, "recommendation", ""),
+                      "source": "rules"},
             location={"pcb_title": pcb.title, "x_mil": getattr(mix, "x_mil", None),
                       "y_mil": getattr(mix, "y_mil", None)},
         ))
