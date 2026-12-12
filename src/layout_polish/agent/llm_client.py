@@ -35,7 +35,9 @@ DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_PROVIDER_NAME = "OpenAI-Compatible"
 RECOMMENDED_VENDOR = "llm"
 
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+# Only loopback counts as local for egress purposes (P1-12): LAN hosts,
+# *.local and 0.0.0.0 are non-local destinations and need confirmation.
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class LLMConfigError(ValueError):
@@ -120,7 +122,7 @@ def is_local_base_url(base_url: str) -> bool:
     except ValueError:
         return False
     host = (parsed.hostname or "").strip().lower()
-    return host in _LOCAL_HOSTS or host.endswith(".local")
+    return host in _LOCAL_HOSTS
 
 
 def infer_provider_label(base_url: str) -> str:
@@ -174,6 +176,11 @@ class ModelEndpoint:
     base_url: str = DEFAULT_LLM_BASE_URL
     api_key_env: str = ENV_LLM_API_KEY
     api_key: str = ""
+    # Egress gate stamp (P1-12): set only by egress.authorized_endpoint
+    # after manifest confirmation / explicit authorization.  The network
+    # exit refuses non-loopback calls without it.
+    egress_authorized: bool = False
+    egress_manifest_id: str = ""
 
     @property
     def is_local(self) -> bool:
@@ -434,7 +441,13 @@ def _extract_http_error_detail(err: urllib.error.HTTPError) -> str:
 
 
 def probe_local_service(endpoint: ModelEndpoint, timeout: float = 2.0) -> tuple[bool, str]:
-    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama / vLLM) is reachable."""
+    """Quickly check whether a local OpenAI-compatible service (e.g., Ollama / vLLM) is reachable.
+
+    Loopback only: probing a non-local endpoint would itself be egress
+    (it sends the API key header), so it is refused without a request.
+    """
+    if not endpoint.is_local:
+        return False, "non-local endpoint: probe refused (egress confirmation required)"
     validate_endpoint(endpoint, require_api_key=False)
     url = endpoint.base_url.rstrip("/") + "/models"
     headers = {"Accept": "application/json", "User-Agent": "LayoutPolish-Agent/0.1"}
@@ -524,8 +537,20 @@ def call_chat_completion(
     temperature: float = 0.1,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`)."""
+    """Send an OpenAI-compatible chat completion request using Python stdlib (`urllib`).
+
+    This is the sole LLM network exit.  Non-loopback destinations are
+    refused unless the endpoint carries an egress-authorization stamp
+    from the manifest gate (P1-12) -- zero requests are made otherwise.
+    """
     validate_endpoint(endpoint, require_api_key=True)
+    if not endpoint.is_local and not endpoint.egress_authorized:
+        from layout_polish.egress import (
+            EgressConfirmationRequired,
+            manifest_for_endpoint,
+        )
+        raise EgressConfirmationRequired(
+            manifest_for_endpoint(endpoint, purpose="generic_llm"))
     api_key = get_endpoint_api_key(endpoint)
 
     url = endpoint.base_url.rstrip("/") + "/chat/completions"
@@ -570,9 +595,39 @@ def call_chat_completion(
     return {"vendor": endpoint.vendor, "model": endpoint.model, "content": content, "usage": data.get("usage")}
 
 
-def test_endpoint(endpoint: ModelEndpoint, timeout: int = 20) -> dict[str, Any]:
-    """Run a lightweight connectivity ping against ``endpoint``."""
+def test_endpoint(
+    endpoint: ModelEndpoint,
+    timeout: int = 20,
+    *,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    entrypoint: str = "service",
+) -> dict[str, Any]:
+    """Run a lightweight connectivity ping against ``endpoint``.
+
+    Even a probe contacts a non-local endpoint with the API key, so it
+    goes through the same egress gate (purpose=connectivity_test).
+    Raises EgressConfirmationRequired when unconfirmed.
+    """
     validate_endpoint(endpoint, require_api_key=True)
+    if not endpoint.is_local and not endpoint.egress_authorized:
+        from layout_polish.egress import (
+            EgressConfirmationRequired,
+            authorize_egress,
+            authorized_endpoint,
+            manifest_for_endpoint,
+        )
+        manifest = manifest_for_endpoint(
+            endpoint, purpose="connectivity_test",
+            project_fingerprint="no-project", counts={"requests": 1})
+        decision = authorize_egress(
+            manifest, explicit=allow_cloud_egress,
+            confirmation_ids=egress_confirmation_ids,
+            entrypoint=entrypoint, audit_log=audit_log)
+        if not decision["allowed"]:
+            raise EgressConfirmationRequired(manifest)
+        endpoint = authorized_endpoint(endpoint, decision)
     t0 = time.perf_counter()
     res = call_chat_completion(
         endpoint,

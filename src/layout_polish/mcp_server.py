@@ -131,6 +131,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
     p_lceda = {"type": "string", "description": "Optional path to lceda-pro executable."}
     p_vendor = {"type": "string", "default": "rules", "description": "Semantic backend: 'rules' (offline) or LLM vendor."}
     p_timeout = {"type": "integer", "default": 35, "description": "Timeout in seconds for optional LLM calls."}
+    p_egress = {"type": "boolean", "default": False,
+                "description": "Explicitly authorize sending project-derived data to a non-local model endpoint. Default false: unconfirmed egress falls back to offline rules and returns the egress manifest."}
     write_opts = {
         "dry_run": {"type": "boolean", "default": True, "description": "Preview without modifying disk (default: true)."},
         "validate": {"type": "boolean", "default": True, "description": "Run lceda-pro format validate gate after writeback."},
@@ -160,7 +162,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "audit_pcb",
             "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane).",
-            {"project": p_proj, **audit_thresh},
+            {"project": p_proj, **audit_thresh, "allow_cloud_egress": p_egress},
             required=("project",),
             read_only=True,
         ),
@@ -189,7 +191,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "M1 schematic/AI semantic header & interface pin silkscreen generator (defaults to dry_run=true).",
             {
                 "project": p_proj, **write_opts, **silk_margins,
-                "vendor": p_vendor, "timeout": p_timeout,
+                "vendor": p_vendor, "timeout": p_timeout, "allow_cloud_egress": p_egress,
                 "designators": {"type": "array", "items": {"type": "string"}},
                 "font_size_mil": {"type": "number", "default": 35.0},
                 "min_font_size_mil": {"type": "number", "default": 31.5},
@@ -219,7 +221,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "compare_after": {"type": "string", "description": "Optional post-optimization .eprj3/.epcb2 path."},
                 **board_sel,
                 "all_boards": {"type": "boolean", "description": "Generate reports for all boards in multi-PCB project."},
-                **audit_thresh,
+                **audit_thresh, "allow_cloud_egress": p_egress,
             },
             required=("project",),
         ),
@@ -229,7 +231,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             {
                 "project": p_proj,
                 "focus": {"type": "string", "enum": ["M2", "M3", "M4", "M5"], "default": "M3"},
-                **board_sel, **audit_thresh,
+                **board_sel, **audit_thresh, "allow_cloud_egress": p_egress,
             },
             required=("project",),
             read_only=True,
@@ -264,6 +266,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "report_out": {"type": "string"},
                 "vendor": p_vendor,
                 "timeout": p_timeout,
+                "allow_cloud_egress": p_egress,
                 "stop_on_error": {"type": "boolean", "default": True},
             },
             required=("project",),
@@ -300,6 +303,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             {
                 "vendor": {"type": "string", "default": RECOMMENDED_VENDOR, "description": "Vendor preset name or 'llm' for .env config."},
                 "timeout": {"type": "integer", "default": 20, "description": "Request timeout in seconds (default: 20)."},
+                "allow_cloud_egress": p_egress,
             },
             read_only=True,
         ),
@@ -312,6 +316,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "samples_dir": {"type": "string", "description": "Optional samples directory (defaults to repo samples/)."},
                 "timeout": {"type": "integer", "default": 45, "description": "Per-request timeout in seconds (default: 45)."},
                 "probe_local": {"type": "boolean", "default": True, "description": "Probe local Ollama endpoint before running."},
+                "allow_cloud_egress": p_egress,
             },
             read_only=True,
         ),
@@ -452,6 +457,8 @@ class McpServer:
             args.setdefault("audit_entrypoint", "mcp")
 
         if name == "audit_pcb":
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.build_audit_report(args.pop("project"), **args)
         if name == "optimize_silkscreen":
             return services.run_silkscreen(
@@ -474,8 +481,12 @@ class McpServer:
             out = args.pop("out", None) or str(
                 Path(tempfile.gettempdir()) / "layout_polish_reports" / f"{Path(str(proj)).stem or 'board'}_mcp_report.html"
             )
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.run_report(proj, out=out, **args)
         if name == "advise_pcb":
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.run_advise(args.pop("project"), **args)
         if name == "validate_project":
             return services.run_validate(args.pop("project"), lceda_bin=self._effective_lceda(args))
@@ -518,7 +529,18 @@ class McpServer:
             if ep is None:
                 known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
                 raise ValueError(f"未知模型厂商：{vendor}（可选：{known}）")
-            res = test_endpoint(ep, timeout=timeout)
+            try:
+                res = test_endpoint(
+                    ep, timeout=timeout,
+                    allow_cloud_egress=bool(args.get("allow_cloud_egress", False)),
+                    audit_log=self.audit_log, entrypoint="mcp")
+            except Exception as exc:
+                manifest = getattr(exc, "manifest", None)
+                if manifest:
+                    return {"ok": False, "egress_confirmation_required": True,
+                            "egress_manifest": manifest, "error": str(exc),
+                            "vendor": ep.vendor, "model": ep.model}
+                raise
             return {
                 "ok": bool(res.get("ok", True)),
                 "vendor": str(res.get("vendor") or ep.vendor),
@@ -540,6 +562,8 @@ class McpServer:
                 log_out=None,
                 probe_local=bool(args.get("probe_local", True)),
                 reproduce_command="python -m layout_polish.cli eval-models",
+                allow_cloud_egress=bool(args.get("allow_cloud_egress", False)),
+                audit_log=self.audit_log, egress_entrypoint="mcp",
             )
             log = res["log"]
             compact_vendors = [

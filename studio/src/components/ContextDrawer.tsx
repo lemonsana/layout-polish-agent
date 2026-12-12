@@ -86,6 +86,8 @@ interface ContextDrawerProps {
   models: ModelVendor[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
+  neverAutoSwitchCloud: boolean;
+  onChangeNeverAutoSwitchCloud: (next: boolean) => void;
   adviseFocus: "M2" | "M3" | "M4" | "M5";
   onChangeAdviseFocus: (focus: "M2" | "M3" | "M4" | "M5") => void;
   chatHistory: ChatMessage[];
@@ -262,6 +264,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   models,
   selectedModel,
   onSelectModel,
+  neverAutoSwitchCloud,
+  onChangeNeverAutoSwitchCloud,
   adviseFocus,
   onChangeAdviseFocus,
   chatHistory,
@@ -1054,6 +1058,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 <option value="M5">M5 地网</option>
               </select>
             </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <input
+                type="checkbox"
+                checked={neverAutoSwitchCloud}
+                onChange={(e) => onChangeNeverAutoSwitchCloud(e.target.checked)}
+              />
+              永不自动切换到云端模型（保存 Key 不切换；首次出境先确认清单）
+            </label>
             <button
               type="button"
               disabled={!projectLoaded || busy}

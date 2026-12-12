@@ -64,7 +64,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await onRefreshModels();
       setApiKey("");
       setStatusMsg(
-        `已保存统一配置（${res.model}）：${res.configured ? "已就绪" : "待配 LLM_API_KEY"}`
+        `已保存统一配置（${res.model}）：${res.configured ? "已就绪（未自动切换引擎，首次出境需确认清单）" : "待配 LLM_API_KEY"}`
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
@@ -79,9 +79,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const res = await studioApi.testModel("llm");
       setStatusMsg(
-        res.ok
-          ? `连通正常（${res.model || "LLM"}，${res.latency_ms ?? 0} ms）`
-          : `测试未通过：${res.detail || "未知错误"}`
+        res.egress_rejected
+          ? "已拒绝出境确认，未发送连通性测试请求"
+          : res.ok
+            ? `连通正常（${res.model || "LLM"}，${res.latency_ms ?? 0} ms）`
+            : `测试未通过：${res.detail || "未知错误"}`
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));

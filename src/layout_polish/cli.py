@@ -57,6 +57,12 @@ def _audit_kwargs() -> dict[str, Any]:
     return {"audit_log": AuditLog(), "audit_entrypoint": "cli"}
 
 
+def _add_allow_cloud_egress_arg(parser: Any) -> None:
+    parser.add_argument(
+        "--allow-cloud-egress", action="store_true",
+        help="显式授权把工程派生数据发送到非本地模型 endpoint（默认未确认则回退离线 rules 并报告 egress 清单）")
+
+
 def _emit(payload: dict[str, Any], out: str | None = None) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     if out:
@@ -145,6 +151,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             vendor=args.vendor,
             timeout=args.timeout,
             constraint_sheets=store,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -531,6 +540,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             board_margin_mil=args.board_margin_mil,
             skip_existing=not args.no_skip_existing,
             timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             dry_run=args.dry_run,
             validate=not args.no_validate,
             backup_dir=args.backup_dir,
@@ -555,38 +565,45 @@ def cmd_test_model(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": f"未知模型厂商：{args.vendor}（可选：{known}）"})
         return 1
     try:
-        res = test_endpoint(ep, timeout=args.timeout)
+        res = test_endpoint(
+            ep, timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(), entrypoint="cli")
         _emit(res)
         return 0
     except Exception as exc:
-        _emit({"ok": False, "vendor": ep.vendor, "model": ep.model, "base_url": ep.base_url, "error": str(exc)})
+        payload = {"ok": False, "vendor": ep.vendor, "model": ep.model,
+                   "base_url": ep.base_url, "error": str(exc)}
+        manifest = getattr(exc, "manifest", None)
+        if manifest:
+            payload["egress_confirmation_required"] = True
+            payload["egress_manifest"] = manifest
+        _emit(payload)
         return 1
 
 
 def cmd_advise(args: argparse.Namespace) -> int:
-    report = services.build_audit_report(
-        args.project,
-        max_decouple_mm=args.max_decouple_mm,
-        max_gnd_via_mm=args.max_gnd_via_mm,
-        max_skew_mm=args.max_skew_mm,
-        board_margin_mil=args.board_margin_mil,
-    )
-    boards = report.get("boards") or []
-    if not boards:
-        _emit({"ok": False, "error": "工程中未找到 PCB 文件"})
-        return 1
-    endpoint = None if args.vendor.lower() == "rules" else resolve_endpoint(args.vendor)
-    if args.vendor.lower() != "rules" and endpoint is None:
+    try:
+        payload = services.run_advise(
+            args.project,
+            focus=args.focus,
+            vendor=args.vendor,
+            max_decouple_mm=args.max_decouple_mm,
+            max_gnd_via_mm=args.max_gnd_via_mm,
+            max_skew_mm=args.max_skew_mm,
+            board_margin_mil=args.board_margin_mil,
+            timeout=args.timeout,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
+        )
+    except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"未知模型厂商：{args.vendor}（可选：rules, {known}）"})
+        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
         return 1
-    advice = generate_focused_advice(boards[0], args.focus, endpoint=endpoint, timeout=args.timeout)
-    payload = {
-        "ok": True,
-        "project": report["project"],
-        "pcb_title": boards[0]["pcb_title"],
-        **advice,
-    }
+    except FileNotFoundError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
     _emit(payload, args.out)
     return 0
 
@@ -606,6 +623,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             pcb_index=args.pcb_index,
             pcb_title=args.pcb_title,
             all_boards=True if args.all_boards else None,
+            allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+            audit_log=AuditLog(),
+            egress_entrypoint="cli",
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -837,6 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_aud.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_aud.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_aud)
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     _add_constraint_sheets_arg(p_aud)
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
@@ -1028,6 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("pin-labels", help="读取 .esch2 原理图自动生成排针/接口功能丝印（STRING）并安全写回（默认 rules 离线，可选 --vendor llm）")
     p_pl.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
     p_pl.add_argument("--vendor", default="rules", help="语义标脚模式（默认 rules 离线规则；传 --vendor llm 启用大模型增强，超时 35s 失败自动回退 rules）")
+    _add_allow_cloud_egress_arg(p_pl)
     p_pl.add_argument("--designators", action="append", default=None, help="可选：限定排针/接口位号（支持逗号分隔或重复传参，如 --designators H1,H2）")
     p_pl.add_argument("--font-size-mil", type=float, default=35.0, help="目标标脚字高（mil，默认 35.0）")
     p_pl.add_argument("--min-font-size-mil", type=float, default=31.5, help="嘉立创最小可读字高（mil，默认 31.5）")
@@ -1046,6 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tm = sub.add_parser("test-model", help="验证当前 OpenAI 兼容大模型配置（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）的 API 连通性")
     p_tm.add_argument("--vendor", default=RECOMMENDED_VENDOR, help="模型模式或预设名称（默认 llm，读取 .env 中的统一 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_tm)
     p_tm.add_argument("--timeout", type=int, default=20, help="请求超时时间（秒，默认 20）")
     p_tm.set_defaults(func=cmd_test_model)
 
@@ -1053,6 +1076,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_adv.add_argument("project", help=".eprj3 目录或 .eprj3 文件路径")
     p_adv.add_argument("--focus", default="M3", choices=["M2", "M3", "M4", "M5"], help="聚焦模块（默认 M3）")
     p_adv.add_argument("--vendor", default="rules", help="推理模式（默认 rules 纯离线规则；传 --vendor llm 读取 .env 统一配置，超时 35s 失败自动回退 rules）")
+    _add_allow_cloud_egress_arg(p_adv)
     p_adv.add_argument("--max-decouple-mm", type=float, default=5.0, help="去耦电容最大推荐距离（mm，默认 5.0）")
     p_adv.add_argument("--max-gnd-via-mm", type=float, default=3.0, help="电容 GND 焊盘到最近同网络地过孔最大推荐距离（mm，默认 3.0）")
     p_adv.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
@@ -1073,6 +1097,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_rep.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_rep.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
+    _add_allow_cloud_egress_arg(p_rep)
     p_rep.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     p_rep.set_defaults(func=cmd_report)
 

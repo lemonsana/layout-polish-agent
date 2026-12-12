@@ -42,6 +42,11 @@ from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
 from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, token_hash
+from layout_polish.egress import (
+    authorize_egress,
+    authorized_endpoint,
+    manifest_for_endpoint,
+)
 from layout_polish.execution_token import fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
@@ -121,6 +126,56 @@ def _pop_audit_opts(opts: dict[str, Any]) -> dict[str, Any]:
         "log": log,
         "entrypoint": str(opts.pop("audit_entrypoint", "service") or "service"),
         "authorization": opts.pop("audit_authorization", None),
+    }
+
+
+def _egress_gate(endpoint, *, purpose: str, pcbs, allow_cloud_egress: bool = False,
+                 egress_confirmation_ids=None, audit_log=None,
+                 entrypoint: str = "service"):
+    """P1-12 gate: (endpoint_or_None, egress_info).
+
+    Unconfirmed non-local egress falls back to offline rules (endpoint
+    None) and reports the manifest + reason; it never sends first and
+    asks later.  ``audit_log`` may be an AuditLog, True (default log),
+    a path, or None (default log for non-local decisions).
+    """
+    if endpoint is None:
+        return None, {"status": "offline_rules", "manifest": None}
+    counts = {
+        "boards": len(pcbs or []),
+        "components": sum(len(getattr(b, "components", {}) or {}) for b in (pcbs or [])),
+        "nets": sum(len(getattr(b, "nets", []) or []) for b in (pcbs or [])),
+    }
+    fingerprint = fingerprint_paths([b.pcb_path for b in (pcbs or [])]) if pcbs else "no-project"
+    manifest = manifest_for_endpoint(
+        endpoint, purpose=purpose, project_fingerprint=fingerprint, counts=counts)
+    if manifest["is_local"]:
+        return endpoint, {"status": "loopback", "manifest": manifest,
+                          "consent_source": "loopback"}
+    log = None
+    if isinstance(audit_log, AuditLog):
+        log = audit_log
+    elif audit_log is True:
+        log = AuditLog()
+    elif audit_log:
+        log = AuditLog(audit_log)
+    decision = authorize_egress(
+        manifest, explicit=bool(allow_cloud_egress),
+        confirmation_ids=egress_confirmation_ids,
+        entrypoint=entrypoint, audit_log=log)
+    if decision["allowed"]:
+        return authorized_endpoint(endpoint, decision), {
+            "status": "authorized", "manifest": manifest,
+            "consent_source": decision["consent_source"]}
+    return None, {
+        "status": "confirmation_required_fallback_rules",
+        "manifest": manifest,
+        "consent_source": decision["consent_source"],
+        "reason": decision["reason"],
+        "notice": ("云端数据出境未确认，已回退离线 rules，未发送任何工程数据到 "
+                   f"{manifest['destination_origin']}。确认 egress 清单后重试，"
+                   "或在 CLI/MCP 显式传 allow_cloud_egress。"),
+        **({"audit_error": decision["audit_error"]} if decision.get("audit_error") else {}),
     }
 
 
@@ -357,6 +412,10 @@ def build_audit_report(
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
     multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
     proj = load_eprj3_project(project)
@@ -372,6 +431,10 @@ def build_audit_report(
         pcb_title=pcb_title,
         constraint_sheets=constraint_sheets,
         multilayer_config=multilayer_config,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log,
+        egress_entrypoint=egress_entrypoint,
     )
 
 
@@ -388,6 +451,10 @@ def build_audit_report_for_project(
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
     multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -398,6 +465,11 @@ def build_audit_report_for_project(
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
     if vendor.lower() != "rules" and endpoint is None:
         raise ValueError(f"未知模型厂商：{vendor}")
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="audit_semantics", pcbs=proj.pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint)
     mcfg = _resolve_multilayer_config_arg(multilayer_config)
     target_pcbs = (
         [p for _idx, p in _select_pcbs_for_report(proj.pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
@@ -411,6 +483,8 @@ def build_audit_report_for_project(
         "schematic_count": len(proj.schematics),
         "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
         "boards": [],
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
     }
     for pcb in target_pcbs:
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
@@ -682,9 +756,16 @@ def run_pin_labels(
     _tok = opts.pop("execution_token", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
+    _allow_egress = bool(opts.pop("allow_cloud_egress", False))
+    _egress_ids = opts.pop("egress_confirmation_ids", None)
     _audit = _pop_audit_opts(opts)
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="pin_labels", pcbs=pcbs,
+        allow_cloud_egress=_allow_egress, egress_confirmation_ids=_egress_ids,
+        audit_log=_audit.get("log"), entrypoint=_audit.get("entrypoint", "service"))
+    effective_vendor = vendor if endpoint is not None else "rules"
     _binding, _refusal = _token_gate(
-        "pin-labels", pcbs, {"vendor": vendor, "designators": designators, **opts},
+        "pin-labels", pcbs, {"vendor": effective_vendor, "designators": designators, **opts},
         dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
@@ -715,7 +796,10 @@ def run_pin_labels(
         reports.append(rep)
     result = {
         "project": name,
-        "vendor": vendor,
+        "vendor": effective_vendor,
+        "requested_vendor": vendor,
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
         "has_schematic": schematic is not None,
         "dry_run": dry_run,
         "board_count": len(reports),
@@ -1854,6 +1938,10 @@ def run_report(
     pcb_title: str | None = None,
     all_boards: bool | None = None,
     multilayer_config: MultilayerConfig | str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
 ) -> dict[str, Any]:
     """Generate standalone SVG/HTML diagnostic/comparison report(s) with multi-PCB support."""
     endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
@@ -1882,6 +1970,11 @@ def run_report(
             before_sch = after_sch
             proj_name = after_name
 
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="audit_semantics", pcbs=before_pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint)
     out_path = Path(out)
     audit_kw = {
         "max_decouple_mm": max_decouple_mm,
@@ -1917,6 +2010,8 @@ def run_report(
         payload["selected_pcb_index"] = b_idx
         payload["multi_board"] = False
         payload["boards"] = [{**res.to_dict(), "pcb_index": b_idx}]
+        payload["egress"] = egress_info
+        payload["notices"] = [egress_info["notice"]] if egress_info.get("notice") else []
         return payload
 
     # Multi-PCB project: emit one standalone report per board + an index HTML summary at `out`
@@ -1971,6 +2066,8 @@ def run_report(
         "multi_board": True,
         "pcb_count": len(before_pcbs),
         "board_count": len(board_reports),
+        "egress": egress_info,
+        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
         "before_metrics": before_totals,
         "after_metrics": after_totals,
         "delta_metrics": delta_totals,
@@ -1990,6 +2087,10 @@ def run_advise(
     max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
     timeout: int = 35,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "service",
 ) -> dict[str, Any]:
     """Generate zero-hallucination M2-M5 remediation advice for a target PCB board."""
     focus_u = focus.strip().upper()
@@ -2023,9 +2124,18 @@ def run_advise(
             raise ValueError(f"未找到匹配的 PCB 板卡：{pcb_title}")
         chosen_idx = found
 
+    _name, _proj, _pcbs, _sch = _resolve_project_models(target)
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="advise", pcbs=_pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint)
     advice = generate_focused_advice(boards[chosen_idx], focus_u, endpoint=endpoint, timeout=timeout)
+    if egress_info.get("notice"):
+        advice = {**advice, "notices": [egress_info["notice"], *(advice.get("notices") or [])]}
     return {
         "ok": True,
+        "egress": egress_info,
         "project": report["project"],
         "pcb_index": chosen_idx,
         "pcb_title": boards[chosen_idx]["pcb_title"],
@@ -2112,6 +2222,8 @@ def run_workflow_pipeline(
     stop_on_error: bool = True,
     timeout: int = 35,
     backup_dir: str | Path | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
     **audit_opts: Any,
 ) -> dict[str, Any]:
     """Execute a multi-step LayoutPolish workflow sequentially with automatic before/after snapshot capture."""
@@ -2124,6 +2236,13 @@ def run_workflow_pipeline(
     notices: list[str] = []
     if planned_obj is not None and planned_obj.errors:
         notices.extend(planned_obj.errors)
+    _egress_kw = {
+        "allow_cloud_egress": bool(audit_opts.pop("allow_cloud_egress", allow_cloud_egress)),
+        "egress_confirmation_ids": audit_opts.pop(
+            "egress_confirmation_ids", egress_confirmation_ids),
+        "audit_log": audit_opts.get("audit_log"),
+        "egress_entrypoint": str(audit_opts.get("audit_entrypoint") or "workflow"),
+    }
 
     has_real_write_before_report = False
     seen_real_write = False
@@ -2158,7 +2277,7 @@ def run_workflow_pipeline(
                         target_path,
                         vendor=str(opts.pop("vendor", vendor)),
                         timeout=int(opts.pop("timeout", timeout)),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "silkscreen":
                     res = run_silkscreen(
@@ -2180,7 +2299,9 @@ def run_workflow_pipeline(
                         backup_dir=opts.pop("backup_dir", backup_dir),
                         timeout=int(opts.pop("timeout", timeout)),
                         lceda_bin=lceda_bin,
-                        **{**audit_opts, **opts},
+                        **{**audit_opts, **opts,
+                           "allow_cloud_egress": _egress_kw["allow_cloud_egress"],
+                           "egress_confirmation_ids": _egress_kw["egress_confirmation_ids"]},
                     )
                     if not step_dry:
                         writes_executed = True
@@ -2216,7 +2337,7 @@ def run_workflow_pipeline(
                         pcb_index=opts.pop("pcb_index", pcb_index),
                         pcb_title=opts.pop("pcb_title", pcb_title),
                         all_boards=opts.pop("all_boards", all_boards),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "advise":
                     res = run_advise(
@@ -2226,7 +2347,7 @@ def run_workflow_pipeline(
                         pcb_index=opts.pop("pcb_index", pcb_index),
                         pcb_title=opts.pop("pcb_title", pcb_title),
                         timeout=int(opts.pop("timeout", timeout)),
-                        **opts,
+                        **{**_egress_kw, **opts},
                     )
                 elif cmd == "validate":
                     res = run_validate(target_path, lceda_bin=lceda_bin)

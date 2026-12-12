@@ -696,12 +696,25 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             self.assertNotIn("AIza-dummy-key-1234567890", raw1.decode("utf-8"))
 
             fake_pong = {"vendor": "Google-Gemini", "model": "gemini-3.5-flash-lite", "content": "OK", "usage": None}
-            with mock.patch("layout_polish.agent.llm_client.call_chat_completion", return_value=fake_pong):
+            with mock.patch("layout_polish.agent.llm_client.call_chat_completion", return_value=fake_pong) as mock_call:
                 code2, _, raw2 = _http_request(
                     self.base_url,
                     "/api/models/test",
                     method="POST",
                     payload={"vendor": "llm"},
+                    headers=self._auth_headers(),
+                )
+                # P1-12: first probe is egress; unconfirmed = manifest, zero requests.
+                self.assertEqual(code2, 200)
+                gate = json.loads(raw2)
+                self.assertTrue(gate["egress_confirmation_required"])
+                mock_call.assert_not_called()
+                code2, _, raw2 = _http_request(
+                    self.base_url,
+                    "/api/models/test",
+                    method="POST",
+                    payload={"vendor": "llm",
+                             "egress_confirmation_ids": [gate["egress_manifest"]["manifest_id"]]},
                     headers=self._auth_headers(),
                 )
             self.assertEqual(code2, 200)
@@ -757,6 +770,21 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
                         "tasks": ["m4_implicit_diff_stm32"],
                         "probe_local": False,
                         "save": False,
+                    },
+                    headers=self._auth_headers(),
+                )
+                gate = json.loads(raw_ev)
+                self.assertTrue(gate["egress_confirmation_required"])
+                code_ev, _, raw_ev = _http_request(
+                    self.base_url,
+                    "/api/eval-models",
+                    method="POST",
+                    payload={
+                        "tasks": ["m4_implicit_diff_stm32"],
+                        "probe_local": False,
+                        "save": False,
+                        "egress_confirmation_ids": [
+                            m["manifest_id"] for m in gate["egress_manifests"]],
                     },
                     headers=self._auth_headers(),
                 )

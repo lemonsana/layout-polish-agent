@@ -101,6 +101,7 @@
       serverUrl: defaultServerUrl(),
       theme: "dark",
       model: "rules",
+      neverAutoSwitchCloud: true,
       yolo: false,
       project: null,
       params: { ...DEFAULT_PARAMS },
@@ -116,6 +117,11 @@
       // P0-2 migration: pre-fix saved state has no explicit marker and the old
       // default 2.0 must not masquerade as a user override -> per-protocol.
       if (!merged.params.max_skew_explicit) merged.params.max_skew_mm = null;
+      // P1-12 migration: a cloud model selected by the old auto-switch
+      // (not manually chosen) reverts to offline rules.  A saved key is
+      // configuration, not consent to send project data.
+      if (merged.neverAutoSwitchCloud === undefined) merged.neverAutoSwitchCloud = true;
+      if (merged.model !== "rules" && !merged.modelManuallyChosen) merged.model = "rules";
       if (!Array.isArray(merged.tabs) || !merged.tabs.length) merged.tabs = base.tabs;
       if (!merged.tabs.some((t) => t.id === merged.activeTabId)) merged.activeTabId = merged.tabs[0].id;
       return merged;
@@ -2876,6 +2882,68 @@
     return data;
   }
 
+  // ---- P1-12 egress confirmation ----
+  function formatEgressManifest(m) {
+    if (!m) return "";
+    const counts = Object.entries(m.counts || {}).map(([k, v]) => k + "=" + v).join(", ");
+    const lines = [
+      "用途：" + (m.purpose_label || m.purpose || ""),
+      "目标 endpoint：" + (m.destinations || [m.destination_origin]).join(", "),
+      "厂商/模型：" + (m.vendor || "") + " / " + (m.model || ""),
+      "数据类别：" + (m.categories || []).join(", "),
+      "字段：" + (m.fields || []).join(", "),
+    ];
+    if (counts) lines.push("估计数量：" + counts);
+    if (Array.isArray(m.items) && m.items.length) lines.push("条目：" + m.items.join(", "));
+    lines.push("脱敏状态：" + (m.sanitization || ""));
+    if (m.transport === "plaintext_http") lines.push("警告：非本地明文 HTTP，内容与 API Key 将明文传输！");
+    return lines.join("\n");
+  }
+
+  async function apiRequestWithEgress(path, payload) {
+    let body = Object.assign({}, payload || {});
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const res = await apiRequest(path, "POST", body);
+      const manifests = (res && (res.egress_manifests
+        || (res.result && res.result.egress_manifests)
+        || (res.egress_manifest ? [res.egress_manifest] : null))) || [];
+      const required = Boolean(res && (res.egress_confirmation_required
+        || (res.result && res.result.egress_confirmation_required)));
+      if (!required || !manifests.length) return res;
+      const text = "云端数据出境确认（尚未发送任何数据）\n\n"
+        + manifests.map(formatEgressManifest).join("\n\n---\n\n")
+        + "\n\n确认后将按上述清单发送；拒绝则改用离线 rules（横评/连通性测试将取消）。";
+      const confirmed = typeof window.confirm === "function" ? window.confirm(text) : false;
+      if (confirmed) {
+        const ids = new Set([].concat(body.egress_confirmation_ids || []));
+        manifests.forEach((m) => { if (m.manifest_id) ids.add(m.manifest_id); });
+        body = Object.assign({}, body, { egress_confirmation_ids: Array.from(ids) });
+        continue;
+      }
+      // Rejection: never send; fall back to offline rules where the
+      // command has a rules mode, otherwise cancel honestly.
+      if (body.model && body.model !== "rules") {
+        state.model = "rules";
+        state.modelManuallyChosen = true;
+        saveState();
+        renderTopbar();
+        const retry = Object.assign({}, body, { model: "rules" });
+        delete retry.egress_confirmation_ids;
+        if (retry.options && retry.options.vendor) {
+          retry.options = Object.assign({}, retry.options, { vendor: "rules" });
+        }
+        toast("已拒绝云端出境，改用离线 rules", "warn");
+        return apiRequest(path, "POST", retry);
+      }
+      toast("已拒绝云端出境，未发送任何数据", "warn");
+      return Object.assign({}, res, {
+        egress_rejected: true,
+        reply: "已拒绝云端数据出境：未发送任何数据，操作已取消。",
+      });
+    }
+    throw new Error("egress 确认重试次数超限，未发送数据");
+  }
+
   function setConnectionState(isConn, versionText, liveSupported) {
     connected = isConn;
     if (versionText !== undefined) bridgeVersion = versionText || "";
@@ -3049,7 +3117,7 @@
       projectsCache = liveEntry ? [liveEntry, ...diskProjects] : diskProjects;
       const recVendor = modRes.recommended_vendor || "llm";
       const recModel = modelsCache.find((m) => m.id === recVendor && m.configured);
-      if (state.model === "rules" && !state.modelManuallyChosen && recModel) {
+      if (state.neverAutoSwitchCloud === false && state.model === "rules" && !state.modelManuallyChosen && recModel) {
         state.model = recModel.id;
         saveState();
       }
@@ -3680,7 +3748,7 @@
       const mergedOpts = Object.assign({}, paramsForCommand("report"), {
         compare_after: LIVE_PROJECT_PREFIX + afterSnapId,
       });
-      const res = await apiRequest("/api/run", "POST", {
+      const res = await apiRequestWithEgress("/api/run", {
         command: "report",
         project: LIVE_PROJECT_PREFIX + beforeSnapId,
         model: state.model,
@@ -3744,7 +3812,7 @@
         placeholder.text = "正在分析当前画布（" + (snap.active_pcb_title || "PCB") + "）...";
         renderMessages();
       }
-      const res = await apiRequest("/api/chat", "POST", {
+      const res = await apiRequestWithEgress("/api/chat", {
         message: trimmed,
         project: projectArg,
         model: state.model,
@@ -3819,7 +3887,7 @@
       }
       const mergedOpts = Object.assign({}, paramsForCommand(cmd), customOptions || {});
       if (!dryRun && state.yolo) mergedOpts.yolo_authorized = true;
-      const res = await apiRequest("/api/run", "POST", {
+      const res = await apiRequestWithEgress("/api/run", {
         command: cmd,
         project: projectArg,
         model: state.model,
@@ -3869,7 +3937,7 @@
       const mergedOpts = Object.assign({}, paramsForCommand("report"), {
         compare_after: state.project.path,
       });
-      const res = await apiRequest("/api/run", "POST", {
+      const res = await apiRequestWithEgress("/api/run", {
         command: "report",
         project: snapshotPath,
         model: state.model,
@@ -3925,7 +3993,7 @@
     renderMessages();
     setBusy(true);
     try {
-      const res = await apiRequest("/api/run", "POST", {
+      const res = await apiRequestWithEgress("/api/run", {
         command: "eval-models",
         options: Object.assign({ refresh: true }, vendors && vendors.length ? { vendors } : {}),
         dry_run: true,
@@ -3969,7 +4037,7 @@
         const snap = await captureAndUploadLiveSnapshot();
         projectArg = snap.project_ref;
       }
-      const res = await apiRequest("/api/advise", "POST", {
+      const res = await apiRequestWithEgress("/api/advise", {
         project: projectArg,
         focus: focus || state.params.advise_focus || "M3",
         model: state.model,
@@ -4020,7 +4088,7 @@
     renderMessages();
     setBusy(true);
     try {
-      const res = await apiRequest("/api/run", "POST", {
+      const res = await apiRequestWithEgress("/api/run", {
         command: meta.command,
         project: meta.project || (state.project ? state.project.path : null),
         model: state.model,
@@ -4194,6 +4262,32 @@
       hd.className = "pop-title";
       hd.textContent = "推理引擎 / 12 家 OpenAI 兼容预设（确定性测量始终由本地引擎完成）";
       box.appendChild(hd);
+      const neverBtn = document.createElement("button");
+      neverBtn.type = "button";
+      neverBtn.className = "pop-item" + (state.neverAutoSwitchCloud !== false ? " selected" : "");
+      const neverMain = document.createElement("div");
+      neverMain.className = "pop-item-main";
+      const neverName = document.createElement("span");
+      neverName.className = "pop-item-name";
+      neverName.textContent = "永不自动切换到云端模型";
+      const neverDesc = document.createElement("span");
+      neverDesc.className = "pop-item-desc";
+      neverDesc.textContent = "默认开启：保存 Key 不切换引擎，首次出境先看清单确认";
+      neverMain.appendChild(neverName);
+      neverMain.appendChild(neverDesc);
+      neverBtn.appendChild(neverMain);
+      const neverTag = document.createElement("span");
+      neverTag.className = "badge " + (state.neverAutoSwitchCloud !== false ? "ok" : "");
+      neverTag.textContent = state.neverAutoSwitchCloud !== false ? "开" : "关";
+      neverBtn.appendChild(neverTag);
+      neverBtn.addEventListener("click", () => {
+        state.neverAutoSwitchCloud = state.neverAutoSwitchCloud === false;
+        saveState();
+        closePopover();
+        openModelPopover();
+        toast(state.neverAutoSwitchCloud ? "已开启：永不自动切换到云端模型" : "已关闭永不自动切换（首次出境仍需确认）", "warn");
+      });
+      box.appendChild(neverBtn);
       modelsCache.forEach((m) => {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -4554,11 +4648,19 @@
       const res = await apiRequest("/api/models/key", "POST", payload);
       dom.apiKeyInput.value = "";
       if (res.configured) {
-        state.model = vendor;
-        state.modelManuallyChosen = true;
-        saveState();
-        dom.keyStatusMsg.textContent = "已保存并切换到 " + vendor + "（" + (res.model || "") + "，仅存本机 .env）";
-        toast("已保存 " + vendor + " 并切换为当前引擎", "ok");
+        if (state.neverAutoSwitchCloud === false) {
+          state.model = vendor;
+          state.modelManuallyChosen = true;
+          saveState();
+          dom.keyStatusMsg.textContent = "已保存并切换到 " + vendor + "（" + (res.model || "") + "，仅存本机 .env）";
+          toast("已保存 " + vendor + " 并切换为当前引擎", "ok");
+        } else {
+          // P1-12: saving a key is configuration, not consent; the
+          // current engine stays as-is until manually selected, and
+          // first egress still requires manifest confirmation.
+          dom.keyStatusMsg.textContent = "已保存 " + vendor + " 配置（未自动切换引擎；手动选择后首次出境需确认清单）";
+          toast("已保存 " + vendor + " 配置，未自动切换引擎", "ok");
+        }
       } else {
         if (state.model === vendor) { state.model = "rules"; saveState(); }
         dom.keyStatusMsg.textContent = "已更新 " + vendor + " 配置（尚未填写 API Key）";
@@ -4599,7 +4701,11 @@
       dom.keyStatusMsg.textContent = "正在测试 " + vendor + " 连通性...";
       btnTestKey.disabled = true;
       try {
-        const res = await apiRequest("/api/models/test", "POST", { vendor });
+        const res = await apiRequestWithEgress("/api/models/test", { vendor });
+        if (res.egress_rejected) {
+          dom.keyStatusMsg.textContent = "已拒绝出境确认，未发送连通性测试请求";
+          return;
+        }
         dom.keyStatusMsg.textContent = "✓ " + res.vendor + " (" + res.model + ") 连通正常 · " + res.latency_ms + " ms";
         toast(res.vendor + " 连通正常 · " + res.latency_ms + " ms", "ok");
       } catch (err) {

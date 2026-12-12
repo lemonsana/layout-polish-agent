@@ -278,6 +278,22 @@ export interface BoardAudit {
   recommendations: RecommendationItem[];
 }
 
+export interface EgressManifest {
+  manifest_id: string;
+  purpose: string;
+  purpose_label?: string;
+  destination_origin?: string;
+  destinations?: string[];
+  vendor?: string;
+  model?: string;
+  categories?: string[];
+  fields?: string[];
+  counts?: Record<string, number>;
+  items?: string[];
+  sanitization?: string;
+  transport?: string;
+}
+
 export interface GeometryBundleResponse {
   ok: boolean;
   project: string;
@@ -291,6 +307,9 @@ export interface GeometryBundleResponse {
   snapshots: SnapshotItem[];
   compare_geometry: StudioGeometry | null;
   notices: string[];
+  egress_confirmation_required?: boolean;
+  egress_manifest?: EgressManifest | null;
+  egress_rejected?: boolean;
 }
 
 export interface DiffMeta {

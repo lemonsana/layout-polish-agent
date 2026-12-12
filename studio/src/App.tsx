@@ -111,6 +111,23 @@ export function App() {
 
   const [models, setModels] = useState<ModelVendor[]>([]);
   const [selectedModel, setSelectedModel] = useState("rules");
+  // P1-12: never auto-switch to a cloud model (default on, persisted).
+  // A configured key is configuration, not consent to send project data.
+  const [neverAutoSwitchCloud, setNeverAutoSwitchCloud] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("lp_studio_never_auto_switch") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const handleNeverAutoSwitch = (next: boolean) => {
+    setNeverAutoSwitchCloud(next);
+    try {
+      localStorage.setItem("lp_studio_never_auto_switch", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  };
   const [adviseFocus, setAdviseFocus] = useState<"M2" | "M3" | "M4" | "M5">("M3");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([
     {
@@ -140,8 +157,18 @@ export function App() {
     try {
       const res = await studioApi.getModels();
       setModels(res.models || []);
-      const rec = (res.models || []).find((m) => m.recommended && m.configured);
-      if (rec) setSelectedModel(rec.id);
+      // Recommendation is information only: auto-select solely when the
+      // user explicitly turned "never auto-switch" off.
+      let neverAuto = true;
+      try {
+        neverAuto = localStorage.getItem("lp_studio_never_auto_switch") !== "0";
+      } catch {
+        neverAuto = true;
+      }
+      if (!neverAuto) {
+        const rec = (res.models || []).find((m) => m.recommended && m.configured);
+        if (rec) setSelectedModel(rec.id);
+      }
     } catch {
       // handled by health
     }
@@ -410,7 +437,7 @@ export function App() {
       const cmpPath = selectedSnapshot
         ? snapshots.find((s) => s.id === selectedSnapshot)?.path
         : undefined;
-      await studioApi.generateReport(selectedProject, cmpPath, true);
+      await studioApi.generateReport(selectedProject, cmpPath, true, selectedModel);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -714,6 +741,8 @@ export function App() {
             models={models}
             selectedModel={selectedModel}
             onSelectModel={setSelectedModel}
+            neverAutoSwitchCloud={neverAutoSwitchCloud}
+            onChangeNeverAutoSwitchCloud={handleNeverAutoSwitch}
             adviseFocus={adviseFocus}
             onChangeAdviseFocus={setAdviseFocus}
             chatHistory={chatHistory}

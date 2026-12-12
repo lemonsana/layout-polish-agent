@@ -328,6 +328,10 @@ def run_multi_model_eval(
     mock_all: bool = False,
     chat_fn: ChatFn | None = None,
     reproduce_command: str = "python scripts/eval_models.py",
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    audit_log: Any = None,
+    egress_entrypoint: str = "eval",
 ) -> dict[str, Any]:
     """Run the T6 multi-vendor evaluation suite and optionally persist Markdown + JSON logs."""
     load_local_env()
@@ -338,17 +342,48 @@ def run_multi_model_eval(
     git_info = get_git_revision(REPO_ROOT)
 
     effective_chat: ChatFn = chat_fn or (lambda ep, sp, up, temp, to: call_chat_completion(ep, sp, up, temperature=temp, timeout=to))
-    vendor_reports = [
-        _evaluate_single_vendor(
-            ep,
-            cases,
-            timeout=timeout,
-            probe_local=probe_local,
-            force_ready=mock_all,
-            chat_fn=effective_chat,
-        )
-        for ep in endpoints
-    ]
+    # P1-12: real-network eval sends sample-derived payloads to each
+    # non-local endpoint; gate per endpoint before any request.  An
+    # injected chat_fn (tests/mocks) performs no network egress.
+    from layout_polish.egress import (
+        authorize_egress,
+        authorized_endpoint,
+        fingerprint_text,
+        manifest_for_endpoint,
+    )
+    vendor_reports = []
+    egress_manifests = []
+    for ep in endpoints:
+        if chat_fn is None and not ep.is_local:
+            manifest = manifest_for_endpoint(
+                ep, purpose="model_eval",
+                project_fingerprint=fingerprint_text(
+                    "eval-samples:" + ",".join(FIXED_SAMPLE_BOARDS)),
+                counts={"tasks": len(cases), "boards": len(FIXED_SAMPLE_BOARDS)})
+            decision = authorize_egress(
+                manifest, explicit=bool(allow_cloud_egress),
+                confirmation_ids=egress_confirmation_ids,
+                entrypoint=egress_entrypoint, audit_log=audit_log)
+            egress_manifests.append(manifest)
+            if not decision["allowed"]:
+                vendor_reports.append({
+                    "vendor": ep.vendor, "model": ep.model,
+                    "base_url": redact_secrets(ep.base_url),
+                    "api_key_env": ENV_LLM_API_KEY, "is_local": False,
+                    "status": "SKIPPED_EGRESS_UNCONFIRMED",
+                    "pending_env": "",
+                    "reason": "egress confirmation required; zero requests sent",
+                    "egress_manifest": manifest,
+                    "tasks_passed": 0, "tasks_total": len(cases),
+                    "schema_pass_rate": 0.0, "avg_key_hit_rate": 0.0,
+                    "anti_hallucination_rate": 0.0, "avg_latency_ms": 0,
+                    "total_latency_ms": 0, "task_results": [],
+                })
+                continue
+            ep = authorized_endpoint(ep, decision)
+        vendor_reports.append(_evaluate_single_vendor(
+            ep, cases, timeout=timeout, probe_local=probe_local,
+            force_ready=mock_all, chat_fn=effective_chat))
 
     tested_cnt = sum(1 for v in vendor_reports if not v["status"].startswith("SKIPPED"))
     passed_cnt = sum(1 for v in vendor_reports if v["status"] == "PASS")
@@ -381,6 +416,7 @@ def run_multi_model_eval(
             "tasks_per_vendor": len(cases),
         },
         "vendors": vendor_reports,
+        "egress_manifests": egress_manifests,
     }
     sanitized_log: dict[str, Any] = _sanitize_obj(log_payload)
     md_text = redact_secrets(render_markdown_report(sanitized_log))
@@ -423,6 +459,8 @@ def add_eval_arguments(parser: Any) -> None:
     parser.add_argument("--log-out", default=str(DEFAULT_LOG_OUT), help="零密钥脱敏 JSON 日志输出路径")
     parser.add_argument("--no-local-probe", action="store_true", help="跳过本地 Ollama 服务预探测")
     parser.add_argument("--require-live", action="store_true", help="若没有任何实测通过的厂商则返回非零退出码")
+    parser.add_argument("--allow-cloud-egress", action="store_true",
+                        help="显式授权把公开样本派生 payload 发送到非本地模型 endpoint（默认未确认则零请求跳过）")
 
 
 def run_eval_from_args(args: Any, *, reproduce_command: str) -> tuple[int, dict[str, Any]]:
@@ -444,6 +482,8 @@ def run_eval_from_args(args: Any, *, reproduce_command: str) -> tuple[int, dict[
         log_out=Path(args.log_out) if args.log_out else None,
         probe_local=not args.no_local_probe,
         reproduce_command=reproduce_command,
+        allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
+        egress_entrypoint="cli",
     )
     log = res["log"]
     compact_vendors = [
