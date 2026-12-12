@@ -138,6 +138,9 @@ class SemanticDiffPair:
     source: str  # "sch_rules" | "<vendor>"
     confidence: float
     reason: str
+    confidence_level: str = "medium"
+    confidence_basis: str = "确定性器件/引脚语义规则"
+    adjudication: str = "accepted"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +149,9 @@ class SemanticDiffPair:
             "neg_net": self.neg_net,
             "source": self.source,
             "confidence": round(self.confidence, 2),
+            "confidence_level": self.confidence_level,
+            "confidence_basis": self.confidence_basis,
+            "adjudication": self.adjudication,
             "reason": self.reason,
         }
 
@@ -157,6 +163,9 @@ class ExcludedAnalogPair:
     source: str
     reason: str
     components: list[str] = field(default_factory=list)
+    confidence_level: str = "medium"
+    confidence_basis: str = "确定性模拟器件/引脚证据"
+    adjudication: str = "accepted"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +174,9 @@ class ExcludedAnalogPair:
             "source": self.source,
             "reason": self.reason,
             "components": self.components,
+            "confidence_level": self.confidence_level,
+            "confidence_basis": self.confidence_basis,
+            "adjudication": self.adjudication,
         }
 
 
@@ -174,6 +186,7 @@ class DiffPairSemanticResult:
     excluded_analog_pairs: list[ExcludedAnalogPair] = field(default_factory=list)
     source: str = "rules"
     notices: list[str] = field(default_factory=list)
+    adjudications: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -181,6 +194,7 @@ class DiffPairSemanticResult:
             "implicit_pairs": [p.to_dict() for p in self.implicit_pairs],
             "excluded_analog_pairs": [e.to_dict() for e in self.excluded_analog_pairs],
             "notices": self.notices,
+            "adjudications": list(self.adjudications),
         }
 
 
@@ -509,6 +523,56 @@ def _build_diff_llm_context(
     }
 
 
+def _shared_pin_evidence(schematic, net_to_pcb_pins, pos_net, neg_net):
+    pos = {(d, p) for d, p in net_to_pcb_pins.get(pos_net, [])}
+    neg = {(d, p) for d, p in net_to_pcb_pins.get(neg_net, [])}
+    shared = sorted({d for d, _ in pos} & {d for d, _ in neg})
+    rows = []
+    for des in shared:
+        comp = schematic.components.get(des)
+        if comp is None:
+            continue
+        pos_pins = [(p, comp.pins[p].pin_name if p in comp.pins else "") for d, p in pos if d == des]
+        neg_pins = [(p, comp.pins[p].pin_name if p in comp.pins else "") for d, p in neg if d == des]
+        rows.append({"designator": des, "model": comp.display_model,
+                     "description": comp.description, "pos_pins": pos_pins,
+                     "neg_pins": neg_pins})
+    return rows
+
+
+def _llm_pair_evidence(schematic, net_to_pcb_pins, pos_net, neg_net, protocol):
+    rows = _shared_pin_evidence(schematic, net_to_pcb_pins, pos_net, neg_net)
+    for row in rows:
+        text = f"{row['model']} {row['description']}".lower()
+        pin_names = [n.upper() for _, n in row["pos_pins"] + row["neg_pins"]]
+        complementary = any(
+            (a.endswith(("+", "_P", "P", "H", "A")) and b.endswith(("-", "_N", "N", "L", "B")))
+            or (b.endswith(("+", "_P", "P", "H", "A")) and a.endswith(("-", "_N", "N", "L", "B")))
+            for a in pin_names for b in pin_names if a != b
+        )
+        adjacent = any(
+            p.isdigit() and q.isdigit() and abs(int(p) - int(q)) == 1
+            for p, _ in row["pos_pins"] for q, _ in row["neg_pins"]
+        )
+        highspeed = protocol in _ALLOWED_PROTOCOLS and any(
+            kw in text for kw in ("high-speed", "high speed", "高速", "lvds", "usb", "can", "rs485", "ethernet", "serdes")
+        )
+        if complementary or (adjacent and highspeed):
+            return row
+    return None
+
+
+def _llm_analog_exclusion_evidence(schematic, net_to_pcb_pins, pos_net, neg_net):
+    for row in _shared_pin_evidence(schematic, net_to_pcb_pins, pos_net, neg_net):
+        text = f"{row['model']} {row['description']}"
+        pin_names = {n.upper() for _, n in row["pos_pins"] + row["neg_pins"]}
+        if (_ANALOG_AMP_PART_RE.search(text)
+                or any(kw in text.lower() for kw in _ANALOG_AMP_DESC_KEYWORDS)
+                or {"IN+", "IN-"} <= pin_names):
+            return row
+    return None
+
+
 def infer_semantic_diff_pairs(
     pcb: PcbModel,
     schematic: SchematicModel | None,
@@ -559,6 +623,7 @@ def infer_semantic_diff_pairs(
 
     source = "sch_rules"
     notices: list[str] = []
+    adjudications: list[dict[str, Any]] = []
 
     # 3. Optional LLM semantic enhancement
     if endpoint is not None:
@@ -590,7 +655,24 @@ def infer_semantic_diff_pairs(
                         if pnet in valid_pcb_nets and nnet in valid_pcb_nets and pnet != nnet and key not in excluded_keys:
                             # Never let LLM exclude confirmed USB/CAN/RS485 pairs
                             if any(frozenset((rp, rn)) == key and rpr in ("USB", "CAN", "RS485") for rpr, rp, rn in rule_pairs):
+                                adjudications.append({"kind": "exclude_analog_pair", "pos_net": pnet, "neg_net": nnet,
+                                    "source": endpoint.vendor, "model": endpoint.model,
+                                    "decision": "rejected", "alert_class": "D",
+                                    "reason": "与确定性 USB/CAN/RS485 规则冲突，规则优先"})
                                 continue
+                            evidence_row = _llm_analog_exclusion_evidence(schematic, net_to_pcb_pins, pnet, nnet)
+                            if evidence_row is None:
+                                adjudications.append({"kind": "exclude_analog_pair", "pos_net": pnet, "neg_net": nnet,
+                                    "source": endpoint.vendor, "model": endpoint.model,
+                                    "decision": "candidate", "alert_class": "D",
+                                    "confidence_level": "unknown",
+                                    "reason": "缺少确定性模拟器件/引脚证据，未删除规则风险"})
+                                continue
+                            adjudications.append({"kind": "exclude_analog_pair", "pos_net": pnet, "neg_net": nnet,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "accepted", "alert_class": "B",
+                                "confidence_level": "medium", "evidence": evidence_row,
+                                "reason": "模拟器件/引脚证据通过确定性门"})
                             excluded_keys.add(key)
                             excluded.append(
                                 ExcludedAnalogPair(
@@ -621,18 +703,44 @@ def infer_semantic_diff_pairs(
                             and key not in existing_implicit
                             and key not in excluded_keys
                         ):
-                            conf = float(item.get("confidence", 0.9) or 0.9)
+                            evidence_row = _llm_pair_evidence(
+                                schematic, net_to_pcb_pins, pnet, nnet, proto)
+                            if evidence_row is None:
+                                adjudications.append({"kind": "implicit_pair", "protocol": proto,
+                                    "pos_net": pnet, "neg_net": nnet,
+                                    "source": endpoint.vendor, "model": endpoint.model,
+                                    "decision": "candidate", "alert_class": "D",
+                                    "confidence_level": "unknown",
+                                    "llm_self_reported_confidence_ignored": item.get("confidence"),
+                                    "reason": "网络存在但缺少同器件互补引脚/高速器件证据，未进入确定性集合"})
+                                continue
                             existing_implicit.add(key)
+                            adjudications.append({"kind": "implicit_pair", "protocol": proto,
+                                "pos_net": pnet, "neg_net": nnet,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "accepted", "alert_class": "B",
+                                "confidence_level": "medium", "evidence": evidence_row,
+                                "llm_self_reported_confidence_ignored": item.get("confidence"),
+                                "reason": "同器件引脚与高速语义证据通过确定性门"})
                             implicit_pairs.append(
                                 SemanticDiffPair(
                                     protocol=proto,
                                     pos_net=pnet,
                                     neg_net=nnet,
                                     source=endpoint.vendor,
-                                    confidence=max(0.0, min(1.0, conf)),
+                                    confidence=0.75,
                                     reason=str(item.get("reason") or f"{endpoint.vendor} 语义识别为 {proto} 隐式差分对"),
+                                    confidence_level="medium",
+                                    confidence_basis="LLM 候选 + 同器件引脚/高速器件确定性证据；自报分数已忽略",
                                 )
                             )
+                        else:
+                            adjudications.append({"kind": "implicit_pair", "protocol": proto,
+                                "pos_net": pnet, "neg_net": nnet,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "rejected", "alert_class": "D",
+                                "confidence_level": "unknown",
+                                "reason": "对象不存在、为电源/地网、重复或与确定性排除冲突"})
                 else:
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线原理图规则结果。")
             except Exception as exc:
@@ -643,4 +751,5 @@ def infer_semantic_diff_pairs(
         excluded_analog_pairs=excluded,
         source=source,
         notices=notices,
+        adjudications=adjudications,
     )

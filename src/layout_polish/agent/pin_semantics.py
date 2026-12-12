@@ -102,6 +102,9 @@ class PinLabelPlan:
     confidence: float
     reason: str
     peers: list[str] = field(default_factory=list)
+    confidence_level: str = "medium"
+    confidence_basis: str = "确定性网络/引脚规则"
+    adjudication: str = "accepted"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +116,9 @@ class PinLabelPlan:
             "confidence": round(self.confidence, 2),
             "reason": self.reason,
             "peers": self.peers,
+            "confidence_level": self.confidence_level,
+            "confidence_basis": self.confidence_basis,
+            "adjudication": self.adjudication,
         }
 
 
@@ -140,6 +146,7 @@ class PinLabelSemanticResult:
     headers: list[HeaderLabelPlan] = field(default_factory=list)
     source: str = "rules"
     notices: list[str] = field(default_factory=list)
+    adjudications: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +155,7 @@ class PinLabelSemanticResult:
             "total_pins": sum(len(h.pin_plans) for h in self.headers),
             "headers": [h.to_dict() for h in self.headers],
             "notices": self.notices,
+            "adjudications": list(self.adjudications),
         }
 
 
@@ -457,6 +465,7 @@ def infer_header_pin_labels(
 
     source = "rules"
     notices: list[str] = []
+    adjudications: list[dict[str, Any]] = []
 
     # Optional LLM refinement (only send headers that benefit from semantic review, or all headers up to reasonable size)
     if endpoint is not None:
@@ -518,15 +527,44 @@ def infer_header_pin_labels(
                             if _normalize_power_label(plan.net_name) is not None:
                                 continue
                             cand = sanitize_silkscreen_label(str(p_item.get("label") or ""), max_len=8)
-                            if cand and _SAFE_SILK_RE.match(cand):
-                                plan.label = cand
-                                plan.source = endpoint.vendor
-                                plan.confidence = max(0.0, min(1.0, float(p_item.get("confidence", 0.95) or 0.95)))
-                                if p_item.get("reason"):
-                                    plan.reason = str(p_item["reason"]).strip()[:120]
+                            if not cand or not _SAFE_SILK_RE.match(cand):
+                                adjudications.append({"kind": "pin_label", "designator": des,
+                                    "pin": pnum, "candidate": cand, "source": endpoint.vendor,
+                                    "model": endpoint.model, "decision": "rejected",
+                                    "alert_class": "D", "reason": "标签为空或不合丝印字符规范"})
+                                continue
+                            evidence_text = f"{plan.net_name} {plan.label} {target_h.interface_type}".upper()
+                            tokens = [t for t in re.split(r"[^A-Z0-9+]+", cand) if t]
+                            evidence = bool(tokens) and any(
+                                t in evidence_text or evidence_text.replace("_", "").find(t) >= 0
+                                for t in tokens
+                            )
+                            if not evidence:
+                                adjudications.append({"kind": "pin_label", "designator": des,
+                                    "pin": pnum, "candidate": cand, "rule_label": plan.label,
+                                    "net": plan.net_name, "source": endpoint.vendor,
+                                    "model": endpoint.model, "decision": "candidate",
+                                    "alert_class": "D", "confidence_level": "unknown",
+                                    "llm_self_reported_confidence_ignored": p_item.get("confidence"),
+                                    "reason": "标签与网络/规则标签/接口类型无可验证关联，保留规则标签"})
+                                continue
+                            plan.label = cand
+                            plan.source = endpoint.vendor
+                            plan.confidence = 0.75
+                            plan.confidence_level = "medium"
+                            plan.confidence_basis = "LLM 候选 + 网络/规则标签/接口类型关联证据；自报分数已忽略"
+                            adjudications.append({"kind": "pin_label", "designator": des,
+                                "pin": pnum, "candidate": cand, "net": plan.net_name,
+                                "source": endpoint.vendor, "model": endpoint.model,
+                                "decision": "accepted", "alert_class": "C",
+                                "confidence_level": "medium",
+                                "llm_self_reported_confidence_ignored": p_item.get("confidence"),
+                                "reason": "标签与网络/接口语义证据通过确定性门"})
+                            if p_item.get("reason"):
+                                plan.reason = str(p_item["reason"]).strip()[:120]
                 else:
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线原理图规则标脚。")
             except Exception as exc:
                 notices.append(f"{endpoint.vendor} 语义调用失败，已自动回退至离线原理图规则标脚：{exc}")
 
-    return PinLabelSemanticResult(headers=header_plans, source=source, notices=notices)
+    return PinLabelSemanticResult(headers=header_plans, source=source, notices=notices, adjudications=adjudications)

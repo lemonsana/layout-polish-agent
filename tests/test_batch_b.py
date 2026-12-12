@@ -121,3 +121,56 @@ class TestP12GroundDedupe(unittest.TestCase):
             for f in coll.findings if f.module == "M5"
         ]
         self.assertEqual(len(keys), len(set(keys)))
+
+
+class TestP13LlmGate(unittest.TestCase):
+    def test_mock_llm_mutants_do_not_change_deterministic_set(self):
+        import json
+        import os
+        from unittest import mock
+
+        from layout_polish.agent.llm_client import ModelEndpoint
+        from layout_polish.agent.semantic import infer_semantic_diff_pairs
+        from tests.test_esch2_and_semantics import _make_synthetic_pcb_and_sch_for_m4
+
+        pcb, sch = _make_synthetic_pcb_and_sch_for_m4()
+        rule_pairs = [("USB", "PA12", "PA11")]
+        baseline = infer_semantic_diff_pairs(pcb, sch, rule_pairs)
+        baseline_keys = {frozenset((p.pos_net, p.neg_net)) for p in baseline.implicit_pairs}
+        ep = ModelEndpoint("Mock", "mock-model", "https://example.invalid/v1")
+        payload = {
+            "implicit_pairs": [
+                {"protocol": "LVDS", "pos_net": "CUSTOM_A", "neg_net": "CUSTOM_B",
+                 "confidence": 0.01, "reason": "low self report but evidence exists"},
+                {"protocol": "USB", "pos_net": "NOPE_P", "neg_net": "NOPE_N",
+                 "confidence": 0.99, "reason": "hallucinated"},
+                {"protocol": "HIGH_SPEED", "pos_net": "CAN_TX", "neg_net": "UART_RX",
+                 "confidence": 0.99, "reason": "no shared-device evidence"},
+            ],
+            "exclude_analog_pairs": [
+                {"pos_net": "PA12", "neg_net": "PA11", "reason": "delete rule risk"},
+            ],
+        }
+        fake = {"vendor": "Mock", "model": "mock-model",
+                "content": json.dumps(payload)}
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "dummy"}, clear=False):
+            with mock.patch(
+                "layout_polish.agent.semantic.call_chat_completion", return_value=fake
+            ):
+                result = infer_semantic_diff_pairs(pcb, sch, rule_pairs, endpoint=ep)
+        keys = {frozenset((p.pos_net, p.neg_net)) for p in result.implicit_pairs}
+        self.assertTrue(baseline_keys <= keys)
+        self.assertNotIn(frozenset(("NOPE_P", "NOPE_N")), keys)
+        self.assertNotIn(frozenset(("CAN_TX", "UART_RX")), keys)
+        custom = next(p for p in result.implicit_pairs if p.pos_net == "CUSTOM_A")
+        self.assertEqual(custom.confidence_level, "medium")
+        self.assertEqual(custom.confidence, 0.75)  # evidence grade, not 0.01 self-report
+        decisions = {(a["kind"], a["decision"]) for a in result.adjudications}
+        self.assertIn(("implicit_pair", "accepted"), decisions)
+        self.assertIn(("implicit_pair", "candidate"), decisions)
+        self.assertIn(("implicit_pair", "rejected"), decisions)
+        self.assertIn(("exclude_analog_pair", "rejected"), decisions)
+        self.assertFalse(any(
+            {e.pos_net, e.neg_net} == {"PA12", "PA11"}
+            for e in result.excluded_analog_pairs
+        ))

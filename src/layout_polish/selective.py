@@ -406,6 +406,30 @@ def collect_findings(
                       "source": pair.source},
             location={"pcb_title": pcb.title, "net_name": pair.pos_net,
                       "paired_net_name": pair.neg_net},
+            confidence={"level": pair.semantic_confidence_level,
+                        "basis": pair.semantic_confidence_basis,
+                        "source": pair.source},
+        ))
+    for adj in diff_audit.semantic_adjudications:
+        if adj.get("decision") == "accepted":
+            continue
+        _add(Finding(
+            finding_id=f"M4:SEMANTIC_CANDIDATE:{adj.get('pos_net','')}:{adj.get('neg_net','')}",
+            module="M4", rule="SEMANTIC_CANDIDATE",
+            target_ids=(str(adj.get("pos_net") or ""), str(adj.get("neg_net") or "")),
+            title="LLM 语义候选未通过确定性证据门",
+            detail=str(adj.get("reason") or "语义候选证据不足"),
+            severity="WARN", fixable=False,
+            unfixable_reason="D 类语义候选不可自动修复",
+            before_state={"adjudication": adj.get("decision", "")},
+            pcb_title=pcb.title,
+            evidence={"source": adj.get("source", "llm"), "model": adj.get("model", ""),
+                      "adjudication": adj},
+            location={"pcb_title": pcb.title, "net_name": adj.get("pos_net", ""),
+                      "paired_net_name": adj.get("neg_net", "")},
+            confidence={"level": "unknown", "basis": "LLM 候选未经确定性证据准入",
+                        "source": str(adj.get("source") or "llm")},
+            requires_human_review=True,
         ))
 
     # --- M5: ground system ---
