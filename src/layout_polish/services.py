@@ -48,6 +48,9 @@ from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
 from layout_polish.verification import attach_scope, verification_scope
+from layout_polish.write_lease import (
+    LeaseBusy, LeaseExpiredUnknown, acquire_lease, claim_request,
+)
 from layout_polish.selective import (
     Finding,
     FindingCollection,
@@ -599,6 +602,47 @@ def _selective_transaction_finish(
     return result
 
 
+def _lease_key(pcbs: list) -> str:
+    return "|".join(sorted(str(Path(p.pcb_path).resolve()) for p in pcbs))
+
+
+def _acquire_write_lease(pcbs: list, command: str, token: str | None):
+    """(lease, refusal) — cross-process exclusion for disk writes."""
+    from layout_polish.audit_log import token_hash as _th
+    try:
+        lease = acquire_lease(_lease_key(pcbs), holder=command,
+                              token_hash=_th(token or ""))
+        return lease, None
+    except LeaseBusy as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_BUSY",
+            "error": "同一工程已有写事务在其他进程执行，未改盘；请等待其完成",
+            "lease_holder": {k: exc.holder.get(k) for k in ("holder", "pid", "acquired_at")},
+            "boards": [], "board_count": 0,
+        }
+    except LeaseExpiredUnknown as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_EXPIRED_STATE_UNKNOWN",
+            "error": "写租约已过期，持有者可能在写盘中途崩溃；拒绝自动接管，"
+                     "请先核对工程状态（reconcile）后再重试",
+            "reconcile_required": True,
+            "lease_holder": {k: exc.holder.get(k) for k in ("holder", "pid", "acquired_at")},
+            "boards": [], "board_count": 0,
+        }
+    except OSError as exc:
+        return None, {
+            "ok": False, "error_code": "WRITE_LEASE_UNAVAILABLE",
+            "error": f"写租约不可用，未改盘：{exc}",
+            "boards": [], "board_count": 0,
+        }
+
+
+def _lease_release(lease, value):
+    if lease is not None:
+        lease.release()
+    return value
+
+
 def _board_schematic_status(proj, pcb):
     """(schematic, pairing_status) for one board.
 
@@ -648,6 +692,11 @@ def run_pin_labels(
                                 execution_token=_tok, dry_run=dry_run, binding=_binding)
     if _aref is not None:
         return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -674,7 +723,7 @@ def run_pin_labels(
     }
     if dry_run:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _audit_finish(_actx, attach_scope(result))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_silkscreen(
@@ -703,11 +752,16 @@ def run_silkscreen(
                                 execution_token=_tok, dry_run=dry_run, binding=_binding)
     if _aref is not None:
         return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _audit_finish(_actx, attach_scope(result))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_chamfer(
@@ -736,11 +790,16 @@ def run_chamfer(
                                 execution_token=_tok, dry_run=dry_run, binding=_binding)
     if _aref is not None:
         return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _audit_finish(_actx, attach_scope(result))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def run_gnd_vias(
@@ -769,6 +828,11 @@ def run_gnd_vias(
                                 execution_token=_tok, dry_run=dry_run, binding=_binding)
     if _aref is not None:
         return {"project": name, "dry_run": dry_run, **_aref}
+    _lease = None
+    if not dry_run:
+        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
+        if _lease_refusal is not None:
+            return {"project": name, "dry_run": dry_run, **_lease_refusal}
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -786,7 +850,7 @@ def run_gnd_vias(
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _audit_finish(_actx, attach_scope(result))
+    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
 
 
 def list_findings(
@@ -1424,6 +1488,31 @@ def run_selective_fix(
     if _sel_refusal is not None:
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_sel_refusal}
+    _claim = None
+    _lease = None
+    if not dry_run and not live:
+        _claim_key = "|".join([
+            str(request_id), _lease_key(pcbs),
+            ",".join(sorted(_split_ids(finding_ids))),
+            str(bool(select_all_fixable)),
+        ])
+        _claim, _existing = claim_request(_claim_key)
+        if _claim is None:
+            if (_existing or {}).get("state") == "COMPLETED":
+                cached = dict((_existing or {}).get("result") or {})
+                cached["idempotent_replay"] = True
+                return cached
+            return {"project": name, "dry_run": dry_run, "live": live,
+                    "request_id": request_id, "ok": False,
+                    "error_code": "REQUEST_IN_PROGRESS",
+                    "error": "相同 request_id 已在执行（或状态未知），未重复执行",
+                    "boards": [], "board_count": 0}
+        _lease, _lease_refusal = _acquire_write_lease(
+            pcbs, "selective-fix", execution_token)
+        if _lease_refusal is not None:
+            _claim.abandon()
+            return {"project": name, "dry_run": dry_run, "live": live,
+                    "request_id": request_id, **_lease_refusal}
     _actx, _aref = _audit_begin(
         _audit, "selective-fix", pcbs, request_id=request_id,
         execution_token=execution_token,
@@ -1433,31 +1522,38 @@ def run_selective_fix(
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_aref}
     _txn = None if (dry_run or live) else _transaction_begin(pcbs, request_id)
-    boards = [
-        _run_selective_board(
-            pcb,
-            # Same per-board schematic as list_findings: the baseline,
-            # fresh and verify collect_findings calls inside all share
-            # this one schematic, so they agree by construction and the
-            # precheck never sees a stale-baseline false BLOCKED.
-            _board_schematic(proj, pcb) if proj is not None else schematic,
-            finding_ids=_split_ids(finding_ids),
-            select_all_fixable_flag=select_all_fixable,
-            skip_ids=_split_ids(skip_ids),
-            dry_run=dry_run,
-            live=live,
-            request_id=request_id,
-            cancel_after=cancel_after,
-            cancel_check=cancel_check,
-            lceda_bin=lceda_bin,
-            audit_opts=audit_opts,
-            optimizer_opts=opts,
-            format_validation="lceda-pro" if opts.get("validate", True) else "unvalidated-explicit-opt-in",
-            validation_note=validation_note,
-            baseline_override=baselines[idx],
-        )
-        for idx, pcb in enumerate(pcbs)
-    ]
+    try:
+        boards = [
+            _run_selective_board(
+                pcb,
+                # Same per-board schematic as list_findings: the baseline,
+                # fresh and verify collect_findings calls inside all share
+                # this one schematic, so they agree by construction and the
+                # precheck never sees a stale-baseline false BLOCKED.
+                _board_schematic(proj, pcb) if proj is not None else schematic,
+                finding_ids=_split_ids(finding_ids),
+                select_all_fixable_flag=select_all_fixable,
+                skip_ids=_split_ids(skip_ids),
+                dry_run=dry_run,
+                live=live,
+                request_id=request_id,
+                cancel_after=cancel_after,
+                cancel_check=cancel_check,
+                lceda_bin=lceda_bin,
+                audit_opts=audit_opts,
+                optimizer_opts=opts,
+                format_validation="lceda-pro" if opts.get("validate", True) else "unvalidated-explicit-opt-in",
+                validation_note=validation_note,
+                baseline_override=baselines[idx],
+            )
+            for idx, pcb in enumerate(pcbs)
+        ]
+    except Exception:
+        if _claim is not None:
+            _claim.abandon("STATE_UNKNOWN")
+        if _lease is not None:
+            _lease.release()
+        raise
     result = {
         "project": name,
         "dry_run": dry_run,
@@ -1471,7 +1567,12 @@ def run_selective_fix(
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
     result = _selective_transaction_finish(
         result, _txn, keep_partial_success=keep_partial_success)
-    return _audit_finish(_actx, attach_scope(result))
+    final = _audit_finish(_actx, attach_scope(result))
+    if _claim is not None:
+        _claim.finish(final)
+    if _lease is not None:
+        _lease.release()
+    return final
 
 
 def _resolve_multilayer_config_arg(

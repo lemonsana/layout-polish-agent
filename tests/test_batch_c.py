@@ -39,6 +39,17 @@ class BatchCTestBase(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.td = Path(self._td.name)
         self.addCleanup(self._td.cleanup)
+        import os
+        self._old_lease_dir = os.environ.get("LAYOUT_POLISH_LEASE_DIR")
+        os.environ["LAYOUT_POLISH_LEASE_DIR"] = str(self.td / "leases")
+
+        def _restore_env() -> None:
+            if self._old_lease_dir is None:
+                os.environ.pop("LAYOUT_POLISH_LEASE_DIR", None)
+            else:
+                os.environ["LAYOUT_POLISH_LEASE_DIR"] = self._old_lease_dir
+
+        self.addCleanup(_restore_env)
 
     def copy_board(self, name: str = "usb_hub_board") -> Path:
         dest = self.td / name
@@ -272,6 +283,61 @@ class TestPartialSuccess(BatchCTestBase):
         res, before, after, _t = self._run_with_fake_board(board, violation=True)
         self.assertEqual(after, before)
         self.assertEqual(res["transaction"]["state"], "ROLLED_BACK")
+
+
+class TestConcurrency(BatchCTestBase):
+    def test_lease_busy_and_expired_never_auto_takeover(self) -> None:
+        from layout_polish.write_lease import (
+            LeaseBusy, LeaseExpiredUnknown, acquire_lease,
+        )
+        lease = acquire_lease("proj-a", holder="cli")
+        with self.assertRaises(LeaseBusy):
+            acquire_lease("proj-a", holder="studio")
+        lease.release()
+        again = acquire_lease("proj-a", holder="studio", ttl_seconds=-1)
+        # Expired lease file remains: next acquirer must not take over.
+        with self.assertRaises(LeaseExpiredUnknown):
+            acquire_lease("proj-a", holder="mcp")
+        again.release()
+
+    def test_duplicate_request_id_never_executes_twice(self) -> None:
+        board = self.copy_board()
+        target = self.fixable_m2(board)
+        first = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="dup-1")
+        self.assertTrue(first["boards"][0]["ok"], first)
+        pcb_file = load_eprj3_project(board).pcbs[0].pcb_path
+        after_first = hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest()
+        second = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[target], request_id="dup-1")
+        self.assertTrue(second.get("idempotent_replay"))
+        self.assertEqual(
+            hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest(), after_first)
+
+    def test_in_progress_claim_blocks_duplicate(self) -> None:
+        from layout_polish.write_lease import claim_request
+        claim, existing = claim_request("req-x|proj|M2:1|False")
+        self.assertIsNotNone(claim)
+        self.assertIsNone(existing)
+        claim2, existing2 = claim_request("req-x|proj|M2:1|False")
+        self.assertIsNone(claim2)
+        self.assertEqual(existing2["state"], "IN_PROGRESS")
+        claim.finish({"ok": True})
+        _c, existing3 = claim_request("req-x|proj|M2:1|False")
+        self.assertEqual(existing3["state"], "COMPLETED")
+
+    def test_same_board_second_live_batch_rejected(self) -> None:
+        from layout_polish.server.live_link import LiveLinkStore
+        store = LiveLinkStore(self.td / "link")
+        store.submit_request(request_id="r1", kind="apply", pcb_uuid="pcb-1",
+                             snapshot_id="s1",
+                             canvas_ops={"batch_id": "b1"})
+        active = store.active_apply("pcb-1")
+        self.assertIsNotNone(active)
+        self.assertEqual(active["canvas_ops"]["batch_id"], "b1")
+        self.assertIsNone(store.active_apply("pcb-2"))
 
 
 if __name__ == "__main__":

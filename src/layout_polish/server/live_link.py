@@ -318,6 +318,17 @@ class LiveLinkStore:
             self._save_locked()
             return copy.deepcopy(rec)
 
+    def active_apply(self, pcb_uuid: str) -> dict[str, Any] | None:
+        """The one applying batch for a board, if any (P1-11)."""
+        uuid = (pcb_uuid or "").strip()
+        with self._lock:
+            for rec in self._state["requests"].values():
+                if (rec.get("pcb_uuid") == uuid
+                        and rec.get("kind") == "apply"
+                        and rec.get("status") in ("queued", "delivered")):
+                    return copy.deepcopy(rec)
+            return None
+
     def void_request(self, request_id: str, reason: str = "") -> bool:
         """Void one not-yet-done request so a poller can never claim it."""
         rid = (request_id or "").strip()
