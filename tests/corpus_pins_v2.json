@@ -1,0 +1,839 @@
+{
+ "provenance": {
+  "source": "29-board opt-in KiCad corpus, per-board offline audit (rules, no schematic, no LLM)",
+  "engine_commit": "a8206e7",
+  "measured": "2026-12-13",
+  "ground_truth": "none per-finding; counts are engine output, not accuracy",
+  "note": "Pins make future engine changes show explicit deltas. A delta is not automatically a regression or an improvement: record the reason and update pins deliberately. Board files are opt-in downloads (examples_manifest.json), never vendored."
+ },
+ "boards": [
+  {
+   "slug": "minif405-hd",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 626,
+   "findings_by_class": {
+    "A": 0,
+    "B": 157,
+    "C": 468,
+    "D": 1
+   },
+   "findings_by_module": {
+    "M2": 605,
+    "M3": 19,
+    "M4": 1,
+    "PARSER": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "GROUND_PLANE",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 1
+  },
+  {
+   "slug": "glasgow-revc3",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 13,
+   "findings_by_class": {
+    "A": 0,
+    "B": 11,
+    "C": 0,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 4,
+    "M4": 1,
+    "M5": 6,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "koppar-lte-modem",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 107,
+   "findings_by_class": {
+    "A": 0,
+    "B": 92,
+    "C": 5,
+    "D": 10
+   },
+   "findings_by_module": {
+    "M2": 45,
+    "M3": 21,
+    "M4": 3,
+    "M5": 28,
+    "PARSER": 1,
+    "RECOGNITION": 9
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "MIXED_GND_ROUTING",
+    "POWER_PLANE",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 10
+  },
+  {
+   "slug": "basic-ecp5-pcb",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 89,
+   "findings_by_class": {
+    "A": 0,
+    "B": 65,
+    "C": 21,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 57,
+    "M5": 29,
+    "PARSER": 1,
+    "RECOGNITION": 2
+   },
+   "layer_role_unknown_count": 1,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "UNKNOWN",
+    "SIGNAL"
+   ],
+   "dispatch_route": "unknown",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "antmicro-scalenode-cm4",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 50,
+   "findings_by_class": {
+    "A": 20,
+    "B": 27,
+    "C": 0,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 6,
+    "M4": 27,
+    "M5": 14,
+    "PARSER": 2,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_POWER_GND",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "watchy",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 27,
+   "findings_by_class": {
+    "A": 0,
+    "B": 25,
+    "C": 0,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 22,
+    "M4": 2,
+    "M5": 1,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "SIGNAL",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "greatfet-azalea",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 43,
+   "findings_by_class": {
+    "A": 0,
+    "B": 38,
+    "C": 3,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 19,
+    "M5": 22,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "POWER_PLANE",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "unknown",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "ulx3s",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 450,
+   "findings_by_class": {
+    "A": 0,
+    "B": 417,
+    "C": 30,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 73,
+    "M4": 3,
+    "M5": 371,
+    "PARSER": 2,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "MIXED_SIGNAL_POUR",
+    "MIXED_GND_ROUTING",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "hslink-pro",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 40,
+   "findings_by_class": {
+    "A": 0,
+    "B": 36,
+    "C": 2,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 16,
+    "M3": 10,
+    "M4": 1,
+    "M5": 11,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "SIGNAL",
+    "SIGNAL",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "tokay-lite-rev3-2",
+   "manifest_layers": 4,
+   "parse_ok": true,
+   "findings_total": 61,
+   "findings_by_class": {
+    "A": 3,
+    "B": 46,
+    "C": 3,
+    "D": 9
+   },
+   "findings_by_module": {
+    "M2": 19,
+    "M3": 8,
+    "M5": 25,
+    "PARSER": 2,
+    "RECOGNITION": 7
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "UNUSED_DECLARED",
+    "UNUSED_DECLARED",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 9
+  },
+  {
+   "slug": "antmicro-sodimm",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 72,
+   "findings_by_class": {
+    "A": 28,
+    "B": 41,
+    "C": 1,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 29,
+    "M3": 41,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "SIGNAL",
+    "SIGNAL",
+    "POWER_PLANE",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "ss-handheld",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 55,
+   "findings_by_class": {
+    "A": 2,
+    "B": 31,
+    "C": 0,
+    "D": 22
+   },
+   "findings_by_module": {
+    "M2": 1,
+    "M3": 22,
+    "M5": 10,
+    "PARSER": 2,
+    "RECOGNITION": 20
+   },
+   "layer_role_unknown_count": 1,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "UNKNOWN",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 26
+  },
+  {
+   "slug": "thunderscope-rev5-3",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 179,
+   "findings_by_class": {
+    "A": 3,
+    "B": 57,
+    "C": 8,
+    "D": 111
+   },
+   "findings_by_module": {
+    "M2": 28,
+    "M3": 4,
+    "M4": 6,
+    "M5": 128,
+    "PARSER": 2,
+    "RECOGNITION": 11
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "MIXED_POWER_GND",
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 111
+  },
+  {
+   "slug": "ovc1",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 173,
+   "findings_by_class": {
+    "A": 0,
+    "B": 110,
+    "C": 60,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 126,
+    "M4": 4,
+    "M5": 40,
+    "PARSER": 2,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "POWER_PLANE",
+    "POWER_PLANE",
+    "SIGNAL"
+   ],
+   "dispatch_route": "unknown",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "antmicro-cm4-lvds-adapter",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 24,
+   "findings_by_class": {
+    "A": 6,
+    "B": 8,
+    "C": 0,
+    "D": 10
+   },
+   "findings_by_module": {
+    "M2": 8,
+    "M3": 6,
+    "PARSER": 2,
+    "RECOGNITION": 8
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 10
+  },
+  {
+   "slug": "osusat-eps",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 93,
+   "findings_by_class": {
+    "A": 8,
+    "B": 80,
+    "C": 4,
+    "D": 1
+   },
+   "findings_by_module": {
+    "M2": 26,
+    "M3": 33,
+    "M5": 33,
+    "PARSER": 1
+   },
+   "layer_role_unknown_count": 1,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "MIXED_SIGNAL_POUR",
+    "UNKNOWN",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "dev-g2-nano",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 29,
+   "findings_by_class": {
+    "A": 7,
+    "B": 19,
+    "C": 1,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 7,
+    "M3": 9,
+    "M5": 11,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "SIGNAL",
+    "GROUND_PLANE",
+    "POWER_PLANE",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "picorom-28",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 18,
+   "findings_by_class": {
+    "A": 3,
+    "B": 7,
+    "C": 2,
+    "D": 6
+   },
+   "findings_by_module": {
+    "M2": 7,
+    "M3": 4,
+    "M5": 1,
+    "PARSER": 2,
+    "RECOGNITION": 4
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "POWER_PLANE",
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 6
+  },
+  {
+   "slug": "upico",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 25,
+   "findings_by_class": {
+    "A": 13,
+    "B": 7,
+    "C": 1,
+    "D": 4
+   },
+   "findings_by_module": {
+    "M2": 2,
+    "M3": 15,
+    "M5": 4,
+    "PARSER": 2,
+    "RECOGNITION": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 4
+  },
+  {
+   "slug": "antmicro-snapdragon-845",
+   "manifest_layers": 6,
+   "parse_ok": true,
+   "findings_total": 100,
+   "findings_by_class": {
+    "A": 8,
+    "B": 89,
+    "C": 1,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 81,
+    "M4": 9,
+    "M5": 8,
+    "PARSER": 1,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "POWER_PLANE",
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "zynqpcb",
+   "manifest_layers": 8,
+   "parse_ok": false
+  },
+  {
+   "slug": "jetson-nano-baseboard",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 149,
+   "findings_by_class": {
+    "A": 3,
+    "B": 140,
+    "C": 4,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 75,
+    "M3": 20,
+    "M4": 5,
+    "M5": 47,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "POWER_PLANE",
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 4
+  },
+  {
+   "slug": "antmicro-jetson-orin",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 141,
+   "findings_by_class": {
+    "A": 19,
+    "B": 118,
+    "C": 2,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 56,
+    "M3": 34,
+    "M4": 11,
+    "M5": 38,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 1,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "MIXED_GND_ROUTING",
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "UNKNOWN",
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 9
+  },
+  {
+   "slug": "kria-k26-devboard",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 105,
+   "findings_by_class": {
+    "A": 59,
+    "B": 38,
+    "C": 6,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 22,
+    "M4": 62,
+    "M5": 19,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "com-express-7-baseboard",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 81,
+   "findings_by_class": {
+    "A": 2,
+    "B": 38,
+    "C": 4,
+    "D": 37
+   },
+   "findings_by_module": {
+    "M2": 10,
+    "M3": 5,
+    "M4": 17,
+    "M5": 12,
+    "PARSER": 2,
+    "RECOGNITION": 35
+   },
+   "layer_role_unknown_count": 1,
+   "layer_roles": [
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR",
+    "MIXED_SIGNAL_POUR",
+    "UNUSED_DECLARED",
+    "MIXED_SIGNAL_POUR",
+    "UNKNOWN",
+    "MIXED_SIGNAL_POUR"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 37
+  },
+  {
+   "slug": "ecp5-dc-scm",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 12,
+   "findings_by_class": {
+    "A": 0,
+    "B": 8,
+    "C": 2,
+    "D": 2
+   },
+   "findings_by_module": {
+    "M2": 5,
+    "M5": 5,
+    "PARSER": 2
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "GROUND_PLANE",
+    "SIGNAL",
+    "POWER_PLANE",
+    "GROUND_PLANE",
+    "SIGNAL",
+    "SPLIT_POWER",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 2
+  },
+  {
+   "slug": "kintex-pcie-board",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 9,
+   "findings_by_class": {
+    "A": 0,
+    "B": 6,
+    "C": 0,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 2,
+    "M4": 4,
+    "PARSER": 2,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "MIXED_POWER_GND",
+    "SIGNAL",
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR",
+    "UNUSED_DECLARED",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "jetson-ai-cam-copperpilot",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 182,
+   "findings_by_class": {
+    "A": 7,
+    "B": 104,
+    "C": 70,
+    "D": 1
+   },
+   "findings_by_module": {
+    "M2": 140,
+    "M3": 23,
+    "M4": 14,
+    "M5": 4,
+    "PARSER": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "MIXED_SIGNAL_POUR",
+    "SIGNAL",
+    "SIGNAL",
+    "GROUND_PLANE",
+    "MIXED_SIGNAL_POUR",
+    "GROUND_PLANE",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  },
+  {
+   "slug": "bms-cmu-bq79616",
+   "manifest_layers": 8,
+   "parse_ok": true,
+   "findings_total": 20,
+   "findings_by_class": {
+    "A": 0,
+    "B": 12,
+    "C": 5,
+    "D": 3
+   },
+   "findings_by_module": {
+    "M2": 13,
+    "M5": 4,
+    "PARSER": 2,
+    "RECOGNITION": 1
+   },
+   "layer_role_unknown_count": 0,
+   "layer_roles": [
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "SIGNAL",
+    "UNUSED_DECLARED",
+    "SIGNAL",
+    "SIGNAL",
+    "SIGNAL",
+    "SIGNAL"
+   ],
+   "dispatch_route": "multilayer",
+   "requires_human_review_count": 3
+  }
+ ]
+}
