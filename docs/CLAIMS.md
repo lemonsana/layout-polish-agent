@@ -22,6 +22,7 @@
 | 4 层叠层/角色/换层与真机一致（林海主控板） | 真机 + 真板离线 | 第 6 轮；输入哈希见 evidence manifest（第三方板不整包入仓） |
 | 与嘉立创标准叠层模板自动比对 | **未实现** | 工具只解析工程内叠层；第 6 轮为人工核对一致 |
 | 6/8 层角色/事件/缝合数字 | 离线首跑，无人工真值 | KiCad 板（antmicro 6L、pinguz97 8L）哈希入 manifest；数字钉在 `tests/test_kicad_6l8l.py` |
+| KiCad ≤7 numeric-net 板语义检查（M3/M4/M5/层角色/缝合） | 离线逐板测量，无人工真值 | `(net <id>)` 按文件声明名解析（a8206e7）；无声明/冲突 id 以合成身份保留并报 PARSER D 类，不猜名；KiCad 丝印未转换，M1 不适用并报 PARSER D 类，M1=0 不等于无冲突 |
 | BSD 板回流不完整（LDO 断开、buck 跨分割） | 真板离线 | 外部真板审计；M5 计数含 FAR_CAP 逐电容拆分口径 |
 | ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log；`POST /api/studio/diff`，未接 Studio 修复流程 |
 | 约束单 3 张试点（MP1584EN/AMS1117-3.3/ME6210） | 自动测试 + datasheet 出处 | schema v2 出处等级；STM32 单待人工复核未收录 |

@@ -62,7 +62,7 @@
       "default_download": false,
       "status": "量产在售产品（Crowd Supply / 1BitSquared）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；272 器件；287 换层事件；缝合 A0/B257/C30；层角色 SIG/UNKNOWN/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR",
+      "engine_headline": "multilayer 路由；272 器件；287 换层事件；缝合 A30/B257/C0；层角色 SIG/GND/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR",
       "include": [
         "LICENSE-Apache-2.0.txt",
         "LICENSE-0BSD.txt",
@@ -117,7 +117,7 @@
       "default_download": false,
       "status": "已打板测试，OSHWA ES000012",
       "engine_parse": "ok",
-      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 1148/vias 130）；53 换层事件；缝合 A0/B53/C0；层角色 SIG/UNKNOWN/UNKNOWN/SIG；解析+拓扑 0.53s",
+      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 1148/vias 130）；53 换层事件；缝合 A0/B53/C0；层角色 SIG/GND/UNKNOWN/SIG；解析+拓扑 0.37s",
       "include": [
         "cern_ohl_p_v2.txt",
         "README.md",
@@ -141,7 +141,7 @@
       "default_download": false,
       "status": "Antmicro 开源硬件载板（PoE/NVMe）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；146 器件；213 换层事件；缝合 A0/B210/C3；层角色 MIXED_SIGNAL_POUR/UNKNOWN/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 3.19s",
+      "engine_headline": "multilayer 路由；146 器件；213 换层事件；缝合 A0/B213/C0；层角色 MIXED_SIGNAL_POUR/GND/MIXED_POWER_GND/MIXED_SIGNAL_POUR；解析+拓扑 3.2s",
       "include": [
         "LICENSE",
         "README.md",
@@ -170,7 +170,7 @@
       "default_download": false,
       "status": "量产在售产品（ESP32-S3 电子墨水智能手表）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；86 器件；55 换层事件；缝合 A0/B36/C19；层角色 SIG/UNUSED_DECLARED/SIG/SIG；解析+拓扑 0.35s",
+      "engine_headline": "multilayer 路由；86 器件；55 换层事件；缝合 A0/B9/C46；层角色 SIG/UNUSED_DECLARED/SIG/SIG；解析+拓扑 0.14s",
       "include": [
         "LICENSE",
         "README.md",
@@ -199,7 +199,7 @@
       "default_download": false,
       "status": "已制造在售（仓库已标记 deprecated）",
       "engine_parse": "ok",
-      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 1412/vias 176）；95 换层事件；缝合 A0/B95/C0；层角色 SIG/UNKNOWN/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 0.57s",
+      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 1412/vias 176）；95 换层事件；缝合 A0/B95/C0；层角色 SIG/GND/PWR/MIXED_SIGNAL_POUR；解析+拓扑 0.41s",
       "include": [
         "LICENSE",
         "README.md",
@@ -223,7 +223,7 @@
       "default_download": false,
       "status": "已制造在售的 ECP5 开发板",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；235 器件；410 换层事件；缝合 A0/B410/C0；层角色 MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR；解析+拓扑 3.37s",
+      "engine_headline": "multilayer 路由；235 器件；410 换层事件；缝合 A0/B410/C0；层角色 MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/MIXED_GND_ROUTING/MIXED_SIGNAL_POUR；解析+拓扑 3.32s",
       "include": [
         "LICENSE.md",
         "README.md",
@@ -256,7 +256,7 @@
       "default_download": false,
       "status": "USB 调试探针（v1.2.1）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；131 器件；142 换层事件；缝合 A0/B142/C0；层角色 SIG/SIG/SIG/SIG；解析+拓扑 0.53s",
+      "engine_headline": "multilayer 路由；131 器件；142 换层事件；缝合 A0/B38/C104；层角色 SIG/SIG/SIG/SIG；解析+拓扑 0.37s",
       "include": [
         "LICENSE",
         "README.md",
@@ -281,7 +281,7 @@
       "default_download": false,
       "status": "Crowd Supply/Mouser 在售（ESP32-S3 AI 相机）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；178 器件；79 换层事件；缝合 A0/B79/C0；层角色 MIXED_SIGNAL_POUR/UNUSED_DECLARED/UNUSED_DECLARED/SIG；解析+拓扑 0.7s",
+      "engine_headline": "multilayer 路由；178 器件；79 换层事件；缝合 A0/B14/C65；层角色 MIXED_SIGNAL_POUR/UNUSED_DECLARED/UNUSED_DECLARED/SIG；解析+拓扑 0.6s",
       "include": [
         "LICENSE.txt",
         "README.md",
@@ -360,7 +360,7 @@
       "default_download": false,
       "status": "4 通道示波器，OSHWA CA000017",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；1022 器件；270 换层事件；缝合 A0/B270/C0；层角色 MIXED_SIGNAL_POUR/SIG/UNKNOWN/MIXED_SIGNAL_POUR/SIG/MIXED_SIGNAL_POUR；解析+拓扑 27.43s",
+      "engine_headline": "multilayer 路由；1022 器件；270 换层事件；缝合 A0/B270/C0；层角色 MIXED_SIGNAL_POUR/SIG/MIXED_POWER_GND/MIXED_SIGNAL_POUR/SIG/MIXED_SIGNAL_POUR；解析+拓扑 26.02s",
       "include": [
         "LICENSE",
         "Hardware/LICENSE",
@@ -387,7 +387,7 @@
       "default_download": false,
       "status": "OSRF 嵌入式视觉计算机（Jetson TX2 + Cyclone V）",
       "engine_parse": "ok",
-      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 6661/vias 835）；396 换层事件；缝合 A0/B349/C47；层角色 SIG/UNKNOWN/MIXED_SIGNAL_POUR/UNKNOWN/UNKNOWN/SIG；解析+拓扑 4.67s",
+      "engine_headline": "unknown 路由；旧 KiCad 格式 module 未转换（器件 0，segments 6661/vias 835）；396 换层事件；缝合 A45/B351/C0；层角色 SIG/GND/MIXED_SIGNAL_POUR/PWR/PWR/SIG；解析+拓扑 4.63s",
       "include": [
         "LICENSE_HARDWARE",
         "LICENSE",
@@ -412,7 +412,7 @@
       "default_download": false,
       "status": "Antmicro CM4 载板 LVDS 适配板",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；155 器件；87 换层事件；缝合 A0/B63/C24；层角色 SIG/UNKNOWN/MIXED_SIGNAL_POUR/SIG/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 2.51s",
+      "engine_headline": "multilayer 路由；155 器件；87 换层事件；缝合 A81/B6/C0；层角色 SIG/GND/MIXED_SIGNAL_POUR/SIG/GND/MIXED_SIGNAL_POUR；解析+拓扑 2.57s",
       "include": [
         "LICENSE",
         "README.md",
@@ -515,7 +515,7 @@
       "default_download": false,
       "status": "已制造的 uConsole 扩展卡",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；72 器件；63 换层事件；缝合 A0/B42/C21；层角色 SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR/SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR；解析+拓扑 1.1s",
+      "engine_headline": "multilayer 路由；72 器件；63 换层事件；缝合 A0/B34/C29；层角色 SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR/SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR；解析+拓扑 0.95s",
       "include": [
         "LICENSE-APACHE",
         "LICENSE-MIT",
@@ -540,7 +540,7 @@
       "default_download": false,
       "status": "Antmicro 实验性开发载板（SA800U SoM）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；616 器件；558 换层事件；缝合 A0/B412/C146；层角色 MIXED_SIGNAL_POUR/UNKNOWN/SIG/MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 18.25s",
+      "engine_headline": "multilayer 路由；616 器件；558 换层事件；缝合 A33/B525/C0；层角色 MIXED_SIGNAL_POUR/PWR/SIG/MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR；解析+拓扑 21.32s",
       "include": [
         "LICENSE",
         "README.md",
@@ -599,7 +599,7 @@
       "default_download": false,
       "status": "已制造、硬件验证、在售",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；391 器件；433 换层事件；缝合 A0/B315/C118；3 个内层角色 UNKNOWN",
+      "engine_headline": "multilayer 路由；391 器件；433 换层事件；缝合 A63/B370/C0；层角色 MIXED_SIGNAL_POUR/PWR/SIG/MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR",
       "include": [
         "LICENSE",
         "README.md",
@@ -625,7 +625,7 @@
       "default_download": false,
       "status": "Antmicro Jetson Orin NX/Nano 载板",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；681 器件；751 换层事件；缝合 A0/B593/C158；层角色 MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/SIG/UNKNOWN/SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR；解析+拓扑 13.39s",
+      "engine_headline": "multilayer 路由；681 器件；751 换层事件；缝合 A0/B591/C160；层角色 MIXED_SIGNAL_POUR/MIXED_GND_ROUTING/MIXED_SIGNAL_POUR/SIG/UNKNOWN/SIG/UNUSED_DECLARED/MIXED_SIGNAL_POUR；解析+拓扑 13.14s",
       "include": [
         "LICENSE",
         "README.md",
@@ -651,7 +651,7 @@
       "default_download": false,
       "status": "Antmicro Kria K26 载板（非 HDI 8L，产品级）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；660 器件；694 换层事件；缝合 A0/B564/C130；层角色 MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR；解析+拓扑 37.37s",
+      "engine_headline": "multilayer 路由；660 器件；694 换层事件；缝合 A259/B435/C0；层角色 MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR/GND/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR；解析+拓扑 35.57s",
       "include": [
         "LICENSE",
         "README.md",
@@ -678,7 +678,7 @@
       "default_download": false,
       "status": "Antmicro COM Express Type 7 载板（rev 1.1.2，门户在列）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；815 器件；612 换层事件；缝合 A0/B581/C31；层角色 MIXED_SIGNAL_POUR/SIG/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/UNUSED_DECLARED/MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 32.4s",
+      "engine_headline": "multilayer 路由；815 器件；612 换层事件；缝合 A0/B581/C31；层角色 MIXED_SIGNAL_POUR/SIG/MIXED_SIGNAL_POUR/MIXED_SIGNAL_POUR/UNUSED_DECLARED/MIXED_SIGNAL_POUR/UNKNOWN/MIXED_SIGNAL_POUR；解析+拓扑 32.14s",
       "include": [
         "LICENSE",
         "README.md",
@@ -705,7 +705,7 @@
       "default_download": false,
       "status": "实验性/WIP（README 自述），制造未验证",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；506 器件；854 换层事件；缝合 A0/B631/C223；层角色 SIG/UNKNOWN/SIG/UNKNOWN/UNKNOWN/SIG/UNKNOWN/SIG；解析+拓扑 27.26s",
+      "engine_headline": "multilayer 路由；506 器件；854 换层事件；缝合 A271/B583/C0；层角色 SIG/GND/SIG/PWR/GND/SIG/SPLIT_POWER/SIG；解析+拓扑 24.96s",
       "include": [
         "LICENSE",
         "README.rst",
@@ -732,7 +732,7 @@
       "default_download": false,
       "status": "已打板（照片 + DC-DC 上电说明）",
       "engine_parse": "ok",
-      "engine_headline": "multilayer 路由；166 器件；63 换层事件；缝合 A0/B52/C11；层角色 SIG/UNUSED_DECLARED/UNKNOWN/SIG/SIG/MIXED_SIGNAL_POUR/UNUSED_DECLARED/SIG；解析+拓扑 2.26s",
+      "engine_headline": "multilayer 路由；166 器件；63 换层事件；缝合 A0/B23/C40；层角色 SIG/UNUSED_DECLARED/MIXED_POWER_GND/SIG/SIG/MIXED_SIGNAL_POUR/UNUSED_DECLARED/SIG；解析+拓扑 2.12s",
       "include": [
         "LICENSE",
         "README.md",
