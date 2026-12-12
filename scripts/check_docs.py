@@ -38,6 +38,31 @@ if "当前状态（2026-12-11" not in prog or "已被核实更正" not in prog:
     errors.append("PROGRESS: current-state header / historical correction missing")
 for token in ["未实现", "未录制", "离线首跑", "evidence/manifest.json"]:
     if token not in claims: errors.append(f"CLAIMS: missing {token}")
+# Verification-level registry: module-level L0-L4 evidence ceiling.
+# It must exist, be linked from CLAIMS + README, define every level, keep
+# the no-accuracy / no-EM-claim boundary wording, and carry a real table.
+reg_path = ROOT / "docs/VERIFICATION-LEVELS.md"
+if not reg_path.exists():
+    errors.append("missing file docs/VERIFICATION-LEVELS.md")
+else:
+    reg = reg_path.read_text(encoding="utf-8")
+    if "VERIFICATION-LEVELS.md" not in claims:
+        errors.append("CLAIMS: missing link VERIFICATION-LEVELS.md")
+    if "docs/VERIFICATION-LEVELS.md" not in readme:
+        errors.append("README: missing link docs/VERIFICATION-LEVELS.md")
+    for lvl in ["L0", "L1", "L2", "L3", "L4"]:
+        if f"**{lvl}**" not in reg:
+            errors.append(f"VERIFICATION-LEVELS: level {lvl} definition missing")
+    for token in ["证据上限", "无人工真值", "不作电磁兼容"]:
+        if token not in reg:
+            errors.append(f"VERIFICATION-LEVELS: missing boundary wording {token}")
+    level_rows = [ln for ln in reg.splitlines()
+                  if ln.startswith("|") and re.search(r"\bL[0-4]\b", ln)]
+    if len(level_rows) < 30:
+        errors.append(f"VERIFICATION-LEVELS: only {len(level_rows)} level rows (<30)")
+    for pat in [r"检出率 100%", r"100% 准确", r"已通过电磁", r"电气安全已验证"]:
+        if re.search(pat, reg):
+            errors.append(f"VERIFICATION-LEVELS: over-claim /{pat}/")
 for link in ["docs/CLAIMS.md", "evidence/README.md", "docs/PRIVACY.md", "docs/UPGRADE.md"]:
     if link not in readme: errors.append(f"README: missing link {link}")
     if not (ROOT / link).exists(): errors.append(f"missing file {link}")

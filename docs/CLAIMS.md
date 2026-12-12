@@ -7,6 +7,7 @@
 不声称 Precision/Recall/泛化准确率。真板输入哈希与复现命令见
 [../evidence/manifest.json](../evidence/manifest.json)，待实机清单见
 [../evidence/real-machine-checklist.md](../evidence/real-machine-checklist.md)。
+模块级验证等级（L0–L4）登记见 [VERIFICATION-LEVELS.md](./VERIFICATION-LEVELS.md)。
 
 | 声称 | 证据等级 | 依据 |
 | :--- | :--- | :--- |
@@ -21,10 +22,10 @@
 | Studio↔插件联动 apply 33/33 `APPLIED_VERIFIED` | 真机（隔离板，2026-12-10） | 第 7 轮；收件箱一圈需重导入新版 `.eext` 后复测 |
 | 4 层叠层/角色/换层与真机一致（林海主控板） | 真机 + 真板离线 | 第 6 轮；输入哈希见 evidence manifest（第三方板不整包入仓） |
 | 与嘉立创标准叠层模板自动比对 | **未实现** | 工具只解析工程内叠层；第 6 轮为人工核对一致 |
-| 6/8 层角色/事件/缝合数字 | 离线首跑，无人工真值 | KiCad 板（antmicro 6L、pinguz97 8L）哈希入 manifest；数字钉在 `tests/test_kicad_6l8l.py` |
+| 6/8 层角色/事件/缝合数字 | 离线首跑，无人工真值 | KiCad 板（antmicro 6L、pinguz97 8L）哈希入 manifest；数字钉在 `tests/test_kicad_6l8l.py`；29 板语料逐板 headline 钉在 `tests/corpus_pins_v2.json`（引擎 a8206e7，opt-in 复跑比对） |
 | KiCad ≤7 numeric-net 板语义检查（M3/M4/M5/层角色/缝合） | 离线逐板测量，无人工真值 | `(net <id>)` 按文件声明名解析（a8206e7）；无声明/冲突 id 以合成身份保留并报 PARSER D 类，不猜名；KiCad 丝印未转换，M1 不适用并报 PARSER D 类，M1=0 不等于无冲突 |
 | BSD 板回流不完整（LDO 断开、buck 跨分割） | 真板离线 | 外部真板审计；M5 计数含 FAR_CAP 逐电容拆分口径 |
-| ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log；`POST /api/studio/diff`，未接 Studio 修复流程 |
+| ECO Diff 视图 | 自动测试，未真机 | 只渲染本次修复 op-log；`POST /api/studio/diff`，已接 preview/apply 内嵌呈现，未真机核对 |
 | 约束单 3 张试点（MP1584EN/AMS1117-3.3/ME6210） | 自动测试 + datasheet 出处 | schema v2 出处等级；STM32 单待人工复核未收录 |
 | 原理图检查/BOM 门禁判级 | 样本 + 真板离线 + 变异测试 | 林海 5 板 0 发现、BSD U7 脱节；缺外部 BOM 判 UNMEASURED |
 | wheel 安装可用（static/web_dist/SOP/约束单齐全） | 自动测试（CI venv 冒烟） | `scripts/check_wheel.py`；Windows GUI 打开待实机 |
