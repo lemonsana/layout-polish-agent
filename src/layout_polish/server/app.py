@@ -1830,12 +1830,15 @@ class BridgeBackend:
         filename = str(payload.get("filename") or "board.epro2")
         content_b64 = str(payload.get("content_base64") or "")
         project_name = payload.get("project_name")
-        sanitize = bool(payload.get("sanitize", False))
+        # P1-13: Studio import sanitizes by default, same policy as
+        # CLI/MCP; retain-original requires explicit sanitize=false.
+        sanitize = bool(payload.get("sanitize", True))
         imported = self.studio_workspace.import_epro2_base64(
             filename,
             content_b64,
             project_name=str(project_name) if project_name else None,
             sanitize=sanitize,
+            sanitize_tier=str(payload.get("sanitize_tier") or "local"),
         )
         proj_entry = imported["project"]
         proj_dir = str(proj_entry["path"])

@@ -166,6 +166,8 @@ class LiveSnapshot:
             "warnings": list(self.warnings),
             "created_at": round(self.created_at, 3),
             "content_hash": self.content_hash,
+            "sanitization": {"sanitized": False, "retain_original": True,
+                             "boundary": "local live-canvas working copy; not a sharing export"},
             "already_exists": bool(self.already_exists),
             # Item 9 (E12): live-side stackup/roles/topology are explicitly
             # "unknown" -- see LIVE_MULTILAYER_UNKNOWN above. A copy is
@@ -1000,6 +1002,12 @@ class LiveSnapshotManager:
                 raise ValueError(f"上传的 .epro2 不是合法 ZIP 归档：{exc}") from exc
 
             safe_proj = _safe_filename(project_name, "LiveProject")
+            # P1-13 boundary: a live snapshot is a local, temporary,
+            # identity-bearing working copy (PCB uuid/title matching
+            # against the open EDA canvas requires originals).  It is
+            # explicitly retain-original, recorded in to_public_dict,
+            # and must never be used as a sharing/cloud export path --
+            # exports go through the sanitized unpack policy.
             manifest_path = unpack_epro2_to_eprj3(
                 epro2_tmp,
                 eprj3_dir,

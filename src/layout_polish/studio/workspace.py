@@ -14,7 +14,7 @@ from typing import Any
 from layout_polish import services
 from layout_polish.parser.epcb2_writer import default_backup_dir
 from layout_polish.parser.eprj3_loader import load_eprj3_project
-from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_with_manifest
 
 DEFAULT_STUDIO_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
 DEFAULT_STUDIO_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
@@ -79,7 +79,8 @@ class StudioWorkspaceManager:
         content_base64: str,
         *,
         project_name: str | None = None,
-        sanitize: bool = False,
+        sanitize: bool = True,
+        sanitize_tier: str = "local",
         max_bytes: int = DEFAULT_STUDIO_MAX_UPLOAD_BYTES,
         max_uncompressed_bytes: int = DEFAULT_STUDIO_MAX_UNCOMPRESSED_BYTES,
     ) -> dict[str, Any]:
@@ -129,11 +130,12 @@ class StudioWorkspaceManager:
                 if epru_count == 0:
                     raise ValueError("归档中未包含 .epru 工程日志文档")
 
-            manifest_path = unpack_epro2_to_eprj3(
+            manifest_path, san_manifest = unpack_epro2_with_manifest(
                 tmp_epro2,
                 target_dir,
                 project_name=safe_name,
                 sanitize=sanitize,
+                sanitize_tier=sanitize_tier,
             )
 
         proj = load_eprj3_project(manifest_path)
@@ -147,6 +149,7 @@ class StudioWorkspaceManager:
                 "pcb_count": len(proj.pcbs),
                 "schematic_count": len(proj.schematics),
                 "sanitized": bool(sanitize),
+                "sanitization": san_manifest,
             },
         }
 

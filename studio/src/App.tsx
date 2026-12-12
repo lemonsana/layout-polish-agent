@@ -308,11 +308,18 @@ export function App() {
     setBusy(true);
     setBannerError(null);
     try {
-      const res = await studioApi.importEpro2(filename, b64, false);
+      const res = await studioApi.importEpro2(filename, b64, true);
       const entry = res.project;
       setProjects((prev) => [entry, ...prev.filter((p) => p.path !== entry.path)]);
       setSelectedProject(entry.path);
       setSelectedSnapshot(null);
+      const san = (res.unpack as { sanitization?: { total?: number; tier?: string } })
+        ?.sanitization;
+      if (san) {
+        setValidateNotice(
+          `导入已脱敏（${san.tier || "local"} 层级，移除/替换 ${san.total ?? 0} 处标识字段）`
+        );
+      }
       await loadBoard(entry.path, null, null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));

@@ -28,7 +28,7 @@ from layout_polish.agent.llm_client import (
     resolve_endpoint,
     test_endpoint,
 )
-from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
 
 JSONRPC_VERSION = "2.0"
 PARSE_ERROR = -32700
@@ -278,7 +278,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "epro2": {"type": "string", "description": "Path to source .epro2 archive file."},
                 "output": {"type": "string", "description": "Destination .eprj3 project directory."},
                 "name": {"type": "string", "description": "Optional project name (defaults to output dir name)."},
-                "sanitize": {"type": "boolean", "default": True, "description": "Strip personal user/title metadata (default: true)."},
+                "sanitize": {"type": "boolean", "default": True, "description": "Strip identity metadata fail-closed (default: true; false = explicit retain-original, recorded)."},
+                "sanitize_tier": {"type": "string", "enum": ["local", "sharing"], "default": "local", "description": "local keeps device models/BOM for audit; sharing also strips free text/silkscreen/device identity."},
             },
             required=("epro2", "output"),
         ),
@@ -511,13 +512,15 @@ class McpServer:
             )
         if name == "unpack_project":
             sanitize = bool(args.get("sanitize", True))
-            manifest = unpack_epro2_to_eprj3(
+            manifest, san_manifest = unpack_epro2_with_manifest(
                 epro2_path=args["epro2"],
                 output_dir=args["output"],
                 project_name=args.get("name"),
                 sanitize=sanitize,
+                sanitize_tier=str(args.get("sanitize_tier") or "local"),
             )
-            return {"ok": True, "manifest": str(manifest), "sanitize": sanitize}
+            return {"ok": True, "manifest": str(manifest), "sanitize": sanitize,
+                    "sanitization": san_manifest}
         if name == "add_ground_vias":
             return services.run_gnd_vias(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args

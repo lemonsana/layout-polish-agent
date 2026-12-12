@@ -50,7 +50,7 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
 from layout_polish.parser.epcb2_writer import Epcb2ValidationError
-from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
 
 
 def _audit_kwargs() -> dict[str, Any]:
@@ -79,13 +79,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_unpack(args: argparse.Namespace) -> int:
-    manifest = unpack_epro2_to_eprj3(
+    manifest, san_manifest = unpack_epro2_with_manifest(
         epro2_path=args.epro2,
         output_dir=args.output,
         project_name=args.name,
         sanitize=not args.no_sanitize,
+        sanitize_tier=getattr(args, "sanitize_tier", "local"),
     )
-    _emit({"ok": True, "manifest": str(manifest)})
+    _emit({"ok": True, "manifest": str(manifest), "sanitization": san_manifest})
     return 0
 
 
@@ -803,7 +804,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_unp.add_argument("epro2", help=".epro2 文件路径")
     p_unp.add_argument("-o", "--output", required=True, help="输出 .eprj3 工程根目录")
     p_unp.add_argument("--name", default=None, help="工程名称（默认取输出目录名）")
-    p_unp.add_argument("--no-sanitize", action="store_true", help="保留原始个人信息字段（默认自动脱敏）")
+    p_unp.add_argument("--no-sanitize", action="store_true", help="显式保留原始字段（默认自动脱敏，保留会被记录在脱敏清单中）")
+    p_unp.add_argument("--sanitize-tier", default="local", choices=["local", "sharing"], help="脱敏层级：local 保留器件型号/BOM 供体检，sharing 更严（自由文本/丝印/器件标识一并清除）")
     p_unp.set_defaults(func=cmd_unpack)
 
     p_val = sub.add_parser("validate", help="调用 lceda-pro format validate 校验 .eprj3 工程完整性")

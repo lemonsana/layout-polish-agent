@@ -185,7 +185,7 @@ class StudioApiClient {
     });
   }
 
-  async importEpro2(filename: string, contentBase64: string, sanitize = false): Promise<{
+  async importEpro2(filename: string, contentBase64: string, sanitize = true): Promise<{
     project: ProjectEntry;
     unpack: Record<string, unknown>;
   }> {
