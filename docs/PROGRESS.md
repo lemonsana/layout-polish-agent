@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **2026-12-12 交付复核**　基于远程 `9dcdfce` 恢复 13 个补丁，树哈希 `23b3c91bd8a14d5023b2f8047e765d1e12a41874`。Windows 交付修复和 M4 建议修正已在 `codex/release-ready` 提交，运行时基线 `748d4b6`。本轮未发布 GitHub Release。下方日期较早的记录仅供追溯。
+
 > **当前状态（2026-12-11，Batch E 收口）**：MCP 工具 18 个；模型预设以代码为准共 **10 家**（已实测 2 家，其余 8 家未实测，多模型复测延期约一个月）——下文历史条目中「12 家预设」是当时记录、已被核实更正，勿当现状引用。兼容矩阵：`lceda-pro` 声称最低 V4.1.70，实机验证 V4.1.123/V4.1.128。6/8 层为 KiCad 离线首跑、无人工真值。声称—证据对照见 [CLAIMS.md](./CLAIMS.md)，证据包见 [../evidence/README.md](../evidence/README.md)。历史条目保留原样以便追溯，不回写。
 
 > **新会话开场指令**：直接告诉 AI「先阅读 `docs/PROGRESS.md` 和 `docs/architecture.md`，然后开始推进下一个目标模块」。
@@ -16,6 +18,8 @@
 ---
 
 ## 2. 已完成里程碑
+
+- 2026-12-12 在 Windows 上用全新 Git 检出验证 LF 与证据哈希，重建 Studio、插件和 wheel。USB HUB 的 `DP2/DM2` 线长差为 8.757 mm，按 2 mm 阈值报告超出 6.757 mm。未布线的网络单独提示确认连通。
 
 - [x] **合并部署：插件窗口大小记忆 + D-STUDIO-EXE-01 + 快照去重/删除/按 active PCB 加载（2026-12-10 晚，用户 23:30 确认窗口可用后授权部署）**：三项离线已修、未推送的工作一次推上远程 `origin/main`（快照推送法，本地栈 `f757794`、`c6c733a`、`22edbd5`、`e697563`、`6dea99e`、`98eba10`、`70aad2f`、`ea44753`、`26d0fd7`、`0609d5b`、`e47b7c8`）：①插件工作台窗口大小记忆（`readWindowGeometry` 未 await 异步存储导致总回默认 765×655；三拷贝同修，29/29 新测试）；②D-STUDIO-EXE-01（计划任务启动时 `tempfile` 无可用临时目录致 WebView2 初始化失败；显式 `storage_path` + exe 目录回退；新 exe 7,222,121 字节，23:12 计划任务启动拉起 4–6 个 msedgewebview2 进程，用户 23:30 确认窗口正常）；③快照去重/删除/加载错板（内容指纹去重、启动自动合并、`DELETE /api/live/snapshots/<id>`、加载时缺省 `pcb_index` 改走快照 `active_pcb_index`，不再总开 0 号 USB 小板；16/16 新测试，全量离线 406 OK）。部署步骤：推远程 → Windows 拉取 → 重启桥接（启动合并 6 条电源板快照为 1 条）→ 重打 `.eext`（窗口大小 + 推送按钮忙态）并重装 → 重打 exe（含新前端）→ 真机验证（加载主控板显示 84 器件、去重、删除、窗口大小）。详见 `~/workspace/studio-phase2/COMBINED-DEPLOY.md`。
 - [x] **Studio Phase 2 · 插件双向联动（2026-12-10，已推送，远程 HEAD `5ec0318a`）**：桌面端自动接管同版本本地桥接（`127.0.0.1:8765`，读受限状态文件令牌，退出不关接管的桥；旧版走 `start_bridge_background` 重启升级；无桥接才自起）；新增桥接收件箱 `/api/live/link/*`（`live_link.py`，`live_link.json` 原子持久化）：插件一键「推送到 Studio」（复用现有快照抓取+上传），Studio「Live Canvas 联动」区加载 `live:<snapshot_id>`、预演后点「应用到嘉立创画布」/「在嘉立创中定位」发请求入队，插件工作台 2 秒轮询取回并调既有 `liveApplyCanvasOps` / `navigateToCoordinates` 执行（不重写应用路径；服务端再拦 `create_vias`；`STATE_UNKNOWN` 冻结；回执 `APPLIED_VERIFIED` 才报成功）。详见 `~/workspace/studio-phase2/REPORT.md`。新套件 `tests/test_studio_phase2_link.py` 26/26，`test_live_canvas_fix` 18/18（含三拷贝门禁扩展），demo 16.197s 全 true，快速离线 359 tests OK，全量离线（待填）。回归修一真 bug：link 测试多重 `mock.patch` 同目标时 `tearDown` 须倒序停用，否则残留 mock 会让后续套件误认裸 socket 为健康桥接。**真机验证已做**（2026-12-10，详见 `~/workspace/studio-phase2/VERIFY-WINDOWS.md`）：画布一圈走通（推送→加载→预演→应用 `APPLIED_VERIFIED` 33/33），收件箱一圈未闭合（旧版 `.eext` 无轮询器，需重装）；发现 D-S2-01/02/03，修复见下一条。
@@ -71,7 +75,9 @@
 
 ## 3. 下一阶段任务队列（按推荐实现顺序）
 
-每次新开一个会话专注完成其中 **1 个独立任务** 并提交 Commit：
+优先复测本轮便携包与插件的配套联动，核对桥接实际运行的版本。下一项独立任务是建立带正反例、人工判据和输入哈希的 PCB 基准集，先从 `examples/faulty-vs-fixed` 开始。
+
+以下为此前队列，每次会话聚焦一个独立任务。
 
 1. **[Studio Phase 2 · 插件双向联动]** ✅ 已完成（2026-12-10，未推送；真机一圈验证待 Windows，见 `~/workspace/studio-phase2/REPORT.md` U-2P1）。
 2. **[Studio Phase 3 · 独有高阶功能 & 一键安装包（独立会话 3）]** 落地 T7（交互式焊接装配位号图 SVG/PDF + 立创 SMT 扩展库阻容基础库替换建议）、可视化 T6 12 家模型横评看板、丝印人工锁定与微调闭环，并配置 Windows 单文件/安装包打包（`PyInstaller + pywebview` 或 `Tauri`），单独提交 Commit。
@@ -82,11 +88,13 @@
 
 ## 4. 已知问题与待优化细节
 
+- 当前候选包仍标为 v0.9.0。旧桥接同版本运行时可能复用旧服务。新 EXE 的图形界面、新版插件重导入和收件箱联动尚待单独复测。未测外部工程不计为通过。
+
 - `samples/current_0_20ma_board/pcb/PCB1.epcb2` 存在 1 条原云端历史工程自带的悬空泪滴引用（`TEARDROP.refs` 指向已删除图元），解包器未改动原数据；后续可考虑在 `validate` 或清理模式下提供可选修复提示。
 
 ---
 
-## 5. 最新会话交接摘要（2026-12-10 · 选择性修复：按项选择 + 预检 + 逐项验证）
+## 5. 历史会话交接摘要（2026-12-10 · 选择性修复：按项选择 + 预检 + 逐项验证）
 
 本地提交尚未推送（见下）。工作环境为 Linux 云端 VM（无 `lceda-pro`），全部离线验证；用户电脑已关机，未做任何 Windows / Tailscale / SSH / 真机 EDA 验证。
 
@@ -321,3 +329,10 @@
 - **验证状态**：`PYTHONPATH=src python -m unittest discover -s tests -v` **32/32 全部通过**（含实机 `JLCEDA Pro 4.1.123.e61f456f` 校验与 3 套真实板无头打开/销毁闭环）。
 - **推荐下一会话开场**：
   > 「先看 `docs/PROGRESS.md` 和 `docs/architecture.md`，我们推进队列第 1 项（P0 · T2 & T4）：实现 `.esch2` 原理图网表解析并接入多厂商 LLM 语义层，完成排针/接口功能丝印自动生成写回与隐式命名隐藏差分对识别，补充真实工程与构造测试。」
+
+## 最新交接摘要（2026-12-12 · Windows 交付复验）
+
+- 分支 `codex/release-ready`。13 个补丁按顺序恢复，作者显示名采用 GitHub 用户名。保留原始补丁包，未更改原工作区的源码或发布远端。
+- `93c15b6` 涉及 `.gitattributes`、CI、`scripts/build_studio_exe.py`、`scripts/check_wheel.py`、`cli.py` 和 Windows/示例下载测试。`748d4b6` 修正 `agent/recommender.py` 和 `tests/test_real_boards.py` 的差分建议。`d3db538` 隔离 wheel 安装，统一 `tests/_test_helpers.py` 与三组写回测试的临时会话打开、回收和断言。
+- `README.md`、`ACCEPTANCE.md` 与 `docs/CLAIMS.md` 已同步本次测量和限制。全新克隆离线 735 通过、73 跳过，真机环境全套 737 通过、71 跳过，两轮均无失败。证据、前端和文档检查通过。Windows CLI 管道读取 JSON 时可用 `python -X utf8 -m layout_polish.cli` 明确输出编码。
+- 下一会话先核对现有桥接，确认不会打断使用中的服务，再验证本轮 Studio 与插件联动。随后从故障板和整改板开始冻结工程基准，区分板级人工真值、注入案例与未覆盖项。未运行付费模型或远程 CI。

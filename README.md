@@ -1,5 +1,11 @@
 # LayoutPolish Agent —— 嘉立创 EDA PCB 中后期智能体检与丝印美化助手
 
+打板前，先找出压焊盘的丝印、去耦走线顺序和差分线长问题。用自然语言制定整改计划，预演后再确认写回。
+
+**先跑三块样板**　克隆仓库后，在根目录运行 `python scripts/run_demo.py`。无需 API Key，脚本使用规则引擎，不修改原板。打开 `out/demo/usb_hub_board_report.html`，查看 USB HUB 的 29 处丝印冲突和两组差分线长告警。预演结果见 `out/demo/demo_summary.json`。
+
+[三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md)
+
 > **参赛话题**：`#嘉立创EDA AI生态热身赛`
 > **参赛赛道**：AI Agent 赛道（独立 CLI Agent + **18 工具** MCP Server + 多厂商大模型兼容）
 > **大模型评测**：10 家 OpenAI 兼容预设（以代码 `DEFAULT_VENDOR_PRESETS` 为唯一事实源），**已实测 2 家**（`Google-Gemini` 8/8 PASS、`DeepSeek` 7/8 PARTIAL；其余 8 家未实测，不计入兼容结论，见 [ACCEPTANCE.md](./ACCEPTANCE.md) T6 🟡）
@@ -73,7 +79,7 @@
 
 同一个引擎，两种用法，按你的习惯选：
 
-- **独立软件 LayoutPolish Studio（桌面工作台）**：双击即用的 Windows `.exe`（零黑框，19.3 MB），三栏工作台，悬浮圆角胶囊导航，浅色 / Obsidian 深色双主题。`.epro2` 工程直接拖进来就能解包、体检、看报告；写回前自动建快照、可按时间线回看；体检、丝印重排、倒角、改板建议、红线报告都在一个界面里完成，功能最全、看得最直观。
+- **独立软件 LayoutPolish Studio（桌面工作台）**：Windows 便携版（解压整个 ZIP 后双击 `LayoutPolishStudio.exe`），三栏工作台，悬浮圆角胶囊导航，浅色 / Obsidian 深色双主题。`.epro2` 工程直接拖进来就能解包、体检、看报告；写回前自动建快照、可按时间线回看；体检、丝印重排、倒角、改板建议、红线报告都在一个界面里完成，功能最全、看得最直观。
 - **嘉立创内嵌插件（`.eext` v0.9.0）**：装进嘉立创 EDA 专业版，`Alt+Shift+L` 呼出浮动工作台，不用离开 EDA。Live Canvas 模式直接在当前画布上改，改完支持 `Ctrl+Z` 一键撤销；画布里的问题点一点「定位」就居中跳转过去。方便快捷，改板不用在两个软件之间来回切。
 
 两种形态共用同一套 M1–M5 确定性引擎与选择性修复入口，改出来的结果一致。
@@ -86,7 +92,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - 在 Studio 里预演修复，点「应用到嘉立创画布」，改动走 Live Canvas 原子命令组写回真实画布，提交后重读验证，报的才是 `APPLIED_VERIFIED`，改完支持 `Ctrl+Z`；
 - 在 Studio 里点「在嘉立创中定位」，画布直接跳到那个坐标。
 
-真机实测（隔离板，2026-12-10）：M1 预演 33 条丝印改动，应用 33/33 `APPLIED_VERIFIED`，350 ms，独立重读零偏差，重审冲突 29→0。联动的三项后续修复（桥接随 SSH 会话死亡、快照重启失效、预演板子 ID 为空）也已修好并在真机上复测通过。日常使用前置一步：在嘉立创扩展管理器里重新导入一次新版 `.eext`（`out/layout-polish-agent_v0.9.0.eext`），插件里的轮询器才会在新版里，联动收件箱那一圈才算闭合。
+真机实测（隔离板，2026-12-10）：M1 预演 33 条丝印改动，应用 33/33 `APPLIED_VERIFIED`，350 ms，独立重读零偏差，重审冲突 29→0。联动的三项后续修复（桥接随 SSH 会话死亡、快照重启失效、预演板子 ID 为空）也已修好并在真机上复测通过。日常使用前置一步：在嘉立创扩展管理器里重新导入一次新版 `.eext`（`dist/layout-polish-agent_v0.9.0.eext`），插件里的轮询器才会在新版里，联动收件箱那一圈才算闭合。
 
 ### 不止体检：还能做的事
 
@@ -102,6 +108,8 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 
 ---
 
+<a id="demo-results"></a>
+
 ## 二、一键复现实测总表（3 套真实 `.eprj3` 工程）
 
 克隆仓库后无需配置 API Key、无需安装第三方依赖，执行一条命令即可依次对 3 套真实脱敏工程运行 `validate`、`audit --vendor rules`（离线）、`silkscreen --dry-run` 与交互式 HTML/SVG `report`（产物写入 `out/demo/`，终端最后一行输出单行 JSON 总 verdict）：
@@ -110,17 +118,19 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 python scripts/run_demo.py
 ```
 
-以下数据为历史实测：本机（Windows + `lceda-pro` V4.1.123）执行 `python scripts/run_demo.py` 的直接实测输出（总耗时 `19.77s`，终端 verdict `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`；无 `lceda-pro` 的 Linux 环境将自动跳过 `validate` 离线完成全部体检、预演、标脚、签核与报告）：
+2026-12-12 在 Windows、Python 3.13.4、`lceda-pro` V4.1.128 运行 `python scripts/run_demo.py --require-lceda`，耗时 16.173 秒。3 块板与故障对照用例均满足预期。未安装 CLI 时，去掉 `--require-lceda` 可跳过格式校验。
+
+**如何看结果**　`all_cases_verified` 和 `tapeout_verified` 表示样例断言符合预期。三板均缺少 CPL 贴装文件，签核状态为 `UNMEASURED`。格式校验不覆盖电气 DRC。丝印重排和标脚放置分别预演，未写入原板。
 
 | 样本板 | validate | M1 冲突 (`before→after`) | M1 标脚 (`rules`) | M2 拐点 (总/可倒角) | M3 去耦检出 | M4 差分 (对/超差) | M5 地平面 (告警/跨缝) | `tapeout-check` | 各步耗时 s (`val/aud/silk/rep`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `stm32f405_board` | `PASS` | `13→0` | `40/40` | `7/0` | `16` | `2对/0超差` | `17条/50跨缝` | `UNMEASURED(no-CPL)` | `1.06 / 1.62 / 1.04 / 1.91` |
-| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `14/14` | `2/0` | `15` | `1对/0超差` | `25条/54跨缝` | `UNMEASURED(no-CPL)` | `1.19 / 1.17 / 1.53 / 1.10` |
-| `usb_hub_board` | `PASS` | `29→0` | `8/8` | `5/1` | `22` | `5对/2超差` | `17条/70跨缝` | `UNMEASURED(no-CPL)` | `1.18 / 1.13 / 1.23 / 1.17` |
+| `stm32f405_board` | `PASS` | `13→0` | `40/40` | `5/0` | `16` | `2对/0超差` | `17条/50跨缝` | `UNMEASURED(no-CPL)` | `1.206 / 1.065 / 0.917 / 1.289` |
+| `current_0_20ma_board` | `KNOWN_PREEXISTING(1)`\* | `19→0` | `14/14` | `2/0` | `15` | `1对/0超差` | `29条/54跨缝` | `UNMEASURED(no-CPL)` | `1.340 / 0.724 / 1.194 / 0.753` |
+| `usb_hub_board` | `PASS` | `29→0` | `8/8` | `4/1` | `22` | `5对/2超差` | `17条/70跨缝` | `UNMEASURED(no-CPL)` | `1.280 / 0.761 / 1.101 / 0.789` |
 
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
-> Linux 离线复测（历史，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致；与 Windows `19.77s` 的差值来自环境（是否跑 `lceda-pro validate`）与机器性能，并非口径变化。
+> Linux 离线复测（历史，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致。
 
 ### Faulty vs Fixed 对照板验证（`examples/faulty-vs-fixed/`）
 
@@ -171,6 +181,21 @@ pip install -e .
 $env:PYTHONPATH = "src"
 python -m layout_polish.cli --help
 ```
+
+### Windows 从源码打包
+
+在全新检出目录使用 Python 3.13 和 Node.js 24。先构建 Studio，再检查前端文件是否与仓库记录一致。
+
+```powershell
+python -m pip install ".[studio]" pyinstaller
+npm.cmd ci --prefix studio
+npm.cmd run build --prefix studio
+python scripts/build_eext.py --no-refresh-logo
+python scripts/check_frontend_freshness.py
+python scripts/build_studio_exe.py --skip-frontend-build --zip
+```
+
+产物位于 `dist/`。解压 `LayoutPolishStudio-win64-portable.zip` 时保留 `_internal` 目录，插件用同次构建的 `layout-polish-agent_v0.9.0.eext`。旧版侧载插件需要手动重新导入，详见[升级说明](./docs/UPGRADE.md)。
 
 ### 大模型配置（统一 OpenAI 兼容规范）
 
@@ -285,7 +310,7 @@ python -m layout_polish.cli audit samples/stm32f405_board --constraint-sheets bu
 3. 在 Studio 里做一次预演（比如 M1 丝印重排），点「应用到嘉立创画布」，等回执：`APPLIED_VERIFIED` 才是真的落回去了，超时或失败只会如实报错，不谎称成功；
 4. 想看某条告警在板子上的位置，选中它点「在嘉立创中定位」，画布直接居中跳转。
 
-前置一步：先在嘉立创「设置 → 扩展 → 扩展管理器 → 导入扩展文件」导入新版 `out/layout-polish-agent_v0.9.0.eext`（勾选「允许外部交互」与「显示在顶部菜单」），插件里的轮询器只在新版里。导入后不用重启嘉立创。
+前置一步：先在嘉立创「设置 → 扩展 → 扩展管理器 → 导入扩展文件」导入新版 `dist/layout-polish-agent_v0.9.0.eext`（勾选「允许外部交互」与「显示在顶部菜单」），插件里的轮询器只在新版里。导入后不用重启嘉立创。
 
 ### 轻量投板签核（`tapeout-check`）与能力边界
 
@@ -328,18 +353,18 @@ python -m unittest discover -s tests -v
 $env:LAYOUT_POLISH_OFFLINE_ONLY = "1"; Remove-Item Env:LAYOUT_POLISH_FAST -ErrorAction SilentlyContinue; $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 
-# 2C. 全量实机层（本机已安装并开启 lceda-pro 时运行）
+# 2C. 全量实机层（开启 lceda-pro 后运行，仅在测试副本的无头打开与关闭步骤临时启用实验通道）
 Remove-Item Env:LAYOUT_POLISH_OFFLINE_ONLY -ErrorAction SilentlyContinue; Remove-Item Env:LAYOUT_POLISH_FAST -ErrorAction SilentlyContinue; $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
-离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。历史实测数字（`36c49d36` 时 646 tests、skipped=14）只代表当时提交，不冒充当前 HEAD；当前数字以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
+离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu / Windows + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。历史实测数字（`36c49d36` 时 646 tests、skipped=14）只代表当时提交，不冒充当前 HEAD；当前数字以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
-| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 命名网表与 PCB 焊盘网络逐项一致（该样本内比对口径，见 CLAIMS）；M1 丝印冲突 `13 → 0`（非标准角 `2 → 0`）且 `40/40` 排针无碰撞标脚；M2 检出 `7` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
-| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0`、非标准朝向 `11 → 0` 且 `14/14` 接口引脚标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除运放误报；M5 检出 `25` 条告警与 `54` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
-| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1014 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`（非标准角 `1 → 0`）且 `8/8` 排针无碰撞标脚；M2 检出 `5` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 检出 `17` 条告警与 `70` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 命名网表与 PCB 焊盘网络逐项一致（该样本内比对口径，见 CLAIMS）；M1 丝印冲突 `13 → 0`且 `40/40` 排针无碰撞标脚；M2 检出 `5` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0` 且 `14/14` 接口引脚标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除运放误报；M5 检出 `29` 条告警与 `54` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
+| **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1026 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`且 `8/8` 排针无碰撞标脚；M2 检出 `4` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 检出 `17` 条告警与 `70` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，四项归零（`0/0/0/0`），`format validate` 均为 `0` 错误 |
 | **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间、缺 `lceda-pro` 与断网/无 Key 边界 | 缺 `lceda-pro` 时 `doctor`/`validate`/Studio 写回自动回滚并返回结构化 JSON + 安装提示；无 API Key 时确定性引擎与 `rules` 模式独立可用 |
 

@@ -28,5 +28,7 @@
 | 原理图检查/BOM 门禁判级 | 样本 + 真板离线 + 变异测试 | 林海 5 板 0 发现、BSD U7 脱节；缺外部 BOM 判 UNMEASURED |
 | wheel 安装可用（static/web_dist/SOP/约束单齐全） | 自动测试（CI venv 冒烟） | `scripts/check_wheel.py`；Windows GUI 打开待实机 |
 | 前端三份副本与 web_dist 新鲜度 | 自动测试 | `scripts/check_frontend_freshness.py` + mutant 测试 |
+| Windows 候选包 v0.9.0 | 本机构建与包内资源核对 | `748d4b6` 运行时源码。Studio 与插件前端逐文件比对，干净 venv 安装 wheel 后读取便携包三板。新 GUI 与插件联动待测。 |
+| USB HUB 差分建议 | 样本 + 异常边界测试 | `tests/test_real_boards.py` 实测 DP2/DM2 长度差 8.757 mm，阈值 2 mm，超出 6.757 mm。未布线项单列。 |
 | demo video | **未录制** | 仅脚本 `docs/demo-video-script.md` |
 | 自动更新 | **无** | 侧载 `.eext` 手动重导入，见 `docs/UPGRADE.md`；`check-update` 只比对版本 |
