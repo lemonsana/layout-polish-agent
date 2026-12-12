@@ -306,7 +306,8 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         self.assertEqual(_hash_tree(board), before)
 
     def test_08_partial_success_partial_failure(self) -> None:
-        """Task item 8: one batch fails, the others still verify; report is per-item."""
+        """Task item 8 (P1-9): one batch fails -> whole transaction rolls
+        back by default; report stays per-item (ROLLED_BACK/FAILED)."""
         board = self.copy_board("usb_hub_board")
         by_id = self.findings_map(board)
         m2 = [f for f in by_id.values() if f.module == "M2" and f.fixable][0]
@@ -319,9 +320,10 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         b = res["boards"][0]
         self.assertFalse(b["ok"])
         st = self.statuses(b)
-        self.assertEqual(st[m2.finding_id], "APPLIED_UNVERIFIED_FORMAT")
-        self.assertEqual(st[m1.finding_id], "APPLIED_UNVERIFIED_FORMAT")
+        self.assertEqual(st[m2.finding_id], "ROLLED_BACK")
+        self.assertEqual(st[m1.finding_id], "ROLLED_BACK")
         self.assertEqual(st[via.finding_id], "FAILED")
+        self.assertEqual(res["transaction"]["state"], "ROLLED_BACK")
         self.assertFalse(b["authorization_violation"])
 
     def test_09_user_cancels_midway(self) -> None:

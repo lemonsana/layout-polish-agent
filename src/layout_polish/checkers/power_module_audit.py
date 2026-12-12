@@ -11,15 +11,10 @@ from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.copper_index import CopperLayerIndex, find_reference_layer
 from layout_polish.checkers.power_graph import MIL_TO_MM
 from layout_polish.checkers.power_plane_models import (
-    BBox,
-    GroundIssue,
-    PowerModuleReport,
-    _comp_pads_bbox,
-)
+    BBox, GroundIssue, PowerModuleReport, _comp_pads_bbox)
 from layout_polish.checkers.return_risk import attach_return_risks
 from layout_polish.optimizers.geometry2d import pad_world_aabb, point_to_segment_distance
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment, ViaItem
-
 
 def _power_issue(
     code: str, severity: str, title: str, detail: str, recommendation: str,
@@ -33,9 +28,7 @@ def _power_issue(
         detail=detail, recommendation=recommendation, x_mil=x_mil, y_mil=y_mil,
         layer_id=layer_id, net_name=net_name, designator=designator,
         half=half, related_caps=list(related_caps or []),
-        related_designators=list(related_designators or []),
-    )
-
+        related_designators=list(related_designators or []))
 
 def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
     x1, y1, x2, y2 = box
@@ -47,18 +40,12 @@ def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
     radius = math.hypot(x2 - x1, y2 - y1) * 0.5
     return point_to_segment_distance(cx, cy, tr.x1, tr.y1, tr.x2, tr.y2) <= radius
 
-
-def _nearest_gnd_via(
-    pads: list[PadWorld],
-    gnd_vias: list[ViaItem],
-    *,
-    within_mm: float = 3.0,
-) -> tuple[float | None, int]:
+def _nearest_gnd_via(pads: list[PadWorld], gnd_vias: list[ViaItem], *,
+                     within_mm: float = 3.0) -> tuple[float | None, int]:
     if not pads or not gnd_vias:
         return (None, 0)
     min_dists = [min(math.hypot(v.x - p.x, v.y - p.y) * MIL_TO_MM for p in pads) for v in gnd_vias]
     return (min(min_dists), sum(1 for d in min_dists if d <= within_mm))
-
 
 def _closest_pad_pair(pads_a: list[PadWorld], pads_b: list[PadWorld]) -> tuple[PadWorld, PadWorld, float] | None:
     best: tuple[PadWorld, PadWorld, float] | None = None
@@ -68,7 +55,6 @@ def _closest_pad_pair(pads_a: list[PadWorld], pads_b: list[PadWorld]) -> tuple[P
             if best is None or d_mm < best[2]:
                 best = (pa, pb, d_mm)
     return best
-
 
 def _corridor_has_split(
     pa: PadWorld,
@@ -100,7 +86,6 @@ def _corridor_has_split(
                 continue
             return (True, mid, g_mm)
     return (False, None, 0.0)
-
 
 def _append_coverage_issues(
     issues: list[GroundIssue], mod: PowerModuleCandidate, ic: ComponentItem,
@@ -164,7 +149,6 @@ def _append_coverage_issues(
                 x_mil=ind_comp.x, y_mil=ind_comp.y, layer_id=ref_layer, net_name=mod.gnd_net, designator=ind_comp.designator,
             )
         )
-
 
 def _check_power_vias(
     pcb: PcbModel, comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
@@ -243,7 +227,6 @@ def _check_power_vias(
         )
     return ic_gnd_via_mm, vias_nearby, cap_gnd_via_max
 
-
 def _check_return_corridors(
     comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
     mod: PowerModuleCandidate, ic: ComponentItem, ic_gnd_pads: list[PadWorld],
@@ -306,7 +289,6 @@ def _check_return_corridors(
                 )
             )
     return (in_pair[2] if in_pair else None), (out_pair[2] if out_pair else None), return_ok
-
 
 def audit_power_modules(
     pcb: PcbModel,

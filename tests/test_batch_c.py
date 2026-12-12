@@ -328,7 +328,7 @@ class TestConcurrency(BatchCTestBase):
         _c, existing3 = claim_request("req-x|proj|M2:1|False")
         self.assertEqual(existing3["state"], "COMPLETED")
 
-    def test_same_board_second_live_batch_rejected(self) -> None:
+    def test_same_board_second_live_batch_queued_not_claimed(self) -> None:
         from layout_polish.server.live_link import LiveLinkStore
         store = LiveLinkStore(self.td / "link")
         store.submit_request(request_id="r1", kind="apply", pcb_uuid="pcb-1",
@@ -338,6 +338,11 @@ class TestConcurrency(BatchCTestBase):
         self.assertIsNotNone(active)
         self.assertEqual(active["canvas_ops"]["batch_id"], "b1")
         self.assertIsNone(store.active_apply("pcb-2"))
+        store.submit_request(request_id="r2", kind="apply", pcb_uuid="pcb-1",
+                             snapshot_id="s1",
+                             canvas_ops={"batch_id": "b2"})
+        claimed = store.poll_requests("pcb-1")
+        self.assertEqual([c["request_id"] for c in claimed], ["r1"])
 
 
 class TestReconcileEvidence(BatchCTestBase):

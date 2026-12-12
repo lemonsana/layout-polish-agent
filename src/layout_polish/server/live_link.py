@@ -362,6 +362,7 @@ class LiveLinkStore:
         uuid = (pcb_uuid or "").strip()
         now = time.time()
         claimed: list[dict[str, Any]] = []
+        apply_claimed = False  # P1-11: one applying batch per board
         with self._lock:
             for rid in list(self._state["request_order"]):
                 rec = self._state["requests"].get(rid)
@@ -373,15 +374,21 @@ class LiveLinkStore:
                     rec["status"] = "void"
                     rec["void_reason"] = "expired"
                     continue
+                if rec.get("kind") == "apply" and apply_claimed:
+                    continue  # queued behind the applying batch
                 if status == "queued":
                     rec["status"] = "delivered"
                     rec["delivered_at"] = now
                     claimed.append(copy.deepcopy(rec))
+                    if rec.get("kind") == "apply":
+                        apply_claimed = True
                 elif status == "delivered":
                     delivered_at = rec.get("delivered_at")
                     if isinstance(delivered_at, (int, float)) and now - float(delivered_at) > CLAIM_TIMEOUT_S:
                         rec["delivered_at"] = now
                         claimed.append(copy.deepcopy(rec))
+                        if rec.get("kind") == "apply":
+                            apply_claimed = True
             if claimed:
                 self._save_locked()
         return claimed

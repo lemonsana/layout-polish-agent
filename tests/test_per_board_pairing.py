@@ -119,14 +119,15 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         LDO and its 0.0% L15 ref-layer ERROR surface."""
         payload = services.list_findings(self.manifest)
         main = _board(payload, MAIN_TITLE)
-        self.assertEqual(main["total"], 82)
+        self.assertEqual(main["total"], 73)  # Batch B P1-2 M5 dedupe
         lows = _m5_low_ref(main)
         anchors = {f["finding_id"].split(":")[2] for f in lows}
         self.assertNotIn("U4", anchors)
         self.assertNotIn("U5", anchors)
         self.assertEqual(anchors, {"U3"})
         u3 = lows[0]
-        self.assertEqual(u3["severity"], "ERROR")
+        self.assertEqual(u3["severity"], "WARN")  # Batch B P1-1: B-class unified WARN
+        self.assertEqual(u3["alert_class"], "B")
         self.assertIn("LDO 芯片 U3", u3["detail"])
         self.assertIn("0.0%", u3["detail"])
         # No phantom text anywhere in the main board's M5 findings.
@@ -140,7 +141,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         buck too (28.4% ERROR) -- never an LDO."""
         payload = services.list_findings(self.manifest)
         power = _board(payload, POWER_TITLE)
-        self.assertEqual(power["total"], 17)
+        self.assertEqual(power["total"], 12)  # Batch B P1-2 M5 dedupe
         lows = {f["finding_id"].split(":")[2]: f for f in _m5_low_ref(power)}
         self.assertEqual(set(lows), {"U1", "U4"})
         self.assertIn("DCDC 芯片 U1", lows["U1"]["detail"])

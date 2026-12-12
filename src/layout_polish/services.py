@@ -1501,6 +1501,9 @@ def run_selective_fix(
             if (_existing or {}).get("state") == "COMPLETED":
                 cached = dict((_existing or {}).get("result") or {})
                 cached["idempotent_replay"] = True
+                for _b in cached.get("boards") or []:
+                    if isinstance(_b, dict):
+                        _b["replayed"] = True
                 return cached
             return {"project": name, "dry_run": dry_run, "live": live,
                     "request_id": request_id, "ok": False,

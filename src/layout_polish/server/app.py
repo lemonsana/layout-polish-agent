@@ -523,17 +523,6 @@ class BridgeBackend:
                     raise ValueError(f"locate 请求需要数值坐标 {axis}")
             x = float(payload["x"])
             y = float(payload["y"])
-        if kind == "apply":
-            active = self.live_link.active_apply(pcb_uuid)
-            if active is not None and active.get("request_id") != request_id:
-                active_batch = str((active.get("canvas_ops") or {}).get("batch_id") or "")
-                this_batch = str((canvas_ops or {}).get("batch_id") or "")
-                if active_batch != this_batch:
-                    return {"ok": False, "error_code": "LIVE_BATCH_IN_PROGRESS",
-                            "error": "同一 PCB 已有 Live 批次在执行，拒绝并发第二批；"
-                                     "请等待其回执后再提交",
-                            "active_request_id": active.get("request_id"),
-                            "active_batch_id": active_batch}
         rec = self.live_link.submit_request(
             request_id=request_id,
             kind=kind,
