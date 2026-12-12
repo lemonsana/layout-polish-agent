@@ -15,6 +15,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from layout_polish.agent.recommender import build_board_recommendations
 from layout_polish.checkers.decoupling import check_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs, check_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
@@ -103,6 +104,11 @@ class TestRealEprj3Boards(unittest.TestCase):
 
         diff_res = audit_diff_pairs(pcb, schematic=proj.schematic)
         dp2 = next(p for p in diff_res.pairs if p.pos_net == "DP2" and p.neg_net == "DM2")
+        recs = build_board_recommendations({"M4_diff_pairs": [p.to_dict() for p in diff_res.pairs]})
+        self.assertIn("超出阈值 6.757 mm", recs[0]["title"])
+        self.assertIn("DP2/DM2", recs[0]["reason"])
+        self.assertIn("8.757 mm", recs[0]["reason"])
+        self.assertIn("阈值 2 mm", recs[0]["reason"])
         self.assertIsNotNone(dp2.coupling)
         assert dp2.coupling is not None
         self.assertEqual(dp2.coupling.coupling_status, "WARN")
@@ -116,6 +122,18 @@ class TestRealEprj3Boards(unittest.TestCase):
         self.assertEqual(len(ch_dry.applied), 1)
         self.assertTrue(ch_dry.rebuild_pour_required)
         self.assertTrue(any(p.net_name == "GND" and p.layer_id == 2 for p in ch_dry.affected_pours))
+
+    def test_diff_advice_uses_each_limit_and_separates_unrouted(self) -> None:
+        pairs = [
+            dict(status="WARN", pos_net="A+", neg_net="A-", skew_mm=11, skew_threshold_mm=10),
+            dict(status="WARN", pos_net="B+", neg_net="B-", skew_mm=4, skew_threshold_mm=2),
+            dict(status="UNROUTED", pos_net="C+", neg_net="C-", skew_mm=15, skew_threshold_mm=2),
+        ]
+        recs = build_board_recommendations({"M4_diff_pairs": pairs})
+        self.assertIn("B+/B-", recs[0]["reason"])
+        self.assertIn("超出阈值 2 mm", recs[0]["title"])
+        self.assertIn("未布线", recs[1]["title"])
+        self.assertIn("C+/C-", recs[1]["reason"])
 
     def test_case_4_invalid_project_path_error_handling(self) -> None:
         """Case 4 (Abnormal boundary): non-existent `.eprj3` path raises FileNotFoundError cleanly."""

@@ -165,17 +165,18 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
         )
 
     # 4. M4 Differential pair skew
-    bad_diffs = [d for d in diffs if d.get("status") != "OK"]
+    bad_diffs = [d for d in diffs if d["status"] == "WARN"]
     if bad_diffs:
-        worst = max(bad_diffs, key=lambda d: float(d.get("skew_mm") or 0.0))
+        worst = max(bad_diffs, key=lambda d: d["skew_mm"] - d["skew_threshold_mm"])
+        skew, limit = worst["skew_mm"], worst["skew_threshold_mm"]
         recs.append(
             {
                 "id": "advise_m4_diff_pair",
                 "module": "M4",
                 "priority": "P0",
                 "mode": "manual",
-                "title": f"调整 {len(bad_diffs)} 组差分对等长（最大超差 {worst.get('skew_mm')}mm）",
-                "reason": f"例如 {worst.get('pos_net')}/{worst.get('neg_net')} 长度差 {worst.get('skew_mm')}mm，建议对短线局部蛇形绕线等长。",
+                "title": f"调整 {len(bad_diffs)} 组差分对等长（最多超出阈值 {skew - limit:g} mm）",
+                "reason": f"{worst['pos_net']}/{worst['neg_net']} 长度差 {skew:g} mm，阈值 {limit:g} mm，建议复核短线补偿空间。",
                 "action": {
                     "kind": "advise",
                     "focus": "M4",
@@ -183,6 +184,19 @@ def build_board_recommendations(board_summary: dict[str, Any]) -> list[dict[str,
                 },
             }
         )
+
+    unrouted = [d for d in diffs if d["status"] == "UNROUTED"]
+    if unrouted:
+        nets = "、".join(f"{d['pos_net']}/{d['neg_net']}" for d in unrouted)
+        recs.append({
+            "id": "advise_m4_unrouted",
+            "module": "M4",
+            "priority": "P0",
+            "mode": "manual",
+            "title": f"复核 {len(unrouted)} 组未布线的差分对",
+            "reason": f"{nets} 缺少完整走线，确认连通后再检查等长。",
+            "action": {"kind": "advise", "focus": "M4", "button_label": "生成布线建议"},
+        })
 
     # 5. M5 Ground system, power return-plane, split-plane crossing & domain mixing
     gnd_warnings = gnd.get("warnings") or []
