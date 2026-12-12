@@ -347,3 +347,13 @@
 - `studio/src/App.tsx`、`components/ContextDrawer.tsx`、`types/studio.ts` 和前端构建产物已同步。每条聊天预演使用自己的令牌，旧消息无法借用新预演确认。浏览器已验证 USB HUB 双位号预演、逐项差异和无效位号拒绝。
 - `tests/test_chat_scope.py` 的 9 项测试及全量套件已运行。临时副本实际写回通过格式校验，验证结果见 `ACCEPTANCE.md`。已重建本地便携 ZIP，未替换使用中的旧桥接或上传发布包。
 - 后续建议优先做按网络或器件限定的只读诊断与追问，保持跨轮写回默认不授权。继续使用 `codex/release-ready`，不要覆盖原工作区。
+
+## 分支集成 Stage 1（2026-12-12 · feat/docs-skill-ci 提取，本地提交未推送）
+
+- 基线：本地 `main` `084caed`（`origin/main` `8265253` + web_dist 新鲜度修复）。优先级规则：今天 main 内容为基线，分支冲突时 main 胜出，分支件适配或丢弃并记录。
+- 提取自 `origin/feat/docs-skill-ci`（tip `367ecda`，base `4ba3214`）：用户态 `SKILL.md` + `skills/layout-polish/SKILL.md`、`src/layout_polish/mcp_config.py`、`tests/test_mcp_config.py`（4 测试）、`docs/images/` 4 张 PNG；`mcp-config` 子命令按当前 `cli.py` 结构接入（`cmd_mcp` 后、`mcp` parser 后）。
+- SKILL 两份已按当前 main 重写且保持一致：MCP 9 工具更正为 18 工具全表（参数对齐 `TOOL_DEFINITIONS` schema），新增选择性修复（只修选中、D 类永不可修）、执行令牌绑定预演→执行、egress 确认（默认离线、未确认回退 rules 并出清单；onsite 默认零外联）、Finding A/B/C/D 分级、第三方示例板 opt-in 默认不下载、Studio 聊天范围限定；声称不超出 `docs/CLAIMS.md` 口径。
+- README 仅增量：首屏加回 6/8 层证据限定一行（离线首跑、无人工真值）+ SKILL/mcp-config 入口；引用 Studio 实机图与 M1 前后对比、M5 红线图（样本口径标注）。`architecture_overview.png` 图内仍写「9 Tools」已过期，文件保留但暂不引用，待重绘后再入 README。
+- 丢弃记录：分支 `ci.yml`（main CI 更新）；分支 `README.md` 整版（main 为今天版本，仅取增量）；`tests/test_mcp_server.py` 的 `discover_executable` mock（main 已有同等 mock）；`tests/test_esch2_and_semantics.py` 的无 CLI 跳过断言改动（弱化 `format_ok`/无头打开断言，与今天语义冲突，丢弃；如后续 CI 需要无 `lceda-pro` 环境再单独评估）。
+- `mcp-config` 实测：claude/codex/cursor/generic 四 client 输出均为合法 JSON，`command`/`args`/`env.PYTHONPATH`/`PYTHONUTF8` 指向当前包，codex 附 TOML 片段，`--lceda-bin` 全局参数位置正确。
+- 验证：三道 gate（`check_docs` / `check_evidence` / `check_frontend_freshness`）通过；全量套件 824 项 OK（skipped=17；基线 820 + 新增 test_mcp_config 4 项，新鲜度失败已由 `084caed` 修复）。PNG 为二进制，本地提交可，snapshot 推送法无法携带，推送时需另行处理。

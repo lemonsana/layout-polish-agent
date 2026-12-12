@@ -49,6 +49,7 @@ from layout_polish.agent.llm_client import (
 )
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.eext_pack import DEFAULT_EXTENSION_SRC, build_eext
+from layout_polish.mcp_config import add_mcp_config_arguments, run_mcp_config_command
 from layout_polish.parser.epcb2_writer import Epcb2ValidationError
 from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
 
@@ -720,6 +721,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return serve_stdio(framing=args.framing, lceda_bin=args.lceda_bin)
 
 
+def cmd_mcp_config(args: argparse.Namespace) -> int:
+    try:
+        payload = run_mcp_config_command(args)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    _emit(payload)
+    return 0
+
+
 def cmd_eval_models(args: argparse.Namespace) -> int:
     try:
         rc, payload = run_eval_from_args(args, reproduce_command="python -m layout_polish.cli eval-models")
@@ -1272,6 +1283,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="stdio 传输帧格式（默认 auto：自动镜像客户端 Content-Length 或 NDJSON）",
     )
     p_mcp.set_defaults(func=cmd_mcp)
+
+    p_mc = sub.add_parser("mcp-config", help="导出各主流 AI 宿主可直接粘贴的 mcpServers JSON 配置")
+    add_mcp_config_arguments(p_mc)
+    p_mc.set_defaults(func=cmd_mcp_config)
 
     return p
 

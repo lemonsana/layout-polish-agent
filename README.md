@@ -30,7 +30,9 @@ python scripts/run_demo.py --skip-validate
 
 [三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md)
 
-可通过 Studio、嘉立创插件、CLI 或 **18 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。
+可通过 Studio、嘉立创插件、CLI 或 **18 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
+
+在 Claude Code / Codex / Cursor 等 AI 宿主里用：`python -m layout_polish.cli mcp-config --client claude --skill-path` 导出可直接粘贴的 MCP 配置，配合用户态 Skill [SKILL.md](./SKILL.md)（或 [skills/layout-polish/SKILL.md](./skills/layout-polish/SKILL.md)）零额外 API Key 挂载，默认离线 rules、dry_run 预演后才写回。
 
 ---
 
@@ -116,6 +118,8 @@ python scripts/run_demo.py --skip-validate
 
 两种形态共用同一套 M1–M5 确定性引擎与选择性修复入口，改出来的结果一致。
 
+![LayoutPolish Studio 工作台实机截图](docs/images/studio_workbench_real.png)
+
 ### 新增：Studio 与插件双向联动（Phase 2）
 
 Studio 不再只是个好看的壳，改的东西能直接回到板子上：
@@ -163,6 +167,10 @@ python scripts/run_demo.py
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
 > Linux 离线复测（历史，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致。
+
+![M1 丝印重排前后对比（samples/usb_hub_board，冲突 29→0，样本口径）](docs/images/m1_silkscreen_before_after.png)
+
+![M5 电源模块参考地与跨分割红线诊断（samples/current_0_20ma_board，样本口径）](docs/images/m5_power_split_redline.png)
 
 ### Faulty vs Fixed 对照板验证（`examples/faulty-vs-fixed/`）
 
