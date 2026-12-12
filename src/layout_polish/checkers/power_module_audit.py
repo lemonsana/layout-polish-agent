@@ -25,11 +25,15 @@ def _power_issue(
     code: str, severity: str, title: str, detail: str, recommendation: str,
     *, x_mil: float | None = None, y_mil: float | None = None,
     layer_id: int | None = None, net_name: str = "", designator: str = "",
+    half: str = "", related_caps: list[str] | None = None,
+    related_designators: list[str] | None = None,
 ) -> GroundIssue:
     return GroundIssue(
         code=code, severity=severity, category="POWER_PLANE", title=title,
         detail=detail, recommendation=recommendation, x_mil=x_mil, y_mil=y_mil,
         layer_id=layer_id, net_name=net_name, designator=designator,
+        half=half, related_caps=list(related_caps or []),
+        related_designators=list(related_designators or []),
     )
 
 
@@ -230,6 +234,11 @@ def _check_power_vias(
                 f"{mod.designator} 关联电容 {cap_summary} 的 GND 焊盘距最近同网地过孔超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
                 f"在 {cap_summary} 的 GND 焊盘旁 1.5mm 内就近补打 {worst_pad.net_name} 过孔，使输入/输出电容地直接回流至地平面。",
                 x_mil=worst_pad.x, y_mil=worst_pad.y, layer_id=ic.layer_id, net_name=worst_pad.net_name, designator=worst_c,
+                half=("both" if {c for c, _d, _p in far_caps} & set(mod.input_caps)
+                      and {c for c, _d, _p in far_caps} & set(mod.output_caps)
+                      else "input" if {c for c, _d, _p in far_caps} & set(mod.input_caps) else "output"),
+                related_caps=[c for c, _d, _p in far_caps],
+                related_designators=[mod.designator, *[c for c, _d, _p in far_caps]],
             )
         )
     return ic_gnd_via_mm, vias_nearby, cap_gnd_via_max
@@ -257,10 +266,15 @@ def _check_return_corridors(
                 f"{mod.designator} 使用 {target_gnd}，但其滤波电容接入了不同地网络 {sorted(cap_gnd_nets)}，破坏高频电流就近回流。",
                 f"将 {mod.designator} 与其输入/输出滤波电容统一连接至同一功率参考地（如 {target_gnd}）。",
                 x_mil=ic.x, y_mil=ic.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                half="both", related_caps=[*mod.input_caps, *mod.output_caps],
+                related_designators=[mod.designator, *mod.input_caps, *mod.output_caps],
             )
         )
 
-    for label, pair in (("输入电容→芯片地", in_pair), ("芯片地→输出电容", out_pair)):
+    for half, label, pair, half_caps in (
+        ("input", "输入电容→芯片地", in_pair, mod.input_caps),
+        ("output", "芯片地→输出电容", out_pair, mod.output_caps),
+    ):
         if pair is None:
             continue
         pa, pb, dist_mm = pair
@@ -275,6 +289,8 @@ def _check_return_corridors(
                     f"{pa.designator}.{pa.pad_num} 到 {pb.designator}.{pb.pad_num} 之间的回流走廊在参考层与表层均存在约 {gap_mm:.2f}mm 无地铜皮阻断。",
                     f"清除 ({mx:.0f}, {my:.0f}) mil 附近参考层分割槽或直接在表层补铺局部 GND 铜皮连接 {pa.designator} 与 {pb.designator} 地焊盘。",
                     x_mil=mx, y_mil=my, layer_id=ref_layer or ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                    half=half, related_caps=list(half_caps),
+                    related_designators=[pa.designator, pb.designator],
                 )
             )
         elif dist_mm > (12.0 if is_dcdc else 15.0):
@@ -285,6 +301,8 @@ def _check_return_corridors(
                     f"{pa.designator} 到 {pb.designator} 地焊盘间距达 {dist_mm:.1f}mm，增大功率地环路电感。",
                     f"将 {pa.designator} 或 {pb.designator} 移近至 8mm 内，保证输入地→芯片地→输出地紧耦合。",
                     x_mil=pa.x, y_mil=pa.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
+                    half=half, related_caps=list(half_caps),
+                    related_designators=[pa.designator, pb.designator],
                 )
             )
     return (in_pair[2] if in_pair else None), (out_pair[2] if out_pair else None), return_ok

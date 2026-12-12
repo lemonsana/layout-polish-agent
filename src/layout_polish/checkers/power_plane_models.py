@@ -37,6 +37,10 @@ class GroundIssue:
     # "finding" = canonical detail; "summary_only" = audit-text mirror of a
     # structured split/domain item and must not become another Finding.
     finding_source: str = "finding"
+    # Structured return-loop attribution (P1-6): titles are display-only.
+    half: str = ""  # "input" | "output" | "both" | ""
+    related_caps: list[str] = field(default_factory=list)
+    related_designators: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -69,6 +73,12 @@ class GroundIssue:
         if self.requires_human_review:
             out["requires_human_review"] = True
         out["finding_source"] = self.finding_source
+        if self.half:
+            out["half"] = self.half
+        if self.related_caps:
+            out["related_caps"] = list(self.related_caps)
+        if self.related_designators:
+            out["related_designators"] = list(self.related_designators)
         return out
 
 

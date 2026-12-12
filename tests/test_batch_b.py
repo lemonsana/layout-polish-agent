@@ -248,3 +248,31 @@ class TestP15M2M1(unittest.TestCase):
         pcb = PcbModel(Path("x"), "fixture", components=comps)
         report = audit_silkscreen(pcb)
         self.assertEqual([h["designator"] for h in report.non_standard_angles], ["R5"])
+
+
+class TestP16ReturnRisk(unittest.TestCase):
+    def test_far_via_title_rename_aggregate_and_one_half_broken(self):
+        from layout_polish.checkers.power_plane_models import GroundIssue
+        from layout_polish.checkers.return_risk import assess_module_return_risk
+        from tests.test_return_risk import _report, _table
+
+        def issue(code, half="", caps=None, title="renamed title"):
+            return GroundIssue(code=code, severity="WARN", category="POWER_PLANE",
+                               title=title, detail=code, recommendation="",
+                               designator="C9", half=half, related_caps=caps or [])
+        # Far IC via: not A-complete.
+        r = assess_module_return_risk(
+            _report(issues=[issue("FAR_POWER_GND_VIA")], ic_gnd_via_mm=4.0), _table())
+        self.assertEqual(r.verdict, "B")
+        # Far cap via via aggregate related_caps (worst cap is other half).
+        r = assess_module_return_risk(
+            _report(issues=[issue("FAR_CAP_GND_VIA", "both", ["C1", "C2"])]), _table())
+        self.assertEqual((r.input_half.verdict, r.output_half.verdict), ("B", "B"))
+        # Title rename does not change structured attribution; one half broken.
+        r = assess_module_return_risk(
+            _report(issues=[issue("RETURN_PATH_SPLIT", "output", ["C2"],
+                                  title="totally different wording")]), _table())
+        self.assertEqual(r.output_half.conclusion, "broken")
+        self.assertEqual(r.input_half.conclusion, "complete")
+        self.assertEqual(r.verdict, "A")
+        self.assertNotIn("电气安全", r.reason)

@@ -34,7 +34,7 @@ IC GND coverage, IC GND via) are all good; overall ``"C"`` when no half
 is broken but a half (or the reference plane) cannot be judged; overall
 ``"B"`` otherwise. The assessment does not measure impedance, loop area
 or inductance, and does not re-derive the M5 checks -- it reads their
-results, attributing per-half corridor issues by their titles.
+results, attributing per-half corridor issues by structured half/related_caps fields (titles are display-only).
 """
 
 from __future__ import annotations
@@ -116,19 +116,27 @@ def _reference_dielectric(
     return None
 
 
-def _split_issue_for(issues: list[GroundIssue], label: str) -> GroundIssue | None:
-    """A corridor-split/broken issue attributed to one half (by title)."""
+def _half_matches(issue: GroundIssue, name: str, label: str) -> bool:
+    if issue.half:
+        return issue.half in (name, "both")
+    return label in issue.title  # legacy issues without structured half
+
+
+def _split_issue_for(issues: list[GroundIssue], name: str, label: str) -> GroundIssue | None:
+    """A corridor-split/broken issue attributed to one half (structured)."""
     for issue in issues:
-        if issue.code == "RETURN_PATH_BROKEN":
-            return issue  # no half label: breaks the loop at the cap side
-        if issue.code == "RETURN_PATH_SPLIT" and label in issue.title:
+        if issue.code == "RETURN_PATH_BROKEN" and _half_matches(issue, name, label) or (
+            issue.code == "RETURN_PATH_BROKEN" and not issue.half
+        ):
+            return issue
+        if issue.code == "RETURN_PATH_SPLIT" and _half_matches(issue, name, label):
             return issue
     return None
 
 
-def _long_loop_issue_for(issues: list[GroundIssue], label: str) -> GroundIssue | None:
+def _long_loop_issue_for(issues: list[GroundIssue], name: str, label: str) -> GroundIssue | None:
     for issue in issues:
-        if issue.code == "LONG_GND_RETURN_LOOP" and label in issue.title:
+        if issue.code == "LONG_GND_RETURN_LOOP" and _half_matches(issue, name, label):
             return issue
     return None
 
@@ -136,7 +144,9 @@ def _long_loop_issue_for(issues: list[GroundIssue], label: str) -> GroundIssue |
 def _far_cap_on(issues: list[GroundIssue], caps: list[str]) -> GroundIssue | None:
     """A FAR_CAP_GND_VIA issue whose worst cap belongs to `caps`."""
     for issue in issues:
-        if issue.code == "FAR_CAP_GND_VIA" and issue.designator in caps:
+        if issue.code == "FAR_CAP_GND_VIA" and (
+            set(issue.related_caps) & set(caps) or issue.designator in caps
+        ):
             return issue
     return None
 
@@ -173,7 +183,7 @@ def _assess_half(
             "established (no GND pad pair)",
             "unknown",
         )
-    split = _split_issue_for(issues, label)
+    split = _split_issue_for(issues, name, label)
     if split is not None:
         return HalfVerdict(
             "A",
@@ -181,7 +191,7 @@ def _assess_half(
             "broken",
         )
     risks: list[str] = list(extra_b)
-    long_loop = _long_loop_issue_for(issues, label)
+    long_loop = _long_loop_issue_for(issues, name, label)
     if long_loop is not None:
         risks.append(f"return distance {corridor_mm:.1f} mm is long ({long_loop.detail})")
     far_cap = _far_cap_on(issues, caps)
@@ -323,6 +333,10 @@ def assess_module_return_risk(
         and ref_role == "GROUND_PLANE"
         and not has_coverage_issue
         and report.ic_gnd_via_mm is not None
+        and not any(issue.code in (
+            "FAR_POWER_GND_VIA", "MISSING_POWER_GND_VIA", "FAR_CAP_GND_VIA",
+            "LONG_GND_RETURN_LOOP", "RETURN_PATH_SPLIT", "RETURN_PATH_BROKEN",
+        ) for issue in report.issues)
     )
     if shared_ok:
         return ReturnRiskAssessment(
