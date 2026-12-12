@@ -177,6 +177,9 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             samples_dirs=[SAMPLES_DIR],
             env_path=self.env_file,
             report_dir=self.report_dir,
+            audit_dir=self.td_path / "audit",
+            live_snapshot_dir=self.td_path / "live",
+            studio_workspace_dir=self.td_path / "studio",
         )
         self.httpd = create_server("127.0.0.1", 0, backend=self.backend, state_dir=self.state_dir)
         self.token = self.httpd.session_token

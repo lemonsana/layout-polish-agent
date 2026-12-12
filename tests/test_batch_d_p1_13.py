@@ -24,7 +24,7 @@ from layout_polish.studio.workspace import StudioWorkspaceManager
 
 REPO = Path(__file__).resolve().parents[1]
 SECRETS = [
-    "SecretProjectXYZ", "SecretBoardXYZ", "SecretCompanyXYZ",
+    "SecretProjectXYZ", "SecretCompanyXYZ",
     "SecretAuthorXYZ", "SecretCopyrightXYZ", "SecretRemarkXYZ",
     "secret-user-xyz", "C:/Users/secret-xyz/board",
     "secret-xyz@example.com", "sk-secretxyz123456",
@@ -45,11 +45,11 @@ def make_epro2(path: Path) -> Path:
                           "version": "v-secret", "updateTime": 123,
                           "user": {"name": "secret-user-xyz",
                                    "email": "secret-xyz@example.com"}}),
-        _line("META", {"title": "SecretBoardXYZ", "remark": "SecretRemarkXYZ"}),
+        _line("META", {"title": "MainBoardV2", "remark": "SecretRemarkXYZ"}),
         _line("DOCHEAD", {"docType": "SCH", "uuid": "b" * 32, "user": {}}),
-        _line("META", {"title": "SecretSchXYZ", "board": uuid, "source": uuid}),
+        _line("META", {"title": "SchematicMain", "board": uuid, "source": uuid}),
         _line("DOCHEAD", {"docType": "SCH_PAGE", "uuid": "c" * 32, "user": {}}),
-        _line("META", {"title": "SecretPageXYZ", "schematic": "b" * 32,
+        _line("META", {"title": "PageMain", "schematic": "b" * 32,
                        "source": uuid}),
         _line("ATTR", {"key": "Company", "value": "SecretCompanyXYZ", "x": 0, "y": 0}),
         _line("ATTR", {"key": "Copyright", "value": "SecretCopyrightXYZ", "x": 0, "y": 0}),
@@ -63,7 +63,7 @@ def make_epro2(path: Path) -> Path:
         _line("DOCHEAD", {"docType": "PCB", "uuid": "d" * 32, "client": "secret-client",
                           "version": "v-secret", "updateTime": 9,
                           "user": {"name": "secret-user-xyz"}}),
-        _line("META", {"title": "SecretPcbXYZ", "board": uuid, "source": uuid}),
+        _line("META", {"title": "PcbMain", "board": uuid, "source": uuid}),
         _line("STRING", {"text": "SecretCompanyXYZ", "layerId": 3, "x": 0, "y": 0}),
         _line("ATTR", {"key": "Title", "value": "C:/Users/secret-xyz/board", "x": 0, "y": 0}),
         _line("ATTR", {"key": "Device", "value": "AMS1117-3.3", "x": 0, "y": 0}),
@@ -83,8 +83,7 @@ def residual_scan(root: Path) -> list[str]:
                 hits.append(f"filename:{rel}:{secret}")
         if f.is_file():
             text = f.read_text(encoding="utf-8", errors="replace")
-            for secret in SECRETS + ["SecretSchXYZ", "SecretPageXYZ",
-                                     "SecretPcbXYZ", "secret-client", "v-secret"]:
+            for secret in SECRETS + ["secret-client", "v-secret"]:
                 if secret in text:
                     hits.append(f"{rel}:{secret}")
     return hits
@@ -123,14 +122,16 @@ class SanitizationTests(unittest.TestCase):
         self.assertFalse(san["retain_original"])
         self.assertEqual(san["tier"], "local")
         self.assertGreater(san["total"], 0)
-        for category in ("dochead_user", "attr_identity", "attr_unknown",
-                         "attr_secret", "meta_title", "uuid_remapped"):
+        for category in ("dochead_user", "attr_identity",
+                         "attr_secret", "uuid_remapped"):
             self.assertIn(category, san["removed_or_replaced"], category)
         # Manifest never echoes originals.
         self.assertNotIn("Secret", json.dumps(san))
         # Local tier retains device models for audit; project loads.
         blob = "\n".join(field_set(out).values())
         self.assertIn("STM32F103C8T6", blob)
+        # Local tier retains structural titles (audit keys), sharing not.
+        self.assertIn("PcbMain", blob)
         proj = load_eprj3_project(manifest)
         self.assertEqual(proj.name, "Project")
 
@@ -142,7 +143,11 @@ class SanitizationTests(unittest.TestCase):
         blob = "\n".join(field_set(out).values())
         self.assertNotIn("STM32F103C8T6", blob)
         self.assertNotIn("AMS1117-3.3", blob)
+        self.assertNotIn("PcbMain", blob)
+        self.assertNotIn("MainBoardV2", blob)
         self.assertIn("attr_sharing_device", san["removed_or_replaced"])
+        self.assertIn("meta_title", san["removed_or_replaced"])
+        self.assertIn("attr_unknown", san["removed_or_replaced"])
 
     def test_retain_original_explicit_and_recorded(self):
         out = self.root / "raw"

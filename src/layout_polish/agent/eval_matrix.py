@@ -332,6 +332,7 @@ def run_multi_model_eval(
     egress_confirmation_ids: Any = None,
     audit_log: Any = None,
     egress_entrypoint: str = "eval",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Run the T6 multi-vendor evaluation suite and optionally persist Markdown + JSON logs."""
     load_local_env()
@@ -363,7 +364,8 @@ def run_multi_model_eval(
             decision = authorize_egress(
                 manifest, explicit=bool(allow_cloud_egress),
                 confirmation_ids=egress_confirmation_ids,
-                entrypoint=egress_entrypoint, audit_log=audit_log)
+                entrypoint=egress_entrypoint, audit_log=audit_log,
+                consent_store=consent_store)
             egress_manifests.append(manifest)
             if not decision["allowed"]:
                 vendor_reports.append({

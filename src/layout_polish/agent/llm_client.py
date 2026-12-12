@@ -603,6 +603,7 @@ def test_endpoint(
     egress_confirmation_ids: Any = None,
     audit_log: Any = None,
     entrypoint: str = "service",
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """Run a lightweight connectivity ping against ``endpoint``.
 
@@ -624,7 +625,8 @@ def test_endpoint(
         decision = authorize_egress(
             manifest, explicit=allow_cloud_egress,
             confirmation_ids=egress_confirmation_ids,
-            entrypoint=entrypoint, audit_log=audit_log)
+            entrypoint=entrypoint, audit_log=audit_log,
+            consent_store=consent_store)
         if not decision["allowed"]:
             raise EgressConfirmationRequired(manifest)
         endpoint = authorized_endpoint(endpoint, decision)

@@ -180,6 +180,11 @@ class BridgeBackend:
             self.audit_log = AuditLog(Path(live_snapshot_dir) / "audit")
         else:
             self.audit_log = AuditLog()
+        # Consent store lives beside the audit log so isolated
+        # backends (tests, alternate workspaces) never share grants
+        # with the user's real store.
+        self.consent_store = ConsentStore(
+            self.audit_log.base_dir.parent / "egress_consents.json")
         load_local_env(self.env_path)
         # One-time migration on bridge startup: snapshots pushed before
         # the dedupe fix share (project, pcb, content) and collapse to
@@ -765,7 +770,8 @@ class BridgeBackend:
         try:
             return test_endpoint(
                 ep, egress_confirmation_ids=self._egress_ids(egress_confirmation_ids),
-                audit_log=self.audit_log, entrypoint="bridge")
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
         except EgressConfirmationRequired as exc:
             return self._egress_required_result([exc.manifest], "test-model")
 
@@ -948,6 +954,7 @@ class BridgeBackend:
             egress_confirmation_ids=confirm_ids,
             audit_log=self.audit_log,
             egress_entrypoint="bridge",
+            consent_store=self.consent_store,
         )
         return {
             "ok": True,
@@ -1013,7 +1020,7 @@ class BridgeBackend:
             return False
         if str(manifest.get("manifest_id") or "") in set(confirm_ids):
             return False
-        return not ConsentStore().is_granted(manifest)
+        return not self.consent_store.is_granted(manifest)
 
     def _egress_required_result(self, manifests: list[dict[str, Any]],
                                 command: str) -> dict[str, Any]:
@@ -1126,6 +1133,7 @@ class BridgeBackend:
             opts.setdefault("egress_confirmation_ids", confirm_ids)
             opts.setdefault("audit_log", self.audit_log)
             opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             return services.build_audit_report(target_project, vendor=_pre_vendor or RULES_MODEL_ID, **opts)  # type: ignore[arg-type]
 
         if command == "validate":
@@ -1162,7 +1170,8 @@ class BridgeBackend:
                 ep, egress_info = services._egress_gate(
                     ep, purpose="advise", pcbs=pcbs,
                     egress_confirmation_ids=confirm_ids,
-                    audit_log=self.audit_log, entrypoint="bridge")
+                    audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
                 if egress_info.get("notice"):
                     extra_notices.append(str(egress_info["notice"]))
             advice = generate_focused_advice(boards[0], focus, endpoint=ep)
@@ -1176,6 +1185,7 @@ class BridgeBackend:
             opts.setdefault("egress_confirmation_ids", confirm_ids)
             opts.setdefault("audit_log", self.audit_log)
             opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             out_opt = opts.pop("out", None)
             compare_opt = opts.pop("compare_after", None)
             open_browser = bool(opts.pop("open_browser", False))
@@ -1238,6 +1248,7 @@ class BridgeBackend:
             vendor = _pre_vendor or RULES_MODEL_ID
             opts.setdefault("egress_confirmation_ids", confirm_ids)
             opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             if effective_disk_dry:
                 return services.run_pin_labels(target_project, vendor=vendor, lceda_bin=bin_, dry_run=True, **opts)  # type: ignore[arg-type]
             with self._write_lock:
@@ -1581,7 +1592,8 @@ class BridgeBackend:
                 endpoint, purpose="advise",
                 pcbs=pcbs if pcbs is not None else (self._project_pcbs(target) or []),
                 egress_confirmation_ids=confirm_ids,
-                audit_log=self.audit_log, entrypoint="bridge")
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
             if egress_info.get("notice"):
                 notices.append(str(egress_info["notice"]))
 
@@ -1651,7 +1663,8 @@ class BridgeBackend:
                     counts={"messages": 1, "characters": len(message)})
                 decision = authorize_egress(
                     manifest, confirmation_ids=confirm_ids,
-                    entrypoint="bridge", audit_log=self.audit_log)
+                    entrypoint="bridge", audit_log=self.audit_log,
+                    consent_store=self.consent_store)
                 if not decision["allowed"]:
                     result = self._egress_required_result([manifest], "chat")
                     return {**result, "command": None, "project": resolved_proj,
@@ -1754,7 +1767,8 @@ class BridgeBackend:
             endpoint, egress_info = services._egress_gate(
                 endpoint, purpose="audit_semantics", pcbs=proj.pcbs,
                 egress_confirmation_ids=self._egress_ids(egress_confirmation_ids),
-                audit_log=self.audit_log, entrypoint="bridge")
+                audit_log=self.audit_log, entrypoint="bridge",
+                consent_store=self.consent_store)
             if egress_info.get("notice"):
                 v_notices.append(str(egress_info["notice"]))
 

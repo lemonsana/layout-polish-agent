@@ -72,7 +72,7 @@ class _Sanitizer:
         self.counts[category] = self.counts.get(category, 0) + n
 
     def collect(self, value: Any) -> None:
-        if isinstance(value, str) and len(value.strip()) >= 3:
+        if isinstance(value, str) and len(value.strip()) >= 5:
             self.sensitive_values.add(value.strip())
         elif isinstance(value, dict):
             for v in value.values():
@@ -314,7 +314,9 @@ def _transform_block_lines(
                         san.bump("attr_secret")
                         modified = True
                     elif low in _IDENTITY_ATTR_KEYS or _FILENAME_ID_RE.search(val):
-                        san.collect(val)
+                        if not (san.tier == "local" and low in (
+                                "@board name", "@page name", "@schematic name")):
+                            san.collect(val)
                         inner["value"] = (_GENERIC_PROJECT if low in (
                             "title", "project", "projectname", "@project name")
                             else "")
@@ -324,8 +326,11 @@ def _transform_block_lines(
                         inner["value"] = ""
                         san.bump("attr_sharing_device")
                         modified = True
-                    elif low not in _RETAIN_ATTR_KEYS_LOCAL:
-                        # Fail closed: unproven field does not leave.
+                    elif san.tier == "sharing" and low not in _RETAIN_ATTR_KEYS_LOCAL:
+                        # Sharing tier fails closed: unproven field does
+                        # not leave.  Local tier retains unknown ATTR
+                        # (audit conclusions depend on fields we have not
+                        # catalogued) unless secret/path/contact-like.
                         san.collect(val)
                         inner["value"] = ""
                         san.bump("attr_unknown")
@@ -484,9 +489,13 @@ def unpack_epro2_with_manifest(
                     "PCB": "PCB", "PANEL": "Panel"}
         for b in blocks:
             if b.doc_type in prefixes:
-                sanitizer.collect(b.meta.get("title"))
-                counters[b.doc_type] = counters.get(b.doc_type, 0) + 1
-                generic_titles[id(b)] = f"{prefixes[b.doc_type]}{counters[b.doc_type]}"
+                # Local tier retains structural board/schematic titles
+                # (audit conclusions are keyed by them; they are not
+                # personal identity).  Sharing tier genericizes them.
+                if sanitize_tier == "sharing":
+                    sanitizer.collect(b.meta.get("title"))
+                    counters[b.doc_type] = counters.get(b.doc_type, 0) + 1
+                    generic_titles[id(b)] = f"{prefixes[b.doc_type]}{counters[b.doc_type]}"
             for line in b.lines:
                 if "||" not in line:
                     continue
@@ -503,16 +512,22 @@ def unpack_epro2_with_manifest(
                 elif rec == "ATTR":
                     k0 = str(inner0.get("key", "")).strip().lower()
                     if k0 in _IDENTITY_ATTR_KEYS or _SECRET_KEY_RE.search(str(inner0.get("key", ""))):
-                        sanitizer.collect(inner0.get("value"))
+                        if not (sanitize_tier == "local" and k0 in (
+                                "@board name", "@page name", "@schematic name")):
+                            sanitizer.collect(inner0.get("value"))
                 elif rec == "META":
                     for k0 in ("remark", "remarks", "comment", "company",
                                "copyright", "author", "designer", "path"):
                         sanitizer.collect(inner0.get(k0))
 
     def _title(b: DocBlock, fallback: str) -> str:
-        if sanitizer is not None:
+        if sanitizer is not None and sanitize_tier == "sharing":
             return generic_titles.get(id(b), fallback)
-        return _safe_filename(b.meta.get("title", fallback), fallback)
+        title = _safe_filename(b.meta.get("title", fallback), fallback)
+        if sanitizer is not None:
+            title, _changed = sanitizer.scrub_text(title)
+            title = _safe_filename(title, fallback)
+        return title
 
     def _uuid(value: Any) -> Any:
         if sanitizer is None:
