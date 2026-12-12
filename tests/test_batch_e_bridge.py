@@ -105,11 +105,15 @@ class TestStructuredCliErrors(unittest.TestCase):
 
 
 class TestDeadChannels(unittest.TestCase):
-    def test_invoke_code_file_removed(self) -> None:
-        self.assertFalse(hasattr(LcedaCli, "invoke_code_file"))
-        src = (ROOT / "src").rglob("*.py")
-        for path in src:
-            self.assertNotIn("invoke_code_file", path.read_text(encoding="utf-8"), str(path))
+    def test_invoke_code_file_gated_like_open_close(self) -> None:
+        # Stage 2c restored invoke_code_file for the native DRC gate, but
+        # only behind the same experimental gate as open/close: no
+        # production path reaches it by default.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(lceda_cli.EXPERIMENTAL_CLI_ENV, None)
+            self.assertEqual(
+                _cli().invoke_code_file("s1", "probe.js").error_code,
+                "EXPERIMENTAL_CLI_DISABLED")
 
     def test_open_close_disabled_by_default(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):

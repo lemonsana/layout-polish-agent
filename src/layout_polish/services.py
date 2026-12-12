@@ -27,6 +27,7 @@ from layout_polish.agent.intent import (
 )
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
+from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 from layout_polish.checkers.bom_gate import audit_bom_gate
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
@@ -49,6 +50,7 @@ from layout_polish.egress import (
 )
 from layout_polish.execution_token import canonical_hash, fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
+from layout_polish.parser.epcb2_writer import restore_snapshot
 from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
@@ -315,6 +317,11 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
         "transaction": result.get("transaction"),
         "verification_scope": result.get("verification_scope"),
         "not_verified": result.get("not_verified"),
+        "drc_gate": (
+            {k: result["drc_gate"].get(k) for k in (
+                "available", "status", "passed", "rolled_back",
+                "before_count", "after_count", "new_count")}
+            if isinstance(result.get("drc_gate"), dict) else None),
         "reconcile_required": final_status == "STATE_UNKNOWN",
         "status": final_status,
         "ok": bool(result.get("ok", True)) and not result.get("error_code"),
@@ -367,6 +374,187 @@ def _audit_preview(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[s
         "project_fingerprint": ctx["fingerprint"],
         "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
     }
+    return result
+
+
+
+def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") -> dict[str, Any]:
+    """Compute CI gate summary and standardized exit code (0=pass, 1=blocked)."""
+    mode = (fail_on or "none").strip().lower()
+    if mode not in ("none", "error", "warn"):
+        raise ValueError(f"无效的 --fail-on 级别：{fail_on}（可选：none, error, warn）")
+
+    totals = {
+        "M1": {"error": 0, "warn": 0},
+        "M2": {"error": 0, "warn": 0},
+        "M3": {"error": 0, "warn": 0},
+        "M4": {"error": 0, "warn": 0},
+        "M5": {"error": 0, "warn": 0},
+    }
+    for board in report.get("boards", []) or []:
+        if not isinstance(board, dict):
+            continue
+        m1 = board.get("M1_silkscreen_audit") or {}
+        totals["M1"]["error"] += int(m1.get("pad_overlap_count", 0)) + int(m1.get("out_of_board_count", 0))
+        totals["M1"]["warn"] += (
+            int(m1.get("silk_overlap_count", 0))
+            + int(m1.get("non_standard_angle_count", 0))
+            + int(m1.get("undersized_text_count", 0))
+        )
+
+        m2 = board.get("M2_right_acute_angles") or {}
+        totals["M2"]["error"] += int(m2.get("acute_count", 0))
+        totals["M2"]["warn"] += int(m2.get("right_angle_count", 0))
+
+        m3 = board.get("M3_decoupling_audit") or {}
+        counts_by_type = m3.get("counts_by_type") or {}
+        err_types = {"REVERSED_ORDER", "NO_CAP", "NO_CAP_FOUND", "MISSING_CAP"}
+        for s in m3.get("samples") or []:
+            if isinstance(s, dict) and str(s.get("severity", "")).upper() == "ERROR" and s.get("issue"):
+                err_types.add(str(s["issue"]))
+        m3_err = sum(int(v) for k, v in counts_by_type.items() if k in err_types)
+        m3_total = int(m3.get("issue_count", 0))
+        totals["M3"]["error"] += m3_err
+        totals["M3"]["warn"] += max(0, m3_total - m3_err)
+
+        m4 = board.get("M4_diff_pair_audit") or {}
+        pairs = m4.get("pairs")
+        if isinstance(pairs, list) and pairs:
+            totals["M4"]["error"] += sum(
+                1 for p in pairs if isinstance(p, dict) and str(p.get("status", "")).upper() == "ERROR"
+            )
+            totals["M4"]["warn"] += sum(
+                1
+                for p in pairs
+                if isinstance(p, dict)
+                and (str(p.get("status", "")).upper() == "WARN" or str(p.get("coupling_status", "")).upper() == "WARN")
+            )
+        else:
+            totals["M4"]["warn"] += int(m4.get("warn_count", 0)) + int(m4.get("coupling_warn_count", 0))
+
+        m5 = board.get("M5_ground_system") or {}
+        m5_err = int(m5.get("error_count", 0))
+        m5_issues = int(m5.get("issue_count", 0))
+        m5_warn = max(0, m5_issues - m5_err)
+        if m5_issues == 0 and m5_err == 0:
+            m5_warn += len(m5.get("warnings") or [])
+        totals["M5"]["error"] += m5_err
+        totals["M5"]["warn"] += m5_warn
+
+    total_errors = sum(v["error"] for v in totals.values())
+    total_warns = sum(v["warn"] for v in totals.values())
+    blocked = (mode == "error" and total_errors > 0) or (mode == "warn" and (total_errors + total_warns) > 0)
+    return {
+        "fail_on": mode,
+        "passed": not blocked,
+        "exit_code": 1 if blocked else 0,
+        "error_count": total_errors,
+        "warn_count": total_warns,
+        "by_module": totals,
+    }
+
+
+
+# ---- Stage 2c native DRC gate -------------------------------------------
+# Opt-in per write command (verify_drc).  Runs only inside the existing
+# token-gated, audited, leased write paths below: the token gate and
+# audit-begin happen first, the pre-write snapshot is captured on an
+# isolated temp copy, and a failing gate restores the writeback
+# snapshots (SHA-256 verified) before audit-finish records the outcome.
+# A pass upgrades exactly one verification-scope item (drc); it never
+# claims connectivity/electrical verification.
+
+def _drc_before(target, pcbs, *, verify_drc, dry_run, lceda_bin, drc_cli):
+    if not verify_drc or dry_run:
+        return None
+    return capture_drc_snapshot(
+        target, cli=drc_cli, lceda_bin=lceda_bin,
+        pcb_names=[p.title for p in pcbs if p.title] or None,
+        rebuild_pours=False)
+
+
+def _upgrade_drc_scope(result: dict[str, Any]) -> None:
+    for scope in [result.get("verification_scope")] + [
+            b.get("verification_scope") for b in result.get("boards") or []
+            if isinstance(b, dict)]:
+        if not isinstance(scope, dict):
+            continue
+        scope["levels"]["drc"] = "verified"
+        scope["verified"] = [k for k, v in scope["levels"].items() if v == "verified"]
+        scope["not_verified"] = [k for k, v in scope["levels"].items() if v != "verified"]
+        scope["note"] = (
+            "原生 DRC 门禁已验证写回未新增违例；连通性/电气功能未经验证，"
+            "不得作为投板签核")
+    result["not_verified"] = result["verification_scope"]["not_verified"]
+    for b in result.get("boards") or []:
+        if isinstance(b, dict) and isinstance(b.get("verification_scope"), dict):
+            b["not_verified"] = b["verification_scope"]["not_verified"]
+
+
+def _apply_drc_gate(result, target, pcbs, *, verify_drc, dry_run, before,
+                    lceda_bin, drc_cli):
+    """Attach scope, run the DRC gate, roll back on failure. Returns result."""
+    if not verify_drc:
+        return attach_scope(result)
+    if dry_run:
+        gate = {
+            "available": False, "status": "DRY_RUN_SKIPPED", "passed": None,
+            "rolled_back": False, "before_count": 0, "after_count": 0,
+            "new_count": 0, "resolved_count": 0,
+            "reason": "dry-run 未改盘，跳过写回前后原生 DRC 门禁。",
+            "notices": [],
+            "verification_scope": {"drc": "not_verified",
+                                   "connectivity": "not_verified",
+                                   "electrical_function": "not_verified"},
+        }
+        result["drc_gate"] = gate
+        return attach_scope(result)
+    if before is None or not before.available:
+        result["drc_gate"] = compare_drc_snapshots(before, None).to_dict()
+        return attach_scope(result)
+    changed = [b for b in result.get("boards") or []
+               if isinstance(b, dict) and isinstance(b.get("writeback"), dict)
+               and b["writeback"].get("changed")]
+    if not changed:
+        result["drc_gate"] = compare_drc_snapshots(before, before).to_dict()
+        attach_scope(result)
+        if result["drc_gate"]["passed"]:
+            _upgrade_drc_scope(result)
+        return result
+    need_rebuild = any(
+        bool(b["writeback"].get("rebuild_pour_recommended"))
+        or bool(b.get("rebuild_pour_required")) for b in changed)
+    after = capture_drc_snapshot(
+        target, cli=drc_cli, lceda_bin=lceda_bin,
+        pcb_names=[p.title for p in pcbs if p.title] or None,
+        rebuild_pours=need_rebuild)
+    gate = compare_drc_snapshots(before, after)
+    if gate.passed is False:
+        rollback_ok = True
+        for b in changed:
+            wb = b["writeback"]
+            snap_p, pcb_p = wb.get("snapshot_path"), wb.get("pcb_path")
+            if snap_p and pcb_p:
+                try:
+                    restore_snapshot(Path(snap_p), Path(pcb_p))
+                    wb["rolled_back"] = True
+                    wb["rollback_sha256_verified"] = (
+                        file_sha256(pcb_p) == file_sha256(snap_p))
+                    rollback_ok = rollback_ok and wb["rollback_sha256_verified"]
+                except OSError as exc:
+                    wb["rolled_back"] = False
+                    wb["rollback_error"] = str(exc)
+                    rollback_ok = False
+        gate.rolled_back = rollback_ok
+        result["ok"] = False
+        result["error_code"] = ("DRC_GATE_FAILED" if rollback_ok
+                                else "DRC_ROLLBACK_FAILED")
+        if not rollback_ok:
+            result["transaction_status"] = "STATE_UNKNOWN"
+    result["drc_gate"] = gate.to_dict()
+    attach_scope(result)
+    if gate.passed:
+        _upgrade_drc_scope(result)
     return result
 
 
@@ -761,6 +949,7 @@ def run_pin_labels(
         raise ValueError(f"未知模型厂商：{vendor}")
     dry_run = bool(opts.pop("dry_run", False))
     _tok = opts.pop("execution_token", None)
+    _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
     _allow_egress = bool(opts.pop("allow_cloud_egress", False))
@@ -789,6 +978,9 @@ def run_pin_labels(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _verify_drc = bool(opts.pop("verify_drc", False))
+    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -817,8 +1009,13 @@ def run_pin_labels(
         "boards": reports,
     }
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
+        return _audit_preview(_actx, _attach_execution_token(
+            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                            dry_run=dry_run, before=_drc_before_snap,
+                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
+        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
 
 
 def run_silkscreen(
@@ -835,6 +1032,7 @@ def run_silkscreen(
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     _tok = opts.pop("execution_token", None)
+    _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
     _audit = _pop_audit_opts(opts)
@@ -852,11 +1050,19 @@ def run_silkscreen(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _verify_drc = bool(opts.pop("verify_drc", False))
+    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
     reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
+        return _audit_preview(_actx, _attach_execution_token(
+            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                            dry_run=dry_run, before=_drc_before_snap,
+                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
+        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
 
 
 def run_chamfer(
@@ -873,6 +1079,7 @@ def run_chamfer(
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     _tok = opts.pop("execution_token", None)
+    _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
     _audit = _pop_audit_opts(opts)
@@ -890,11 +1097,19 @@ def run_chamfer(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _verify_drc = bool(opts.pop("verify_drc", False))
+    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
     reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
+        return _audit_preview(_actx, _attach_execution_token(
+            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                            dry_run=dry_run, before=_drc_before_snap,
+                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
+        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
 
 
 def run_gnd_vias(
@@ -911,6 +1126,7 @@ def run_gnd_vias(
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
     dry_run = bool(opts.pop("dry_run", False))
     _tok = opts.pop("execution_token", None)
+    _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
     opts.pop("allow_unvalidated_write", None)
     _audit = _pop_audit_opts(opts)
@@ -928,6 +1144,9 @@ def run_gnd_vias(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _verify_drc = bool(opts.pop("verify_drc", False))
+    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
     reports = []
     for pcb in pcbs:
         board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
@@ -944,8 +1163,13 @@ def run_gnd_vias(
         reports.append(rep)
     result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
     if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(attach_scope(result), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, attach_scope(result)))
+        return _audit_preview(_actx, _attach_execution_token(
+            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                            dry_run=dry_run, before=_drc_before_snap,
+                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
+        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
 
 
 def list_findings(
@@ -1534,7 +1758,7 @@ def run_selective_fix(
         validator_available = False
         if validate_requested:
             try:
-                from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
+                from layout_polish.bridge.lceda_cli import LcedaCli
 
                 LcedaCli(executable=lceda_bin)  # raises when missing
                 validator_available = True

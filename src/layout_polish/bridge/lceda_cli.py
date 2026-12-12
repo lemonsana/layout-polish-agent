@@ -533,6 +533,28 @@ class LcedaCli:
             args.append("--destroy")
         return self._run(args)
 
+    def invoke_code_file(
+        self,
+        session_id: str,
+        code_file: str | Path,
+        args_obj: dict[str, Any] | None = None,
+        ext_uuid: str = "eda",
+        timeout_ms: int = 60000,
+    ) -> CliResult:
+        # Restored for the native DRC gate (Stage 2c); same experimental
+        # gate as open/close -- no production path reaches it by default.
+        gate = self._experimental_gate("invoke")
+        if gate is not None:
+            return gate
+        cmd = [
+            "invoke", "--session", session_id, "--ext-uuid", ext_uuid,
+            "--code-file", str(Path(code_file).resolve()),
+            "--timeout", str(timeout_ms),
+        ]
+        if args_obj is not None:
+            cmd.extend(["--args", json.dumps(args_obj, ensure_ascii=False)])
+        return self._run(cmd, timeout=max(self.timeout, timeout_ms // 1000 + 10))
+
     def validate_format(self, file_path: str | Path, lenient: bool = True, max_problems: int = 20) -> CliResult:
         p = str(Path(file_path).resolve()).replace("\\", "/")
         args = ["format", "validate", "--file", p, "--max-problems", str(max_problems)]

@@ -58,6 +58,14 @@ def _audit_kwargs() -> dict[str, Any]:
     return {"audit_log": AuditLog(), "audit_entrypoint": "cli"}
 
 
+def _add_verify_drc_arg(parser: Any) -> None:
+    parser.add_argument(
+        "--verify-drc", action="store_true",
+        help="写回前后在隔离临时副本跑嘉立创原生 DRC（PCB_Drc.checkDetailed），"
+             "新增违例则回滚并退出 1；仅证明未新增 DRC 违例，不证明电气功能。"
+             "实机通道需 LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1，未就绪时诚实降级 OFFLINE_SKIPPED")
+
+
 def _add_allow_cloud_egress_arg(parser: Any) -> None:
     parser.add_argument(
         "--allow-cloud-egress", action="store_true",
@@ -225,12 +233,25 @@ def cmd_audit(args: argparse.Namespace) -> int:
             audit_log=AuditLog(),
             egress_entrypoint="cli",
         )
-    except ValueError as exc:
-        known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
-        _emit({"ok": False, "error": f"{exc}（可选：rules, {known}）"})
-        return 1
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
+               "error": str(exc)}, args.out)
+        return 2
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        msg = str(exc)
+        if "未知模型厂商" in msg or "LLM_" in msg or "环境变量" in msg:
+            known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
+            _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
+                   "error": f"{msg}（可选：rules, {known}）"}, args.out)
+            return 2
+        _emit({"ok": False, "exit_code": 3, "error_type": "PARSE_FAILURE",
+               "error": f"工程解析失败：{msg}"}, args.out)
+        return 3
+    ci_gate = services.evaluate_audit_exit_status(
+        report, fail_on=getattr(args, "fail_on", "none") or "none")
+    report["ci_gate"] = ci_gate
     _emit(report, args.out)
-    return 0
+    return int(ci_gate["exit_code"])
 
 
 def cmd_findings(args: argparse.Namespace) -> int:
@@ -536,6 +557,7 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
             include_acute=not args.right_angle_only,
             dry_run=args.dry_run,
             validate=not args.no_validate,
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -544,6 +566,8 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 1 if payload.get("error_code") else 0
 
 
@@ -561,6 +585,7 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
             include_power_modules=not args.caps_only,
             dry_run=args.dry_run,
             validate=not args.no_validate,
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -569,6 +594,8 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 1 if payload.get("error_code") else 0
 
 
@@ -591,6 +618,7 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
             repack_all=args.repack_all,
             dry_run=args.dry_run,
             validate=not args.no_validate,
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -599,6 +627,8 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 1 if payload.get("error_code") else 0
 
 
@@ -623,6 +653,7 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             dry_run=args.dry_run,
             validate=not args.no_validate,
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -635,6 +666,8 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
     except Epcb2ValidationError as exc:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
+        return 1
     return 1 if payload.get("error_code") else 0
 
 
@@ -973,6 +1006,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--vendor", default="rules", help="M4/M5 语义推理模式（默认 rules 离线原理图规则；传 llm 使用 .env 中的 OpenAI 兼容配置）")
     _add_allow_cloud_egress_arg(p_aud)
     p_aud.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
+    p_aud.add_argument("--fail-on", choices=["none", "error", "warn"], default="none",
+                       help="CI 门禁：error/warn 级发现存在时退出 1（默认 none 恒退出 0）；参数/环境错误退出 2，解析失败退出 3")
     _add_constraint_sheets_arg(p_aud)
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
@@ -1122,6 +1157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--right-angle-only", action="store_true", help="仅修复直角拐点（82°..95°），跳过锐角")
     p_ch.add_argument("--dry-run", action="store_true", help="仅预演分析并输出前后对比，不修改磁盘文件")
     p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_verify_drc_arg(p_ch)
     _add_execution_token_arg(p_ch)
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
@@ -1138,6 +1174,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gv.add_argument("--caps-only", action="store_true", help="仅处理 M3 去耦电容，跳过 M5 电源模块芯片地脚")
     p_gv.add_argument("--dry-run", action="store_true", help="仅预演计算并输出前后对比，不修改磁盘文件")
     p_gv.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_verify_drc_arg(p_gv)
     _add_execution_token_arg(p_gv)
     p_gv.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_gv.add_argument("--out", default=None, help="将 JSON 补孔报告保存到文件")
@@ -1158,6 +1195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--seed", type=int, default=42, help="模拟退火确定性随机种子（默认 42）")
     p_sk.add_argument("--dry-run", action="store_true", help="仅预演求解并输出前后对比，不修改磁盘文件")
     p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_verify_drc_arg(p_sk)
     _add_execution_token_arg(p_sk)
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
@@ -1178,6 +1216,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
     p_pl.add_argument("--dry-run", action="store_true", help="仅预演语义推理与无碰撞选位，不修改磁盘文件")
     p_pl.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
+    _add_verify_drc_arg(p_pl)
     _add_execution_token_arg(p_pl)
     p_pl.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_pl.add_argument("--out", default=None, help="将 JSON 标脚报告保存到文件")

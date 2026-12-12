@@ -382,3 +382,13 @@
   M4 差分对四板不变。减少项均为电源轨/反焊盘误报，未见真信号跨分割被吞（槽缝单测护栏）。
 - 测试：`tests/test_official_boards_and_ablation.py` 适配版 8 项（删 eprj3_example 入仓断言与 llm_client 硬化测试，新增逻辑门/负载开关与 VBUS 轨两项）。
 - 钉住数字更新（同批）：林海主控 findings 76→68、电源板 12→10、电源板 m5_issues 7→5、USB 跨分割 70→51；均为上述误报消除，测试注释已标注来源，非放宽检查。
+
+## 分支集成 Stage 2(c)（2026-12-12 · 原生 DRC 门禁 + CI 退出码，本地提交未推送）
+
+- Stage 2(b) 验证：`660042f` 全量 834 测试 OK（skipped=17），三 gate 过（首跑 4 项钉住数字失败已按误报消除更新并 amend 重跑全绿）。
+- `bridge/drc_gate.py`（617 行）拆为 `drc_gate.py`(354) + `drc_models.py` + `drc_probe.py`（JS 探针）。隔离临时副本执行、只关自己建的 headless session、不碰 GUI、不停/重启 lceda-pro。
+- 接入今天写回系统：`run_chamfer/run_gnd_vias/run_silkscreen/run_pin_labels` 在执行令牌门禁+审计 begin+写租约之后捕获写前 DRC 基线，写后比对；`verify_drc` 进令牌 binding（预演绑定）；失败恢复 writeback 快照并 SHA-256 校验（与现有 transaction rollback 同一快照机制，不重复造回滚），`error_code=DRC_GATE_FAILED`、回滚失败 `STATE_UNKNOWN`；审计 `execution_finished` 事件记录 drc_gate 摘要。
+- verification_scope：通过仅升级 `drc` 一项为 verified，连通性/电气功能恒 not_verified，代码/CLI/文档无「电气已验证」声称。离线/未就绪诚实 `OFFLINE_SKIPPED`（passed=null，不阻断也不冒充通过）。
+- `LcedaCli.invoke_code_file` 恢复但保留今天 experimental gate（`LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1` 才可达 open/invoke/close）；本 VM 无 lceda-pro，live DRC **pending-live**，`test_drc_and_rollback.py` 9 项 mock 测试过、1 项 live 整测 skip。
+- CLI：四写回命令 `--verify-drc`（门禁失败退出 1）；`audit --fail-on none/error/warn` + 退出码 0/1/2（参数/环境）/3（解析失败），默认行为不变。
+- 未接：selective-fix 多批次事务未接 DRC 门禁（需单独设计批次级快照语义），列为后续；MCP/Studio 未暴露 `--verify-drc`。

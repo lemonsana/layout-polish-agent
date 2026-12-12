@@ -35,3 +35,5 @@
 | 官方参考板 RA6E2（Apache-2.0，repo-only 入仓）体检数字 | 真板离线（入仓样本）+ 分支历史原生 DRC | `samples/official_ref/NOTICE.md`；哈希入 evidence manifest（`official-ref-ra6e2`）；原生 DRC 0 违例为分支机器历史记录，待实机复核；不入 wheel、不在示例板 opt-in 清单 |
 | `eprj3_example` 官方格式示例 | **未入仓·许可未核实** | 上游无 LICENSE；仅引用条目见 `samples/official_ref/NOTICE.md`，分支期数字本仓不可复现 |
 | G0 vs G2 消融 Macro-F1（G2=100%） | 样本（单模型、3 自研板、真值引擎自算） | `docs/benchmarks/ablation_g0_vs_g2.md` 口径横幅；构造必然，非独立真值准确率，不得单独作标题 |
+| 原生 DRC 门禁 `--verify-drc`（chamfer/gnd-vias/silkscreen/pin-labels） | 自动测试（mock）+ **待实机** | 隔离临时副本 `PCB_Drc.checkDetailed()` 前后比对、零新增违例、失败快照回滚+SHA-256 校验；仅升级 verification_scope 的 `drc` 一项，连通性/电气功能仍未验证；实机通道需 `LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1`，本 VM 无 lceda-pro 未实测；selective-fix 未接此门禁 |
+| audit CI 门禁 `--fail-on error/warn` 退出码 0/1/2/3 | 自动测试 | 默认 none 恒 0；2=参数/环境错误，3=解析失败 |
