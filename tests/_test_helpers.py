@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from layout_polish.bridge.lceda_cli import LcedaCli
+from layout_polish.bridge.lceda_cli import EXPERIMENTAL_CLI_ENV, LcedaCli
 
 _LIVE_CACHED: bool | None = None
 
@@ -44,3 +46,17 @@ def slow_test(obj):  # type: ignore[no-untyped-def]
         is_fast_mode(),
         "慢速 HTTP/Studio 服务测试（设置 LAYOUT_POLISH_FAST=1 时跳过）",
     )(obj)
+
+
+def verify_headless_open(case: unittest.TestCase, cli: LcedaCli, manifest: Path) -> None:
+    """Opt in only for the temporary copy's open/close live check."""
+    with mock.patch.dict(os.environ, {EXPERIMENTAL_CLI_ENV: "1"}):
+        opened = cli.open_project(manifest, headless=True)
+        session_id = opened.value.get("sessionId") if isinstance(opened.value, dict) else None
+        try:
+            case.assertTrue(opened.ok, f"Headless open failed: {opened.error}")
+            case.assertTrue(session_id, "Headless open returned no session id")
+        finally:
+            if session_id:
+                closed = cli.close_session(session_id, destroy=True)
+                case.assertTrue(closed.ok, f"Session close failed: {closed.error}")

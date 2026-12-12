@@ -62,7 +62,7 @@ def venv_smoke(wheel: Path, work: Path) -> None:
     subprocess.run([sys.executable, "-m", "venv", str(venv)],
                    check=True, capture_output=True, text=True, timeout=300)
     py = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    subprocess.run([str(py), "-m", "pip", "install", "--no-deps", "-q", str(wheel)],
+    subprocess.run([str(py), "-I", "-m", "pip", "install", "--no-index", "--no-deps", "-q", str(wheel)],
                    check=True, capture_output=True, text=True, timeout=300)
     probe = (
         "import layout_polish, pathlib\n"

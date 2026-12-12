@@ -57,6 +57,8 @@ from layout_polish.parser.eprj3_loader import (
     silkscreen_bbox_for_pose,
 )
 
+from tests._test_helpers import verify_headless_open
+
 
 def _get_live_cli() -> LcedaCli | None:
     import os
@@ -609,18 +611,6 @@ class TestSilkscreenSyntheticSolver(unittest.TestCase):
 
 
 class TestSilkscreenRealBoards(unittest.TestCase):
-    def _verify_headless_open(self, manifest_path: Path) -> None:
-        if LIVE_CLI is None:
-            return
-        open_res = LIVE_CLI.open_project(manifest_path, headless=True)
-        session_id = (open_res.value or {}).get("sessionId") if isinstance(open_res.value, dict) else None
-        try:
-            self.assertTrue(open_res.ok, f"lceda-pro open --headless failed: {open_res}")
-            self.assertIsNotNone(session_id)
-        finally:
-            if session_id:
-                LIVE_CLI.close_session(session_id, destroy=True)
-
     def test_real_stm32f405_board_zero_conflicts_and_writeback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dst = Path(td) / "stm32f405_board"
@@ -665,7 +655,7 @@ class TestSilkscreenRealBoards(unittest.TestCase):
             if LIVE_CLI is not None:
                 self.assertTrue(rep.writeback.format_ok)
                 self.assertEqual(rep.writeback.preexisting_error_count, 0)
-                self._verify_headless_open(dst / "stm32f405_board.eprj3")
+                verify_headless_open(self, LIVE_CLI, dst / "stm32f405_board.eprj3")
 
     def test_real_current_0_20ma_board_zero_conflicts_and_writeback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -705,7 +695,7 @@ class TestSilkscreenRealBoards(unittest.TestCase):
             if LIVE_CLI is not None:
                 self.assertTrue(rep.writeback.format_ok)
                 self.assertEqual(rep.writeback.preexisting_error_count, 1)
-                self._verify_headless_open(dst / "current_0_20ma_board.eprj3")
+                verify_headless_open(self, LIVE_CLI, dst / "current_0_20ma_board.eprj3")
 
     def test_real_usb_hub_board_silkscreen_via_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -755,7 +745,7 @@ class TestSilkscreenRealBoards(unittest.TestCase):
             self.assertTrue(Path(board["writeback"]["snapshot_path"]).is_file())
             if LIVE_CLI is not None:
                 self.assertTrue(board["writeback"]["format_ok"])
-                self._verify_headless_open(dst / "usb_hub_board.eprj3")
+                verify_headless_open(self, LIVE_CLI, dst / "usb_hub_board.eprj3")
 
 
 if __name__ == "__main__":

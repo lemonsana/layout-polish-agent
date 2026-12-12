@@ -46,6 +46,8 @@ from layout_polish.parser.eprj3_loader import (
     load_pcb_file,
 )
 
+from tests._test_helpers import verify_headless_open
+
 
 def _get_live_cli() -> LcedaCli | None:
     import os
@@ -523,14 +525,7 @@ class TestM2SafeChamfer(unittest.TestCase):
             self.assertTrue(Path(board["writeback"]["snapshot_path"]).is_file())
             if LIVE_CLI is not None:
                 self.assertTrue(board["writeback"]["format_ok"])
-                open_res = LIVE_CLI.open_project(dst / "usb_hub_board.eprj3", headless=True)
-                session_id = (open_res.value or {}).get("sessionId") if isinstance(open_res.value, dict) else None
-                try:
-                    self.assertTrue(open_res.ok, f"lceda-pro open failed: {open_res}")
-                    self.assertIsNotNone(session_id)
-                finally:
-                    if session_id:
-                        LIVE_CLI.close_session(session_id, destroy=True)
+                verify_headless_open(self, LIVE_CLI, dst / "usb_hub_board.eprj3")
 
     def test_poured_copper_board_edge_cutout_keepout_and_arc_avoidance(self) -> None:
         """Verify M2 spatial-indexed POURED, board-edge/cutout, REGION keepout, copper ARC & affected pours."""

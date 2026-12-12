@@ -39,7 +39,7 @@ from layout_polish.parser.eprj3_loader import (
     parse_log_documents,
 )
 from layout_polish.report.svg_renderer import render_board_svg
-from tests._test_helpers import requires_lceda
+from tests._test_helpers import requires_lceda, verify_headless_open
 from layout_polish.parser.esch2_loader import (
     SchComponent,
     SchematicModel,
@@ -778,12 +778,7 @@ class TestM1PinLabelsAndWriteback(unittest.TestCase):
 
                 # Live headless open + destroy verification on all 3 real boards
                 manifest = dst / f"{board}.eprj3"
-                open_res = cli.open_project(manifest, headless=True)
-                self.assertTrue(open_res.ok, f"Headless open failed for {board}: {open_res.error}")
-                sess_id = (open_res.value or {}).get("sessionId")
-                if sess_id:
-                    close_res = cli.close_session(sess_id, destroy=True)
-                    self.assertTrue(close_res.ok, f"Session close failed for {board}: {close_res.error}")
+                verify_headless_open(self, cli, manifest)
 
     def test_cli_audit_includes_schematic_stats_and_semantic_m4(self) -> None:
         """CLI `audit` loads `.esch2`, exposes `schematic_stats`, catches PA12/PA11, and filters IN+/IN-."""
