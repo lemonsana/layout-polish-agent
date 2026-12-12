@@ -46,6 +46,7 @@ from layout_polish.checkers.constraint_sheet import (
     parse_inductance_uH,
     parse_resistance_ohm,
 )
+from layout_polish.finding_contract import alert_counts, semantic_fields
 from layout_polish.parser.eprj3_loader import PcbModel
 from layout_polish.parser.esch2_loader import SchematicModel
 
@@ -111,6 +112,38 @@ class SchematicFinding:
     # Schematic sheet coordinates (10 mil units, Y-up) when known.
     x: float | None = None
     y: float | None = None
+    alert_class: str = ""
+    confidence: dict[str, Any] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
+    location: dict[str, Any] = field(default_factory=dict)
+    limitations: list[str] = field(default_factory=list)
+    requires_human_review: bool = False
+    fixable: bool = False
+
+    def __post_init__(self) -> None:
+        evidence = dict(self.evidence) or {
+            "designator": self.designator, "pin_number": self.pin_number,
+            "pin_name": self.pin_name, "net_name": self.net_name,
+            "sch_net_name": self.sch_net_name, "pcb_net_name": self.pcb_net_name,
+            "value": self.value, "source": "rules",
+        }
+        location = dict(self.location) or {
+            "designator": self.designator, "pin_number": self.pin_number,
+            "net_name": self.net_name, "x_sch_10mil": self.x, "y_sch_10mil": self.y,
+        }
+        sem = semantic_fields("SCH", self.code, severity=self.severity,
+                              evidence=evidence, location=location,
+                              alert_class=self.alert_class,
+                              confidence_level=str(self.confidence.get("level") or ""),
+                              confidence_basis=str(self.confidence.get("basis") or ""),
+                              limitations=self.limitations or None,
+                              requires_human_review=self.requires_human_review or None)
+        self.alert_class = sem["alert_class"]; self.confidence = sem["confidence"]
+        self.evidence = sem["evidence"]; self.location = sem["location"]
+        self.limitations = sem["limitations"]
+        self.requires_human_review = sem["requires_human_review"]
+        self.severity = sem["severity"]
+        self.fixable = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -123,6 +156,13 @@ class SchematicFinding:
             "pin_number": self.pin_number,
             "pin_name": self.pin_name,
             "net_name": self.net_name,
+            "alert_class": self.alert_class,
+            "confidence": dict(self.confidence),
+            "evidence": dict(self.evidence),
+            "location": dict(self.location),
+            "limitations": list(self.limitations),
+            "requires_human_review": self.requires_human_review,
+            "fixable": False,
         }
         if self.sch_net_name or self.pcb_net_name:
             out["sch_net_name"] = self.sch_net_name
@@ -160,6 +200,7 @@ class SchematicAuditReport:
             "finding_count": len(self.findings),
             "error_count": sum(1 for f in self.findings if f.severity == SEVERITY_ERROR),
             "warn_count": sum(1 for f in self.findings if f.severity == SEVERITY_WARN),
+            "alert_counts": alert_counts(self.findings),
             "findings_by_code": by_code,
             "findings": [f.to_dict() for f in self.findings],
             "stats": self.stats,
@@ -427,7 +468,12 @@ def audit_schematic(
             status=STATUS_UNMEASURED,
             exit_code=EXIT_CODES[STATUS_UNMEASURED],
             first_failure=None,
-            findings=[],
+            findings=[SchematicFinding(
+                code="SCH_UNMEASURED", severity=SEVERITY_WARN,
+                title="原理图级检查信息不足",
+                detail="未加载 .esch2 原理图，无法做原理图级检查",
+                recommendation="提供原理图后重新检查；当前结果不是通过",
+            )],
             stats={"reason": "未加载 .esch2 原理图，无法做原理图级检查"},
         )
 
@@ -457,6 +503,14 @@ def audit_schematic(
         stats.update(pin_stats)
         stats.update(net_stats)
     stats["unmeasured_checks"] = unmeasured_checks
+    for code in unmeasured_checks:
+        findings.append(SchematicFinding(
+            code="SCH_UNMEASURED", severity=SEVERITY_WARN,
+            title="原理图/PCB 对照检查信息不足",
+            detail=f"{code} 未测量：未提供 PCB 模型",
+            recommendation="提供 PCB 模型后重新检查；当前项目不是通过",
+            evidence={"unmeasured_check": code, "source": "rules"},
+        ))
 
     errors = [f for f in findings if f.severity == SEVERITY_ERROR]
     if errors:

@@ -50,6 +50,7 @@ from layout_polish.checkers.tapeout import (
     _pick_col,
     audit_tapeout,
 )
+from layout_polish.finding_contract import alert_counts, semantic_fields
 from layout_polish.parser.eprj3_loader import PcbModel
 from layout_polish.parser.esch2_loader import SchematicModel
 
@@ -78,6 +79,41 @@ class BomGateReport:
     checks: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
+    @property
+    def findings(self) -> list[dict[str, Any]]:
+        """Unified Finding-contract view of non-PASS gate checks."""
+        out: list[dict[str, Any]] = []
+        for key, check in self.checks.items():
+            status = check.get("status")
+            if status == STATUS_PASS:
+                continue
+            rule = {
+                STATUS_FAIL: "BOM_GATE_FAIL",
+                STATUS_WARN: "BOM_GATE_WARN",
+                STATUS_UNMEASURED: "BOM_GATE_UNMEASURED",
+            }.get(str(status), "BOM_GATE_UNMEASURED")
+            sem = semantic_fields(
+                "BOM", rule,
+                severity="ERROR" if status == STATUS_FAIL else "WARN",
+                evidence={"check": key, "status": status,
+                          "reason": check.get("reason", ""), "source": "rules",
+                          "details": {k: v for k, v in check.items()
+                                      if k not in {"status", "reason"}}},
+                location={"pcb_title": self.pcb_title, "check": key},
+            )
+            out.append({
+                "finding_id": f"BOM:{key}:{status}",
+                "module": "BOM", "rule": rule, "target_ids": [key],
+                "title": f"BOM 门禁 {key} {status}",
+                "detail": str(check.get("reason") or f"{key} 状态为 {status}"),
+                "severity": sem["severity"], "fixable": False,
+                "alert_class": sem["alert_class"], "confidence": sem["confidence"],
+                "evidence": sem["evidence"], "location": sem["location"],
+                "limitations": sem["limitations"],
+                "requires_human_review": sem["requires_human_review"],
+            })
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         passed = [k for k, v in self.checks.items() if v.get("status") == STATUS_PASS]
         failed = [k for k, v in self.checks.items() if v.get("status") == STATUS_FAIL]
@@ -97,6 +133,8 @@ class BomGateReport:
                 "warned": warned,
             },
             "warnings": self.warnings,
+            "alert_counts": alert_counts(self.findings),
+            "findings": self.findings,
             "checks": self.checks,
         }
 

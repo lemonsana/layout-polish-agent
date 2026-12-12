@@ -278,6 +278,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
+  const [alertClassFilter, setAlertClassFilter] = useState<"ALL" | "A" | "B" | "C" | "D">("ALL");
 
   // Optimize parameters
   const [padMarginMil, setPadMarginMil] = useState(2.0);
@@ -309,9 +310,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     return overlays.filter((o) => {
       if (activeModule !== "ALL" && o.module !== activeModule) return false;
       if (severityFilter !== "ALL" && o.severity !== severityFilter) return false;
+      if (alertClassFilter !== "ALL" && o.alert_class !== alertClassFilter) return false;
       return true;
     });
-  }, [overlays, activeModule, severityFilter]);
+  }, [overlays, activeModule, severityFilter, alertClassFilter]);
 
   const handleAddPath = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -631,6 +633,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </button>
                 ))}
               </div>
+              <div className="flex gap-1">
+                {(["ALL", "A", "B", "C", "D"] as const).map((cls) => (
+                  <button key={cls} type="button" onClick={() => setAlertClassFilter(cls)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${alertClassFilter === cls ? "bg-black/[0.09] font-medium text-zinc-950 dark:bg-white/[0.13] dark:text-white" : "text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.07]"}`}>
+                    {cls === "ALL" ? "全类" : `${cls}类`}
+                  </button>
+                ))}
+              </div>
               {activeModule !== "ALL" && (
                 <button
                   type="button"
@@ -674,7 +684,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                                 : "bg-sky-500"
                           }`}
                         />
-                        {ov.module} · {ov.severity}
+                        {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
                       </span>
                       {ov.x !== null && ov.y !== null && (
                         <span className="inline-flex items-center gap-0.5 font-mono">
@@ -689,6 +699,12 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
                       {ov.detail}
                     </div>
+                    {ov.confidence && (
+                      <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-500">
+                        证据等级 {ov.confidence.level} · {ov.confidence.basis}
+                        {ov.limitations?.length ? ` · 限制：${ov.limitations.join("；")}` : ""}
+                      </div>
+                    )}
                   </button>
                 );
               })

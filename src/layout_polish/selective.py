@@ -23,6 +23,7 @@ from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.silkscreen import audit_silkscreen
+from layout_polish.finding_contract import alert_counts, semantic_fields
 from layout_polish.parser.eprj3_loader import PcbModel
 
 # Fixable issue types / codes. Everything else is advice-only by design:
@@ -72,7 +73,50 @@ class Finding:
     constraint_type: str = ""
     fix_permission: str = ""
     alert_class: str = ""
+    confidence: dict[str, Any] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
+    location: dict[str, Any] = field(default_factory=dict)
+    limitations: list[str] = field(default_factory=list)
     requires_human_review: bool = False
+
+    def __post_init__(self) -> None:
+        evidence = dict(self.evidence)
+        if not evidence:
+            evidence = {
+                k: v for k, v in self.before_state.items()
+                if k not in {"locked"} and not isinstance(v, (dict, list, tuple))
+            }
+        location = dict(self.location)
+        location.setdefault("pcb_title", self.pcb_title)
+        location.setdefault("target_ids", list(self.target_ids))
+        for src, dst in (("x", "x_mil"), ("y", "y_mil"), ("x_mil", "x_mil"),
+                         ("y_mil", "y_mil"), ("layer_id", "layer_id"),
+                         ("net", "net_name"), ("designator", "designator")):
+            if src in self.before_state and dst not in location:
+                location[dst] = self.before_state[src]
+        sem = semantic_fields(
+            self.module, self.rule, severity=self.severity,
+            evidence=evidence, location=location,
+            alert_class=self.alert_class,
+            confidence_level=str(self.confidence.get("level") or ""),
+            confidence_basis=str(self.confidence.get("basis") or ""),
+            source=str(self.confidence.get("source") or evidence.get("source") or "rules"),
+            limitations=self.limitations or None,
+            requires_human_review=self.requires_human_review or None,
+            constraint_type=self.constraint_type,
+        )
+        object.__setattr__(self, "alert_class", sem["alert_class"])
+        object.__setattr__(self, "confidence", sem["confidence"])
+        object.__setattr__(self, "evidence", sem["evidence"])
+        object.__setattr__(self, "location", sem["location"])
+        object.__setattr__(self, "limitations", sem["limitations"])
+        object.__setattr__(self, "requires_human_review", sem["requires_human_review"])
+        object.__setattr__(self, "severity", sem["severity"])
+        if self.alert_class == "D" and self.fixable:
+            object.__setattr__(self, "fixable", False)
+            object.__setattr__(self, "fix_command", None)
+            if not self.unfixable_reason:
+                object.__setattr__(self, "unfixable_reason", "D 类信息不足，不可自动修复")
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -88,15 +132,17 @@ class Finding:
             "fix_command": self.fix_command,
             "before_state": dict(self.before_state),
             "pcb_title": self.pcb_title,
+            "alert_class": self.alert_class,
+            "confidence": dict(self.confidence),
+            "evidence": dict(self.evidence),
+            "location": dict(self.location),
+            "limitations": list(self.limitations),
+            "requires_human_review": self.requires_human_review,
         }
         if self.constraint_type:
             out["constraint_type"] = self.constraint_type
         if self.fix_permission:
             out["fix_permission"] = self.fix_permission
-        if self.alert_class:
-            out["alert_class"] = self.alert_class
-        if self.requires_human_review:
-            out["requires_human_review"] = True
         return out
 
 
@@ -117,6 +163,7 @@ class FindingCollection:
             "fingerprint": self.fingerprint,
             "total": len(self.findings),
             "fixable_total": sum(1 for f in self.findings if f.fixable),
+            "alert_counts": alert_counts(self.findings),
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -280,7 +327,7 @@ def collect_findings(
         if seg_b is not None:
             before["line_b"] = (seg_b.x1, seg_b.y1, seg_b.x2, seg_b.y2)
         _add(Finding(
-            finding_id=fid, module="M2", rule="RIGHT_ANGLE",
+            finding_id=fid, module="M2", rule="ACUTE_ANGLE" if issue.severity == "ACUTE" else "RIGHT_ANGLE",
             target_ids=(a, b),
             title="走线直角" if issue.severity == "RIGHT_ANGLE" else "走线锐角",
             detail=f"{issue.net_name} 在 ({issue.x:.1f}, {issue.y:.1f}) mil 处 {issue.angle_deg:.1f}°",
@@ -289,6 +336,10 @@ def collect_findings(
             unfixable_reason="T/Y 分叉拐点不可安全倒角" if issue.is_branch else "",
             fix_command=None if issue.is_branch else "chamfer",
             before_state=before, pcb_title=pcb.title,
+            evidence={"net_name": issue.net_name, "angle_deg": issue.angle_deg,
+                      "is_branch": issue.is_branch, "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x, "y_mil": issue.y, "net_name": issue.net_name},
         ))
 
     # --- M3: decoupling ---
@@ -319,6 +370,12 @@ def collect_findings(
             pcb_title=pcb.title,
             constraint_type=issue.constraint_type,
             fix_permission=issue.fix_permission,
+            evidence={"power_net": issue.power_net, "distance_mm": issue.distance_mm,
+                      "gnd_via_distance_mm": issue.gnd_via_distance_mm,
+                      "routing_path": list(issue.routing_path), "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                      "designator": issue.ic_designator, "net_name": issue.power_net},
         ))
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
@@ -329,7 +386,7 @@ def collect_findings(
             continue
         _add(Finding(
             finding_id=f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
-            module="M4", rule="SKEW_OR_COUPLING",
+            module="M4", rule="UNROUTED" if pair.status != "WARN" else "SKEW_OR_COUPLING",
             target_ids=(pair.pos_net, pair.neg_net),
             title="差分对长度不匹配" if pair.status == "WARN" else "差分对未布通",
             detail=pair.reason or f"{pair.pos_net}/{pair.neg_net} skew {pair.skew_mm:.3f} mm",
@@ -340,6 +397,15 @@ def collect_findings(
                 "skew_mm": pair.skew_mm,
             },
             pcb_title=pcb.title,
+            evidence={"protocol": pair.protocol, "pos_net": pair.pos_net,
+                      "neg_net": pair.neg_net, "pos_length_mm": pair.pos_length_mm,
+                      "neg_length_mm": pair.neg_length_mm, "skew_mm": pair.skew_mm,
+                      "threshold_mm": pair.skew_threshold_mm,
+                      "threshold_source": pair.skew_threshold_source,
+                      "semantic_source": pair.source,
+                      "source": pair.source},
+            location={"pcb_title": pcb.title, "net_name": pair.pos_net,
+                      "paired_net_name": pair.neg_net},
         ))
 
     # --- M5: ground system ---
@@ -370,6 +436,12 @@ def collect_findings(
             fix_permission=issue.fix_permission,
             alert_class=issue.alert_class,
             requires_human_review=issue.requires_human_review,
+            evidence={"category": issue.category, "recommendation": issue.recommendation,
+                      "constraint_id": issue.constraint_id,
+                      "datasheet_ref": issue.datasheet_ref, "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                      "designator": issue.designator, "net_name": issue.net_name},
         ))
     for cross in ground.split_crossings:
         _add(Finding(
@@ -381,6 +453,9 @@ def collect_findings(
             unfixable_reason="跨分割走线无自动修复器，仅建议",
             before_state={"line_id": cross.line_id, "net": cross.net_name},
             pcb_title=pcb.title,
+            evidence={"line_id": cross.line_id, "net_name": cross.net_name, "source": "rules"},
+            location={"pcb_title": pcb.title, "layer_id": getattr(cross, "layer_id", None),
+                      "x_mil": cross.x_mil, "y_mil": cross.y_mil, "net_name": cross.net_name},
         ))
     for mix in ground.domain_mixing:
         _add(Finding(
@@ -392,6 +467,9 @@ def collect_findings(
             unfixable_reason="域混排无自动修复器，仅建议",
             before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
             pcb_title=pcb.title,
+            evidence={"analog_item": mix.analog_item, "power_item": mix.power_item, "source": "rules"},
+            location={"pcb_title": pcb.title, "x_mil": getattr(mix, "x_mil", None),
+                      "y_mil": getattr(mix, "y_mil", None)},
         ))
 
     return FindingCollection(

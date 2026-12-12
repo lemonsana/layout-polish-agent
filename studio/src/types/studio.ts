@@ -161,6 +161,13 @@ export interface OverlayItem {
   designator?: string;
   layer_id?: number | null;
   auto_chamferable?: boolean;
+  alert_class?: "A" | "B" | "C" | "D";
+  confidence?: { level: string; basis: string; source: string };
+  evidence?: Record<string, unknown>;
+  location?: Record<string, unknown>;
+  limitations?: string[];
+  requires_human_review?: boolean;
+  fixable?: boolean;
 }
 
 export interface StudioGeometry {
