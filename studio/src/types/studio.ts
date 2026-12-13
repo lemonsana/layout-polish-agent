@@ -532,10 +532,11 @@ export interface VerificationScope {
 export type LiveLinkState =
   | "APPLIED_VERIFIED"
   | "APPLIED_UNVERIFIED"
+  | "ROLLBACK_VERIFIED"
   | "STATE_UNKNOWN"
   | "FAILED";
 
-export type LiveLinkKind = "apply" | "locate";
+export type LiveLinkKind = "apply" | "locate" | "reconcile";
 
 export interface LiveLinkApplyPayload {
   request_id?: string;
@@ -544,6 +545,8 @@ export interface LiveLinkApplyPayload {
   /** Must include batch_id + pcb_uuid (pcb_uuid is stamped at send time
    * when the preview payload carries an empty one). */
   canvas_ops: Record<string, unknown>;
+  canvas_ops_batches?: SelectiveBatchItem[];
+  execution_token?: string | null;
   command?: string;
   note?: string;
 }
@@ -558,6 +561,17 @@ export interface LiveLinkLocatePayload {
   note?: string;
 }
 
+export interface LiveLinkReconcilePayload {
+  request_id?: string;
+  pcb_uuid: string;
+  snapshot_id: string;
+  batch_id?: string;
+  canvas_ops?: Record<string, unknown>;
+  canvas_ops_batches?: SelectiveBatchItem[];
+  confirmed_by?: string;
+  note?: string;
+}
+
 export interface LiveLinkSubmitResponse {
   ok: boolean;
   request_id: string;
@@ -569,8 +583,29 @@ export interface LiveLinkResultDetail {
   state: LiveLinkState;
   verified?: boolean;
   error?: string;
+  reason?: string;
   counts?: Record<string, unknown>;
   batch_id?: string;
+  batch_results?: Array<Record<string, unknown>>;
+  after_snapshot_id?: string;
+  reconciled?: boolean;
+}
+
+export interface RestoreSnapshotResponse {
+  ok: boolean;
+  error?: string;
+  error_code?: string;
+  snapshot_id?: string;
+  target_pcb?: string;
+  pre_restore_backup?: string;
+  changed?: boolean;
+  warnings?: string[];
+  project?: string;
+  pcb_index?: number;
+  geometry?: StudioGeometry;
+  audit?: BoardAudit;
+  findings?: FindingCollectionResponse;
+  snapshots?: SnapshotItem[];
 }
 
 export interface LiveLinkResult {

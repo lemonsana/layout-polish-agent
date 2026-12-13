@@ -269,10 +269,12 @@ class LiveLinkStore:
         pcb_uuid: str | None = None,
         snapshot_id: str | None = None,
         canvas_ops: dict[str, Any] | None = None,
+        canvas_ops_batches: list[dict[str, Any]] | None = None,
         x: float | None = None,
         y: float | None = None,
         command: str | None = None,
         note: str | None = None,
+        confirmed_by: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue a request. Idempotent on ``request_id``: re-submitting an
@@ -285,10 +287,14 @@ class LiveLinkStore:
             pcb_uuid = pcb_uuid if pcb_uuid is not None else payload.get("pcb_uuid")
             snapshot_id = snapshot_id if snapshot_id is not None else payload.get("snapshot_id")
             canvas_ops = canvas_ops if canvas_ops is not None else payload.get("canvas_ops")
+            canvas_ops_batches = (
+                canvas_ops_batches if canvas_ops_batches is not None else payload.get("canvas_ops_batches")
+            )
             x = x if x is not None else payload.get("x")
             y = y if y is not None else payload.get("y")
             command = command if command is not None else payload.get("command")
             note = note if note is not None else payload.get("note")
+            confirmed_by = confirmed_by if confirmed_by is not None else payload.get("confirmed_by")
         rid = str(request_id or "").strip()
         if not rid:
             raise ValueError("live link 请求需要 request_id")
@@ -302,10 +308,16 @@ class LiveLinkStore:
                 "pcb_uuid": str(pcb_uuid or "").strip(),
                 "snapshot_id": str(snapshot_id or "").strip(),
                 "canvas_ops": copy.deepcopy(canvas_ops) if isinstance(canvas_ops, dict) else None,
+                "canvas_ops_batches": (
+                    copy.deepcopy(canvas_ops_batches)
+                    if isinstance(canvas_ops_batches, list)
+                    else None
+                ),
                 "x": x,
                 "y": y,
                 "command": str(command or ""),
                 "note": str(note or ""),
+                "confirmed_by": str(confirmed_by or "").strip(),
                 "status": "queued",
                 "queued_at": time.time(),
                 "expires_at": time.time() + REQUEST_TTL_S,
@@ -354,11 +366,7 @@ class LiveLinkStore:
                 if rec.get("pcb_uuid") == uuid and rec.get("status") not in ("done", "void")
             )
 
-    def poll_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
-        """Claim work for one board: queued requests plus delivered ones
-        whose ``delivered_at`` is older than ``CLAIM_TIMEOUT_S`` (the
-        previous claimer is presumed dead). Returned requests are marked
-        ``delivered`` with ``delivered_at=now``."""
+    def _poll_filtered(self, pcb_uuid: str, *, only_kinds: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
         uuid = (pcb_uuid or "").strip()
         now = time.time()
         claimed: list[dict[str, Any]] = []
@@ -373,6 +381,8 @@ class LiveLinkStore:
                 if status in ("queued", "delivered") and isinstance(expires_at, (int, float)) and now > float(expires_at):
                     rec["status"] = "void"
                     rec["void_reason"] = "expired"
+                    continue
+                if only_kinds is not None and rec.get("kind") not in only_kinds:
                     continue
                 if rec.get("kind") == "apply" and apply_claimed:
                     continue  # queued behind the applying batch
@@ -392,6 +402,17 @@ class LiveLinkStore:
             if claimed:
                 self._save_locked()
         return claimed
+
+    def poll_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
+        """Claim work for one board: queued requests plus delivered ones
+        whose ``delivered_at`` is older than ``CLAIM_TIMEOUT_S`` (the
+        previous claimer is presumed dead). Returned requests are marked
+        ``delivered`` with ``delivered_at=now``."""
+        return self._poll_filtered(pcb_uuid, only_kinds=None)
+
+    def poll_reconcile_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
+        """Claim only ``reconcile`` requests while a board is frozen."""
+        return self._poll_filtered(pcb_uuid, only_kinds=("reconcile",))
 
     def record_result(self, request_id: str, result: dict[str, Any] | None) -> dict[str, Any] | None:
         """Record a request's result and mark it ``done``. Idempotent: a

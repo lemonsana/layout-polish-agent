@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import os
 import sys
 import tempfile
+import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from layout_polish import services
-from layout_polish.parser.epcb2_writer import default_backup_dir
-from layout_polish.parser.eprj3_loader import load_eprj3_project
+from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, project_stream_key
+from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
+from layout_polish.execution_token import fingerprint_paths
+from layout_polish.parser.epcb2_writer import Epcb2Writer, default_backup_dir
+from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_with_manifest
 
 DEFAULT_STUDIO_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
@@ -227,3 +233,178 @@ class StudioWorkspaceManager:
         except OSError:
             pass
         raise FileNotFoundError(f"未找到属于当前工程的快照备份：{snapshot_ref}")
+
+    @staticmethod
+    def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _match_target_pcb_for_snapshot(project_path: str | Path, snap_path: Path) -> Path:
+        raw = Path(project_path)
+        if raw.is_file() and raw.name.lower().endswith(".epcb2"):
+            return raw.resolve()
+        proj = load_eprj3_project(raw)
+        if not proj.pcbs:
+            raise FileNotFoundError("工程中未找到可恢复的 .epcb2 文件")
+        snap_name = snap_path.name
+        matched = [
+            pcb.pcb_path
+            for pcb in proj.pcbs
+            if snap_name.startswith(f"{pcb.pcb_path.stem}_")
+            or snap_name.startswith(f"{pcb.pcb_path.stem}.epcb2")
+        ]
+        if matched:
+            matched.sort(key=lambda p: len(p.stem), reverse=True)
+            return matched[0].resolve()
+        if len(proj.pcbs) == 1:
+            return proj.pcbs[0].pcb_path.resolve()
+        raise ValueError(f"快照 {snap_name} 无法唯一匹配多板工程中的目标 PCB，已拒绝恢复")
+
+    def restore_snapshot(
+        self,
+        project_path: str | Path,
+        snapshot_ref: str,
+        *,
+        lceda_bin: str | None = None,
+        audit_log: AuditLog | None = None,
+        allow_active_session: bool = False,
+        entrypoint: str = "studio",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely restore a validated ``.epcb2.bak`` snapshot over the matching board.
+
+        Enforces:
+        1. Strict snapshot ownership inside ``project_path``.
+        2. Format & parser validation of the snapshot before touching disk.
+        3. Active JLCEDA Pro session block unless ``allow_active_session=True``.
+        4. Pre-restore secondary safety backup (``*_prerestore_*.epcb2.bak``).
+        5. Fail-closed ``AuditLog`` event with rollback if audit persistence fails.
+        """
+        snap_path = self.resolve_snapshot(project_path, snapshot_ref)
+        target_pcb_path = self._match_target_pcb_for_snapshot(project_path, snap_path)
+        if not target_pcb_path.is_file():
+            raise FileNotFoundError(f"目标板卡文件不存在：{target_pcb_path}")
+
+        try:
+            Epcb2Writer(snap_path)
+            load_pcb_file(snap_path)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error_code": "INVALID_SNAPSHOT_FORMAT",
+                "error": f"快照文件格式或内容校验失败，已终止恢复：{exc}",
+                "snapshot_id": snap_path.name,
+                "target_pcb": str(target_pcb_path),
+            }
+
+        sessions: list[dict[str, Any]] = []
+        seen_pids: set[Any] = set()
+        for probe in (target_pcb_path, Path(project_path)):
+            for sess in detect_open_eda_sessions(probe, lceda_bin=lceda_bin):
+                pid = sess.get("pid") if isinstance(sess, dict) else repr(sess)
+                if pid not in seen_pids:
+                    seen_pids.add(pid)
+                    sessions.append(sess if isinstance(sess, dict) else {"raw": str(sess)})
+        if sessions and not allow_active_session:
+            return {
+                "ok": False,
+                "error_code": "ACTIVE_EDA_SESSION",
+                "error": "检测到目标工程正在嘉立创 EDA 中打开：请先关闭当前 EDA 工程后再恢复快照，以免内存旧状态覆盖或冲突。",
+                "active_sessions": sessions,
+                "snapshot_id": snap_path.name,
+                "target_pcb": str(target_pcb_path),
+            }
+
+        before_bytes = target_pcb_path.read_bytes()
+        snap_bytes = snap_path.read_bytes()
+        sha_before = hashlib.sha256(before_bytes).hexdigest()
+        sha_after = hashlib.sha256(snap_bytes).hexdigest()
+
+        backup_dir = default_backup_dir(target_pcb_path)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safety_path = (backup_dir / f"{target_pcb_path.stem}_prerestore_{stamp}.epcb2.bak").resolve()
+        self._atomic_write_bytes(safety_path, before_bytes)
+
+        try:
+            self._atomic_write_bytes(target_pcb_path, snap_bytes)
+            load_pcb_file(target_pcb_path)
+        except Exception as exc:
+            try:
+                self._atomic_write_bytes(target_pcb_path, before_bytes)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "error_code": "RESTORE_VALIDATION_FAILED",
+                "error": f"恢复后板卡校验失败，已自动回滚：{exc}",
+                "snapshot_id": snap_path.name,
+                "pre_restore_backup": safety_path.name,
+            }
+
+        if audit_log is not None:
+            try:
+                audit_log.append(
+                    {
+                        "event_type": "snapshot_restored",
+                        "entrypoint": entrypoint,
+                        "request_id": request_id or uuid.uuid4().hex,
+                        "command": "snapshot-restore",
+                        "project_fingerprint": fingerprint_paths([target_pcb_path]),
+                        "project_stream": project_stream_key([target_pcb_path]),
+                        "snapshot_id": snap_path.name,
+                        "snapshot_sha256": sha_after,
+                        "pre_restore_backup": safety_path.name,
+                        "pre_restore_sha256": sha_before,
+                        "target_pcb": target_pcb_path.name,
+                        "file_sha256_before": sha_before,
+                        "file_sha256_after": file_sha256(target_pcb_path),
+                        "active_session_bypass": bool(sessions and allow_active_session),
+                        "status": "RESTORED_VERIFIED",
+                    }
+                )
+            except AuditLogError as exc:
+                try:
+                    self._atomic_write_bytes(target_pcb_path, before_bytes)
+                except OSError:
+                    pass
+                return {
+                    "ok": False,
+                    "error_code": "AUDIT_LOG_UNAVAILABLE",
+                    "error": f"审计日志不可写，已回滚恢复操作：{exc}",
+                    "snapshot_id": snap_path.name,
+                    "pre_restore_backup": safety_path.name,
+                }
+
+        return {
+            "ok": True,
+            "snapshot_id": snap_path.name,
+            "target_pcb": target_pcb_path.name,
+            "target_pcb_path": str(target_pcb_path),
+            "pre_restore_backup": safety_path.name,
+            "pre_restore_backup_path": str(safety_path),
+            "sha256_before": sha_before,
+            "sha256_after": sha_after,
+            "changed": sha_before != sha_after,
+            "warnings": (
+                ["已在存在打开的 EDA 会话警告下继续恢复；请在 EDA 中关闭并重新打开工程以加载磁盘内容。"]
+                if sessions
+                else []
+            ),
+        }

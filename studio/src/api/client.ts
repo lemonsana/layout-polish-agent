@@ -7,6 +7,7 @@ import type {
   GeometryBundleResponse,
   LiveLinkApplyPayload,
   LiveLinkLocatePayload,
+  LiveLinkReconcilePayload,
   LiveLinkResult,
   LiveLinkSubmitResponse,
   LivePush,
@@ -17,6 +18,7 @@ import type {
   PreviewResponse,
   ExamplesListResponse,
   ProjectEntry,
+  RestoreSnapshotResponse,
   SmtCostResponse,
   SnapshotItem,
 } from "../types/studio";
@@ -406,6 +408,43 @@ class StudioApiClient {
         request_id: payload.request_id ?? newLiveLinkRequestId(),
         ...payload,
         kind: "locate",
+      }),
+    });
+  }
+
+  async submitLiveLinkReconcile(
+    payload: LiveLinkReconcilePayload
+  ): Promise<LiveLinkSubmitResponse> {
+    return this.request("/api/live/link/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        request_id: payload.request_id ?? newLiveLinkRequestId(),
+        confirmed_by: payload.confirmed_by ?? "user",
+        ...payload,
+        kind: "reconcile",
+      }),
+    });
+  }
+
+  async getLiveState(
+    pcbUuid: string
+  ): Promise<{ ok: boolean; pcb_uuid: string; frozen: Record<string, unknown> | null }> {
+    return this.request(`/api/live/state?pcb_uuid=${encodeURIComponent(pcbUuid)}`);
+  }
+
+  async restoreSnapshot(
+    project: string,
+    snapshotId: string,
+    pcbIndex?: number | null,
+    allowActiveSession = false
+  ): Promise<RestoreSnapshotResponse> {
+    return this.request("/api/studio/snapshots/restore", {
+      method: "POST",
+      body: JSON.stringify({
+        project,
+        snapshot_id: snapshotId,
+        ...(pcbIndex != null ? { pcb_index: pcbIndex } : {}),
+        ...(allowActiveSession ? { allow_active_session: true } : {}),
       }),
     });
   }

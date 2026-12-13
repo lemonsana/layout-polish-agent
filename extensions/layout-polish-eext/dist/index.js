@@ -2532,9 +2532,200 @@ var edaEsbuildExportName = (function () {
 		}
 	}
 
+	async function liveLinkInventoryHash(obj) {
+		var text = typeof canonicalJson === "function" ? canonicalJson(obj) : JSON.stringify(obj);
+		try {
+			if (typeof crypto !== "undefined" && crypto.subtle && typeof TextEncoder !== "undefined") {
+				var buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+				return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ("00" + b.toString(16)).slice(-2); }).join("");
+			}
+		} catch (_) {}
+		var h1 = 0x811c9dc5;
+		var h2 = 0x9e3779b9;
+		for (var idx = 0; idx < text.length; idx++) {
+			var ch = text.charCodeAt(idx);
+			h1 ^= ch; h1 = Math.imul(h1, 0x01000193) >>> 0;
+			h2 ^= (ch + idx) & 0xffff; h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+		}
+		var p1 = ("00000000" + h1.toString(16)).slice(-8);
+		var p2 = ("00000000" + h2.toString(16)).slice(-8);
+		return p1 + p2 + p1 + p2;
+	}
+
 	async function postLiveLinkResult(payload) {
 		liveLinkPendingResults.push({ payload: payload, attempts: 0 });
 		await flushLiveLinkPendingResults();
+	}
+
+	async function executeLiveLinkBatches(req) {
+		var batches = req.canvas_ops_batches;
+		var totalOpsSum = 0;
+		for (var s = 0; s < batches.length; s++) {
+			var sEntry = batches[s];
+			var sOps = sEntry && sEntry.canvas_ops ? sEntry.canvas_ops : sEntry;
+			totalOpsSum += Number((sOps && sOps.total_ops) || 0);
+		}
+		if (typeof confirm === "function") {
+			var batchSummary = "Studio 请求按序分批应用到当前画布：" + (req.command || "selective-fix") +
+				"，共 " + batches.length + " 批 / " + totalOpsSum + " 项操作，遇错即止。确认执行？";
+			if (!confirm(batchSummary)) {
+				return {
+					request_id: req.request_id,
+					ok: false,
+					state: "FAILED",
+					verified: false,
+					error: "用户在插件端拒绝确认，画布未修改",
+					batch_id: (req.canvas_ops && req.canvas_ops.batch_id) || undefined
+				};
+			}
+		}
+		var batchResults = [];
+		var mergedCounts = { modified: 0, created: 0 };
+		var finalState = "APPLIED_VERIFIED";
+		var firstError = "";
+		var lastBatchId = (req.canvas_ops && req.canvas_ops.batch_id) || "";
+		for (var i = 0; i < batches.length; i++) {
+			var entry = batches[i];
+			var itemOps = entry && entry.canvas_ops ? entry.canvas_ops : entry;
+			var bid = (itemOps && itemOps.batch_id) || (entry && entry.batch_id) || "";
+			var fid = (entry && entry.finding_id) || null;
+			if (bid) lastBatchId = bid;
+			var bRes = null;
+			var bErrObj = null;
+			try {
+				bRes = await liveApplyCanvasOps(itemOps);
+			} catch (err) {
+				bErrObj = err;
+			}
+			var bState = bErrObj ? ((bErrObj && bErrObj.liveState) || "FAILED") : ((bRes && bRes.state) || "APPLIED_UNVERIFIED");
+			var bOk = !bErrObj && Boolean(bRes && bRes.state === "APPLIED_VERIFIED");
+			var bErr = bErrObj ? errMsg(bErrObj) : (bRes && bRes.error ? String(bRes.error) : "");
+			if (bRes && bRes.counts) {
+				mergedCounts.modified += Number(bRes.counts.modified || 0);
+				mergedCounts.created += Number(bRes.counts.created || 0);
+			}
+			var row = {
+				index: i,
+				batch_id: bid,
+				finding_id: fid,
+				ok: bOk,
+				state: bState,
+				verified: bOk
+			};
+			if (bErr) row.error = bErr;
+			if (bRes && bRes.counts) row.counts = bRes.counts;
+			batchResults.push(row);
+			if (!bOk) {
+				finalState = bState;
+				firstError = bErr || ("第 " + (i + 1) + " 批未通过校验（" + bState + "），已停止后续批次");
+				for (var j = i + 1; j < batches.length; j++) {
+					var restEntry = batches[j];
+					var restOps = restEntry && restEntry.canvas_ops ? restEntry.canvas_ops : restEntry;
+					batchResults.push({
+						index: j,
+						batch_id: (restOps && restOps.batch_id) || (restEntry && restEntry.batch_id) || "",
+						finding_id: (restEntry && restEntry.finding_id) || null,
+						ok: false,
+						state: "SKIPPED",
+						verified: false,
+						error: "前序批次失败或状态未知，已停止执行"
+					});
+				}
+				break;
+			}
+		}
+		var out = {
+			request_id: req.request_id,
+			ok: finalState === "APPLIED_VERIFIED",
+			state: finalState,
+			verified: finalState === "APPLIED_VERIFIED",
+			counts: mergedCounts,
+			batch_results: batchResults,
+			batch_id: lastBatchId
+		};
+		if (firstError) out.error = firstError;
+		if (req.snapshot_id) out.snapshot_id = req.snapshot_id;
+		return out;
+	}
+
+	async function executeLiveLinkReconcile(req, pcbUuid) {
+		var snap = null;
+		try {
+			var rawPayload = await liveCaptureSnapshot();
+			snap = await liveBridgeRequest("/api/live/snapshot", "POST", rawPayload);
+		} catch (err) {
+			return {
+				request_id: req.request_id,
+				ok: false,
+				state: "STATE_UNKNOWN",
+				verified: false,
+				error: "对账失败：无法抓取最新画布快照（" + errMsg(err) + "）"
+			};
+		}
+		var rawList = (Array.isArray(req.canvas_ops_batches) && req.canvas_ops_batches.length)
+			? req.canvas_ops_batches
+			: (req.canvas_ops ? [req.canvas_ops] : []);
+		if (!rawList.length) {
+			var emptyInvHash = await liveLinkInventoryHash({
+				pcb_uuid: pcbUuid,
+				snapshot_id: (snap && snap.snapshot_id) || "",
+				state: "STATE_UNKNOWN"
+			});
+			return {
+				request_id: req.request_id,
+				ok: false,
+				state: "STATE_UNKNOWN",
+				verified: false,
+				after_snapshot_id: (snap && snap.snapshot_id) || "",
+				after_fingerprint: (snap && snap.content_hash) || "",
+				canvas_inventory_hash: emptyInvHash,
+				confirmed_by: req.confirmed_by || "user",
+				error: "reconcile 请求缺少 canvas_ops，已抓取最新快照，请在工作台人工核对"
+			};
+		}
+		var verdicts = [];
+		for (var i = 0; i < rawList.length; i++) {
+			var item = rawList[i];
+			var ops = item && item.canvas_ops ? item.canvas_ops : item;
+			var rec = await reconcileLiveBatch(ops, {});
+			verdicts.push({
+				batch_id: (ops && ops.batch_id) || "",
+				state: (rec && rec.state) || "STATE_UNKNOWN",
+				reason: (rec && rec.reason) || ""
+			});
+		}
+		var allApplied = verdicts.every(function (v) { return v.state === "APPLIED_VERIFIED"; });
+		var allRollback = verdicts.every(function (v) { return v.state === "ROLLBACK_VERIFIED"; });
+		var aggState = allApplied ? "APPLIED_VERIFIED" : (allRollback ? "ROLLBACK_VERIFIED" : "STATE_UNKNOWN");
+		var reasonParts = [];
+		for (var r = 0; r < verdicts.length; r++) {
+			if (verdicts[r].reason) reasonParts.push(verdicts[r].reason);
+		}
+		var reasonText = reasonParts.join("；");
+		var invHash = await liveLinkInventoryHash({
+			pcb_uuid: pcbUuid,
+			snapshot_id: (snap && snap.snapshot_id) || "",
+			state: aggState,
+			verdicts: verdicts
+		});
+		var verified = aggState === "APPLIED_VERIFIED" || aggState === "ROLLBACK_VERIFIED";
+		var out = {
+			request_id: req.request_id,
+			ok: verified,
+			state: aggState,
+			verified: verified,
+			after_snapshot_id: (snap && snap.snapshot_id) || "",
+			after_fingerprint: (snap && snap.content_hash) || "",
+			canvas_inventory_hash: invHash,
+			confirmed_by: req.confirmed_by || "user",
+			batch_results: verdicts
+		};
+		if (reasonText) {
+			out.reason = reasonText;
+			if (!verified) out.error = reasonText;
+		}
+		if (req.canvas_ops && req.canvas_ops.batch_id) out.batch_id = req.canvas_ops.batch_id;
+		return out;
 	}
 
 	async function liveLinkPollOnce() {
@@ -2574,6 +2765,9 @@ var edaEsbuildExportName = (function () {
 					var locatePayload = { request_id: req.request_id, ok: ok, state: ok ? "APPLIED_VERIFIED" : "APPLIED_UNVERIFIED", verified: ok };
 					if (error) locatePayload.error = error;
 					await postLiveLinkResult(locatePayload);
+				} else if (req.kind === "apply" && Array.isArray(req.canvas_ops_batches) && req.canvas_ops_batches.length > 0) {
+					var batchOutcome = await executeLiveLinkBatches(req);
+					await postLiveLinkResult(batchOutcome);
 				} else if (req.kind === "apply") {
 					if (!req.canvas_ops || typeof req.canvas_ops !== "object") {
 						await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "link 请求缺少 canvas_ops" });
@@ -2614,6 +2808,9 @@ var edaEsbuildExportName = (function () {
 						};
 					}
 					await postLiveLinkResult(outcome);
+				} else if (req.kind === "reconcile") {
+					var recOutcome = await executeLiveLinkReconcile(req, pcbUuid);
+					await postLiveLinkResult(recOutcome);
 				} else {
 					// Unknown kind: report honestly instead of executing anything.
 					await postLiveLinkResult({ request_id: req.request_id, ok: false, state: "FAILED", verified: false, error: "未知的 link 请求类型：" + String(req.kind) });

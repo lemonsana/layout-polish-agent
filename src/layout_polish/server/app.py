@@ -7,6 +7,7 @@ origins, so arbitrary web pages cannot drive write-back operations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import mimetypes
@@ -110,7 +111,7 @@ from layout_polish.server.live_snapshot import (
 )
 from layout_polish.server.live_link import MAX_NON_DONE_PER_PCB, LiveLinkStore
 from layout_polish.server.live_sync import LiveSyncManager
-from layout_polish.server.live_state import LiveStateStore
+from layout_polish.server.live_state import LiveStateStore, build_reconcile_evidence
 from layout_polish.verification import verification_scope as _verification_scope
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
@@ -497,8 +498,55 @@ class BridgeBackend:
                     return True
         return False
 
+    def _validate_live_apply_batch(
+        self,
+        raw_ops: dict[str, Any],
+        *,
+        pcb_uuid: str,
+        snapshot_id: str,
+        fallback_token: str = "",
+    ) -> dict[str, Any]:
+        """Enforce LC-01/LC-07/LC-08 and P0-6 registry + execution_token gates for one batch."""
+        from layout_polish.execution_token import verify_token as _verify
+
+        batch_id = str(raw_ops.get("batch_id") or "").strip()
+        if not _LINK_REQUEST_ID_RE.match(batch_id):
+            raise ValueError(f"canvas_ops.batch_id 格式非法（须为 32 位小写十六进制）：{batch_id}")
+        if str(raw_ops.get("pcb_uuid") or "").strip() != pcb_uuid:
+            raise ValueError("canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
+        if self._live_link_has_create_vias(raw_ops):
+            raise ValueError("不支持实时创建过孔（create_vias）：请改用离线写回或手动布线")
+        submitted_hash = canvas_ops_payload_hash(raw_ops)
+        batch_entry = self.live_state_store.get_batch(batch_id)
+        if batch_entry is None:
+            raise ValueError("AUTHORIZATION_STALE: canvas_ops.batch_id 未在服务端登记（非预演签发），拒绝入队")
+        if str(batch_entry.get("pcb_uuid") or "") != pcb_uuid:
+            raise ValueError("AUTHORIZATION_STALE: 登记批次的 pcb_uuid 与请求不一致，拒绝入队")
+        if str(batch_entry.get("payload_hash") or "") != submitted_hash:
+            raise ValueError("AUTHORIZATION_STALE: canvas_ops 与登记批次 payload_hash 不一致，拒绝入队")
+        if batch_entry.get("state") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED", "ROLLBACK_VERIFIED"):
+            raise ValueError("AUTHORIZATION_TOKEN_REPLAYED: 该批次已执行，拒绝重放")
+        token = str(raw_ops.get("execution_token") or fallback_token or "")
+        ok_tok, code_tok = _verify(
+            token,
+            {
+                "kind": "live-link-apply",
+                "pcb_uuid": pcb_uuid,
+                "batch_id": batch_id,
+                "ops_hash": submitted_hash,
+                "snapshot_id": snapshot_id,
+            },
+        )
+        if not ok_tok:
+            raise ValueError(f"{code_tok}: mailbox apply 缺少或持有无效的执行令牌，拒绝入队")
+        return {
+            "batch_id": batch_id,
+            "payload_hash": submitted_hash,
+            "execution_token": token,
+        }
+
     def live_link_submit_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Queue an apply/locate request (``POST /api/live/link/apply``).
+        """Queue an apply/locate/reconcile request (``POST /api/live/link/apply``).
         Idempotent on ``request_id``: re-submit returns the stored
         request unchanged."""
         request_id = str(payload.get("request_id") or "").strip()
@@ -513,10 +561,10 @@ class BridgeBackend:
         if not pcb_uuid:
             raise ValueError("live link 请求需要 pcb_uuid")
         kind = str(payload.get("kind") or "apply").strip()
-        if kind not in ("apply", "locate"):
-            raise ValueError(f"live link kind 非法（仅允许 apply / locate）：{kind}")
+        if kind not in ("apply", "locate", "reconcile"):
+            raise ValueError(f"live link kind 非法（仅允许 apply / locate / reconcile）：{kind}")
         frozen = self.live_state_store.get_frozen(pcb_uuid)
-        if frozen is not None:
+        if frozen is not None and kind != "reconcile":
             raise ValueError(
                 "该板处于 STATE_UNKNOWN 冻结状态，请先对账"
                 f"（batch {frozen.get('batch_id') or '?'}，"
@@ -526,45 +574,85 @@ class BridgeBackend:
             raise ValueError(
                 f"该板未完成请求已达上限（{MAX_NON_DONE_PER_PCB}），请等待画布回执后再提交"
             )
+        snapshot_id = str(payload.get("snapshot_id") or "").strip()
         canvas_ops: dict[str, Any] | None = None
+        canvas_ops_batches: list[dict[str, Any]] | None = None
+        validated_batches: list[dict[str, Any]] = []
         x: float | None = None
         y: float | None = None
+        confirmed_by = str(payload.get("confirmed_by") or "").strip()
         if kind == "apply":
+            raw_batches = payload.get("canvas_ops_batches")
+            fallback_token = str(payload.get("execution_token") or "")
+            if isinstance(raw_batches, list) and raw_batches:
+                normalized_batches: list[dict[str, Any]] = []
+                for idx, item in enumerate(raw_batches):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"canvas_ops_batches[{idx}] 必须是 JSON 对象")
+                    bops = item.get("canvas_ops") if isinstance(item.get("canvas_ops"), dict) else item
+                    if not isinstance(bops, dict):
+                        raise ValueError(f"canvas_ops_batches[{idx}] 缺少 canvas_ops")
+                    vmeta = self._validate_live_apply_batch(
+                        bops,
+                        pcb_uuid=pcb_uuid,
+                        snapshot_id=snapshot_id,
+                        fallback_token=fallback_token,
+                    )
+                    validated_batches.append(vmeta)
+                    if isinstance(item.get("canvas_ops"), dict):
+                        normalized_batches.append({**item, "canvas_ops": dict(bops)})
+                    else:
+                        normalized_batches.append({"canvas_ops": dict(bops), "batch_id": vmeta["batch_id"]})
+                canvas_ops_batches = normalized_batches
+                raw_ops = payload.get("canvas_ops")
+                if isinstance(raw_ops, dict) and str(raw_ops.get("batch_id") or "").strip():
+                    if self.live_state_store.get_batch(str(raw_ops.get("batch_id") or "").strip()) is not None:
+                        self._validate_live_apply_batch(
+                            raw_ops,
+                            pcb_uuid=pcb_uuid,
+                            snapshot_id=snapshot_id,
+                            fallback_token=fallback_token,
+                        )
+                    canvas_ops = raw_ops
+                else:
+                    first_ops = dict(normalized_batches[0]["canvas_ops"])
+                    first_ops["total_ops"] = sum(
+                        int((b["canvas_ops"] or {}).get("total_ops") or 0) for b in normalized_batches
+                    )
+                    canvas_ops = first_ops
+            else:
+                raw_ops = payload.get("canvas_ops")
+                if not isinstance(raw_ops, dict):
+                    raise ValueError("apply 请求需要 canvas_ops（JSON 对象）")
+                vmeta = self._validate_live_apply_batch(
+                    raw_ops,
+                    pcb_uuid=pcb_uuid,
+                    snapshot_id=snapshot_id,
+                    fallback_token=fallback_token,
+                )
+                validated_batches.append(vmeta)
+                canvas_ops = raw_ops
+        elif kind == "reconcile":
+            if not confirmed_by:
+                confirmed_by = "user"
             raw_ops = payload.get("canvas_ops")
-            if not isinstance(raw_ops, dict):
-                raise ValueError("apply 请求需要 canvas_ops（JSON 对象）")
-            canvas_ops = raw_ops
-            batch_id = str(canvas_ops.get("batch_id") or "").strip()
-            if not _LINK_REQUEST_ID_RE.match(batch_id):
-                raise ValueError(f"canvas_ops.batch_id 格式非法（须为 32 位小写十六进制）：{batch_id}")
-            if str(canvas_ops.get("pcb_uuid") or "").strip() != pcb_uuid:
-                raise ValueError("canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
-            if self._live_link_has_create_vias(canvas_ops):
-                raise ValueError("不支持实时创建过孔（create_vias）：请改用离线写回或手动布线")
-            # P0-6: bridge token alone is NOT canvas write permission. The
-            # ops must reference a server-registered preview batch whose
-            # payload hash matches, and carry the execution token issued
-            # for that exact batch/board/snapshot.
-            from layout_polish.execution_token import verify_token as _verify
-            submitted_hash = canvas_ops_payload_hash(canvas_ops)
-            batch_entry = self.live_state_store.get_batch(batch_id)
-            if batch_entry is None:
-                raise ValueError("AUTHORIZATION_STALE: canvas_ops.batch_id 未在服务端登记（非预演签发），拒绝入队")
-            if str(batch_entry.get("pcb_uuid") or "") != pcb_uuid:
-                raise ValueError("AUTHORIZATION_STALE: 登记批次的 pcb_uuid 与请求不一致，拒绝入队")
-            if str(batch_entry.get("payload_hash") or "") != submitted_hash:
-                raise ValueError("AUTHORIZATION_STALE: canvas_ops 与登记批次 payload_hash 不一致，拒绝入队")
-            if batch_entry.get("state") in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED", "ROLLBACK_VERIFIED"):
-                raise ValueError("AUTHORIZATION_TOKEN_REPLAYED: 该批次已执行，拒绝重放")
-            token = str(payload.get("execution_token")
-                        or canvas_ops.get("execution_token") or "")
-            ok_tok, code_tok = _verify(token, {
-                "kind": "live-link-apply", "pcb_uuid": pcb_uuid,
-                "batch_id": batch_id, "ops_hash": submitted_hash,
-                "snapshot_id": str(payload.get("snapshot_id") or ""),
-            })
-            if not ok_tok:
-                raise ValueError(f"{code_tok}: mailbox apply 缺少或持有无效的执行令牌，拒绝入队")
+            if isinstance(raw_ops, dict):
+                op_uuid = str(raw_ops.get("pcb_uuid") or "").strip()
+                if op_uuid and op_uuid != pcb_uuid:
+                    raise ValueError("reconcile canvas_ops.pcb_uuid 与请求 pcb_uuid 不一致")
+                canvas_ops = raw_ops
+            raw_batches = payload.get("canvas_ops_batches")
+            if isinstance(raw_batches, list) and raw_batches:
+                norm_rec: list[dict[str, Any]] = []
+                for idx, item in enumerate(raw_batches):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"canvas_ops_batches[{idx}] 必须是 JSON 对象")
+                    bops = item.get("canvas_ops") if isinstance(item.get("canvas_ops"), dict) else item
+                    op_uuid = str((bops or {}).get("pcb_uuid") or "").strip()
+                    if op_uuid and op_uuid != pcb_uuid:
+                        raise ValueError("reconcile batch pcb_uuid 与请求不一致")
+                    norm_rec.append({"canvas_ops": dict(bops or {})})
+                canvas_ops_batches = norm_rec
         else:  # locate
             for axis in ("x", "y"):
                 val = payload.get(axis)
@@ -576,19 +664,22 @@ class BridgeBackend:
             request_id=request_id,
             kind=kind,
             pcb_uuid=pcb_uuid,
-            snapshot_id=str(payload.get("snapshot_id") or ""),
+            snapshot_id=snapshot_id,
             canvas_ops=canvas_ops,
+            canvas_ops_batches=canvas_ops_batches,
             x=x,
             y=y,
             command=str(payload.get("command") or ""),
             note=str(payload.get("note") or ""),
+            confirmed_by=confirmed_by,
         )
         if kind == "apply":
             err = self._audit_live(
                 "execution_started", pcb_uuid, request_id=request_id,
                 batch_id=str((canvas_ops or {}).get("batch_id") or ""),
+                batch_ids=[v["batch_id"] for v in validated_batches],
                 ops_hash=canvas_ops_payload_hash(canvas_ops or {}),
-                snapshot_id=str(payload.get("snapshot_id") or ""),
+                snapshot_id=snapshot_id,
                 execution_token_hash=_audit_token_hash(
                     str(payload.get("execution_token")
                         or (canvas_ops or {}).get("execution_token") or "")),
@@ -607,12 +698,75 @@ class BridgeBackend:
         if not uuid:
             raise ValueError("live link poll 需要 pcb_uuid")
         # P1-10: re-check freeze at claim time; a frozen board's queued
-        # apply requests must not be claimed until reconciled.
+        # apply requests must not be claimed until reconciled, while
+        # explicit reconcile requests ARE delivered to recover the board.
         frozen = self.live_state_store.get_frozen(uuid)
         if frozen is not None:
-            return {"ok": True, "pcb_uuid": uuid, "requests": [],
-                    "frozen": frozen, "error_code": "BOARD_FROZEN"}
+            reconcile_reqs = self.live_link.poll_reconcile_requests(uuid)
+            return {
+                "ok": True,
+                "pcb_uuid": uuid,
+                "requests": reconcile_reqs,
+                "frozen": frozen,
+                "error_code": "BOARD_FROZEN",
+            }
         return {"ok": True, "pcb_uuid": uuid, "requests": self.live_link.poll_requests(uuid)}
+
+    def _settle_live_link_reconcile(
+        self,
+        req: dict[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        pcb_uuid = str(req.get("pcb_uuid") or "").strip()
+        frozen = self.live_state_store.get_frozen(pcb_uuid)
+        state = str(result.get("state") or "")
+        after_sid = str(result.get("after_snapshot_id") or result.get("snapshot_id") or "").strip()
+        inv_hash = str(result.get("canvas_inventory_hash") or "").strip()
+        if frozen is None or state not in ("APPLIED_VERIFIED", "ROLLBACK_VERIFIED") or not after_sid:
+            return None
+        after_snap = self.live_snapshots.get(after_sid)
+        frozen_batch = str(frozen.get("batch_id") or result.get("batch_id") or "").strip()
+        batch_entry = self.live_state_store.get_batch(frozen_batch) if frozen_batch else None
+        before_sid = str((batch_entry or {}).get("snapshot_id") or req.get("snapshot_id") or "").strip()
+        before_snap = self.live_snapshots.get(before_sid) if before_sid else None
+        ops_hash = str(
+            (batch_entry or {}).get("payload_hash")
+            or (req.get("canvas_ops") or {}).get("payload_hash")
+            or hashlib.sha256(f"reconcile:{pcb_uuid}:{frozen_batch}".encode("utf-8")).hexdigest()
+        )
+        before_fp = str(
+            (before_snap.content_hash if before_snap else "")
+            or result.get("before_fingerprint")
+            or before_sid
+            or "unknown"
+        )
+        after_fp = str(
+            (after_snap.content_hash if after_snap else "")
+            or result.get("after_fingerprint")
+            or ""
+        )
+        confirmed_by = str(result.get("confirmed_by") or req.get("confirmed_by") or "user").strip()
+        evidence = build_reconcile_evidence(
+            pcb_uuid=pcb_uuid,
+            batch_id=frozen_batch or "reconcile",
+            ops_hash=ops_hash,
+            canvas_inventory_hash=inv_hash,
+            snapshot_id=after_sid,
+            before_fingerprint=before_fp,
+            after_fingerprint=after_fp,
+            confirmed_by=confirmed_by,
+        )
+        rec_res = self.live_reconcile({
+            "pcb_uuid": pcb_uuid,
+            "snapshot_id": after_sid,
+            "confirmed_by": confirmed_by,
+            "state": state,
+            "note": str(result.get("reason") or result.get("error") or "studio_live_link_reconcile"),
+            "evidence": evidence,
+        })
+        result["reconciled"] = bool(rec_res.get("ok"))
+        result["reconcile_response"] = rec_res
+        return rec_res
 
     def live_link_record_result(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Record a request result (``POST /api/live/link/result``).
@@ -641,28 +795,49 @@ class BridgeBackend:
             result["verification_scope"] = _verification_scope(
                 state, live=True, pours_verified=result.get("poursVerified"))
             result["not_verified"] = result["verification_scope"]["not_verified"]
-        stored = self.live_link.record_result(request_id, result)
-        # record_result is idempotent, so side effects below run only on
-        # the first (non-done) recording; a replay must not re-freeze or
-        # overwrite the batch registry entry.
+        # Handle reconcile settlement & side effects BEFORE storing idempotent result
         if req.get("status") != "done":
             pcb_uuid = str(req.get("pcb_uuid") or "")
-            batch_id = str(result.get("batch_id") or "").strip()
-            if batch_id:
-                self.live_state_store.record_batch(
-                    batch_id,
-                    pcb_uuid,
-                    payload_hash="",
-                    state=state,
-                    result=result,
-                    snapshot_id=str(req.get("snapshot_id") or "") or None,
-                )
-            if state == "STATE_UNKNOWN":
-                reason = (
-                    str(result.get("error") or result.get("reason") or "")
-                    or "live link 回执为 STATE_UNKNOWN"
-                )[:200]
-                self.live_state_store.freeze(pcb_uuid, batch_id, reason)
+            if req.get("kind") == "reconcile":
+                self._settle_live_link_reconcile(req, result)
+            else:
+                batch_results = result.get("batch_results")
+                frozen_batch_id = ""
+                if isinstance(batch_results, list) and batch_results:
+                    for br in batch_results:
+                        if not isinstance(br, dict):
+                            continue
+                        bid = str(br.get("batch_id") or "").strip()
+                        bstate = str(br.get("state") or "").strip()
+                        if not bid or not bstate or bstate == "SKIPPED":
+                            continue
+                        self.live_state_store.record_batch(
+                            bid,
+                            pcb_uuid,
+                            payload_hash="",
+                            state=bstate,
+                            result=br,
+                            snapshot_id=str(req.get("snapshot_id") or "") or None,
+                        )
+                        if bstate == "STATE_UNKNOWN" and not frozen_batch_id:
+                            frozen_batch_id = bid
+                batch_id = str(result.get("batch_id") or "").strip()
+                if batch_id:
+                    self.live_state_store.record_batch(
+                        batch_id,
+                        pcb_uuid,
+                        payload_hash="",
+                        state=state,
+                        result=result,
+                        snapshot_id=str(req.get("snapshot_id") or "") or None,
+                    )
+                if state == "STATE_UNKNOWN":
+                    reason = (
+                        str(result.get("error") or result.get("reason") or "")
+                        or "live link 回执为 STATE_UNKNOWN"
+                    )[:200]
+                    self.live_state_store.freeze(pcb_uuid, frozen_batch_id or batch_id, reason)
+        stored = self.live_link.record_result(request_id, result)
         err = None
         if req.get("status") != "done":
             err = self._audit_live(
@@ -1958,6 +2133,39 @@ class BridgeBackend:
             "snapshots": self.studio_workspace.list_snapshots(resolved),
         }
 
+    def studio_restore_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/snapshots/restore — safely restore a validated ``.epcb2.bak``."""
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择工程")
+        if self._resolve_live_snapshot(resolved) is not None:
+            raise ValueError("当前为实时画布快照，不支持本地磁盘恢复；请在嘉立创工作台核对或使用对账")
+        snapshot_id = str(payload.get("snapshot_id") or payload.get("snapshot") or "").strip()
+        if not snapshot_id:
+            raise ValueError("恢复快照需要 snapshot_id")
+        res = self.studio_workspace.restore_snapshot(
+            resolved,
+            snapshot_id,
+            lceda_bin=self.lceda_bin,
+            audit_log=self.audit_log,
+            allow_active_session=bool(payload.get("allow_active_session", False)),
+            entrypoint="studio",
+            request_id=str(payload.get("request_id") or "").strip() or None,
+        )
+        if not res.get("ok"):
+            return {**res, "project": resolved}
+        pcb_index = self._payload_pcb_index(payload)
+        geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+        return {
+            **res,
+            "project": resolved,
+            "pcb_index": geom_bundle["pcb_index"],
+            "geometry": geom_bundle["geometry"],
+            "audit": geom_bundle["audit"],
+            "findings": geom_bundle.get("findings"),
+            "snapshots": geom_bundle["snapshots"],
+        }
+
     def studio_import_epro2(self, payload: dict[str, Any]) -> dict[str, Any]:
         filename = str(payload.get("filename") or "board.epro2")
         content_b64 = str(payload.get("content_base64") or "")
@@ -3042,6 +3250,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
+            "/api/studio/snapshots/restore": lambda: self._backend.studio_restore_snapshot(payload),
             "/api/studio/smt-cost": lambda: self._backend.studio_smt_cost(payload),
             "/api/studio/assembly-export": lambda: self._backend.studio_assembly_export(payload),
             "/api/live/sync/register": lambda: self._backend.live_sync_register(payload),

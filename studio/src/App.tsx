@@ -360,6 +360,43 @@ export function App() {
     await loadBoard(selectedProject, pcbIndex, snapId);
   };
 
+  const handleRestoreSnapshot = async (snapId: string): Promise<boolean> => {
+    if (!selectedProject) return false;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const res = await studioApi.restoreSnapshot(selectedProject, snapId, pcbIndex);
+      if (!res.ok) {
+        setBannerError(res.error || "快照恢复被安全门禁阻止");
+        return false;
+      }
+      setSelectedSnapshot(null);
+      setLastPreview(null);
+      setLastApply(null);
+      setDiagnosis(null);
+      setSelectedOverlay(null);
+      setDiffMeta(null);
+      setCompareBefore(null);
+      setCompareAfter(null);
+      setViewportMode("inspect");
+      if (res.geometry) setGeometry(res.geometry);
+      if (res.audit) setAudit(res.audit);
+      if (res.findings !== undefined) setFindingsCollection(res.findings);
+      if (res.snapshots) setSnapshots(res.snapshots);
+      setSelectedFindingIds([]);
+      setValidateNotice(
+        `已安全恢复快照 ${res.snapshot_id || snapId}` +
+          (res.pre_restore_backup ? `（已自动生成恢复前保护备份：${res.pre_restore_backup}）` : "")
+      );
+      return true;
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddProjectPath = async (path: string) => {
     const res = await studioApi.addProject(path);
     const entry = res.project;
@@ -882,6 +919,7 @@ export function App() {
             snapshots={snapshots}
             selectedSnapshot={selectedSnapshot}
             onSelectSnapshot={(id) => void handleSelectSnapshot(id)}
+            onRestoreSnapshot={handleRestoreSnapshot}
             pcbTitles={pcbTitles}
             pcbIndex={pcbIndex}
             onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}

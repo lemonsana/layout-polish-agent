@@ -15,6 +15,7 @@ import {
   Loader2,
   LocateFixed,
   Play,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -44,6 +45,7 @@ import type {
   ProjectEntry,
   RailTab,
   RecommendationItem,
+  SelectiveBatchItem,
   SnapshotItem,
 } from "../types/studio";
 
@@ -62,6 +64,7 @@ interface ContextDrawerProps {
   snapshots: SnapshotItem[];
   selectedSnapshot: string | null;
   onSelectSnapshot: (id: string | null) => void;
+  onRestoreSnapshot?: (id: string) => Promise<boolean>;
   pcbTitles: string[];
   pcbIndex: number;
   onSelectPcbIndex: (idx: number) => void;
@@ -261,6 +264,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   snapshots,
   selectedSnapshot,
   onSelectSnapshot,
+  onRestoreSnapshot,
   pcbTitles,
   pcbIndex,
   onSelectPcbIndex,
@@ -309,6 +313,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
 }) => {
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState("");
+  const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
+  const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
   const [groupSplits, setGroupSplits] = useState(true);
   const [alertClassFilter, setAlertClassFilter] = useState<"ALL" | "A" | "B" | "C" | "D">("ALL");
@@ -604,25 +610,68 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               <div className="space-y-1">
                 {snapshots.map((snap) => {
                   const active = selectedSnapshot === snap.id;
+                  const confirmingRestore = confirmRestoreSnapId === snap.id;
+                  const restoring = restoringSnapId === snap.id;
                   return (
-                    <button
+                    <div
                       key={snap.id}
-                      type="button"
-                      onClick={() => onSelectSnapshot(active ? null : snap.id)}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                      className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs transition ${
                         active
                           ? "bg-black/[0.08] font-medium text-zinc-950 dark:bg-white/[0.11] dark:text-zinc-50"
                           : "text-zinc-700 hover:bg-black/[0.045] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
                       }`}
                     >
-                      <span className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onSelectSnapshot(active ? null : snap.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
                         <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                         <span className="truncate">{snap.mtime_iso.replace("T", " ")}</span>
-                      </span>
-                      <span className="ml-2 shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
-                        {(snap.size_bytes / 1024).toFixed(0)}K
-                      </span>
-                    </button>
+                        <span className="ml-auto shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                          {(snap.size_bytes / 1024).toFixed(0)}K
+                        </span>
+                      </button>
+                      {onRestoreSnapshot && (
+                        confirmingRestore ? (
+                          <span className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={restoring || busy}
+                              onClick={() => {
+                                setRestoringSnapId(snap.id);
+                                void onRestoreSnapshot(snap.id).finally(() => {
+                                  setRestoringSnapId(null);
+                                  setConfirmRestoreSnapId(null);
+                                });
+                              }}
+                              className="rounded-md bg-amber-600 px-1.5 py-0.5 text-[10px] font-medium text-white transition hover:bg-amber-500 disabled:opacity-45"
+                            >
+                              {restoring ? "恢复中" : "确认恢复"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={restoring}
+                              onClick={() => setConfirmRestoreSnapId(null)}
+                              className="rounded-md px-1.5 py-0.5 text-[10px] text-zinc-500 hover:bg-black/[0.06] dark:text-zinc-400 dark:hover:bg-white/[0.08]"
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            title="从该快照安全恢复板卡（先建恢复前备份）"
+                            onClick={() => setConfirmRestoreSnapId(snap.id)}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-black/[0.1] px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-black/[0.06] disabled:opacity-45 dark:border-white/[0.12] dark:text-zinc-300 dark:hover:bg-white/[0.08]"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            恢复
+                          </button>
+                        )
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -1632,7 +1681,9 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
   const [expanded, setExpanded] = useState(true);
   const [pushes, setPushes] = useState<LivePush[]>([]);
   const [pushesError, setPushesError] = useState<string | null>(null);
-  const [linkBusy, setLinkBusy] = useState<"apply" | "locate" | null>(null);
+  const [linkBusy, setLinkBusy] = useState<"apply" | "locate" | "reconcile" | null>(null);
+  const [frozenInfo, setFrozenInfo] = useState<Record<string, unknown> | null>(null);
+  const [lastBatchResults, setLastBatchResults] = useState<Array<Record<string, unknown>>>([]);
   // Loading feedback for "加载": which snapshot is being loaded right
   // now (the load itself is async and silent, so without this the
   // user clicks again -- the 6-duplicate incident).
@@ -1775,10 +1826,16 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
     lastPreview && lastPreview.project === selectedProject
       ? lastPreview.canvas_ops
       : undefined;
+  const rawPreviewBatches =
+    lastPreview && lastPreview.project === selectedProject && Array.isArray(lastPreview.canvas_ops_batches)
+      ? lastPreview.canvas_ops_batches
+      : [];
   const totalOps = Number(
     (canvasOps as { total_ops?: unknown } | undefined)?.total_ops ?? 0
   );
-  const hasPreviewOps = Boolean(canvasOps) && Number.isFinite(totalOps) && totalOps > 0;
+  const hasPreviewOps =
+    (Boolean(canvasOps) && Number.isFinite(totalOps) && totalOps > 0) ||
+    rawPreviewBatches.some((b) => Number((b.canvas_ops as { total_ops?: unknown } | undefined)?.total_ops ?? 0) > 0);
   // pcb_uuid 以推送列表为准；预演 canvas_ops 里的只是后备（studio 预演
   // 不经过 _respond 的盖章路径时可能为空）。
   const previewPcbUuid =
@@ -1787,40 +1844,76 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       : "";
   const pcbUuid = currentPush?.pcb_uuid || previewPcbUuid;
 
+  const refreshLiveState = useCallback(async (uuid: string) => {
+    if (!uuid) {
+      setFrozenInfo(null);
+      return;
+    }
+    try {
+      const st = await studioApi.getLiveState(uuid);
+      if (aliveRef.current) setFrozenInfo(st.frozen || null);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isLive || !pcbUuid) {
+      setFrozenInfo(null);
+      return;
+    }
+    void refreshLiveState(pcbUuid);
+  }, [isLive, pcbUuid, refreshLiveState]);
+
   const selectedHasCoords =
     selectedOverlay !== null && selectedOverlay.x !== null && selectedOverlay.y !== null;
 
   const applyDisabledReason = !isLive
     ? "请先加载一个 Live Canvas 快照"
-    : !hasPreviewOps
-      ? "请先在「优化」页预演一次（Dry-Run），生成待应用的画布操作"
-      : !pcbUuid
-        ? "正在等待推送列表提供当前画布的 PCB 编号…"
-        : linkBusy
-          ? "正在等待嘉立创回执…"
-          : "";
+    : frozenInfo !== null
+      ? "当前板卡处于 STATE_UNKNOWN 冻结状态，请先执行「核对画布状态 (reconcile)」"
+      : !hasPreviewOps
+        ? "请先在「优化」页预演一次（Dry-Run），生成待应用的画布操作"
+        : !pcbUuid
+          ? "正在等待推送列表提供当前画布的 PCB 编号…"
+          : linkBusy
+            ? "正在等待嘉立创回执…"
+            : "";
 
   const reportLinkState = (
     state: LiveLinkState | null,
-    kind: "apply" | "locate",
-    errorText?: string
+    kind: "apply" | "locate" | "reconcile",
+    errorText?: string,
+    extra?: { batchResults?: Array<Record<string, unknown>>; reconciled?: boolean }
   ) => {
     setLastLinkState(state);
-    const verb = kind === "apply" ? "应用到嘉立创画布" : "在嘉立创中定位";
+    if (extra?.batchResults) setLastBatchResults(extra.batchResults);
+    const verb =
+      kind === "apply" ? "应用到嘉立创画布" : kind === "reconcile" ? "对账核验" : "在嘉立创中定位";
     const suffix = errorText ? `：${errorText}` : "";
-    if (state === "APPLIED_VERIFIED") {
+    if (state === "APPLIED_VERIFIED" || state === "ROLLBACK_VERIFIED") {
       setLinkTone("success");
-      setLinkMessage(
-        kind === "apply"
-          ? "已应用到嘉立创画布并通过本地校验（仅目标对象/几何；连通性、DRC、电气功能未验证）"
-          : "已在嘉立创画布中定位"
-      );
+      if (kind === "reconcile") {
+        setLinkMessage(
+          extra?.reconciled
+            ? state === "ROLLBACK_VERIFIED"
+              ? "对账完成：画布已回滚并解除冻结"
+              : "对账完成：画布修改已核实并解除冻结"
+            : `对账结果 ${state}（${errorText || "请核对服务端冻结状态"}）`
+        );
+      } else {
+        setLinkMessage(
+          kind === "apply"
+            ? "已应用到嘉立创画布并通过本地校验（仅目标对象/几何；连通性、DRC、电气功能未验证）"
+            : "已在嘉立创画布中定位"
+        );
+      }
     } else if (state === "APPLIED_UNVERIFIED") {
       setLinkTone("warn");
       setLinkMessage(`画布已应用，但未完成校验，请在嘉立创工作台核对画布状态${suffix}`);
     } else if (state === "STATE_UNKNOWN") {
       setLinkTone("warn");
-      setLinkMessage(`画布状态未知，请在嘉立创工作台核对画布状态${suffix}`);
+      setLinkMessage(`画布状态未知（已冻结保护），请执行对账并在嘉立创工作台核对${suffix}`);
     } else if (state === "FAILED") {
       setLinkTone("error");
       setLinkMessage(`${verb}失败${suffix || "，请在嘉立创工作台确认画布状态"}`);
@@ -1833,7 +1926,7 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
   };
 
   /** 每 2s 轮询回执，最长 90s；超时不宣称成功。调用方负责清 linkBusy。 */
-  const pollLinkResult = async (requestId: string, kind: "apply" | "locate") => {
+  const pollLinkResult = async (requestId: string, kind: "apply" | "locate" | "reconcile") => {
     const seq = ++pollSeqRef.current;
     const deadline = Date.now() + LIVE_LINK_TIMEOUT_MS;
     while (Date.now() < deadline) {
@@ -1853,7 +1946,11 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       }
       if (res.status === "done") {
         if (!aliveRef.current || pollSeqRef.current !== seq) return;
-        reportLinkState(res.result?.state ?? null, kind, res.result?.error);
+        reportLinkState(res.result?.state ?? null, kind, res.result?.error || res.result?.reason, {
+          batchResults: Array.isArray(res.result?.batch_results) ? res.result.batch_results : undefined,
+          reconciled: Boolean(res.result?.reconciled),
+        });
+        if (pcbUuid) void refreshLiveState(pcbUuid);
         setLinkBusy(null);
         return;
       }
@@ -1866,7 +1963,7 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
   };
 
   const handleApplyToCanvas = async () => {
-    if (!isLive || !hasPreviewOps || linkBusy || !lastPreview || !canvasOps) return;
+    if (!isLive || !hasPreviewOps || linkBusy || !lastPreview || !canvasOps || frozenInfo !== null) return;
     if (!pcbUuid) {
       setLinkTone("error");
       setLinkMessage("未获取到当前画布 PCB 编号，请等待推送列表刷新后重试");
@@ -1879,8 +1976,20 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       return;
     }
     setLinkBusy("apply");
+    setLastBatchResults([]);
     setLinkTone("waiting");
-    setLinkMessage("已发送到画布，等待嘉立创回执…");
+    setLinkMessage(
+      rawPreviewBatches.length > 1
+        ? `已发送 ${rawPreviewBatches.length} 批操作到画布（遇错即止），等待嘉立创回执…`
+        : "已发送到画布，等待嘉立创回执…"
+    );
+    const stampedBatches: SelectiveBatchItem[] | undefined =
+      rawPreviewBatches.length > 0
+        ? rawPreviewBatches.map((b) => ({
+            ...b,
+            canvas_ops: { ...(b.canvas_ops || {}), pcb_uuid: (b.canvas_ops as { pcb_uuid?: string } | undefined)?.pcb_uuid || pcbUuid },
+          }))
+        : undefined;
     try {
       const res = await studioApi.submitLiveLinkApply({
         pcb_uuid: pcbUuid,
@@ -1888,6 +1997,8 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
         // studio 预演的 canvas_ops 可能未盖 pcb_uuid，这里用推送列表
         // 核实过的编号补齐；batch_id 保持预演原值以保证幂等。
         canvas_ops: { ...canvasOps, pcb_uuid: pcbUuid },
+        ...(stampedBatches ? { canvas_ops_batches: stampedBatches } : {}),
+        execution_token: lastPreview.execution_token ?? null,
         command: lastPreview.command,
       });
       await pollLinkResult(res.request_id, "apply");
@@ -1896,6 +2007,40 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
       setLinkTone("error");
       setLinkMessage(
         `发送失败：${err instanceof Error ? err.message : String(err)}`
+      );
+      if (pcbUuid) void refreshLiveState(pcbUuid);
+      setLinkBusy(null);
+    }
+  };
+
+  const handleReconcileOnCanvas = async () => {
+    if (!isLive || linkBusy || !pcbUuid) return;
+    setLinkBusy("reconcile");
+    setLinkTone("waiting");
+    setLinkMessage("已向嘉立创插件派发对账指令，正在采集最新画布状态并比对…");
+    try {
+      const stampedBatches: SelectiveBatchItem[] | undefined =
+        rawPreviewBatches.length > 0
+          ? rawPreviewBatches.map((b) => ({
+              ...b,
+              canvas_ops: { ...(b.canvas_ops || {}), pcb_uuid: (b.canvas_ops as { pcb_uuid?: string } | undefined)?.pcb_uuid || pcbUuid },
+            }))
+          : undefined;
+      const frozenBatch = typeof frozenInfo?.batch_id === "string" ? frozenInfo.batch_id : undefined;
+      const res = await studioApi.submitLiveLinkReconcile({
+        pcb_uuid: pcbUuid,
+        snapshot_id: snapshotId,
+        batch_id: frozenBatch,
+        ...(canvasOps ? { canvas_ops: { ...canvasOps, pcb_uuid: pcbUuid } } : {}),
+        ...(stampedBatches ? { canvas_ops_batches: stampedBatches } : {}),
+        confirmed_by: "user",
+      });
+      await pollLinkResult(res.request_id, "reconcile");
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setLinkTone("error");
+      setLinkMessage(
+        `派发对账失败：${err instanceof Error ? err.message : String(err)}`
       );
       setLinkBusy(null);
     }
@@ -2080,7 +2225,7 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
             </button>
             <button
               type="button"
-              disabled={!isLive || !selectedHasCoords || linkBusy !== null}
+              disabled={!isLive || !selectedHasCoords || linkBusy !== null || frozenInfo !== null}
               title={
                 !isLive
                   ? "请先加载一个 Live Canvas 快照"
@@ -2098,6 +2243,38 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
               )}
               在嘉立创中定位
             </button>
+            {isLive && pcbUuid && (frozenInfo !== null || lastLinkState === "STATE_UNKNOWN") && (
+              <button
+                type="button"
+                disabled={linkBusy !== null}
+                onClick={() => void handleReconcileOnCanvas()}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-amber-500 disabled:opacity-45"
+              >
+                {linkBusy === "reconcile" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                发送对账指令 (reconcile)
+              </button>
+            )}
+            {lastBatchResults.length > 0 && (
+              <div className="space-y-1 rounded-xl border border-black/[0.07] bg-black/[0.02] p-2 text-[10px] dark:border-white/[0.08] dark:bg-white/[0.03]">
+                <div className="font-medium text-zinc-700 dark:text-zinc-200">
+                  逐批执行状态 ({lastBatchResults.length})
+                </div>
+                {lastBatchResults.map((br, bIdx) => (
+                  <div key={String(br.batch_id || bIdx)} className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-zinc-600 dark:text-zinc-300">
+                      #{Number(br.index ?? bIdx) + 1} {String(br.finding_id || br.batch_id || "")}
+                    </span>
+                    <span className="shrink-0 font-mono text-zinc-700 dark:text-zinc-200">
+                      {String(br.state || "")}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             {applyDisabledReason && linkBusy === null && (
               <p className="px-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
                 {applyDisabledReason}
