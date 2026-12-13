@@ -352,12 +352,13 @@ class P01ExecutionTokenTests(unittest.TestCase):
                 validate=False, allow_unvalidated_write=True,
                 execution_token=token, require_execution_token=True)
             self.assertTrue(done["boards"][0]["ok"], done)
-            # Replay after write: fingerprint changed -> stale
+            # Replay after write: persistent cross-process nonce registry rejects
+            # the consumed token before binding check (unified with Studio apply).
             replay = services.run_selective_fix(
                 board, finding_ids=[target], request_id="p01-replay",
                 validate=False, allow_unvalidated_write=True,
                 execution_token=token, require_execution_token=True)
-            self.assertEqual(replay["error_code"], "AUTHORIZATION_STALE")
+            self.assertEqual(replay["error_code"], "AUTHORIZATION_TOKEN_REPLAYED")
 
     def test_bulk_preview_then_project_change_refused(self) -> None:
         import hashlib

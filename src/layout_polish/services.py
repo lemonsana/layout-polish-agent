@@ -64,10 +64,24 @@ from layout_polish.egress import (
     authorized_endpoint,
     manifest_for_endpoint,
 )
+from layout_polish.execution_state import (
+    ExecutionState,
+    build_project_state_snapshot,
+    consume_token_nonce,
+    is_token_nonce_consumed,
+    normalize_execution_state,
+    reconcile_disk_state,
+)
 from layout_polish.execution_token import canonical_hash, fingerprint_paths, issue_token, ops_hash, verify_token
 from layout_polish.onsite.identify import pair_schematic
-from layout_polish.parser.epcb2_writer import restore_snapshot
-from layout_polish.parser.eprj3_loader import Eprj3Project, PcbModel, load_eprj3_project, load_pcb_file
+from layout_polish.parser.epcb2_writer import Epcb2ValidationError, restore_snapshot
+from layout_polish.parser.eprj3_loader import (
+    Eprj3Project,
+    PcbModel,
+    invalidate_parse_cache,
+    load_eprj3_project,
+    load_pcb_file,
+)
 from layout_polish.parser.esch2_loader import SchematicModel
 from layout_polish.report.assembly_drawing import generate_assembly_drawing
 from layout_polish.report.html_report import BoardAuditSnapshot, generate_html_report
@@ -93,11 +107,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
-                require_execution_token):
+                require_execution_token, expected_fingerprint: str | None = None):
     """P0-1 binding + gate. Returns (binding, refusal_dict_or_None)."""
     clean_opts = {k: v for k, v in dict(binding_opts).items()
                   if k not in ("validate", "dry_run", "execution_token",
-                               "require_execution_token")}
+                               "require_execution_token", "expected_fingerprint",
+                               "request_id")}
     binding = {
         "kind": command,
         "targets_hash": canonical_hash([str(Path(p.pcb_path).resolve()) for p in pcbs]),
@@ -107,6 +122,29 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
     }
     if dry_run:
         return binding, None
+    if require_execution_token or execution_token:
+        if not execution_token:
+            return binding, {
+                "ok": False, "error_code": "AUTHORIZATION_TOKEN_MISSING",
+                "error": "未改盘：执行令牌校验失败（AUTHORIZATION_TOKEN_MISSING）——请先预演确认。",
+                "board_count": 0, "boards": [],
+            }
+        ok_sig, sig_code = verify_token(execution_token, {})
+        if not ok_sig:
+            return binding, {
+                "ok": False, "error_code": sig_code,
+                "error": f"未改盘：执行令牌校验失败（{sig_code}）——请重新预演确认。",
+                "board_count": 0, "boards": [],
+            }
+        if is_token_nonce_consumed(execution_token):
+            return binding, {
+                "ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
+                "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演确认。",
+                "board_count": 0, "boards": [],
+            }
+    fp_refusal = _check_expected_fingerprint(pcbs, expected_fingerprint, dry_run=False)
+    if fp_refusal is not None:
+        return binding, fp_refusal
     if require_execution_token or execution_token:
         ok, code = verify_token(execution_token, binding)
         if not ok:
@@ -121,6 +159,8 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
 def _attach_execution_token(result, binding):
     result["execution_token"] = issue_token({**binding, "ops_hash": ops_hash(result)})
     result["ops_hash"] = ops_hash(result)
+    if isinstance(binding, dict) and binding.get("fingerprint"):
+        result.setdefault("baseline_fingerprint", binding["fingerprint"])
     return result
 
 
@@ -336,9 +376,18 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
         for i, b in enumerate(boards) if isinstance(b, dict)
     ]
     statuses = [r.get("status") for s in summaries for r in s["results"]]
+    txn_state = str((result.get("transaction") or {}).get("state") or "")
+    has_unverified = any(s in ("APPLIED_UNVERIFIED", "APPLIED_UNVERIFIED_FORMAT") for s in statuses)
     final_status = (
-        "STATE_UNKNOWN" if "STATE_UNKNOWN" in statuses or result.get("transaction_status") == "STATE_UNKNOWN"
+        "STATE_UNKNOWN" if ("STATE_UNKNOWN" in statuses
+                            or result.get("transaction_status") == "STATE_UNKNOWN"
+                            or result.get("error_code") in ("STATE_UNKNOWN", "DRC_ROLLBACK_FAILED")
+                            or txn_state == "ROLLBACK_FAILED_STATE_UNKNOWN")
+        else "ROLLED_BACK" if (txn_state == "ROLLED_BACK"
+                               or result.get("error_code") == "PARTIAL_FAILURE_ROLLED_BACK"
+                               or bool((result.get("drc_gate") or {}).get("rolled_back")))
         else "PARTIAL" if result.get("transaction_status") == "PARTIAL"
+        else "APPLIED_UNVERIFIED_FORMAT" if (result.get("ok", True) and not result.get("error_code") and has_unverified)
         else "APPLIED_VERIFIED" if statuses and all(
             s in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for s in statuses)
         else "COMPLETED" if result.get("ok", True) and not result.get("error_code")
@@ -1075,8 +1124,10 @@ def _transaction_rollback(txn: dict[str, Any]) -> dict[str, Any]:
             continue
         try:
             path.write_bytes(Path(entry["backup_path"]).read_bytes())
+            invalidate_parse_cache(path)
             restored = _hl.sha256(path.read_bytes()).hexdigest()
         except OSError:
+            invalidate_parse_cache(path)
             restored = None
         if restored == entry["sha256_before"]:
             rolled.append(entry["pcb_title"])
@@ -1201,6 +1252,180 @@ def _lease_release(lease, value):
     return value
 
 
+def _check_expected_fingerprint(
+    pcbs: list, expected_fingerprint: str | None, *, dry_run: bool = False
+) -> dict[str, Any] | None:
+    if dry_run or not expected_fingerprint or not str(expected_fingerprint).strip():
+        return None
+    exp = str(expected_fingerprint).strip()
+    current = fingerprint_paths([p.pcb_path for p in pcbs])
+    if exp != current:
+        return {
+            "ok": False,
+            "error_code": "PCB_CHANGED",
+            "error": "未改盘：工程 PCB 指纹已变化，与预期基线不一致，请重新预演确认。",
+            "expected_fingerprint": exp,
+            "current_fingerprint": current,
+            "board_count": 0,
+            "boards": [],
+        }
+    return None
+
+
+def _attach_state_snapshot(
+    result: dict[str, Any],
+    pcbs: list,
+    *,
+    entrypoint: str,
+    audit_log: AuditLog | None,
+    baseline_fp: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    if not pcbs or not isinstance(result, dict):
+        return result
+    pcb_paths = [Path(p.pcb_path) for p in pcbs]
+    txn_state = str((result.get("transaction") or {}).get("state") or "")
+    err_code = str(result.get("error_code") or "")
+    drc_gate = result.get("drc_gate") if isinstance(result.get("drc_gate"), dict) else {}
+    raw_state = "PREVIEW" if dry_run else None
+    ok_flag: bool | None = True if dry_run else bool(result.get("ok", not err_code))
+    if not dry_run:
+        if (err_code in ("STATE_UNKNOWN", "WRITE_LEASE_EXPIRED_STATE_UNKNOWN", "DRC_ROLLBACK_FAILED")
+                or txn_state == "ROLLBACK_FAILED_STATE_UNKNOWN"
+                or result.get("transaction_status") == "STATE_UNKNOWN"):
+            raw_state, ok_flag = "STATE_UNKNOWN", False
+        elif txn_state == "ROLLED_BACK" or err_code == "PARTIAL_FAILURE_ROLLED_BACK" or drc_gate.get("rolled_back"):
+            raw_state, ok_flag = "ROLLED_BACK", False
+        elif err_code or result.get("ok") is False:
+            raw_state, ok_flag = "FAILED", False
+        elif txn_state in ("PARTIAL_SUCCESS", "PARTIAL_SUCCESS_KEPT"):
+            raw_state = txn_state
+        else:
+            boards = [b for b in (result.get("boards") or []) if isinstance(b, dict)]
+            item_statuses = [str(r.get("status") or "") for b in boards for r in (b.get("results") or []) if isinstance(r, dict)]
+            unverified_item = any(s in ("APPLIED_UNVERIFIED", "APPLIED_UNVERIFIED_FORMAT") for s in item_statuses)
+            unverified_bulk = (
+                result.get("format_validation") == "unvalidated-explicit-opt-in"
+                or any(
+                    isinstance(b.get("writeback"), dict) and b["writeback"].get("changed") and not b["writeback"].get("validated")
+                    for b in boards
+                )
+            )
+            raw_state = "APPLIED_UNVERIFIED_FORMAT" if (unverified_item or unverified_bulk) else "APPLIED_VERIFIED"
+            ok_flag = True
+    snap = build_project_state_snapshot(
+        pcb_paths=pcb_paths,
+        board_title=pcbs[0].title if pcbs else "",
+        entrypoint=entrypoint,
+        baseline_fingerprint=baseline_fp,
+        raw_state=raw_state,
+        ok=ok_flag,
+        audit_log=audit_log,
+    )
+    result["state_snapshot"] = snap.to_dict()
+    result["canonical_state"] = snap.canonical_state
+    return result
+
+
+def _enter_disk_write_gate(
+    *,
+    command: str,
+    pcbs: list,
+    audit: dict[str, Any],
+    binding: dict[str, Any],
+    request_id: str | None,
+    claim_params: dict[str, Any],
+    execution_token: str | None,
+    finding_ids: list[str] | None = None,
+    lease_holder: str = "bulk",
+    dry_run: bool = False,
+    live: bool = False,
+    expected_fingerprint: str | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Enforce expected_fingerprint -> claim -> lease -> audit_begin -> consume_token_nonce without leaks."""
+    baseline_fp = fingerprint_paths([p.pcb_path for p in pcbs]) if pcbs else ""
+    if dry_run or live:
+        _actx, _aref = _audit_begin(
+            audit, command, pcbs, request_id=request_id, execution_token=execution_token,
+            finding_ids=finding_ids, dry_run=dry_run, live=live, binding=binding,
+        )
+        return {"actx": _actx, "claim": None, "lease": None, "baseline_fp": baseline_fp}, None, _aref
+
+    fp_refusal = _check_expected_fingerprint(pcbs, expected_fingerprint, dry_run=False)
+    if fp_refusal is not None:
+        return None, None, fp_refusal
+
+    _claim = None
+    _lease_k = _lease_key(pcbs)
+    if request_id:
+        _params_hash = canonical_hash(claim_params)
+        _claim, _existing = claim_request(
+            f"{request_id}|{_lease_k}", params_hash=_params_hash, lease_key=_lease_k,
+        )
+        if _claim is None:
+            existing_hash = str((_existing or {}).get("params_hash") or "")
+            if existing_hash and existing_hash != _params_hash:
+                return None, None, {
+                    "ok": False, "error_code": "REQUEST_ID_CONFLICT", "request_id": request_id,
+                    "error": f"request_id {request_id} 已被用于不同参数的请求，拒绝跨进程复用",
+                    "boards": [], "board_count": 0,
+                }
+            ex_state = str((_existing or {}).get("state") or "")
+            if ex_state == "COMPLETED":
+                cached = dict((_existing or {}).get("result") or {})
+                cached["idempotent_replay"] = True
+                for _b in cached.get("boards") or []:
+                    if isinstance(_b, dict):
+                        _b["replayed"] = True
+                return None, cached, None
+            if ex_state == "STATE_UNKNOWN":
+                return None, None, {
+                    "ok": False, "error_code": "STATE_UNKNOWN", "reconcile_required": True,
+                    "request_id": request_id,
+                    "error": "相同 request_id 处于 STATE_UNKNOWN，请先对账（reconcile）后再重试",
+                    "boards": [], "board_count": 0,
+                }
+            return None, None, {
+                "ok": False, "error_code": "REQUEST_IN_PROGRESS", "request_id": request_id,
+                "error": "相同 request_id 已在执行（或状态未知），未重复执行",
+                "boards": [], "board_count": 0,
+            }
+
+    _lease, _lease_refusal = _acquire_write_lease(pcbs, lease_holder, execution_token)
+    if _lease_refusal is not None:
+        if _claim is not None:
+            _claim.abandon("RELEASED")
+        return None, None, _lease_refusal
+
+    _actx, _aref = _audit_begin(
+        audit, command, pcbs, request_id=request_id, execution_token=execution_token,
+        finding_ids=finding_ids, dry_run=False, live=False, binding=binding,
+    )
+    if _aref is not None:
+        if _claim is not None:
+            _claim.abandon("RELEASED")
+        _lease.release()
+        return None, None, _aref
+
+    if execution_token:
+        ok_nonce, code_nonce = consume_token_nonce(
+            execution_token, command=command, entrypoint=str(audit.get("entrypoint") or "service"),
+        )
+        if not ok_nonce:
+            if _actx is not None:
+                _audit_finish(_actx, {"ok": False, "error_code": code_nonce, "boards": []})
+            if _claim is not None:
+                _claim.abandon("RELEASED")
+            _lease.release()
+            return None, None, {
+                "ok": False, "error_code": code_nonce,
+                "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演确认。",
+                "boards": [], "board_count": 0,
+            }
+
+    return {"actx": _actx, "claim": _claim, "lease": _lease, "baseline_fp": baseline_fp}, None, None
+
+
 def _board_schematic_status(proj, pcb):
     """(schematic, pairing_status) for one board.
 
@@ -1219,6 +1444,39 @@ def _board_schematic_status(proj, pcb):
     return proj.schematic, "unpaired-merged-fallback"
 
 
+def _finish_bulk_write(
+    gate: dict[str, Any],
+    result: dict[str, Any],
+    pcbs: list,
+    audit: dict[str, Any],
+) -> dict[str, Any]:
+    final = _audit_finish(gate["actx"], result)
+    _attach_state_snapshot(
+        final, pcbs,
+        entrypoint=str(audit.get("entrypoint") or "service"),
+        audit_log=audit.get("log"),
+        baseline_fp=gate["baseline_fp"],
+        dry_run=False,
+    )
+    claim = gate.get("claim")
+    if claim is not None:
+        if final.get("error_code") in ("STATE_UNKNOWN", "DRC_ROLLBACK_FAILED"):
+            claim.abandon("STATE_UNKNOWN")
+        else:
+            claim.finish(final)
+    return final
+
+
+def _handle_write_exception(gate: dict[str, Any], pcbs: list, exc: Exception) -> None:
+    claim = gate.get("claim")
+    if claim is not None:
+        if isinstance(exc, Epcb2ValidationError):
+            claim.abandon("STATE_UNKNOWN" if exc.code == "STATE_UNKNOWN" else "RELEASED")
+        else:
+            cur_fp = fingerprint_paths([p.pcb_path for p in pcbs]) if pcbs else ""
+            claim.abandon("RELEASED" if cur_fp == gate.get("baseline_fp") else "STATE_UNKNOWN")
+
+
 def run_pin_labels(
     target: str | Path,
     *,
@@ -1227,6 +1485,8 @@ def run_pin_labels(
     lceda_bin: str | None = None,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    request_id: str | None = None,
+    expected_fingerprint: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """M1 `.esch2` + AI semantic header/interface pin silkscreen labeling & safe writeback."""
@@ -1256,18 +1516,21 @@ def run_pin_labels(
     effective_vendor = vendor if endpoint is not None else "rules"
     _binding, _refusal = _token_gate(
         "pin-labels", pcbs, {"vendor": effective_vendor, "designators": designators, **opts},
-        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req,
+        expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
-    _actx, _aref = _audit_begin(_audit, "pin-labels", pcbs, request_id=None,
-                                execution_token=_tok, dry_run=dry_run, binding=_binding)
-    if _aref is not None:
-        return {"project": name, "dry_run": dry_run, **_aref}
-    _lease = None
-    if not dry_run:
-        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
-        if _lease_refusal is not None:
-            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _claim_params = {"command": "pin-labels", "vendor": effective_vendor, "designators": designators, "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
+    _gate, _replay, _gref = _enter_disk_write_gate(
+        command="pin-labels", pcbs=pcbs, audit=_audit, binding=_binding,
+        request_id=request_id, claim_params=_claim_params, execution_token=_tok,
+        lease_holder="bulk", dry_run=dry_run, expected_fingerprint=expected_fingerprint,
+    )
+    if _replay is not None:
+        return _replay
+    if _gref is not None:
+        return {"project": name, "dry_run": dry_run, **_gref}
+    assert _gate is not None
     try:
         _verify_drc = bool(opts.pop("verify_drc", False))
         _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
@@ -1299,19 +1562,32 @@ def run_pin_labels(
             "board_count": len(reports),
             "boards": reports,
         }
+        if request_id:
+            result["request_id"] = request_id
         if _unval_mode:
             result["format_validation"] = _unval_mode
         if dry_run:
-            return _audit_preview(_actx, _attach_execution_token(
+            preview = _audit_preview(_gate["actx"], _attach_execution_token(
                 _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
                                 dry_run=dry_run, before=_drc_before_snap,
                                 lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-        return _audit_finish(_actx, _apply_drc_gate(
-            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+            return _attach_state_snapshot(
+                preview, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+                audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=True,
+            )
+        return _finish_bulk_write(
+            _gate,
+            _apply_drc_gate(
+                result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+                before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli),
+            pcbs, _audit,
+        )
+    except Exception as exc:
+        _handle_write_exception(_gate, pcbs, exc)
+        raise
     finally:
-        if _lease is not None:
-            _lease.release()
+        if _gate.get("lease") is not None:
+            _gate["lease"].release()
 
 
 def run_silkscreen(
@@ -1320,6 +1596,8 @@ def run_silkscreen(
     lceda_bin: str | None = None,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    request_id: str | None = None,
+    expected_fingerprint: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """M1 collision-free silkscreen re-layout (`dry_run=True` previews without touching disk)."""
@@ -1335,38 +1613,54 @@ def run_silkscreen(
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "silkscreen", pcbs, dict(opts), dry_run=dry_run,
-        execution_token=_tok, require_execution_token=_req)
+        execution_token=_tok, require_execution_token=_req,
+        expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
-    _actx, _aref = _audit_begin(_audit, "silkscreen", pcbs, request_id=None,
-                                execution_token=_tok, dry_run=dry_run, binding=_binding)
-    if _aref is not None:
-        return {"project": name, "dry_run": dry_run, **_aref}
-    _lease = None
-    if not dry_run:
-        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
-        if _lease_refusal is not None:
-            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _claim_params = {"command": "silkscreen", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
+    _gate, _replay, _gref = _enter_disk_write_gate(
+        command="silkscreen", pcbs=pcbs, audit=_audit, binding=_binding,
+        request_id=request_id, claim_params=_claim_params, execution_token=_tok,
+        lease_holder="bulk", dry_run=dry_run, expected_fingerprint=expected_fingerprint,
+    )
+    if _replay is not None:
+        return _replay
+    if _gref is not None:
+        return {"project": name, "dry_run": dry_run, **_gref}
+    assert _gate is not None
     try:
         _verify_drc = bool(opts.pop("verify_drc", False))
         _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
                                        dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
         reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
         result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if request_id:
+            result["request_id"] = request_id
         if _unval_mode:
             result["format_validation"] = _unval_mode
             result["notices"] = [_unval_note]
         if dry_run:
-            return _audit_preview(_actx, _attach_execution_token(
+            preview = _audit_preview(_gate["actx"], _attach_execution_token(
                 _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
                                 dry_run=dry_run, before=_drc_before_snap,
                                 lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-        return _audit_finish(_actx, _apply_drc_gate(
-            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+            return _attach_state_snapshot(
+                preview, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+                audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=True,
+            )
+        return _finish_bulk_write(
+            _gate,
+            _apply_drc_gate(
+                result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+                before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli),
+            pcbs, _audit,
+        )
+    except Exception as exc:
+        _handle_write_exception(_gate, pcbs, exc)
+        raise
     finally:
-        if _lease is not None:
-            _lease.release()
+        if _gate.get("lease") is not None:
+            _gate["lease"].release()
 
 
 def run_chamfer(
@@ -1375,6 +1669,8 @@ def run_chamfer(
     lceda_bin: str | None = None,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    request_id: str | None = None,
+    expected_fingerprint: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """M2 safe 45° chamfer repair (`dry_run=True` previews without touching disk)."""
@@ -1390,38 +1686,54 @@ def run_chamfer(
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "chamfer", pcbs, dict(opts), dry_run=dry_run,
-        execution_token=_tok, require_execution_token=_req)
+        execution_token=_tok, require_execution_token=_req,
+        expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
-    _actx, _aref = _audit_begin(_audit, "chamfer", pcbs, request_id=None,
-                                execution_token=_tok, dry_run=dry_run, binding=_binding)
-    if _aref is not None:
-        return {"project": name, "dry_run": dry_run, **_aref}
-    _lease = None
-    if not dry_run:
-        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
-        if _lease_refusal is not None:
-            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _claim_params = {"command": "chamfer", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
+    _gate, _replay, _gref = _enter_disk_write_gate(
+        command="chamfer", pcbs=pcbs, audit=_audit, binding=_binding,
+        request_id=request_id, claim_params=_claim_params, execution_token=_tok,
+        lease_holder="bulk", dry_run=dry_run, expected_fingerprint=expected_fingerprint,
+    )
+    if _replay is not None:
+        return _replay
+    if _gref is not None:
+        return {"project": name, "dry_run": dry_run, **_gref}
+    assert _gate is not None
     try:
         _verify_drc = bool(opts.pop("verify_drc", False))
         _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
                                        dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
         reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
         result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if request_id:
+            result["request_id"] = request_id
         if _unval_mode:
             result["format_validation"] = _unval_mode
             result["notices"] = [_unval_note]
         if dry_run:
-            return _audit_preview(_actx, _attach_execution_token(
+            preview = _audit_preview(_gate["actx"], _attach_execution_token(
                 _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
                                 dry_run=dry_run, before=_drc_before_snap,
                                 lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-        return _audit_finish(_actx, _apply_drc_gate(
-            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+            return _attach_state_snapshot(
+                preview, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+                audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=True,
+            )
+        return _finish_bulk_write(
+            _gate,
+            _apply_drc_gate(
+                result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+                before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli),
+            pcbs, _audit,
+        )
+    except Exception as exc:
+        _handle_write_exception(_gate, pcbs, exc)
+        raise
     finally:
-        if _lease is not None:
-            _lease.release()
+        if _gate.get("lease") is not None:
+            _gate["lease"].release()
 
 
 def run_gnd_vias(
@@ -1430,6 +1742,8 @@ def run_gnd_vias(
     lceda_bin: str | None = None,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
+    request_id: str | None = None,
+    expected_fingerprint: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """M3/M5 collision-safe capacitor & power-module GND via placement (`dry_run=True` previews)."""
@@ -1445,18 +1759,21 @@ def run_gnd_vias(
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "gnd-vias", pcbs, dict(opts),
-        dry_run=dry_run, execution_token=_tok, require_execution_token=_req)
+        dry_run=dry_run, execution_token=_tok, require_execution_token=_req,
+        expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
-    _actx, _aref = _audit_begin(_audit, "gnd-vias", pcbs, request_id=None,
-                                execution_token=_tok, dry_run=dry_run, binding=_binding)
-    if _aref is not None:
-        return {"project": name, "dry_run": dry_run, **_aref}
-    _lease = None
-    if not dry_run:
-        _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
-        if _lease_refusal is not None:
-            return {"project": name, "dry_run": dry_run, **_lease_refusal}
+    _claim_params = {"command": "gnd-vias", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
+    _gate, _replay, _gref = _enter_disk_write_gate(
+        command="gnd-vias", pcbs=pcbs, audit=_audit, binding=_binding,
+        request_id=request_id, claim_params=_claim_params, execution_token=_tok,
+        lease_holder="bulk", dry_run=dry_run, expected_fingerprint=expected_fingerprint,
+    )
+    if _replay is not None:
+        return _replay
+    if _gref is not None:
+        return {"project": name, "dry_run": dry_run, **_gref}
+    assert _gate is not None
     try:
         _verify_drc = bool(opts.pop("verify_drc", False))
         _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
@@ -1476,20 +1793,33 @@ def run_gnd_vias(
             rep["schematic_pairing"] = pairing
             reports.append(rep)
         result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if request_id:
+            result["request_id"] = request_id
         if _unval_mode:
             result["format_validation"] = _unval_mode
             result["notices"] = [_unval_note]
         if dry_run:
-            return _audit_preview(_actx, _attach_execution_token(
+            preview = _audit_preview(_gate["actx"], _attach_execution_token(
                 _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
                                 dry_run=dry_run, before=_drc_before_snap,
                                 lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-        return _audit_finish(_actx, _apply_drc_gate(
-            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+            return _attach_state_snapshot(
+                preview, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+                audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=True,
+            )
+        return _finish_bulk_write(
+            _gate,
+            _apply_drc_gate(
+                result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+                before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli),
+            pcbs, _audit,
+        )
+    except Exception as exc:
+        _handle_write_exception(_gate, pcbs, exc)
+        raise
     finally:
-        if _lease is not None:
-            _lease.release()
+        if _gate.get("lease") is not None:
+            _gate["lease"].release()
 
 
 def list_findings(
@@ -2148,6 +2478,7 @@ def run_selective_fix(
     allow_unvalidated_write: bool = False,
     execution_token: str | None = None,
     require_execution_token: bool = False,
+    expected_fingerprint: str | None = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -2271,46 +2602,39 @@ def run_selective_fix(
             "keep_partial_success": keep_partial_success,
         },
         dry_run=dry_run or live, execution_token=execution_token,
-        require_execution_token=require_execution_token and not live)
+        require_execution_token=require_execution_token and not live,
+        expected_fingerprint=expected_fingerprint)
     if _sel_refusal is not None:
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_sel_refusal}
-    _claim = None
-    _lease = None
-    if not dry_run and not live:
-        _claim_key = "|".join([
-            str(request_id), _lease_key(pcbs),
-            ",".join(sorted(_split_ids(finding_ids))),
-            str(bool(select_all_fixable)),
-        ])
-        _claim, _existing = claim_request(_claim_key)
-        if _claim is None:
-            if (_existing or {}).get("state") == "COMPLETED":
-                cached = dict((_existing or {}).get("result") or {})
-                cached["idempotent_replay"] = True
-                for _b in cached.get("boards") or []:
-                    if isinstance(_b, dict):
-                        _b["replayed"] = True
-                return cached
-            return {"project": name, "dry_run": dry_run, "live": live,
-                    "request_id": request_id, "ok": False,
-                    "error_code": "REQUEST_IN_PROGRESS",
-                    "error": "相同 request_id 已在执行（或状态未知），未重复执行",
-                    "boards": [], "board_count": 0}
-        _lease, _lease_refusal = _acquire_write_lease(
-            pcbs, "selective-fix", execution_token)
-        if _lease_refusal is not None:
-            _claim.abandon()
-            return {"project": name, "dry_run": dry_run, "live": live,
-                    "request_id": request_id, **_lease_refusal}
-    _actx, _aref = _audit_begin(
-        _audit, "selective-fix", pcbs, request_id=request_id,
-        execution_token=execution_token,
-        finding_ids=_split_ids(finding_ids), dry_run=dry_run, live=live,
-        binding=_sel_binding)
-    if _aref is not None:
-        return {"project": name, "dry_run": dry_run, "live": live,
-                "request_id": request_id, **_aref}
+    _claim_params = {
+        "command": "selective-fix",
+        "finding_ids": sorted(_split_ids(finding_ids)),
+        "skip_ids": sorted(_split_ids(skip_ids)),
+        "select_all_fixable": bool(select_all_fixable),
+        "keep_partial_success": bool(keep_partial_success),
+        "pcb_index": pcb_index,
+        "pcb_title": pcb_title,
+    }
+    _gate, _replay, _gref = _enter_disk_write_gate(
+        command="selective-fix", pcbs=pcbs, audit=_audit, binding=_sel_binding,
+        request_id=request_id, claim_params=_claim_params, execution_token=execution_token,
+        finding_ids=_split_ids(finding_ids), lease_holder="selective-fix",
+        dry_run=dry_run, live=live, expected_fingerprint=expected_fingerprint,
+    )
+    if _replay is not None:
+        return _replay
+    if _gref is not None:
+        ref_out = {"project": name, "dry_run": dry_run, "live": live,
+                   "request_id": request_id, **_gref}
+        return _attach_state_snapshot(
+            ref_out, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+            audit_log=_audit.get("log"), dry_run=False,
+        )
+    assert _gate is not None
+    _claim = _gate.get("claim")
+    _lease = _gate.get("lease")
+    _actx = _gate.get("actx")
     _txn = None if (dry_run or live) else _transaction_begin(pcbs, request_id)
     try:
         boards = [
@@ -2338,9 +2662,8 @@ def run_selective_fix(
             )
             for idx, pcb in enumerate(pcbs)
         ]
-    except Exception:
-        if _claim is not None:
-            _claim.abandon("STATE_UNKNOWN")
+    except Exception as exc:
+        _handle_write_exception(_gate, pcbs, exc)
         if _lease is not None:
             _lease.release()
         raise
@@ -2357,15 +2680,40 @@ def run_selective_fix(
         "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
     if dry_run or live:
-        return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
-    result = _selective_transaction_finish(
-        result, _txn, keep_partial_success=keep_partial_success)
-    final = _audit_finish(_actx, attach_scope(result))
-    if _claim is not None:
-        _claim.finish(final)
-    if _lease is not None:
-        _lease.release()
-    return final
+        if _lease is not None:
+            _lease.release()
+        preview = _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
+        return _attach_state_snapshot(
+            preview, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+            audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=True,
+        )
+    try:
+        result = _selective_transaction_finish(
+            result, _txn, keep_partial_success=keep_partial_success)
+        final = _audit_finish(_actx, attach_scope(result))
+        _attach_state_snapshot(
+            final, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+            audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=False,
+        )
+        if _claim is not None:
+            all_precheck_blocked = (
+                bool(final.get("boards"))
+                and all(bool((b.get("precheck") or {}).get("pcb_changed"))
+                        for b in final["boards"] if isinstance(b, dict))
+                and not any((b.get("applied_actions") or [])
+                            for b in final["boards"] if isinstance(b, dict))
+            )
+            if (final.get("error_code") == "STATE_UNKNOWN"
+                    or (final.get("transaction") or {}).get("state") == "ROLLBACK_FAILED_STATE_UNKNOWN"):
+                _claim.abandon("STATE_UNKNOWN")
+            elif all_precheck_blocked:
+                _claim.abandon("RELEASED")
+            else:
+                _claim.finish(final)
+        return final
+    finally:
+        if _lease is not None:
+            _lease.release()
 
 
 def _resolve_multilayer_config_arg(
@@ -2948,6 +3296,8 @@ def run_workflow_pipeline(
         notices.extend(planned_obj.errors)
     _tok = audit_opts.pop("execution_token", None)
     _req = bool(audit_opts.pop("require_execution_token", False))
+    _expected_fp = audit_opts.pop("expected_fingerprint", None)
+    _wf_request_id = audit_opts.pop("request_id", None)
     _egress_kw = {
         "allow_cloud_egress": bool(audit_opts.pop("allow_cloud_egress", allow_cloud_egress)),
         "egress_confirmation_ids": audit_opts.pop(
@@ -3009,6 +3359,7 @@ def run_workflow_pipeline(
             dry_run=not seen_real_write,
             execution_token=_tok,
             require_execution_token=_req,
+            expected_fingerprint=_expected_fp,
         )
         if _wf_refusal is not None:
             return {
@@ -3023,6 +3374,41 @@ def run_workflow_pipeline(
                 "steps": [],
                 **_wf_refusal,
             }
+        if seen_real_write:
+            fp_ref = _check_expected_fingerprint(_wf_pcbs, _expected_fp, dry_run=False)
+            if fp_ref is not None:
+                return {
+                    "project": str(target_path),
+                    "dry_run": dry_run,
+                    "planned_steps": [s.command for s in resolved_steps],
+                    "completed_steps": 0,
+                    "total_steps": len(resolved_steps),
+                    "elapsed_ms": round((time.perf_counter() - t_total) * 1000),
+                    "notices": notices,
+                    "plan": planned_obj.to_dict() if planned_obj is not None else None,
+                    "steps": [],
+                    **fp_ref,
+                }
+            if _tok:
+                ok_nonce, code_nonce = consume_token_nonce(
+                    _tok, command="workflow",
+                    entrypoint=str(audit_opts.get("audit_entrypoint") or "workflow"),
+                )
+                if not ok_nonce:
+                    return {
+                        "project": str(target_path),
+                        "dry_run": dry_run,
+                        "planned_steps": [s.command for s in resolved_steps],
+                        "completed_steps": 0,
+                        "total_steps": len(resolved_steps),
+                        "elapsed_ms": round((time.perf_counter() - t_total) * 1000),
+                        "notices": notices,
+                        "plan": planned_obj.to_dict() if planned_obj is not None else None,
+                        "steps": [],
+                        "ok": False,
+                        "error_code": code_nonce,
+                        "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演确认。",
+                    }
 
     snap_ctx: tempfile.TemporaryDirectory[str] | None = None
     baseline_target: Path | None = None
@@ -3492,3 +3878,108 @@ def run_assembly(
         target, out=out, side=side, format=format,
         pcb_index=pcb_index, pcb_title=pcb_title,
     )
+
+
+def _resolve_audit_log_arg(audit_log: Any) -> AuditLog | None:
+    if audit_log is None or audit_log is True:
+        return AuditLog()
+    if audit_log is False:
+        return None
+    return audit_log if isinstance(audit_log, AuditLog) else AuditLog(audit_log)
+
+
+def get_project_state_snapshot(
+    target: str | Path | None = None,
+    *,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    entrypoint: str = "service",
+    audit_log: Any = None,
+    baseline_fingerprint: str | None = None,
+    raw_state: str | None = None,
+    ok: bool | None = None,
+    freeze_reason: str = "",
+    live_snapshot: Any = None,
+    live_state_store: Any = None,
+    live_link_store: Any = None,
+) -> dict[str, Any]:
+    """Return unified ProjectStateSnapshot for a disk project or Live Canvas snapshot."""
+    log = _resolve_audit_log_arg(audit_log)
+    if live_snapshot is not None or live_state_store is not None:
+        snap = build_project_state_snapshot(
+            entrypoint=entrypoint,
+            baseline_fingerprint=baseline_fingerprint,
+            raw_state=raw_state,
+            ok=ok,
+            freeze_reason=freeze_reason,
+            live_snapshot=live_snapshot,
+            live_state_store=live_state_store,
+            live_link_store=live_link_store,
+        )
+        return {
+            "ok": True,
+            "project": snap.project_id,
+            "canonical_state": snap.canonical_state,
+            "reconcile_required": snap.reconcile_required,
+            "lease_state": snap.lease_state,
+            "current_fingerprint": snap.current_fingerprint,
+            "state_snapshot": snap.to_dict(),
+        }
+    if target is None:
+        raise ValueError("需要指定 target 工程路径或 live_snapshot")
+    name, _proj, pcbs, _sch = _resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    snap = build_project_state_snapshot(
+        pcb_paths=[Path(p.pcb_path) for p in pcbs],
+        board_title=pcbs[0].title if pcbs else "",
+        entrypoint=entrypoint,
+        baseline_fingerprint=baseline_fingerprint,
+        raw_state=raw_state,
+        ok=ok,
+        freeze_reason=freeze_reason,
+        audit_log=log,
+    )
+    return {
+        "ok": True,
+        "project": name,
+        "canonical_state": snap.canonical_state,
+        "reconcile_required": snap.reconcile_required,
+        "lease_state": snap.lease_state,
+        "current_fingerprint": snap.current_fingerprint,
+        "state_snapshot": snap.to_dict(),
+    }
+
+
+def reconcile_project_state(
+    target: str | Path,
+    *,
+    confirmed_by: str,
+    expected_fingerprint: str,
+    restore_backup: str | Path | None = None,
+    note: str = "",
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    entrypoint: str = "service",
+    audit_log: Any = None,
+    validate_format: bool = False,
+    lceda_bin: str | None = None,
+) -> dict[str, Any]:
+    """Re-read disk PCB, validate structure, record reconcile event, and clear expired leases."""
+    name, _proj, pcbs, _sch = _resolve_project_models(target)
+    if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+        pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    log = _resolve_audit_log_arg(audit_log)
+    res = reconcile_disk_state(
+        [Path(p.pcb_path) for p in pcbs],
+        confirmed_by=confirmed_by,
+        expected_fingerprint=expected_fingerprint,
+        restore_backup=restore_backup,
+        note=note,
+        entrypoint=entrypoint,
+        audit_log=log,
+        validate_format=validate_format,
+        lceda_bin=lceda_bin,
+        board_title=pcbs[0].title if pcbs else "",
+    )
+    return {"project": name, **res}

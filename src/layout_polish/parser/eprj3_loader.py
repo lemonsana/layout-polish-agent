@@ -6,6 +6,7 @@ models with world-space pad coordinates (in mil).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -26,22 +27,42 @@ if TYPE_CHECKING:
 # snapshot verification). Re-parsing the same unchanged `.epcb2`/`.esch2`
 # file on every MCP tool call / eval case is a large redundant cost in the
 # offline test suite, so parsed documents are memoised in memory. The key
-# includes file size + mtime_ns, so any on-disk edit invalidates the entry.
+# includes file size + mtime_ns + SHA-256 content digest, and write/restore
+# paths also call `invalidate_parse_cache` explicitly so stale cache hits
+# cannot occur even on same-size/same-mtime edits.
 # Cached structures are SHARED and must never be mutated by callers.
 _PARSE_CACHE_MAX_ENTRIES = 64
 _PARSE_CACHE_LOCK = threading.Lock()
-_PARSE_CACHE: dict[tuple[str, int, int], list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]] = {}
+_PARSE_CACHE: dict[tuple[str, int, int, str], list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]] = {}
 
 
-def _parse_cache_key(file_path: Path) -> tuple[str, int, int]:
-    stat = file_path.stat()
-    return (str(file_path.resolve()), stat.st_size, stat.st_mtime_ns)
+def _parse_cache_key(file_path: str | Path) -> tuple[str, int, int, str]:
+    path = Path(file_path)
+    stat = path.stat()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return (str(path.resolve()), stat.st_size, stat.st_mtime_ns, digest)
+
+
+def invalidate_parse_cache(file_path: str | Path | None = None) -> int:
+    """Drop cached raw log documents for ``file_path`` (or all entries when None)."""
+    with _PARSE_CACHE_LOCK:
+        if file_path is None:
+            removed = len(_PARSE_CACHE)
+            _PARSE_CACHE.clear()
+            return removed
+        try:
+            target = str(Path(file_path).resolve())
+        except OSError:
+            target = str(file_path)
+        stale_keys = [k for k in _PARSE_CACHE if k[0] == target]
+        for k in stale_keys:
+            _PARSE_CACHE.pop(k, None)
+        return len(stale_keys)
 
 
 def clear_parse_cache() -> None:
     """Drop all cached raw log documents (e.g. after an in-place file rewrite)."""
-    with _PARSE_CACHE_LOCK:
-        _PARSE_CACHE.clear()
+    invalidate_parse_cache(None)
 
 
 @dataclass
@@ -457,12 +478,13 @@ class Eprj3Project:
     schematic: SchematicModel | None = None
 
 
-def parse_log_documents(file_path: Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
+def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
     """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id).
 
-    Results are memoised per (resolved path, size, mtime_ns); the returned
+    Results are memoised per (resolved path, size, mtime_ns, sha256); the returned
     structure is shared read-only across callers and must not be mutated.
     """
+    file_path = Path(file_path)
     cache_key = _parse_cache_key(file_path)
     with _PARSE_CACHE_LOCK:
         cached = _PARSE_CACHE.get(cache_key)

@@ -327,6 +327,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             keep_partial_success=bool(getattr(args, "keep_partial_success", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            expected_fingerprint=getattr(args, "expected_fingerprint", None),
             **_audit_kwargs(),
             constraint_sheets=store,
         )
@@ -581,6 +582,8 @@ def cmd_chamfer(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            request_id=getattr(args, "request_id", None),
+            expected_fingerprint=getattr(args, "expected_fingerprint", None),
             **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
@@ -609,6 +612,8 @@ def cmd_gnd_vias(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            request_id=getattr(args, "request_id", None),
+            expected_fingerprint=getattr(args, "expected_fingerprint", None),
             **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
@@ -642,6 +647,8 @@ def cmd_silkscreen(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            request_id=getattr(args, "request_id", None),
+            expected_fingerprint=getattr(args, "expected_fingerprint", None),
             **_audit_kwargs(),
         )
     except Epcb2ValidationError as exc:
@@ -677,6 +684,8 @@ def cmd_pin_labels(args: argparse.Namespace) -> int:
             backup_dir=args.backup_dir,
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
+            request_id=getattr(args, "request_id", None),
+            expected_fingerprint=getattr(args, "expected_fingerprint", None),
             **_audit_kwargs(),
         )
     except ValueError as exc:
@@ -954,6 +963,39 @@ def cmd_audit_log(args: argparse.Namespace) -> int:
     return 0 if payload.get("ok") else 1
 
 
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    """Inspect unified project state or reconcile STATE_UNKNOWN / expired disk leases."""
+    audit_log = AuditLog(args.audit_dir) if args.audit_dir else AuditLog()
+    try:
+        if args.status:
+            payload = services.get_project_state_snapshot(
+                args.project,
+                pcb_index=args.pcb_index,
+                pcb_title=args.pcb_title,
+                entrypoint="cli",
+                audit_log=audit_log,
+            )
+        else:
+            payload = services.reconcile_project_state(
+                args.project,
+                confirmed_by=args.confirmed_by or "",
+                expected_fingerprint=args.expected_fingerprint or "",
+                restore_backup=args.restore_backup,
+                note=args.note or "",
+                pcb_index=args.pcb_index,
+                pcb_title=args.pcb_title,
+                entrypoint="cli",
+                audit_log=audit_log,
+                validate_format=bool(args.validate_format),
+                lceda_bin=args.lceda_bin,
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)}, args.out)
+        return 1
+    _emit(payload, args.out)
+    return 0 if payload.get("ok") else 1
+
+
 def _resolve_constraint_sheets(value: str | None) -> ConstraintSheetStore | None:
     """Resolve ``--constraint-sheets``: None = off, ``bundled`` = shipped sheets, else a directory path.
 
@@ -1008,6 +1050,9 @@ def _add_execution_token_arg(parser: argparse.ArgumentParser) -> None:
         "--execution-token", default=None,
         help="预演（--dry-run）签发的执行令牌；真实写回必须携带，绑定工程指纹/参数/ops，"
              "不一致整批拒绝（AUTHORIZATION_STALE）")
+    parser.add_argument(
+        "--expected-fingerprint", default=None,
+        help="可选：预期工程基线指纹；若磁盘在预演后发生变化则直接拒绝（PCB_CHANGED）")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1263,6 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
     _add_verify_drc_arg(p_ch)
     _add_execution_token_arg(p_ch)
+    p_ch.add_argument("--request-id", default=None, help="可选：跨进程幂等请求 ID（同 ID 异参拒绝 REQUEST_ID_CONFLICT）")
     p_ch.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_ch.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
     p_ch.set_defaults(func=cmd_chamfer)
@@ -1280,6 +1326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gv.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
     _add_verify_drc_arg(p_gv)
     _add_execution_token_arg(p_gv)
+    p_gv.add_argument("--request-id", default=None, help="可选：跨进程幂等请求 ID（同 ID 异参拒绝 REQUEST_ID_CONFLICT）")
     p_gv.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_gv.add_argument("--out", default=None, help="将 JSON 补孔报告保存到文件")
     p_gv.set_defaults(func=cmd_gnd_vias)
@@ -1301,6 +1348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
     _add_verify_drc_arg(p_sk)
     _add_execution_token_arg(p_sk)
+    p_sk.add_argument("--request-id", default=None, help="可选：跨进程幂等请求 ID（同 ID 异参拒绝 REQUEST_ID_CONFLICT）")
     p_sk.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_sk.add_argument("--out", default=None, help="将 JSON 重排报告保存到文件")
     p_sk.set_defaults(func=cmd_silkscreen)
@@ -1322,6 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁")
     _add_verify_drc_arg(p_pl)
     _add_execution_token_arg(p_pl)
+    p_pl.add_argument("--request-id", default=None, help="可选：跨进程幂等请求 ID（同 ID 异参拒绝 REQUEST_ID_CONFLICT）")
     p_pl.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     p_pl.add_argument("--out", default=None, help="将 JSON 标脚报告保存到文件")
     p_pl.set_defaults(func=cmd_pin_labels)
@@ -1456,6 +1505,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_al.add_argument("--limit", type=int, default=50, help="show 模式最多展示最近 N 条事件（默认 50）")
     p_al.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
     p_al.set_defaults(func=cmd_audit_log)
+
+    p_rec = sub.add_parser("reconcile", help="查询统一工程状态信封或执行磁盘 STATE_UNKNOWN / 过期写租约重读对账")
+    p_rec.add_argument("project", help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径")
+    p_rec.add_argument("--status", action="store_true", help="只读查询当前统一工程状态信封（ProjectStateSnapshot）")
+    p_rec.add_argument("--confirmed-by", default=None, help="对账确认人（非 --status 时必需）")
+    p_rec.add_argument("--expected-fingerprint", default=None, help="确认核对的当前磁盘指纹（非 --status 时必需）")
+    p_rec.add_argument("--restore-backup", default=None, help="可选：对账时恢复的同工程 .epcb2.bak 备份文件名或路径")
+    p_rec.add_argument("--note", default="", help="可选：对账备注")
+    p_rec.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
+    p_rec.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
+    p_rec.add_argument("--audit-dir", default=None, help="可选：自定义审计日志目录（默认用户数据目录）")
+    p_rec.add_argument("--validate-format", action="store_true", help="可选：对账时同时执行 lceda-pro format validate")
+    p_rec.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
+    p_rec.set_defaults(func=cmd_reconcile)
 
     return p
 

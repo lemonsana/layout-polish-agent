@@ -27,6 +27,7 @@ from layout_polish.bridge.lceda_cli import (
     detect_open_eda_sessions,
     parse_cli_version,
 )
+from layout_polish.parser.eprj3_loader import invalidate_parse_cache
 
 ACTIVE_SESSION_WARNING = (
     "检测到目标工程正在嘉立创 EDA 中打开：请勿在 EDA 窗口直接按 Ctrl+S"
@@ -160,7 +161,9 @@ def restore_snapshot(snapshot_path: str | Path, target_path: str | Path) -> None
     snap = Path(snapshot_path)
     if not snap.is_file():
         raise FileNotFoundError(f"快照文件不存在: {snap}")
-    _atomic_write_bytes(Path(target_path), snap.read_bytes())
+    target = Path(target_path)
+    _atomic_write_bytes(target, snap.read_bytes())
+    invalidate_parse_cache(target)
 
 
 def _error_key(prob: dict[str, Any]) -> tuple[Any, ...]:
@@ -526,9 +529,11 @@ class Epcb2Writer:
                     hint="对比当前文件与快照后人工决定保留哪一版。",
                 )
             restore_snapshot(snapshot_path, self.pcb_path)
+            invalidate_parse_cache(self.pcb_path)
 
         try:
             _atomic_write_bytes(self.pcb_path, payload_bytes)
+            invalidate_parse_cache(self.pcb_path)
             summary: dict[str, Any] | None = None
             preexisting = 0
             lceda_client: Any = cli

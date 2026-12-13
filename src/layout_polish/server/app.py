@@ -48,6 +48,12 @@ from layout_polish.egress import (
     manifest_for_endpoint,
     record_egress_decision,
 )
+from layout_polish.execution_state import (
+    ExecutionState,
+    build_project_state_snapshot,
+    is_token_nonce_consumed,
+    normalize_execution_state,
+)
 from layout_polish.execution_token import fingerprint_paths
 from layout_polish.agent.intent import (
     COMMAND_SPECS,
@@ -2227,6 +2233,15 @@ class BridgeBackend:
             )
 
         snapshots = [] if live_snap is not None else self.studio_workspace.list_snapshots(resolved)
+        state_snap = build_project_state_snapshot(
+            pcb_paths=[] if live_snap is not None else [Path(pcb.pcb_path)],
+            board_title=pcb.title,
+            entrypoint="studio",
+            audit_log=self.audit_log,
+            live_snapshot=live_snap,
+            live_state_store=self.live_state_store if live_snap is not None else None,
+            live_link_store=self.live_link if live_snap is not None else None,
+        )
         return {
             "ok": True,
             "project": resolved,
@@ -2240,6 +2255,7 @@ class BridgeBackend:
             "cross_module": agg_dict,
             "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
             "snapshots": snapshots,
+            "state_snapshot": state_snap.to_dict(),
             "compare_geometry": compare_geom,
             "notices": v_notices,
             "egress": egress_info,
@@ -2282,10 +2298,12 @@ class BridgeBackend:
             allow_active_session=bool(payload.get("allow_active_session", False)),
             entrypoint="studio",
             request_id=str(payload.get("request_id") or "").strip() or None,
+            expected_fingerprint=str(payload.get("expected_fingerprint") or "").strip() or None,
         )
-        if not res.get("ok"):
-            return {**res, "project": resolved}
         pcb_index = self._payload_pcb_index(payload)
+        if not res.get("ok"):
+            snap_env = self.state_snapshot({"project": resolved, "pcb_index": pcb_index}).get("state_snapshot")
+            return {**res, "project": resolved, "state_snapshot": res.get("state_snapshot") or snap_env}
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
         return {
             **res,
@@ -2295,6 +2313,7 @@ class BridgeBackend:
             "audit": geom_bundle["audit"],
             "findings": geom_bundle.get("findings"),
             "snapshots": geom_bundle["snapshots"],
+            "state_snapshot": res.get("state_snapshot") or geom_bundle.get("state_snapshot"),
         }
 
     def studio_import_epro2(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2328,6 +2347,9 @@ class BridgeBackend:
             raw_opts.setdefault("pcb_index", pcb_index)
         if payload.get("egress_confirmation_ids"):
             raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
+        for common_key in ("expected_fingerprint", "request_id"):
+            if common_key in payload and payload[common_key] is not None and common_key not in raw_opts:
+                raw_opts[common_key] = payload[common_key]
         if command == "selective-fix":
             for key in (
                 "finding_ids",
@@ -2501,6 +2523,8 @@ class BridgeBackend:
             "diff_view": diff_view,
             "execution_token": res.get("execution_token"),
             "ops_hash": res.get("ops_hash"),
+            "baseline_fingerprint": res.get("baseline_fingerprint") or (geom_bundle.get("state_snapshot") or {}).get("current_fingerprint"),
+            "state_snapshot": res.get("state_snapshot") or geom_bundle.get("state_snapshot"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
@@ -2539,13 +2563,30 @@ class BridgeBackend:
         from layout_polish.execution_token import ops_hash as _ops_hash
         from layout_polish.execution_token import token_nonce as _nonce
         from layout_polish.execution_token import verify_token as _verify_token
-        if _nonce(str(token)) in self._used_token_nonces:
+        ok_sig, sig_code = _verify_token(str(token), {})
+        if not ok_sig:
+            return {"ok": False, "error_code": sig_code,
+                    "error": f"未改盘：执行令牌校验失败（{sig_code}），请重新预演。",
+                    "command": command, "project": resolved}
+        if _nonce(str(token)) in self._used_token_nonces or is_token_nonce_consumed(str(token)):
+            snap_env = self.state_snapshot({"project": resolved, "pcb_index": pcb_index}).get("state_snapshot")
             return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
                     "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演。",
-                    "command": command, "project": resolved}
+                    "command": command, "project": resolved, "state_snapshot": snap_env}
+        expected_fp = str(raw_opts.get("expected_fingerprint") or payload.get("expected_fingerprint") or "").strip()
+        if expected_fp:
+            snap_check = self.state_snapshot({"project": resolved, "pcb_index": pcb_index})
+            cur_fp = str(snap_check.get("current_fingerprint") or "")
+            if cur_fp and expected_fp != cur_fp:
+                return {"ok": False, "error_code": "PCB_CHANGED",
+                        "error": "未改盘：工程 PCB 指纹已变化，与预期基线不一致，请重新预演确认。",
+                        "expected_fingerprint": expected_fp, "current_fingerprint": cur_fp,
+                        "command": command, "project": resolved,
+                        "state_snapshot": snap_check.get("state_snapshot")}
         # Recompute the preview on current state and compare ops hash with
         # the approved token before any write (P0-1).
-        preview_res = self.execute(command, resolved, dict(raw_opts),
+        preview_opts = {k: v for k, v in raw_opts.items() if k not in ("expected_fingerprint", "request_id")}
+        preview_res = self.execute(command, resolved, preview_opts,
                                    dry_run=True, model_id=model_id, notices=[])
         if isinstance(preview_res, dict) and preview_res.get("egress_confirmation_required"):
             return {**preview_res, "project": resolved, "result": preview_res}
@@ -2641,6 +2682,8 @@ class BridgeBackend:
             "audit": geom_bundle["audit"],
             "findings": geom_bundle.get("findings"),
             "snapshots": geom_bundle["snapshots"],
+            "state_snapshot": res.get("state_snapshot") or geom_bundle.get("state_snapshot"),
+            "canonical_state": res.get("canonical_state") or (geom_bundle.get("state_snapshot") or {}).get("canonical_state"),
             "warnings": res.get("writeback_warnings") or [],
             "notices": notices,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
@@ -3006,6 +3049,98 @@ class BridgeBackend:
             fingerprint, pcb_paths=pcb_paths, pcb_uuids=pcb_uuids,
             limit=limit, offset=offset)
         return {"ok": True, "project": resolved, **view}
+
+    def state_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """GET /api/state/snapshot — unified ProjectStateSnapshot for disk or Live projects."""
+        raw_project = str(payload.get("project") or "").strip()
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        pcb_index = self._payload_pcb_index(payload)
+        if raw_project.startswith(EXAMPLE_PROJECT_PREFIX):
+            snap = build_project_state_snapshot(
+                project_id=raw_project,
+                board_title=raw_project[len(EXAMPLE_PROJECT_PREFIX):].strip(),
+                entrypoint="bridge",
+                raw_state=ExecutionState.PENDING.value,
+                ok=True,
+            )
+            return {
+                "ok": True,
+                "project": raw_project,
+                "canonical_state": snap.canonical_state,
+                "reconcile_required": False,
+                "lease_state": "NONE",
+                "current_fingerprint": snap.current_fingerprint,
+                "state_snapshot": snap.to_dict(),
+            }
+        live_snap = self._resolve_live_snapshot(raw_project) if raw_project else None
+        if live_snap is not None or (pcb_uuid and not raw_project):
+            snap = build_project_state_snapshot(
+                pcb_uuid=pcb_uuid,
+                entrypoint="bridge",
+                live_snapshot=live_snap,
+                live_state_store=self.live_state_store,
+                live_link_store=self.live_link,
+            )
+            return {
+                "ok": True,
+                "project": raw_project or snap.project_id,
+                "canonical_state": snap.canonical_state,
+                "reconcile_required": snap.reconcile_required,
+                "lease_state": snap.lease_state,
+                "current_fingerprint": snap.current_fingerprint,
+                "state_snapshot": snap.to_dict(),
+            }
+        resolved = self.resolve_project(raw_project or None, None)
+        if not resolved:
+            raise ValueError("查询工程状态需要 project 或 pcb_uuid")
+        return services.get_project_state_snapshot(
+            resolved,
+            pcb_index=pcb_index,
+            pcb_title=str(payload.get("pcb_title") or "").strip() or None,
+            entrypoint="bridge",
+            audit_log=self.audit_log,
+        )
+
+    def state_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/state/reconcile — unified disk/Live STATE_UNKNOWN reconciliation."""
+        raw_project = str(payload.get("project") or "").strip()
+        pcb_uuid = str(payload.get("pcb_uuid") or "").strip()
+        live_snap = self._resolve_live_snapshot(raw_project) if raw_project else None
+        if live_snap is not None or (pcb_uuid and not raw_project):
+            eff_payload = dict(payload)
+            if live_snap is not None and not eff_payload.get("pcb_uuid"):
+                eff_payload["pcb_uuid"] = live_snap.active_pcb_uuid
+            rec = self.live_reconcile(eff_payload)
+            snap = build_project_state_snapshot(
+                pcb_uuid=str(eff_payload.get("pcb_uuid") or ""),
+                entrypoint="bridge",
+                raw_state=str(rec.get("state") or ("STATE_UNKNOWN" if not rec.get("ok") else "APPLIED_VERIFIED")),
+                ok=bool(rec.get("ok")),
+                live_snapshot=live_snap,
+                live_state_store=self.live_state_store,
+                live_link_store=self.live_link,
+            )
+            return {
+                **rec,
+                "canonical_state": snap.canonical_state,
+                "state_snapshot": snap.to_dict(),
+            }
+        resolved = self.resolve_project(raw_project or None, None)
+        if not resolved:
+            raise ValueError("对账需要 project 或 pcb_uuid")
+        return services.reconcile_project_state(
+            resolved,
+            confirmed_by=str(payload.get("confirmed_by") or ""),
+            expected_fingerprint=str(payload.get("expected_fingerprint") or ""),
+            restore_backup=payload.get("restore_backup"),
+            note=str(payload.get("note") or ""),
+            pcb_index=self._payload_pcb_index(payload),
+            pcb_title=str(payload.get("pcb_title") or "").strip() or None,
+            entrypoint="bridge",
+            audit_log=self.audit_log,
+            validate_format=bool(payload.get("validate_format", False)),
+            lceda_bin=self.lceda_bin,
+        )
 
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
@@ -3390,6 +3525,16 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 "limit": (qs.get("limit") or [None])[0],
                 "offset": (qs.get("offset") or [None])[0],
             }))
+        elif path == "/api/state/snapshot":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            self._dispatch(lambda: self._backend.state_snapshot({
+                "project": (qs.get("project") or [""])[0] or None,
+                "pcb_index": (qs.get("pcb_index") or [None])[0],
+                "pcb_title": (qs.get("pcb_title") or [""])[0] or None,
+                "pcb_uuid": (qs.get("pcb_uuid") or [""])[0] or None,
+            }))
         elif path.startswith("/reports/"):
             if not self._token_ok(allow_query_token=True):
                 return
@@ -3482,6 +3627,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
             "/api/studio/snapshots/restore": lambda: self._backend.studio_restore_snapshot(payload),
+            "/api/state/reconcile": lambda: self._backend.state_reconcile(payload),
             "/api/studio/smt-cost": lambda: self._backend.studio_smt_cost(payload),
             "/api/studio/assembly-export": lambda: self._backend.studio_assembly_export(payload),
             "/api/live/sync/register": lambda: self._backend.live_sync_register(payload),

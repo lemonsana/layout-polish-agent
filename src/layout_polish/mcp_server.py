@@ -141,6 +141,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         "lceda_bin": p_lceda,
         "execution_token": {"type": "string", "description": "Token issued by the dry-run preview; required for real writes (binds fingerprint/params/ops)."},
         "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow write without lceda-pro format validate (downgraded result)."},
+        "expected_fingerprint": {"type": "string", "description": "Optional baseline fingerprint; aborts with PCB_CHANGED if disk changed since preview."},
+        "request_id": {"type": "string", "description": "Optional cross-process idempotency key; reusing with different params fails with REQUEST_ID_CONFLICT."},
     }
     audit_thresh = {
         "max_decouple_mm": {"type": "number", "default": 5.0},
