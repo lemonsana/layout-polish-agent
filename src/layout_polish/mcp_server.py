@@ -176,6 +176,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints,
                 "allow_cloud_egress": p_egress,
                 "aggregate": {"type": "boolean", "default": False, "description": "Optional: attach deterministic cross-module conflict and 7-class evidence correlation summary (0 LLM calls)."},
+                "modules": {"type": "array", "items": {"type": "string"}, "description": "Optional requested module IDs (M1..M6, SCH, BOM, DS, CORR). Omitted = legacy full audit."},
             },
             required=("project",),
             read_only=True,
@@ -246,6 +247,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "project": p_proj,
                 "focus": {"type": "string", "enum": ["M2", "M3", "M4", "M5"], "default": "M3"},
                 **board_sel, **audit_thresh, "allow_cloud_egress": p_egress,
+                "context_packet": {"type": "boolean", "default": False, "description": "Optional: build task-scoped EngineeringContextPacket with chunking and traceability."},
+                "max_chars": {"type": "integer", "description": "Max characters per context packet chunk (default 12000)."},
+                "modules": {"type": "array", "items": {"type": "string"}, "description": "Optional module filter when building context packets."},
+                "target_finding_ids": {"type": "array", "items": {"type": "string"}},
+                "target_designators": {"type": "array", "items": {"type": "string"}},
+                "target_nets": {"type": "array", "items": {"type": "string"}},
             },
             required=("project",),
             read_only=True,
@@ -270,7 +277,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "run_workflow_pipeline",
-            "Execute a multi-step LayoutPolish pipeline (e.g. audit -> silkscreen -> pin-labels -> chamfer -> report); defaults to dry_run=true.",
+            "Execute a multi-step LayoutPolish pipeline or 9-stage resumable workflow (staged=true pauses at Stage 6 awaiting confirmation; resume=true resumes Stages 7-9); defaults to dry_run=true.",
             {
                 "project": p_proj,
                 "instruction": {"type": "string", "description": "Natural language or slash workflow plan."},
@@ -282,8 +289,22 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "timeout": p_timeout,
                 "allow_cloud_egress": p_egress,
                 "stop_on_error": {"type": "boolean", "default": True},
+                "staged": {"type": "boolean", "default": False, "description": "Use the 9-stage resumable workflow engine (pauses at Stage 6 until confirmed)."},
+                "resume": {"type": "boolean", "default": False, "description": "Resume a Stage-6 paused workflow into Stages 7-9."},
+                "workflow_id": {"type": "string", "description": "Checkpoint workflow_id required when resume=true."},
+                "confirm": {"type": "boolean", "default": False, "description": "Explicit user confirmation required alongside execution_token for Stage 7 writes."},
+                "modules": {"type": "array", "items": {"type": "string"}, "description": "Requested module IDs for staged workflow (e.g. ['M1','M2','M3'])."},
+                "task_focus": {"type": "string", "description": "Coarse task focus for staged workflow (ALL, M1, POWER, DIFF, etc.)."},
+                "selected_finding_ids": {"type": "array", "items": {"type": "string"}},
+                "skip_ids": {"type": "array", "items": {"type": "string"}},
+                "select_all_fixable": {"type": "boolean", "default": False},
+                "read_only": {"type": "boolean", "default": False},
+                "max_chars": {"type": "integer"},
+                "checkpoint_dir": {"type": "string"},
+                "constraint_sheets": {"type": "string"},
+                "allow_unvalidated_write": {"type": "boolean", "default": False},
             },
-            required=("project",),
+            required=(),
         ),
         _tool(
             "unpack_project",
@@ -381,6 +402,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             {
                 "project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints,
                 "allow_cloud_egress": p_egress,
+                "modules": {"type": "array", "items": {"type": "string"}, "description": "Optional requested module IDs (M1..M6, SCH, BOM, DS, CORR). Omitted = legacy full list."},
                 "include_cross_doc": {"type": "boolean", "default": False, "description": "Project read-only SCH/BOM/M6 findings into the unified list and run cross-module aggregation."},
                 "include_m6": {"type": "boolean", "default": False, "description": "Project read-only M6 multilayer role/stitching/return-risk findings into the unified list."},
                 "aggregate": {"type": "boolean", "description": "Run pure-deterministic cross-module deduplication, conflict, root-cause, and 7-class evidence correlation aggregation (0 LLM calls)."},
@@ -494,7 +516,7 @@ class McpServer:
         if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
                     "add_ground_vias", "run_selective_fix") and not bool(args.get("dry_run", True)):
             args["require_execution_token"] = True
-        if name == "run_workflow_pipeline":
+        if name == "run_workflow_pipeline" and not (bool(args.get("staged")) or bool(args.get("resume"))):
             # Always enforce execution_token on any real write step (both top-level
             # dry_run=False and per-step {"dry_run": False} overrides).
             args["require_execution_token"] = True
@@ -552,8 +574,44 @@ class McpServer:
             )
             return {"count": len(items), "projects": items}
         if name == "run_workflow_pipeline":
+            is_resume = bool(args.pop("resume", False))
+            is_staged = bool(args.pop("staged", False))
+            wf_id = args.pop("workflow_id", None)
+            if is_resume:
+                if not str(wf_id or "").strip():
+                    raise ValueError("工具 run_workflow_pipeline 缺少必填参数：workflow_id")
+                args.pop("audit_entrypoint", None)
+                resume_keys = {
+                    "selected_finding_ids", "skip_ids", "execution_token",
+                    "confirm", "select_all_fixable", "allow_unvalidated_write",
+                    "validate", "checkpoint_dir", "audit_log",
+                }
+                rk = {k: args[k] for k in resume_keys if k in args}
+                return services.resume_staged_workflow(
+                    str(wf_id), lceda_bin=self._effective_lceda(args), entrypoint="mcp", **rk,
+                )
+            proj_arg = args.pop("project", None)
+            if not str(proj_arg or "").strip():
+                raise ValueError("工具 run_workflow_pipeline 缺少必填参数：project")
+            if is_staged:
+                args.pop("audit_entrypoint", None)
+                if isinstance(args.get("constraint_sheets"), str):
+                    cs_val = args["constraint_sheets"]
+                    args["constraint_sheets"] = (
+                        ConstraintSheetStore.load_bundled() if cs_val == "bundled" else ConstraintSheetStore.load_dir(cs_val)
+                    )
+                staged_keys = {
+                    "modules", "task_focus", "selected_finding_ids", "skip_ids",
+                    "read_only", "dry_run", "confirm", "execution_token",
+                    "allow_unvalidated_write", "validate", "pcb_index", "pcb_title",
+                    "max_chars", "constraint_sheets", "checkpoint_dir", "audit_log",
+                }
+                sk = {k: args[k] for k in staged_keys if k in args}
+                return services.run_staged_workflow(
+                    proj_arg, lceda_bin=self._effective_lceda(args), entrypoint="mcp", **sk,
+                )
             return services.run_workflow_pipeline(
-                args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
+                proj_arg, dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
         if name == "list_findings":
             args.setdefault("audit_log", self.audit_log)

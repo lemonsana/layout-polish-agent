@@ -32,6 +32,7 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
             "--max-skew-mm": ("max_skew_mm", "float", None),
             "--board-margin-mil": ("board_margin_mil", "float", None),
             "--vendor": ("vendor", "str", None),
+            "--modules": ("modules", "list_str", None),
         },
     },
     "findings": {
@@ -46,6 +47,7 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
             "--max-gnd-via-mm": ("max_gnd_via_mm", "float", None),
             "--max-skew-mm": ("max_skew_mm", "float", None),
             "--board-margin-mil": ("board_margin_mil", "float", None),
+            "--modules": ("modules", "list_str", None),
         },
     },
     "selective-fix": {
@@ -170,6 +172,8 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
             "--max-gnd-via-mm": ("max_gnd_via_mm", "float", None),
             "--max-skew-mm": ("max_skew_mm", "float", None),
             "--board-margin-mil": ("board_margin_mil", "float", None),
+            "--context-packet": ("context_packet", "flag", True),
+            "--max-chars": ("max_chars", "int", None),
         },
     },
     "eval-models": {

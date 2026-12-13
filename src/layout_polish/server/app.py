@@ -1383,6 +1383,16 @@ class BridgeBackend:
             opts.pop("vendor", None)
             vendor = _pre_vendor or RULES_MODEL_ID
             focus = str(opts.pop("focus", None) or "M3").upper()
+            ctx_pkt = opts.pop("context_packet", False)
+            max_ch = int(opts.pop("max_chars", None) or 12000)
+            if ctx_pkt:
+                return services.run_advise(  # type: ignore[arg-type]
+                    target_project, focus=focus, vendor=vendor,
+                    context_packet=ctx_pkt, max_chars=max_ch,
+                    egress_confirmation_ids=confirm_ids,
+                    audit_log=self.audit_log, egress_entrypoint="bridge",
+                    consent_store=self.consent_store, **opts,
+                )
             audit_report = services.build_audit_report(target_project, **opts)  # type: ignore[arg-type]
             boards = audit_report.get("boards") or []
             if not boards:
@@ -3142,6 +3152,102 @@ class BridgeBackend:
             lceda_bin=self.lceda_bin,
         )
 
+    def workflow_staged(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/workflow/staged — execute Stages 1-6 (pauses at Stage 6 if fixable)."""
+        raw_project = str(payload.get("project") or "").strip() or None
+        resolved = self.resolve_project(raw_project, None)
+        if not resolved:
+            raise ValueError("需要指定工程 project")
+        live_snap = (
+            self._resolve_live_snapshot(resolved)
+            if isinstance(resolved, str) and resolved.startswith(LIVE_PROJECT_PREFIX)
+            else None
+        )
+        pcb_index = self._payload_pcb_index(payload)
+        pcb_title = str(payload.get("pcb_title") or "").strip() or None
+        if live_snap is not None:
+            frozen = self.live_state_store.get_frozen(live_snap.active_pcb_uuid)
+            if frozen is not None:
+                return {
+                    "ok": False,
+                    "status": "STATE_UNKNOWN",
+                    "error_code": "LIVE_PCB_FROZEN",
+                    "error": f"该板处于未知态，请先对账（batch {frozen.get('batch_id') or '?'}）",
+                    "pcb_uuid": live_snap.active_pcb_uuid,
+                    "project": resolved,
+                }
+            target_project: Any = live_snap.manifest_path
+            read_only = True
+            if pcb_index is None:
+                pcb_index = live_snap.active_pcb_index
+            if pcb_title is None:
+                pcb_title = live_snap.active_pcb_title
+        else:
+            target_project = resolved
+            read_only = bool(payload.get("read_only", False))
+
+        cs_arg = payload.get("constraint_sheets")
+        if isinstance(cs_arg, str) and cs_arg.strip():
+            from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+
+            cs_val = cs_arg.strip()
+            cs_arg = ConstraintSheetStore.load_bundled() if cs_val == "bundled" else ConstraintSheetStore.load_dir(cs_val)
+        elif not cs_arg:
+            cs_arg = None
+
+        kwargs = {
+            "modules": payload.get("modules"),
+            "task_focus": str(payload.get("task_focus") or "ALL"),
+            "selected_finding_ids": payload.get("selected_finding_ids"),
+            "skip_ids": payload.get("skip_ids"),
+            "read_only": read_only,
+            "dry_run": bool(payload.get("dry_run", False)),
+            "confirm": bool(payload.get("confirm", False)),
+            "execution_token": payload.get("execution_token"),
+            "allow_unvalidated_write": bool(payload.get("allow_unvalidated_write", False)),
+            "validate": bool(payload.get("validate", True)),
+            "pcb_index": pcb_index,
+            "pcb_title": pcb_title,
+            "max_chars": int(payload.get("max_chars") or 12000),
+            "constraint_sheets": cs_arg,
+            "multilayer_config": payload.get("multilayer_config"),
+            "role_overrides": payload.get("role_overrides"),
+            "include_m6": bool(payload.get("include_m6", False)),
+            "include_cross_doc": bool(payload.get("include_cross_doc", False)),
+            "aggregate": payload.get("aggregate"),
+            "checkpoint_dir": payload.get("checkpoint_dir"),
+            "audit_log": self.audit_log,
+            "entrypoint": "bridge",
+            "lceda_bin": self.lceda_bin,
+        }
+        if live_snap is None and not read_only and kwargs["confirm"] and kwargs["execution_token"]:
+            with self._write_lock:
+                res = services.run_staged_workflow(target_project, **kwargs)
+        else:
+            res = services.run_staged_workflow(target_project, **kwargs)
+        return {"project": resolved, **res}
+
+    def workflow_resume(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/workflow/resume — verify disk fingerprint and execute Stages 7-9."""
+        wf_id = str(payload.get("workflow_id") or "").strip()
+        if not wf_id:
+            raise ValueError("缺少必填参数 workflow_id")
+        with self._write_lock:
+            return services.resume_staged_workflow(
+                wf_id,
+                selected_finding_ids=payload.get("selected_finding_ids"),
+                skip_ids=payload.get("skip_ids"),
+                execution_token=payload.get("execution_token"),
+                confirm=bool(payload.get("confirm", False)),
+                select_all_fixable=bool(payload.get("select_all_fixable", False)),
+                allow_unvalidated_write=payload.get("allow_unvalidated_write"),
+                validate=payload.get("validate"),
+                lceda_bin=self.lceda_bin,
+                checkpoint_dir=payload.get("checkpoint_dir"),
+                audit_log=self.audit_log,
+                entrypoint="bridge",
+            )
+
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
@@ -3628,6 +3734,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
             "/api/studio/snapshots/restore": lambda: self._backend.studio_restore_snapshot(payload),
             "/api/state/reconcile": lambda: self._backend.state_reconcile(payload),
+            "/api/workflow/staged": lambda: self._backend.workflow_staged(payload),
+            "/api/workflow/resume": lambda: self._backend.workflow_resume(payload),
             "/api/studio/smt-cost": lambda: self._backend.studio_smt_cost(payload),
             "/api/studio/assembly-export": lambda: self._backend.studio_assembly_export(payload),
             "/api/live/sync/register": lambda: self._backend.live_sync_register(payload),

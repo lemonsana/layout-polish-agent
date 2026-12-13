@@ -18,6 +18,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from layout_polish.agent.context_packet import (
+    EngineeringContextPacket,
+    build_engineering_context_packet,
+    chunk_context_packets,
+    merge_batch_summaries,
+)
 from layout_polish.agent.intent import (
     COMMAND_SPECS,
     WORKFLOW_PRESETS,
@@ -26,6 +32,17 @@ from layout_polish.agent.intent import (
     plan_workflow_by_rules,
 )
 from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
+from layout_polish.agent.module_registry import (
+    EXECUTED,
+    FAILED,
+    MISSING_DEPENDENCY,
+    SKIPPED_NOT_REQUESTED,
+    TIMED_OUT,
+    aggregate_board_module_statuses,
+    make_status_entry,
+    normalize_requested_modules,
+    resolve_requested_modules,
+)
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
 from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
@@ -832,6 +849,183 @@ def _build_m6_multilayer_summary(
     }
 
 
+def _build_modular_board_summary(
+    proj: Eprj3Project,
+    pcb: PcbModel,
+    req_mods: list[str],
+    *,
+    max_decouple_mm: float,
+    max_gnd_via_mm: float,
+    max_skew_mm: float | None,
+    board_margin_mil: float,
+    endpoint: Any,
+    timeout: int,
+    constraint_sheets: ConstraintSheetStore | None,
+    eff_sheets: ConstraintSheetStore | None,
+    mcfg: MultilayerConfig | None,
+    ov_arg: RoleOverrideFile | None,
+    user_constraints: Any,
+    resolution_log: Any,
+    aggregate: bool,
+) -> dict[str, Any]:
+    """Run only the requested modules on one board and attach explicit module_statuses."""
+    board_sch = _board_schematic(proj, pcb)
+    need_ml = ("M6" in req_mods) or (mcfg is not None) or (ov_arg is not None)
+    board_mcfg = board_role_table = board_dispatch = None
+    if need_ml:
+        board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
+            pcb, config=mcfg, role_overrides=ov_arg,
+        )
+    layer_count = max(
+        len(pcb.active_copper_layers),
+        len(getattr(pcb, "declared_layer_roles", {}) or {}),
+        (board_role_table.declared_layer_count or 0) if board_role_table is not None else 0,
+    )
+    mod_res = resolve_requested_modules(
+        req_mods,
+        has_pcb=True,
+        has_schematic=(board_sch is not None),
+        layer_count=layer_count,
+        has_constraint_sheets=(eff_sheets is not None),
+        include_m6=("M6" in req_mods),
+        aggregate=bool(aggregate),
+        multilayer_override=bool(mcfg is not None or ov_arg is not None),
+    )
+
+    def _exec_mod(mid: str, fn: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            val = fn()
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            mod_res.mark_failed(mid, exc, timed_out=True, elapsed_ms=round((time.perf_counter() - t0) * 1000))
+            return None
+        except Exception as exc:
+            mod_res.mark_failed(mid, exc, timed_out=False, elapsed_ms=round((time.perf_counter() - t0) * 1000))
+            return None
+        mod_res.mark_executed(mid, elapsed_ms=round((time.perf_counter() - t0) * 1000))
+        return val
+
+    ds_active = eff_sheets if mod_res.is_enabled("DS") else None
+    comp_models, sch_values = _schematic_model_maps(board_sch, ds_active)
+    silk = _exec_mod("M1", lambda: audit_silkscreen(pcb, board_margin_mil=board_margin_mil)) if mod_res.is_enabled("M1") else None
+    angles = _exec_mod("M2", lambda: check_right_angles(pcb)) if mod_res.is_enabled("M2") else None
+    decouple = _exec_mod("M3", lambda: audit_decoupling(
+        pcb, max_dist_mm=max_decouple_mm, max_gnd_via_dist_mm=max_gnd_via_mm,
+        constraint_sheets=ds_active, component_models=comp_models, schematic_values=sch_values,
+        multilayer_config=mcfg, role_table=board_role_table,
+    )) if mod_res.is_enabled("M3") else None
+    diff_audit = _exec_mod("M4", lambda: audit_diff_pairs(
+        pcb, schematic=board_sch, warn_skew_mm=max_skew_mm, endpoint=endpoint,
+        timeout=timeout, multilayer_config=mcfg, role_table=board_role_table,
+    )) if mod_res.is_enabled("M4") else None
+    diff_nets = _m5_diff_nets(pcb, board_sch, diff_audit) if diff_audit is not None else set()
+    gnd = _exec_mod("M5", lambda: check_ground_system(
+        pcb, board_sch, diff_pair_nets=diff_nets if mod_res.is_enabled("M4") else None,
+        endpoint=endpoint, timeout=timeout, constraint_sheets=ds_active,
+        multilayer_config=board_mcfg, role_table=board_role_table, role_overrides=ov_arg,
+    )) if mod_res.is_enabled("M5") else None
+
+    board_summary: dict[str, Any] = {
+        "pcb_title": pcb.title,
+        "stats": {
+            "components": len(pcb.components), "tracks": len(pcb.tracks),
+            "vias": len(pcb.vias), "pours": len(pcb.pours), "nets": len(pcb.nets),
+        },
+        "M1_silkscreen_audit": silk.to_dict() if silk is not None else {
+            "status": mod_res.statuses["M1"]["status"], "skipped": True,
+            "total_conflict_count": 0, "total_issue_count": 0,
+        },
+        "M2_right_acute_angles": ({
+            "total": len(angles), "acute_count": sum(1 for a in angles if a.severity == "ACUTE"),
+            "right_angle_count": sum(1 for a in angles if a.severity == "RIGHT_ANGLE"),
+            "chamferable_count": sum(1 for a in angles if not a.is_branch),
+            "branch_acute_count": sum(1 for a in angles if a.is_branch),
+            "samples": [a.to_dict() for a in angles[:10]],
+        } if angles is not None else {
+            "status": mod_res.statuses["M2"]["status"], "skipped": True,
+            "total": 0, "acute_count": 0, "right_angle_count": 0,
+            "chamferable_count": 0, "branch_acute_count": 0, "samples": [],
+        }),
+        "M3_decoupling_audit": decouple.to_dict() if decouple is not None else {
+            "status": mod_res.statuses["M3"]["status"], "skipped": True,
+            "issue_count": 0, "counts_by_type": {}, "samples": [],
+        },
+        "M4_diff_pairs": [d.to_dict() for d in diff_audit.pairs] if diff_audit is not None else [],
+        "M4_diff_pair_audit": diff_audit.to_dict() if diff_audit is not None else {
+            "status": mod_res.statuses["M4"]["status"], "skipped": True, "pairs": [],
+        },
+        "M5_ground_system": gnd.to_dict() if gnd is not None else {
+            "status": mod_res.statuses["M5"]["status"], "skipped": True,
+            "warnings": [], "issues": [], "power_modules": [], "split_crossings": [], "domain_mixing": [],
+        },
+        "parse_loss": pcb.parse_loss or None,
+        "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
+    }
+    topo = stitch = None
+    if mod_res.is_enabled("M6") and board_role_table is not None and board_dispatch is not None:
+        def _run_m6() -> dict[str, Any]:
+            nonlocal topo, stitch
+            topo = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+            stitch = assess_layer_change_stitching(pcb, topo, role_table=board_role_table, config=board_mcfg)
+            rrs = [m.return_risk for m in gnd.power_modules if m.return_risk] if gnd is not None else []
+            return _build_m6_multilayer_summary(
+                pcb, mcfg=board_mcfg, role_table=board_role_table,
+                dispatch=board_dispatch, return_risks=rrs, topo=topo, stitch=stitch,
+            )
+        m6_sum = _exec_mod("M6", _run_m6)
+        if m6_sum is not None:
+            board_summary["M6_multilayer"] = m6_sum
+    if mod_res.is_enabled("SCH"):
+        sch_rep = _exec_mod("SCH", lambda: audit_schematic(board_sch, pcb, project_name=proj.name))
+        if sch_rep is not None:
+            board_summary["SCH_schematic_audit"] = sch_rep.to_dict()
+    if mod_res.is_enabled("BOM"):
+        proj_dir = proj.manifest_path.parent if proj.manifest_path else Path(".")
+        bom_rep = _exec_mod("BOM", lambda: audit_bom_gate(pcb, board_sch, project_name=proj.name, project_dir=proj_dir))
+        if bom_rep is not None:
+            board_summary["BOM_gate"] = bom_rep.to_dict()
+    if mod_res.is_enabled("DS"):
+        if (
+            mod_res.statuses.get("M3", {}).get("status") == EXECUTED
+            or mod_res.statuses.get("M5", {}).get("status") == EXECUTED
+        ):
+            mod_res.mark_executed("DS")
+        else:
+            _exec_mod("DS", lambda: collect_findings(
+                pcb, board_sch, modules=["DS"], constraint_sheets=constraint_sheets,
+                user_constraints=user_constraints, resolution_log=resolution_log,
+            ))
+    if mod_res.is_enabled("CORR"):
+        def _run_corr() -> dict[str, Any]:
+            agg_mods = [m for m in req_mods if m in ("M1", "M2", "M3", "M4", "M5", "M6", "DS")]
+            if agg_mods:
+                coll_agg = collect_findings(
+                    pcb, board_sch, max_decouple_mm=max_decouple_mm, max_gnd_via_mm=max_gnd_via_mm,
+                    max_skew_mm=max_skew_mm, board_margin_mil=board_margin_mil, endpoint=endpoint,
+                    timeout=timeout, constraint_sheets=constraint_sheets, multilayer_config=mcfg,
+                    role_overrides=ov_arg, user_constraints=user_constraints, resolution_log=resolution_log,
+                    modules=agg_mods, _defer_cross_doc=True, silk_audit=silk, angles=angles,
+                    decouple_audit=decouple, diff_audit=diff_audit, ground_audit=gnd,
+                )
+                corr_findings = coll_agg.findings
+            else:
+                corr_findings = []
+            return aggregate_findings(
+                corr_findings, pcb=pcb, role_table=board_role_table, topology=topo,
+                stitching_report=stitch, diff_audit=diff_audit, decouple_audit=decouple,
+                ground_audit=gnd, schematic=board_sch, constraint_sheets=ds_active,
+            ).to_dict()
+        cm = _exec_mod("CORR", _run_corr)
+        if cm is not None:
+            board_summary["cross_module"] = cm
+    recs = build_board_recommendations(board_summary)
+    if any(mod_res.statuses[m]["status"] != EXECUTED for m in ("M1", "M2", "M3", "M4", "M5")):
+        recs = [r for r in recs if r.get("id") != "run_validate"]
+    board_summary["recommendations"] = recs
+    board_summary["module_statuses"] = copy.deepcopy(mod_res.statuses)
+    return board_summary
+
+
 def build_audit_report(
     project: str | Path,
     *,
@@ -854,6 +1048,7 @@ def build_audit_report(
     egress_entrypoint: str = "service",
     consent_store: Any = None,
     aggregate: bool = False,
+    modules: Any = None,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers + M6 on 4+ layers)."""
     proj = load_eprj3_project(project)
@@ -878,6 +1073,7 @@ def build_audit_report(
         egress_entrypoint=egress_entrypoint,
         consent_store=consent_store,
         aggregate=aggregate,
+        modules=modules,
     )
 
 
@@ -903,6 +1099,7 @@ def build_audit_report_for_project(
     egress_entrypoint: str = "service",
     consent_store: Any = None,
     aggregate: bool = False,
+    modules: Any = None,
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -954,9 +1151,24 @@ def build_audit_report_for_project(
         "egress": egress_info,
         "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
     }
+    req_mods = normalize_requested_modules(modules)
+    board_statuses_all: list[dict[str, dict[str, Any]]] = []
     if res_ctx is not None:
         report["constraint_resolutions"] = res_ctx.summary()
     for pcb in target_pcbs:
+        if req_mods is not None:
+            bs = _build_modular_board_summary(
+                proj, pcb, req_mods,
+                max_decouple_mm=max_decouple_mm, max_gnd_via_mm=max_gnd_via_mm,
+                max_skew_mm=max_skew_mm, board_margin_mil=board_margin_mil,
+                endpoint=endpoint, timeout=timeout,
+                constraint_sheets=constraint_sheets, eff_sheets=eff_sheets,
+                mcfg=mcfg, ov_arg=ov_arg, user_constraints=user_constraints,
+                resolution_log=resolution_log, aggregate=bool(aggregate),
+            )
+            board_statuses_all.append(bs["module_statuses"])
+            report["boards"].append(bs)
+            continue
         board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
             pcb, config=mcfg, role_overrides=ov_arg,
         )
@@ -1083,6 +1295,8 @@ def build_audit_report_for_project(
             ).to_dict()
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
+    if req_mods is not None:
+        report["module_statuses"] = aggregate_board_module_statuses(board_statuses_all)
     return report
 
 
@@ -1822,6 +2036,87 @@ def run_gnd_vias(
             _gate["lease"].release()
 
 
+def _collect_cross_doc_findings_for_modules(
+    coll: FindingCollection,
+    pcb: PcbModel,
+    board_sch: SchematicModel | None,
+    *,
+    explicit_modules: list[str] | None,
+    project_name: str,
+    project_dir: Path,
+    include_cross_doc: bool = False,
+    bom_path: str | Path | None = None,
+    cpl_path: str | Path | None = None,
+) -> FindingCollection:
+    """Run SCH/BOM cross-doc projections when enabled and track explicit module statuses."""
+    statuses = copy.deepcopy(coll.module_statuses) if coll.module_statuses is not None else None
+    run_sch = (
+        (statuses is not None and statuses.get("SCH", {}).get("status") == "PENDING")
+        or (explicit_modules is None and include_cross_doc)
+    )
+    run_bom = (
+        (statuses is not None and statuses.get("BOM", {}).get("status") == "PENDING")
+        or (explicit_modules is None and include_cross_doc)
+    )
+    if not run_sch and not run_bom:
+        return coll
+
+    extra_findings: list[Finding] = []
+    dom = board_domain(pcb)
+    if run_sch:
+        t0 = time.perf_counter()
+        try:
+            sch_rep = audit_schematic(board_sch, pcb, project_name=project_name)
+            sch_f = project_schematic_findings(sch_rep, pcb, domain=dom)
+            extra_findings.extend(sch_f)
+            if statuses is not None:
+                statuses["SCH"] = make_status_entry(
+                    "SCH", EXECUTED, finding_count=len(sch_f),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                )
+        except Exception as exc:
+            if statuses is None:
+                raise
+            is_to = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+            statuses["SCH"] = make_status_entry(
+                "SCH", TIMED_OUT if is_to else FAILED, error=str(exc),
+                reason=f"执行{'超时' if is_to else '失败'}：{exc}",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000),
+            )
+    if run_bom:
+        t0 = time.perf_counter()
+        try:
+            bom_rep = audit_bom_gate(
+                pcb, board_sch, project_name=project_name, project_dir=project_dir,
+                bom_path=bom_path, cpl_path=cpl_path,
+            )
+            bom_f = project_bom_findings(bom_rep, pcb, domain=dom)
+            extra_findings.extend(bom_f)
+            if statuses is not None:
+                statuses["BOM"] = make_status_entry(
+                    "BOM", EXECUTED, finding_count=len(bom_f),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                )
+        except Exception as exc:
+            if statuses is None:
+                raise
+            is_to = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+            statuses["BOM"] = make_status_entry(
+                "BOM", TIMED_OUT if is_to else FAILED, error=str(exc),
+                reason=f"执行{'超时' if is_to else '失败'}：{exc}",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000),
+            )
+
+    merged_findings = finalize_finding_ids([*coll.findings, *extra_findings]) if extra_findings else list(coll.findings)
+    return FindingCollection(
+        findings=merged_findings,
+        pcb_title=coll.pcb_title,
+        pcb_path=coll.pcb_path,
+        fingerprint=coll.fingerprint,
+        module_statuses=statuses,
+    )
+
+
 def list_findings(
     target: str | Path,
     *,
@@ -1848,6 +2143,7 @@ def list_findings(
     egress_entrypoint: str = "service",
     audit_log: Any = None,
     consent_store: Any = None,
+    modules: Any = None,
 ) -> dict[str, Any]:
     """List every M1-M5 finding with a stable finding_id (read-only).
 
@@ -1866,9 +2162,12 @@ def list_findings(
       root-cause links with zero LLM overhead.
     - ``multilayer_config`` / ``role_overrides`` configure M6 multilayer context.
     - ``user_constraints`` / ``resolution_log`` apply resolved constraint overrides.
+    - ``modules`` (optional) restricts execution to requested module IDs and
+      emits explicit per-module status tracking (`module_statuses`).
     """
     mcfg = _resolve_multilayer_config_arg(multilayer_config)
     ov_arg = _validate_role_overrides_arg(role_overrides)
+    req_mods = normalize_requested_modules(modules)
     res_ctx = build_constraint_resolution_context(
         constraint_sheets,
         user_constraints=user_constraints,
@@ -1887,12 +2186,17 @@ def list_findings(
         audit_log=audit_log, entrypoint=egress_entrypoint,
         consent_store=consent_store)
     effective_vendor = vendor if endpoint is not None else "rules"
-    run_agg = (include_cross_doc or include_m6) if aggregate is None else bool(aggregate)
+    run_agg = (
+        ((include_cross_doc or include_m6) if aggregate is None else bool(aggregate))
+        if req_mods is None
+        else (bool(aggregate) or "CORR" in req_mods)
+    )
     project_dir = _project_dir_for_target(Path(target))
     boards: list[dict[str, Any]] = []
+    board_statuses_all: list[dict[str, dict[str, Any]]] = []
     for pcb in pcbs:
         board_sch = _board_schematic(proj, pcb) if proj is not None else schematic
-        ctx_out: dict[str, Any] | None = {} if run_agg else None
+        ctx_out: dict[str, Any] | None = {} if (run_agg or req_mods is not None) else None
         coll = collect_findings(
             pcb,
             board_sch,
@@ -1909,56 +2213,92 @@ def list_findings(
             resolution_log=resolution_log,
             include_m6=bool(include_m6 or include_cross_doc),
             _audit_context_out=ctx_out,
+            modules=req_mods,
+            _defer_cross_doc=bool(req_mods is not None),
         )
-        extra_findings: list[Finding] = []
-        dom = board_domain(pcb)
-        if include_cross_doc:
-            sch_rep = audit_schematic(board_sch, pcb, project_name=name)
-            extra_findings.extend(project_schematic_findings(sch_rep, pcb, domain=dom))
-            bom_rep = audit_bom_gate(
-                pcb, board_sch, project_name=name, project_dir=project_dir,
-                bom_path=bom_path, cpl_path=cpl_path,
+        if req_mods is not None:
+            coll = _collect_cross_doc_findings_for_modules(
+                coll, pcb, board_sch,
+                explicit_modules=req_mods,
+                project_name=name,
+                project_dir=project_dir,
+                include_cross_doc=include_cross_doc,
+                bom_path=bom_path,
+                cpl_path=cpl_path,
             )
-            extra_findings.extend(project_bom_findings(bom_rep, pcb, domain=dom))
-        if extra_findings:
-            coll = FindingCollection(
-                findings=finalize_finding_ids([*coll.findings, *extra_findings]),
-                pcb_title=coll.pcb_title,
-                pcb_path=coll.pcb_path,
-                fingerprint=coll.fingerprint,
-            )
-        board_dict = coll.to_dict()
+        else:
+            extra_findings: list[Finding] = []
+            dom = board_domain(pcb)
+            if include_cross_doc:
+                sch_rep = audit_schematic(board_sch, pcb, project_name=name)
+                extra_findings.extend(project_schematic_findings(sch_rep, pcb, domain=dom))
+                bom_rep = audit_bom_gate(
+                    pcb, board_sch, project_name=name, project_dir=project_dir,
+                    bom_path=bom_path, cpl_path=cpl_path,
+                )
+                extra_findings.extend(project_bom_findings(bom_rep, pcb, domain=dom))
+            if extra_findings:
+                coll = FindingCollection(
+                    findings=finalize_finding_ids([*coll.findings, *extra_findings]),
+                    pcb_title=coll.pcb_title,
+                    pcb_path=coll.pcb_path,
+                    fingerprint=coll.fingerprint,
+                )
+        corr_agg_dict: dict[str, Any] | None = None
+        corr_related_map: dict[str, tuple[str, ...]] = {}
         if run_agg and ctx_out is not None:
-            role_tbl = ctx_out.get("role_table")
-            topo = ctx_out.get("topology")
-            stitch = ctx_out.get("stitching_report")
-            diff_aud = ctx_out.get("diff_audit")
-            if topo is None and pcb.vias and (
-                len(pcb.active_copper_layers) >= 4 or (diff_aud is not None and diff_aud.pairs)
-            ):
-                if role_tbl is None:
-                    bm, role_tbl, _bd = resolve_multilayer_context(pcb, config=mcfg, role_overrides=ov_arg)
-                else:
-                    bm = ctx_out.get("multilayer_config") or mcfg
-                topo = build_cross_layer_topology(pcb, role_table=role_tbl, config=bm)
-                stitch = assess_layer_change_stitching(pcb, topo, role_table=role_tbl, config=bm)
-            agg = aggregate_findings(
-                coll.findings,
-                pcb=pcb,
-                role_table=role_tbl,
-                topology=topo,
-                stitching_report=stitch,
-                diff_audit=diff_aud,
-                decouple_audit=ctx_out.get("decouple_audit"),
-                ground_audit=ctx_out.get("ground_audit"),
-                schematic=board_sch,
-                constraint_sheets=ctx_out.get("constraint_sheets"),
-            )
-            board_dict["cross_module"] = agg.to_dict()
+            t_corr = time.perf_counter()
+            try:
+                role_tbl = ctx_out.get("role_table")
+                topo = ctx_out.get("topology")
+                stitch = ctx_out.get("stitching_report")
+                diff_aud = ctx_out.get("diff_audit")
+                if topo is None and pcb.vias and (
+                    len(pcb.active_copper_layers) >= 4 or (diff_aud is not None and diff_aud.pairs)
+                ):
+                    if role_tbl is None:
+                        bm, role_tbl, _bd = resolve_multilayer_context(pcb, config=mcfg, role_overrides=ov_arg)
+                    else:
+                        bm = ctx_out.get("multilayer_config") or mcfg
+                    topo = build_cross_layer_topology(pcb, role_table=role_tbl, config=bm)
+                    stitch = assess_layer_change_stitching(pcb, topo, role_table=role_tbl, config=bm)
+                agg = aggregate_findings(
+                    coll.findings,
+                    pcb=pcb,
+                    role_table=role_tbl,
+                    topology=topo,
+                    stitching_report=stitch,
+                    diff_audit=diff_aud,
+                    decouple_audit=ctx_out.get("decouple_audit"),
+                    ground_audit=ctx_out.get("ground_audit"),
+                    schematic=board_sch,
+                    constraint_sheets=ctx_out.get("constraint_sheets"),
+                )
+                corr_agg_dict = agg.to_dict()
+                corr_related_map = agg.related_by_finding
+                if coll.module_statuses is not None:
+                    coll.module_statuses["CORR"] = make_status_entry(
+                        "CORR", EXECUTED, finding_count=len(agg.relations),
+                        elapsed_ms=round((time.perf_counter() - t_corr) * 1000),
+                    )
+            except Exception as exc:
+                if coll.module_statuses is None:
+                    raise
+                is_to = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                coll.module_statuses["CORR"] = make_status_entry(
+                    "CORR", TIMED_OUT if is_to else FAILED, error=str(exc),
+                    reason=f"执行{'超时' if is_to else '失败'}：{exc}",
+                    elapsed_ms=round((time.perf_counter() - t_corr) * 1000),
+                )
+        board_dict = coll.to_dict()
+        if corr_agg_dict is not None:
+            board_dict["cross_module"] = corr_agg_dict
             for fd in board_dict["findings"]:
-                rel = agg.related_by_finding.get(fd["finding_id"])
+                rel = corr_related_map.get(fd["finding_id"])
                 if rel:
                     fd["related_finding_ids"] = list(rel)
+        if coll.module_statuses is not None:
+            board_statuses_all.append(coll.module_statuses)
         boards.append(board_dict)
     out: dict[str, Any] = {
         "project": name,
@@ -1968,6 +2308,8 @@ def list_findings(
         "board_count": len(boards),
         "boards": boards,
     }
+    if req_mods is not None:
+        out["module_statuses"] = aggregate_board_module_statuses(board_statuses_all)
     if res_ctx is not None:
         out["constraint_resolutions"] = res_ctx.summary()
     if egress_info.get("notice"):
@@ -2554,6 +2896,7 @@ def run_selective_fix(
     _sel_egress_ids = opts.pop("egress_confirmation_ids", None)
     _sel_egress_ep = str(opts.pop("egress_entrypoint", None) or _audit.get("entrypoint", "service"))
     _sel_consent = opts.pop("consent_store", None)
+    _sel_modules = normalize_requested_modules(opts.pop("modules", None))
     _sel_endpoint = None if _sel_vendor.lower() == "rules" else resolve_endpoint(_sel_vendor)
     if _sel_vendor.lower() != "rules" and _sel_endpoint is None:
         raise ValueError(f"未知模型厂商：{_sel_vendor}")
@@ -2607,6 +2950,9 @@ def run_selective_fix(
     if _sel_refusal is not None:
         return {"project": name, "dry_run": dry_run, "live": live,
                 "request_id": request_id, **_sel_refusal}
+    if _sel_modules is not None:
+        audit_opts["modules"] = _sel_modules
+        audit_opts["_defer_cross_doc"] = True
     _claim_params = {
         "command": "selective-fix",
         "finding_ids": sorted(_split_ids(finding_ids)),
@@ -3148,6 +3494,14 @@ def run_advise(
     audit_log: Any = None,
     egress_entrypoint: str = "service",
     consent_store: Any = None,
+    aggregate: bool = False,
+    context_packet: bool | dict[str, Any] | EngineeringContextPacket | None = None,
+    target_finding_ids: Any = None,
+    target_designators: Any = None,
+    target_nets: Any = None,
+    max_chars: int = 12000,
+    constraint_sheets: ConstraintSheetStore | None = None,
+    modules: Any = None,
 ) -> dict[str, Any]:
     """Generate zero-hallucination M2-M5 remediation advice for a target PCB board."""
     focus_u = focus.strip().upper()
@@ -3164,6 +3518,9 @@ def run_advise(
         max_skew_mm=max_skew_mm,
         board_margin_mil=board_margin_mil,
         timeout=timeout,
+        constraint_sheets=constraint_sheets,
+        aggregate=aggregate or bool(context_packet),
+        modules=modules,
     )
     boards = report.get("boards") or []
     if not boards:
@@ -3188,7 +3545,74 @@ def run_advise(
         egress_confirmation_ids=egress_confirmation_ids,
         audit_log=audit_log, entrypoint=egress_entrypoint,
         consent_store=consent_store)
-    advice = generate_focused_advice(boards[chosen_idx], focus_u, endpoint=endpoint, timeout=timeout)
+
+    packet_extra: dict[str, Any] = {}
+    if context_packet:
+        target_pcb = _pcbs[chosen_idx] if chosen_idx < len(_pcbs) else _pcbs[0]
+        target_sch = _board_schematic(_proj, target_pcb) if _proj is not None else _sch
+        board_dict = boards[chosen_idx]
+        if isinstance(context_packet, dict) and "packet_id" in context_packet:
+            pkt_dict = dict(context_packet)
+            batches_dicts = [pkt_dict]
+        else:
+            if isinstance(context_packet, EngineeringContextPacket):
+                pkt = context_packet
+                tr = pkt.traceability or {}
+                fids_arg = target_finding_ids or tr.get("finding_ids")
+                des_arg = target_designators or tr.get("anchor_designators")
+                nets_arg = target_nets or tr.get("anchor_nets")
+                batches = (
+                    chunk_context_packets(
+                        target_pcb, board_summary=board_dict, schematic=target_sch,
+                        constraint_sheets=constraint_sheets, task_focus=focus_u,
+                        target_finding_ids=fids_arg, target_designators=des_arg,
+                        target_nets=nets_arg, max_chars=max_chars,
+                    )
+                    if pkt.char_count > max_chars else [pkt]
+                )
+            else:
+                coll = collect_findings(
+                    target_pcb, target_sch,
+                    max_decouple_mm=max_decouple_mm, max_gnd_via_mm=max_gnd_via_mm,
+                    max_skew_mm=max_skew_mm, board_margin_mil=board_margin_mil,
+                    constraint_sheets=constraint_sheets, modules=modules, _defer_cross_doc=True,
+                )
+                pkt_kw = dict(
+                    board_summary=board_dict, finding_collection=coll,
+                    cross_module=board_dict.get("cross_module"),
+                    schematic=target_sch, constraint_sheets=constraint_sheets,
+                    task_focus=focus_u, target_finding_ids=target_finding_ids,
+                    target_designators=target_designators, target_nets=target_nets,
+                    max_chars=max_chars,
+                )
+                pkt = build_engineering_context_packet(target_pcb, **pkt_kw)
+                batches = chunk_context_packets(target_pcb, **pkt_kw) if pkt.char_count > max_chars else [pkt]
+            pkt_dict = pkt.to_dict()
+            batches_dicts = [b.to_dict() for b in batches]
+        packet_extra["context_packet"] = pkt_dict
+        packet_extra["context_batches"] = batches_dicts
+        packet_extra["context_batch_count"] = len(batches_dicts)
+        packet_extra["traceability"] = pkt_dict.get("traceability") or {}
+
+    if endpoint is not None and packet_extra.get("context_batches") and len(packet_extra["context_batches"]) > 1:
+        batches_dicts = packet_extra["context_batches"]
+        batch_advices = [
+            generate_focused_advice({**boards[chosen_idx], "context_packet": b}, focus_u, endpoint=endpoint, timeout=timeout)
+            for b in batches_dicts
+        ]
+        advice = dict(batch_advices[0])
+        _cm = boards[chosen_idx].get("cross_module") or {}
+        merged = merge_batch_summaries(
+            batch_advices, batches_dicts,
+            pcb=_pcbs[chosen_idx] if chosen_idx < len(_pcbs) else _pcbs[0],
+            deterministic_relations=_cm.get("evidence_relations") or _cm.get("relations") or (),
+        )
+        if merged["merged_summary"]:
+            advice["llm_advice"] = merged["merged_summary"]
+        packet_extra["merged_batch_advice"] = merged
+    else:
+        advice = generate_focused_advice(boards[chosen_idx], focus_u, endpoint=endpoint, timeout=timeout)
+
     if egress_info.get("notice"):
         advice = {**advice, "notices": [egress_info["notice"], *(advice.get("notices") or [])]}
     return {
@@ -3199,6 +3623,7 @@ def run_advise(
         "pcb_title": boards[chosen_idx]["pcb_title"],
         "board_count": len(boards),
         **advice,
+        **packet_extra,
     }
 
 
@@ -3983,3 +4408,34 @@ def reconcile_project_state(
         board_title=pcbs[0].title if pcbs else "",
     )
     return {"project": name, **res}
+
+
+def _build_workflow_adapter():
+    from layout_polish.agent.workflow_engine import WorkflowServiceAdapter
+
+    return WorkflowServiceAdapter(
+        resolve_project_models=_resolve_project_models,
+        board_schematic=_board_schematic,
+        select_pcbs=_select_pcbs_for_report,
+        collect_findings=collect_findings,
+        aggregate_findings=aggregate_findings,
+        build_recommendations=build_board_recommendations,
+        run_selective_fix=run_selective_fix,
+        collect_cross_doc=_collect_cross_doc_findings_for_modules,
+    )
+
+
+def run_staged_workflow(target: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Execute the 9-stage resumable workflow through WorkflowServiceAdapter."""
+    from layout_polish.agent.workflow_engine import run_staged_workflow as _engine_run
+
+    kwargs.setdefault("adapter", _build_workflow_adapter())
+    return _engine_run(target, **kwargs)
+
+
+def resume_staged_workflow(workflow_id: str, **kwargs: Any) -> dict[str, Any]:
+    """Resume a Stage-6 paused workflow from Stages 7-9 after fingerprint verification."""
+    from layout_polish.agent.workflow_engine import resume_workflow as _engine_resume
+
+    kwargs.setdefault("adapter", _build_workflow_adapter())
+    return _engine_resume(workflow_id, **kwargs)

@@ -215,6 +215,16 @@ def cmd_bom_gate(args: argparse.Namespace) -> int:
     return int(payload["exit_code"])
 
 
+def _parse_modules_arg(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = [part.strip() for chunk in raw for part in str(chunk).split(",") if part.strip()]
+    return items
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     try:
         store = _resolve_constraint_sheets(args.constraint_sheets)
@@ -239,6 +249,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             audit_log=AuditLog(),
             egress_entrypoint="cli",
             aggregate=bool(getattr(args, "aggregate", False)),
+            modules=_parse_modules_arg(getattr(args, "modules", None)),
         )
     except (MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
         _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
@@ -286,6 +297,7 @@ def cmd_findings(args: argparse.Namespace) -> int:
             aggregate=True if getattr(args, "aggregate", False) else None,
             bom_path=getattr(args, "bom", None),
             cpl_path=getattr(args, "cpl", None),
+            modules=_parse_modules_arg(getattr(args, "modules", None)),
         )
     except (ValueError, MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
         _emit({"ok": False, "error": str(exc)}, getattr(args, "out", None))
@@ -739,6 +751,8 @@ def cmd_advise(args: argparse.Namespace) -> int:
             audit_log=AuditLog(),
             egress_entrypoint="cli",
             aggregate=bool(getattr(args, "aggregate", False)),
+            context_packet=bool(getattr(args, "context_packet", False)),
+            max_chars=int(getattr(args, "max_chars", 12000)),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -996,6 +1010,66 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0 if payload.get("ok") else 1
 
 
+def cmd_workflow(args: argparse.Namespace) -> int:
+    """Execute 9-stage resumable workflow (pause at Stage 6 or resume Stages 7-9)."""
+    finding_ids = _parse_modules_arg(getattr(args, "finding_ids", None))
+    skip_ids = _parse_modules_arg(getattr(args, "skip", None))
+    try:
+        if getattr(args, "resume", None):
+            unval_arg = getattr(args, "allow_unvalidated_write", None)
+            no_val_arg = getattr(args, "no_validate", None)
+            payload = services.resume_staged_workflow(
+                args.resume,
+                selected_finding_ids=finding_ids,
+                skip_ids=skip_ids,
+                execution_token=getattr(args, "execution_token", None),
+                confirm=bool(getattr(args, "confirm", False)),
+                select_all_fixable=bool(getattr(args, "all_fixable", False)),
+                allow_unvalidated_write=unval_arg,
+                validate=(False if no_val_arg else None),
+                lceda_bin=getattr(args, "lceda_bin", None),
+                checkpoint_dir=getattr(args, "checkpoint_dir", None),
+                audit_log=AuditLog(),
+                entrypoint="cli",
+            )
+        else:
+            if not getattr(args, "project", None):
+                _emit({"ok": False, "error": "非 --resume 模式必须指定工程路径 project"}, args.out)
+                return 2
+            store = _resolve_constraint_sheets(getattr(args, "constraint_sheets", None))
+            payload = services.run_staged_workflow(
+                args.project,
+                modules=_parse_modules_arg(getattr(args, "modules", None)),
+                task_focus=getattr(args, "task_focus", "ALL"),
+                selected_finding_ids=finding_ids,
+                skip_ids=skip_ids,
+                read_only=bool(getattr(args, "read_only", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                confirm=bool(getattr(args, "confirm", False)),
+                execution_token=getattr(args, "execution_token", None),
+                allow_unvalidated_write=bool(getattr(args, "allow_unvalidated_write", False)),
+                validate=not bool(getattr(args, "no_validate", False)),
+                pcb_index=getattr(args, "pcb_index", None),
+                pcb_title=getattr(args, "pcb_title", None),
+                max_chars=int(getattr(args, "max_chars", 12000)),
+                constraint_sheets=store,
+                multilayer_config=getattr(args, "multilayer_config", None),
+                role_overrides=getattr(args, "role_overrides", None),
+                include_m6=bool(getattr(args, "include_m6", False)),
+                include_cross_doc=bool(getattr(args, "include_cross_doc", False)),
+                aggregate=(True if getattr(args, "aggregate", False) else None),
+                checkpoint_dir=getattr(args, "checkpoint_dir", None),
+                audit_log=AuditLog(),
+                entrypoint="cli",
+                lceda_bin=getattr(args, "lceda_bin", None),
+            )
+    except (FileNotFoundError, ValueError, MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
+        _emit({"ok": False, "error": str(exc)}, getattr(args, "out", None))
+        return 1
+    _emit(payload, getattr(args, "out", None))
+    return 0 if payload.get("ok") else 1
+
+
 def _resolve_constraint_sheets(value: str | None) -> ConstraintSheetStore | None:
     """Resolve ``--constraint-sheets``: None = off, ``bundled`` = shipped sheets, else a directory path.
 
@@ -1151,6 +1225,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="CI 门禁：error/warn 级发现存在时退出 1（默认 none 恒退出 0）；参数/环境错误退出 2，解析失败退出 3")
     _add_constraint_sheets_arg(p_aud)
     _add_multilayer_and_resolution_args(p_aud)
+    p_aud.add_argument("--modules", action="append", default=None, help="可选：按需指定运行模块（如 M1,M2,M3,CORR；省略按默认全量）")
     p_aud.add_argument("--aggregate", action="store_true", help="可选：附加纯确定性跨模块去重、冲突与 7 类工程证据关联汇总（零 LLM 开销）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
@@ -1164,6 +1239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     _add_constraint_sheets_arg(p_fin)
     _add_multilayer_and_resolution_args(p_fin)
+    p_fin.add_argument("--modules", action="append", default=None, help="可选：按需指定运行模块（如 M1,M3；省略按默认行为）")
     p_fin.add_argument("--include-cross-doc", action="store_true", help="可选：将只读 SCH/BOM/M6 结果投影入统一 Finding 并输出跨模块冲突汇总")
     p_fin.add_argument("--include-m6", action="store_true", help="可选：将 4+ 层板 M6 叠层角色/缝合/回流评估映射入统一 Finding")
     p_fin.add_argument("--aggregate", action="store_true", help="可选：启用纯确定性跨模块去重、冲突与根因汇总（零 LLM 开销）")
@@ -1391,6 +1467,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_adv.add_argument("--max-skew-mm", type=float, default=None, help="差分对最大允许线长差（mm，默认按协议阈值）")
     p_adv.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_adv.add_argument("--timeout", type=int, default=35, help="大模型调用超时时间（秒，默认 35）")
+    p_adv.add_argument("--context-packet", action="store_true", help="可选：打包任务作用域化 EngineeringContextPacket 并在超预算时分批切片")
+    p_adv.add_argument("--max-chars", type=int, default=12000, help="上下文打包最大字符预算（默认 12000）")
+    p_adv.add_argument("--aggregate", action="store_true", help="可选：启用确定性跨模块证据关联")
     p_adv.add_argument("--out", default=None, help="将整改建议 JSON 保存到文件")
     p_adv.set_defaults(func=cmd_advise)
 
@@ -1519,6 +1598,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--validate-format", action="store_true", help="可选：对账时同时执行 lceda-pro format validate")
     p_rec.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
     p_rec.set_defaults(func=cmd_reconcile)
+
+    p_wf = sub.add_parser("workflow", help="执行 9 阶段可恢复工程工作流（Stage 6 用户确认断点暂停，--resume 校验指纹后从 Stage 7-9 恢复）")
+    p_wf.add_argument("project", nargs="?", default=None, help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径（--resume 模式可省略）")
+    p_wf.add_argument("--resume", default=None, help="从 Stage 6 暂停的 workflow_id 恢复执行 Stage 7-9")
+    p_wf.add_argument("--modules", action="append", default=None, help="按需选择模块（如 M1,M2,M3,CORR）")
+    p_wf.add_argument("--task-focus", default="ALL", help="任务焦点（如 ALL, M1, POWER, DIFF, SILKSCREEN_PRIORITY）")
+    p_wf.add_argument("--finding-ids", action="append", default=None, help="选中的 finding_id（逗号分隔或重复传参）")
+    p_wf.add_argument("--skip", action="append", default=None, help="主动跳过的 finding_id")
+    p_wf.add_argument("--all-fixable", action="store_true", help="恢复时全选当前工作流候选可修复项")
+    p_wf.add_argument("--read-only", action="store_true", help="只读分析流程（跳过 Stage 7-8 直接进入 Stage 9 审计收口）")
+    p_wf.add_argument("--dry-run", action="store_true", help="仅预演并签发 execution_token，不落盘写入")
+    p_wf.add_argument("--confirm", action="store_true", help="用户已确认执行写盘（--resume 时必需）")
+    p_wf.add_argument("--execution-token", default=None, help="Stage 6 签发的 execution_token")
+    p_wf.add_argument("--no-validate", action="store_true", default=None, help="禁用写后官方 lceda-pro format validate")
+    p_wf.add_argument("--allow-unvalidated-write", action="store_true", default=None, help="无 lceda-pro 二进制时显式允许写回")
+    p_wf.add_argument("--checkpoint-dir", default=None, help="可选：自定义检查点目录")
+    p_wf.add_argument("--max-chars", type=int, default=12000, help="ContextPacket 最大字符预算（默认 12000）")
+    p_wf.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
+    p_wf.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
+    _add_constraint_sheets_arg(p_wf)
+    _add_multilayer_and_resolution_args(p_wf)
+    p_wf.add_argument("--include-m6", action="store_true", help="启用 M6 多层评估")
+    p_wf.add_argument("--include-cross-doc", action="store_true", help="启用跨文档 SCH/BOM/M6 检查")
+    p_wf.add_argument("--aggregate", action="store_true", help="强制启用 CORR 跨模块关联")
+    p_wf.add_argument("--lceda-bin", default=None, help="可选：指定 lceda-pro CLI 路径")
+    p_wf.add_argument("--out", default=None, help="将 JSON 工作流结果保存到文件")
+    p_wf.set_defaults(func=cmd_workflow)
 
     return p
 

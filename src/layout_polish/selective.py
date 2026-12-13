@@ -12,12 +12,21 @@ Statuses (per item, carried in the service result, not on the Finding itself):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import subprocess
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
+
+from layout_polish.agent.module_registry import (
+    ModuleResolution,
+    normalize_requested_modules,
+    resolve_requested_modules,
+)
 
 from layout_polish.checkers.constraint_checks import build_constraint_resolution_context
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
@@ -153,6 +162,32 @@ class Finding:
             out["fix_permission"] = self.fix_permission
         return out
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Finding":
+        return cls(
+            finding_id=str(raw["finding_id"]),
+            module=str(raw["module"]),
+            rule=str(raw["rule"]),
+            target_ids=tuple(raw.get("target_ids") or ()),
+            title=str(raw.get("title") or ""),
+            detail=str(raw.get("detail") or ""),
+            severity=str(raw.get("severity") or "WARN"),
+            fixable=bool(raw.get("fixable", False)),
+            unfixable_reason=str(raw.get("unfixable_reason") or ""),
+            fix_command=raw.get("fix_command"),
+            before_state=dict(raw.get("before_state") or {}),
+            pcb_title=str(raw.get("pcb_title") or ""),
+            constraint_type=str(raw.get("constraint_type") or ""),
+            fix_permission=str(raw.get("fix_permission") or ""),
+            alert_class=str(raw.get("alert_class") or ""),
+            confidence=dict(raw.get("confidence") or {}),
+            evidence=dict(raw.get("evidence") or {}),
+            location=dict(raw.get("location") or {}),
+            limitations=list(raw.get("limitations") or []),
+            requires_human_review=bool(raw.get("requires_human_review", False)),
+            legacy_finding_id=str(raw.get("legacy_finding_id") or ""),
+        )
+
 
 @dataclass
 class FindingCollection:
@@ -160,12 +195,13 @@ class FindingCollection:
     pcb_title: str = ""
     pcb_path: str = ""
     fingerprint: str = ""  # sha256 of the .epcb2 file bytes at collection time
+    module_statuses: dict[str, dict[str, Any]] | None = None
 
     def by_id(self) -> dict[str, Finding]:
         return {f.finding_id: f for f in self.findings}
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "pcb_title": self.pcb_title,
             "pcb_path": self.pcb_path,
             "fingerprint": self.fingerprint,
@@ -174,6 +210,19 @@ class FindingCollection:
             "alert_counts": alert_counts(self.findings),
             "findings": [f.to_dict() for f in self.findings],
         }
+        if self.module_statuses is not None:
+            out["module_statuses"] = copy.deepcopy(self.module_statuses)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "FindingCollection":
+        return cls(
+            findings=[Finding.from_dict(item) for item in (raw.get("findings") or ())],
+            pcb_title=str(raw.get("pcb_title") or ""),
+            pcb_path=str(raw.get("pcb_path") or ""),
+            fingerprint=str(raw.get("fingerprint") or ""),
+            module_statuses=raw.get("module_statuses"),
+        )
 
 
 def pcb_fingerprint(pcb: PcbModel) -> str:
@@ -313,6 +362,8 @@ def collect_findings(
     user_constraints: Any = None,
     resolution_log: Any = None,
     include_m6: bool = False,
+    modules: Iterable[str] | str | None = None,
+    _defer_cross_doc: bool = False,
     silk_audit: Any = None,
     angles: Any = None,
     decouple_audit: Any = None,
@@ -349,15 +400,39 @@ def collect_findings(
         if "m4_max_skew_mm" in go and max_skew_mm is None:
             max_skew_mm = go["m4_max_skew_mm"]
 
+    requested_mods = normalize_requested_modules(modules)
     board_mcfg = None
     board_role_table = None
     board_dispatch = None
-    if multilayer_config is not None or role_overrides is not None or include_m6:
+    if multilayer_config is not None or role_overrides is not None or include_m6 or (
+        requested_mods is not None and "M6" in requested_mods
+    ):
         board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
             pcb, config=multilayer_config, role_overrides=role_overrides,
         )
 
-    comp_models, sch_values = _schematic_model_maps(schematic, eff_sheets)
+    mod_res: ModuleResolution | None = None
+    if requested_mods is not None:
+        layer_count = max(
+            len(pcb.active_copper_layers),
+            len(getattr(pcb, "declared_layer_roles", {}) or {}),
+            (board_role_table.declared_layer_count or 0) if board_role_table is not None else 0,
+        )
+        mod_res = resolve_requested_modules(
+            requested_mods,
+            has_pcb=True,
+            has_schematic=(schematic is not None),
+            layer_count=layer_count,
+            has_constraint_sheets=(eff_sheets is not None),
+            include_m6=include_m6,
+            multilayer_override=bool(multilayer_config is not None or role_overrides is not None),
+        )
+
+    def _enabled(mid: str) -> bool:
+        return True if mod_res is None else mod_res.is_enabled(mid)
+
+    ds_sheets_active = eff_sheets if (mod_res is None or mod_res.is_enabled("DS")) else None
+    comp_models, sch_values = _schematic_model_maps(schematic, ds_sheets_active)
     findings: list[Finding] = []
     domain = board_domain(pcb)
 
@@ -392,280 +467,339 @@ def collect_findings(
                              "legacy_finding_id": legacy})
         findings.append(finding)
 
+    def _run_mod(mid: str, fn: Any) -> Any:
+        if mod_res is None:
+            return fn()
+        t0 = time.perf_counter()
+        before_cnt = len(findings)
+        try:
+            val = fn()
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            ms = round((time.perf_counter() - t0) * 1000)
+            mod_res.mark_failed(mid, exc, timed_out=True, elapsed_ms=ms)
+            _add(Finding(
+                finding_id=f"{mid}:MODULE_TIMED_OUT", module=mid, rule="MODULE_TIMED_OUT",
+                target_ids=(pcb.title,), title=f"{mid} 模块执行超时",
+                detail=str(exc) or "模块超时未完成检查", severity="WARN", fixable=False,
+                unfixable_reason="模块超时未完成检查，零命中不代表无问题", pcb_title=pcb.title,
+                alert_class="D", requires_human_review=True,
+            ))
+            return None
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000)
+            mod_res.mark_failed(mid, exc, timed_out=False, elapsed_ms=ms)
+            _add(Finding(
+                finding_id=f"{mid}:MODULE_EXECUTION_FAILED", module=mid, rule="MODULE_EXECUTION_FAILED",
+                target_ids=(pcb.title,), title=f"{mid} 模块执行异常",
+                detail=str(exc) or type(exc).__name__, severity="WARN", fixable=False,
+                unfixable_reason="模块执行异常未完成检查，零命中不代表无问题", pcb_title=pcb.title,
+                alert_class="D", requires_human_review=True,
+            ))
+            return None
+        mod_res.mark_executed(
+            mid, finding_count=len(findings) - before_cnt,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000),
+        )
+        return val
+
     # --- M1: silkscreen audit (dicts, no dataclass) ---
-    silk_report = silk_audit if silk_audit is not None else audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
-    for hit in silk_report.pad_overlaps:
-        des = str(hit["designator"])
-        pose = _silk_pose(pcb, des)
-        _add(Finding(
-            finding_id=f"M1:PAD_OVERLAP:{des}:{hit.get('pad', '')}", legacy_finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
-            module="M1", rule="PAD_OVERLAP",
-            target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印与焊盘重叠", detail=f"{des} 丝印压 {hit.get('pad', '')} 焊盘",
-            severity="ERROR", fixable=True, fix_command="silkscreen",
-            before_state={**pose, "designator": des}, pcb_title=pcb.title,
-        ))
-    for hit in silk_report.silk_overlaps:
-        des = str(hit["a"])
-        pose = _silk_pose(pcb, des)
-        _add(Finding(
-            finding_id=f"M1:SILK_OVERLAP:{des}:{hit.get('b', '')}", legacy_finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
-            module="M1", rule="SILK_OVERLAP",
-            target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印互相重叠", detail=f"{hit.get('a')} 与 {hit.get('b')} 丝印重叠",
-            severity="WARN", fixable=True, fix_command="silkscreen",
-            before_state={**pose, "designator": des}, pcb_title=pcb.title,
-        ))
-    for hit in silk_report.non_standard_angles:
-        des = str(hit["designator"])
-        pose = _silk_pose(pcb, des)
-        _add(Finding(
-            finding_id=f"M1:NON_STANDARD_ANGLE:{des}", legacy_finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
-            module="M1", rule="NON_STANDARD_ANGLE",
-            target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°/180°/270° 正交朝向（C 类可读性建议）",
-            severity="WARN", fixable=True, fix_command="silkscreen",
-            before_state={**pose, "designator": des}, pcb_title=pcb.title,
-        ))
-    for hit in silk_report.undersized_text:
-        des = str(hit["designator"])
-        pose = _silk_pose(pcb, des)
-        _add(Finding(
-            finding_id=f"M1:UNDERSIZED_TEXT:{des}", legacy_finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
-            module="M1", rule="UNDERSIZED_TEXT",
-            target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印字号过小",
-            detail=f"{des} 字高 {hit.get('fontSize_mil')} mil / 线宽 {hit.get('strokeWidth_mil')} mil 低于规范",
-            severity="WARN", fixable=False,
-            unfixable_reason="需全局字号归一化，会改动全部丝印，暂不支持单项修复",
-            before_state={**pose, "designator": des}, pcb_title=pcb.title,
-        ))
-    for hit in silk_report.out_of_board:
-        des = str(hit["designator"])
-        pose = _silk_pose(pcb, des)
-        _add(Finding(
-            finding_id=f"M1:OUT_OF_BOARD:{des}", legacy_finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
-            module="M1", rule="OUT_OF_BOARD",
-            target_ids=(pose.get("attr_id", des),) if pose else (des,),
-            title="丝印超出板框", detail=f"{des} 丝印超出板框（{hit.get('detail', '')}）",
-            severity="ERROR", fixable=True, fix_command="silkscreen",
-            before_state={**pose, "designator": des}, pcb_title=pcb.title,
-        ))
+    def _step_m1() -> Any:
+        rep = silk_audit if silk_audit is not None else audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
+        for hit in rep.pad_overlaps:
+            des = str(hit["designator"])
+            pose = _silk_pose(pcb, des)
+            _add(Finding(
+                finding_id=f"M1:PAD_OVERLAP:{des}:{hit.get('pad', '')}", legacy_finding_id=f"M1:PAD_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+                module="M1", rule="PAD_OVERLAP",
+                target_ids=(pose.get("attr_id", des),) if pose else (des,),
+                title="丝印与焊盘重叠", detail=f"{des} 丝印压 {hit.get('pad', '')} 焊盘",
+                severity="ERROR", fixable=True, fix_command="silkscreen",
+                before_state={**pose, "designator": des}, pcb_title=pcb.title,
+            ))
+        for hit in rep.silk_overlaps:
+            des = str(hit["a"])
+            pose = _silk_pose(pcb, des)
+            _add(Finding(
+                finding_id=f"M1:SILK_OVERLAP:{des}:{hit.get('b', '')}", legacy_finding_id=f"M1:SILK_OVERLAP:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+                module="M1", rule="SILK_OVERLAP",
+                target_ids=(pose.get("attr_id", des),) if pose else (des,),
+                title="丝印互相重叠", detail=f"{hit.get('a')} 与 {hit.get('b')} 丝印重叠",
+                severity="WARN", fixable=True, fix_command="silkscreen",
+                before_state={**pose, "designator": des}, pcb_title=pcb.title,
+            ))
+        for hit in rep.non_standard_angles:
+            des = str(hit["designator"])
+            pose = _silk_pose(pcb, des)
+            _add(Finding(
+                finding_id=f"M1:NON_STANDARD_ANGLE:{des}", legacy_finding_id=f"M1:NON_STANDARD_ANGLE:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+                module="M1", rule="NON_STANDARD_ANGLE",
+                target_ids=(pose.get("attr_id", des),) if pose else (des,),
+                title="丝印朝向不规范", detail=f"{des} 朝向 {hit.get('angle')}°，非 0°/90°/180°/270° 正交朝向（C 类可读性建议）",
+                severity="WARN", fixable=True, fix_command="silkscreen",
+                before_state={**pose, "designator": des}, pcb_title=pcb.title,
+            ))
+        for hit in rep.undersized_text:
+            des = str(hit["designator"])
+            pose = _silk_pose(pcb, des)
+            _add(Finding(
+                finding_id=f"M1:UNDERSIZED_TEXT:{des}", legacy_finding_id=f"M1:UNDERSIZED_TEXT:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+                module="M1", rule="UNDERSIZED_TEXT",
+                target_ids=(pose.get("attr_id", des),) if pose else (des,),
+                title="丝印字号过小",
+                detail=f"{des} 字高 {hit.get('fontSize_mil')} mil / 线宽 {hit.get('strokeWidth_mil')} mil 低于规范",
+                severity="WARN", fixable=False,
+                unfixable_reason="需全局字号归一化，会改动全部丝印，暂不支持单项修复",
+                before_state={**pose, "designator": des}, pcb_title=pcb.title,
+            ))
+        for hit in rep.out_of_board:
+            des = str(hit["designator"])
+            pose = _silk_pose(pcb, des)
+            _add(Finding(
+                finding_id=f"M1:OUT_OF_BOARD:{des}", legacy_finding_id=f"M1:OUT_OF_BOARD:{des}:{_fmt_coord(hit.get('x_mil'))}:{_fmt_coord(hit.get('y_mil'))}",
+                module="M1", rule="OUT_OF_BOARD",
+                target_ids=(pose.get("attr_id", des),) if pose else (des,),
+                title="丝印超出板框", detail=f"{des} 丝印超出板框（{hit.get('detail', '')}）",
+                severity="ERROR", fixable=True, fix_command="silkscreen",
+                before_state={**pose, "designator": des}, pcb_title=pcb.title,
+            ))
+        return rep
+
+    silk_report = _run_mod("M1", _step_m1) if _enabled("M1") else None
 
     # --- M2: right/acute angles ---
-    track_by_id = {t.line_id: t for t in pcb.tracks}
-    angle_list = angles if angles is not None else check_right_angles(pcb)
-    for issue in angle_list:
-        a, b = sorted(issue.line_ids)
-        fid = f"M2:{a}:{b}"
-        seg_a, seg_b = track_by_id.get(a), track_by_id.get(b)
-        before: dict[str, Any] = {"is_branch": issue.is_branch}
-        if seg_a is not None:
-            before["line_a"] = (seg_a.x1, seg_a.y1, seg_a.x2, seg_a.y2)
-        if seg_b is not None:
-            before["line_b"] = (seg_b.x1, seg_b.y1, seg_b.x2, seg_b.y2)
-        _add(Finding(
-            finding_id=fid, module="M2", rule="ACUTE_ANGLE" if issue.severity == "ACUTE" else "RIGHT_ANGLE",
-            target_ids=(a, b),
-            title="走线直角" if issue.severity == "RIGHT_ANGLE" else "走线锐角",
-            detail=f"{issue.net_name} 在 ({issue.x:.1f}, {issue.y:.1f}) mil 处 {issue.angle_deg:.1f}°",
-            severity="ERROR" if issue.severity == "ACUTE" else "WARN",
-            fixable=not issue.is_branch,
-            unfixable_reason="T/Y 分叉拐点不可安全倒角" if issue.is_branch else "",
-            fix_command=None if issue.is_branch else "chamfer",
-            before_state=before, pcb_title=pcb.title,
-            evidence={"net_name": issue.net_name, "angle_deg": issue.angle_deg,
-                      "is_branch": issue.is_branch, "net_class": issue.net_class,
-                      "source": "rules"},
-            alert_class=("B" if issue.severity == "ACUTE" or issue.net_class in
-                         ("differential", "high_speed", "power") else "C"),
-            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
-                      "x_mil": issue.x, "y_mil": issue.y, "net_name": issue.net_name},
-        ))
+    def _step_m2() -> Any:
+        track_by_id = {t.line_id: t for t in pcb.tracks}
+        alist = angles if angles is not None else check_right_angles(pcb)
+        for issue in alist:
+            a, b = sorted(issue.line_ids)
+            fid = f"M2:{a}:{b}"
+            seg_a, seg_b = track_by_id.get(a), track_by_id.get(b)
+            before: dict[str, Any] = {"is_branch": issue.is_branch}
+            if seg_a is not None:
+                before["line_a"] = (seg_a.x1, seg_a.y1, seg_a.x2, seg_a.y2)
+            if seg_b is not None:
+                before["line_b"] = (seg_b.x1, seg_b.y1, seg_b.x2, seg_b.y2)
+            _add(Finding(
+                finding_id=fid, module="M2", rule="ACUTE_ANGLE" if issue.severity == "ACUTE" else "RIGHT_ANGLE",
+                target_ids=(a, b),
+                title="走线直角" if issue.severity == "RIGHT_ANGLE" else "走线锐角",
+                detail=f"{issue.net_name} 在 ({issue.x:.1f}, {issue.y:.1f}) mil 处 {issue.angle_deg:.1f}°",
+                severity="ERROR" if issue.severity == "ACUTE" else "WARN",
+                fixable=not issue.is_branch,
+                unfixable_reason="T/Y 分叉拐点不可安全倒角" if issue.is_branch else "",
+                fix_command=None if issue.is_branch else "chamfer",
+                before_state=before, pcb_title=pcb.title,
+                evidence={"net_name": issue.net_name, "angle_deg": issue.angle_deg,
+                          "is_branch": issue.is_branch, "net_class": issue.net_class,
+                          "source": "rules"},
+                alert_class=("B" if issue.severity == "ACUTE" or issue.net_class in
+                             ("differential", "high_speed", "power") else "C"),
+                location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                          "x_mil": issue.x, "y_mil": issue.y, "net_name": issue.net_name},
+            ))
+        return alist
+
+    angle_list = _run_mod("M2", _step_m2) if _enabled("M2") else None
 
     # --- M3: decoupling ---
-    decouple = decouple_audit if decouple_audit is not None else audit_decoupling(
-        pcb,
-        max_dist_mm=max_decouple_mm,
-        max_gnd_via_dist_mm=max_gnd_via_mm,
-        constraint_sheets=eff_sheets,
-        component_models=comp_models,
-        schematic_values=sch_values,
-        multilayer_config=multilayer_config,
-        role_table=board_role_table,
-    )
-    for issue in decouple.issues:
-        fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
-        _add(Finding(
-            finding_id=f"M3:{issue.ic_designator}:{issue.ic_pad_num}:{issue.issue_type}:{issue.nearest_cap or '-'}",
-            module="M3", rule=issue.issue_type,
-            target_ids=(issue.ic_designator, issue.nearest_cap or ""),
-            title=_M3_TITLES.get(issue.issue_type, f"去耦问题（{issue.issue_type}）"),
-            detail=issue.detail or f"{issue.ic_designator}.{issue.ic_pad_num} {issue.issue_type}",
-            severity=issue.severity, fixable=fixable,
-            unfixable_reason="" if fixable else "该类去耦问题无自动修复器，仅建议",
-            fix_command="gnd-vias" if fixable else None,
-            before_state={
-                "ic": issue.ic_designator, "pin": issue.ic_pad_num,
-                "nearest_cap": issue.nearest_cap, "distance_mm": issue.distance_mm,
-                "fix_designator": issue.nearest_cap or "",
-            },
-            pcb_title=pcb.title,
-            constraint_type=issue.constraint_type,
-            fix_permission=issue.fix_permission,
-            evidence={"power_net": issue.power_net, "distance_mm": issue.distance_mm,
-                      "gnd_via_distance_mm": issue.gnd_via_distance_mm,
-                      "routing_path": list(issue.routing_path), "source": "rules"},
-            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
-                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
-                      "designator": issue.ic_designator, "net_name": issue.power_net},
-        ))
+    def _step_m3() -> Any:
+        dec = decouple_audit if decouple_audit is not None else audit_decoupling(
+            pcb,
+            max_dist_mm=max_decouple_mm,
+            max_gnd_via_dist_mm=max_gnd_via_mm,
+            constraint_sheets=ds_sheets_active,
+            component_models=comp_models,
+            schematic_values=sch_values,
+            multilayer_config=multilayer_config,
+            role_table=board_role_table,
+        )
+        for issue in dec.issues:
+            fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
+            _add(Finding(
+                finding_id=f"M3:{issue.ic_designator}:{issue.ic_pad_num}:{issue.issue_type}:{issue.nearest_cap or '-'}",
+                module="M3", rule=issue.issue_type,
+                target_ids=(issue.ic_designator, issue.nearest_cap or ""),
+                title=_M3_TITLES.get(issue.issue_type, f"去耦问题（{issue.issue_type}）"),
+                detail=issue.detail or f"{issue.ic_designator}.{issue.ic_pad_num} {issue.issue_type}",
+                severity=issue.severity, fixable=fixable,
+                unfixable_reason="" if fixable else "该类去耦问题无自动修复器，仅建议",
+                fix_command="gnd-vias" if fixable else None,
+                before_state={
+                    "ic": issue.ic_designator, "pin": issue.ic_pad_num,
+                    "nearest_cap": issue.nearest_cap, "distance_mm": issue.distance_mm,
+                    "fix_designator": issue.nearest_cap or "",
+                },
+                pcb_title=pcb.title,
+                constraint_type=issue.constraint_type,
+                fix_permission=issue.fix_permission,
+                evidence={"power_net": issue.power_net, "distance_mm": issue.distance_mm,
+                          "gnd_via_distance_mm": issue.gnd_via_distance_mm,
+                          "routing_path": list(issue.routing_path), "source": "rules"},
+                location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                          "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                          "designator": issue.ic_designator, "net_name": issue.power_net},
+            ))
+        return dec
+
+    decouple = _run_mod("M3", _step_m3) if _enabled("M3") else None
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
-    diff_audit = diff_audit if diff_audit is not None else audit_diff_pairs(
-        pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout,
-        multilayer_config=multilayer_config, role_table=board_role_table,
-    )
-    if any(row.get("decision") == "accepted" for row in diff_audit.semantic_adjudications):
-        _m5_diff = audit_diff_pairs(
-            pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=None, timeout=timeout,
+    def _step_m4() -> tuple[Any, set[str]]:
+        da = diff_audit if diff_audit is not None else audit_diff_pairs(
+            pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout,
             multilayer_config=multilayer_config, role_table=board_role_table,
         )
-        diff_nets = {n for p in _m5_diff.pairs for n in (p.pos_net, p.neg_net)}
+        if any(row.get("decision") == "accepted" for row in da.semantic_adjudications):
+            _m5_diff = audit_diff_pairs(
+                pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=None, timeout=timeout,
+                multilayer_config=multilayer_config, role_table=board_role_table,
+            )
+            dnets = {n for p in _m5_diff.pairs for n in (p.pos_net, p.neg_net)}
+        else:
+            dnets = {n for p in da.pairs for n in (p.pos_net, p.neg_net)}
+        for pair in da.pairs:
+            if pair.status == "OK":
+                continue
+            _add(Finding(
+                finding_id=f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
+                module="M4", rule="UNROUTED" if pair.status != "WARN" else "SKEW_OR_COUPLING",
+                target_ids=(pair.pos_net, pair.neg_net),
+                title="差分对长度不匹配" if pair.status == "WARN" else "差分对未布通",
+                detail=pair.reason or f"{pair.pos_net}/{pair.neg_net} skew {pair.skew_mm:.3f} mm",
+                severity="WARN" if pair.status == "WARN" else "ERROR",
+                fixable=False, unfixable_reason="差分对问题无自动修复器，仅建议",
+                before_state={
+                    "pos_length_mm": pair.pos_length_mm, "neg_length_mm": pair.neg_length_mm,
+                    "skew_mm": pair.skew_mm,
+                },
+                pcb_title=pcb.title,
+                evidence={"protocol": pair.protocol, "pos_net": pair.pos_net,
+                          "neg_net": pair.neg_net, "pos_length_mm": pair.pos_length_mm,
+                          "neg_length_mm": pair.neg_length_mm, "skew_mm": pair.skew_mm,
+                          "threshold_mm": pair.skew_threshold_mm,
+                          "threshold_source": pair.skew_threshold_source,
+                          "semantic_source": pair.source,
+                          "source": pair.source},
+                location={"pcb_title": pcb.title, "net_name": pair.pos_net,
+                          "paired_net_name": pair.neg_net},
+                confidence={"level": pair.semantic_confidence_level,
+                            "basis": pair.semantic_confidence_basis,
+                            "source": pair.source},
+            ))
+        for adj in da.semantic_adjudications:
+            if adj.get("decision") == "accepted":
+                continue
+            _add(Finding(
+                finding_id=f"M4:SEMANTIC_CANDIDATE:{adj.get('pos_net','')}:{adj.get('neg_net','')}",
+                module="M4", rule="SEMANTIC_CANDIDATE",
+                target_ids=(str(adj.get("pos_net") or ""), str(adj.get("neg_net") or "")),
+                title="LLM 语义候选未通过确定性证据门",
+                detail=str(adj.get("reason") or "语义候选证据不足"),
+                severity="WARN", fixable=False,
+                unfixable_reason="D 类语义候选不可自动修复",
+                before_state={"adjudication": adj.get("decision", "")},
+                pcb_title=pcb.title,
+                evidence={"source": adj.get("source", "llm"), "model": adj.get("model", ""),
+                          "adjudication": adj},
+                location={"pcb_title": pcb.title, "net_name": adj.get("pos_net", ""),
+                          "paired_net_name": adj.get("neg_net", "")},
+                confidence={"level": "unknown", "basis": "LLM 候选未经确定性证据准入",
+                            "source": str(adj.get("source") or "llm")},
+                requires_human_review=True,
+            ))
+        return da, dnets
+
+    if _enabled("M4"):
+        _m4_out = _run_mod("M4", _step_m4)
+        diff_audit, diff_nets = _m4_out if _m4_out is not None else (None, set())
     else:
-        diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
-    for pair in diff_audit.pairs:
-        if pair.status == "OK":
-            continue
-        _add(Finding(
-            finding_id=f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
-            module="M4", rule="UNROUTED" if pair.status != "WARN" else "SKEW_OR_COUPLING",
-            target_ids=(pair.pos_net, pair.neg_net),
-            title="差分对长度不匹配" if pair.status == "WARN" else "差分对未布通",
-            detail=pair.reason or f"{pair.pos_net}/{pair.neg_net} skew {pair.skew_mm:.3f} mm",
-            severity="WARN" if pair.status == "WARN" else "ERROR",
-            fixable=False, unfixable_reason="差分对问题无自动修复器，仅建议",
-            before_state={
-                "pos_length_mm": pair.pos_length_mm, "neg_length_mm": pair.neg_length_mm,
-                "skew_mm": pair.skew_mm,
-            },
-            pcb_title=pcb.title,
-            evidence={"protocol": pair.protocol, "pos_net": pair.pos_net,
-                      "neg_net": pair.neg_net, "pos_length_mm": pair.pos_length_mm,
-                      "neg_length_mm": pair.neg_length_mm, "skew_mm": pair.skew_mm,
-                      "threshold_mm": pair.skew_threshold_mm,
-                      "threshold_source": pair.skew_threshold_source,
-                      "semantic_source": pair.source,
-                      "source": pair.source},
-            location={"pcb_title": pcb.title, "net_name": pair.pos_net,
-                      "paired_net_name": pair.neg_net},
-            confidence={"level": pair.semantic_confidence_level,
-                        "basis": pair.semantic_confidence_basis,
-                        "source": pair.source},
-        ))
-    for adj in diff_audit.semantic_adjudications:
-        if adj.get("decision") == "accepted":
-            continue
-        _add(Finding(
-            finding_id=f"M4:SEMANTIC_CANDIDATE:{adj.get('pos_net','')}:{adj.get('neg_net','')}",
-            module="M4", rule="SEMANTIC_CANDIDATE",
-            target_ids=(str(adj.get("pos_net") or ""), str(adj.get("neg_net") or "")),
-            title="LLM 语义候选未通过确定性证据门",
-            detail=str(adj.get("reason") or "语义候选证据不足"),
-            severity="WARN", fixable=False,
-            unfixable_reason="D 类语义候选不可自动修复",
-            before_state={"adjudication": adj.get("decision", "")},
-            pcb_title=pcb.title,
-            evidence={"source": adj.get("source", "llm"), "model": adj.get("model", ""),
-                      "adjudication": adj},
-            location={"pcb_title": pcb.title, "net_name": adj.get("pos_net", ""),
-                      "paired_net_name": adj.get("neg_net", "")},
-            confidence={"level": "unknown", "basis": "LLM 候选未经确定性证据准入",
-                        "source": str(adj.get("source") or "llm")},
-            requires_human_review=True,
-        ))
+        diff_audit, diff_nets = None, set()
 
     # --- M5: ground system ---
-    ground = ground_audit if ground_audit is not None else check_ground_system(
-        pcb,
-        schematic,
-        diff_pair_nets=diff_nets,
-        endpoint=endpoint,
-        timeout=timeout,
-        constraint_sheets=eff_sheets,
-        multilayer_config=multilayer_config,
-        role_table=board_role_table,
-        role_overrides=role_overrides,
-    )
-    for issue in ground.issues:
-        if issue.finding_source == "summary_only":
-            continue
-        fixable = issue.code in M5_VIA_ISSUE_CODES
-        anchor = issue.designator or issue.net_name or (f"L{issue.layer_id}" if issue.layer_id is not None else "")
-        _add(Finding(
-            finding_id=(f"M5:{issue.code}:{anchor}"
-                        + (f":{issue.constraint_id}" if issue.constraint_id else "")
-                        + (f":{','.join(sorted(issue.related_caps))}" if issue.related_caps else "")),
-            legacy_finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
-            module="M5", rule=issue.code,
-            target_ids=(issue.designator,) if issue.designator else ((issue.net_name,) if issue.net_name else (anchor,)),
-            title=issue.title, detail=issue.detail,
-            severity=issue.severity, fixable=fixable,
-            unfixable_reason="" if fixable else "该类地回流问题无自动修复器，仅建议",
-            fix_command="gnd-vias" if fixable else None,
-            before_state={
-                "code": issue.code, "designator": issue.designator,
-                "net": issue.net_name, "fix_designator": issue.designator or "",
-            },
-            pcb_title=pcb.title,
-            constraint_type=issue.constraint_type,
-            fix_permission=issue.fix_permission,
-            alert_class=issue.alert_class,
-            requires_human_review=issue.requires_human_review,
-            evidence={"category": issue.category, "recommendation": issue.recommendation,
-                      "constraint_id": issue.constraint_id,
-                      "datasheet_ref": issue.datasheet_ref, "source": "rules",
-                      "half": issue.half, "related_caps": list(issue.related_caps),
-                      "related_designators": list(issue.related_designators)},
-            location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
-                      "x_mil": issue.x_mil, "y_mil": issue.y_mil,
-                      "designator": issue.designator, "net_name": issue.net_name},
-        ))
-    for cross in ground.split_crossings:
-        _add(Finding(
-            finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}",
-            legacy_finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
-            module="M5", rule=cross.kind,
-            target_ids=(cross.line_id,),
-            title="走线跨地分割", detail=cross.detail,
-            severity=cross.severity, fixable=False,
-            unfixable_reason="跨分割走线无自动修复器，仅建议",
-            before_state={"line_id": cross.line_id, "net": cross.net_name},
-            pcb_title=pcb.title,
-            evidence={"line_id": cross.line_id, "net_name": cross.net_name, "source": "rules"},
-            location={"pcb_title": pcb.title, "layer_id": getattr(cross, "layer_id", None),
-                      "x_mil": cross.x_mil, "y_mil": cross.y_mil, "net_name": cross.net_name},
-        ))
-    for mix in ground.domain_mixing:
-        _add(Finding(
-            finding_id=f"M5:{mix.kind}:{mix.analog_item}:{mix.power_item}",
-            module="M5", rule=mix.kind,
-            target_ids=(mix.analog_item, mix.power_item),
-            title="模拟/电源域混排", detail=mix.detail,
-            severity=mix.severity, fixable=False,
-            unfixable_reason="域混排无自动修复器，仅建议",
-            before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
-            pcb_title=pcb.title,
-            evidence={"analog_item": mix.analog_item, "power_item": mix.power_item,
-                      "analog_kind": getattr(mix, "analog_kind", ""),
-                      "distance_mm": getattr(mix, "distance_mm", None),
-                      "recommendation": getattr(mix, "recommendation", ""),
-                      "source": "rules"},
-            location={"pcb_title": pcb.title, "x_mil": getattr(mix, "x_mil", None),
-                      "y_mil": getattr(mix, "y_mil", None)},
-        ))
+    def _step_m5() -> Any:
+        gnd = ground_audit if ground_audit is not None else check_ground_system(
+            pcb,
+            schematic,
+            diff_pair_nets=diff_nets if _enabled("M4") else None,
+            endpoint=endpoint,
+            timeout=timeout,
+            constraint_sheets=ds_sheets_active,
+            multilayer_config=multilayer_config,
+            role_table=board_role_table,
+            role_overrides=role_overrides,
+        )
+        for issue in gnd.issues:
+            if issue.finding_source == "summary_only":
+                continue
+            fixable = issue.code in M5_VIA_ISSUE_CODES
+            anchor = issue.designator or issue.net_name or (f"L{issue.layer_id}" if issue.layer_id is not None else "")
+            _add(Finding(
+                finding_id=(f"M5:{issue.code}:{anchor}"
+                            + (f":{issue.constraint_id}" if issue.constraint_id else "")
+                            + (f":{','.join(sorted(issue.related_caps))}" if issue.related_caps else "")),
+                legacy_finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
+                module="M5", rule=issue.code,
+                target_ids=(issue.designator,) if issue.designator else ((issue.net_name,) if issue.net_name else (anchor,)),
+                title=issue.title, detail=issue.detail,
+                severity=issue.severity, fixable=fixable,
+                unfixable_reason="" if fixable else "该类地回流问题无自动修复器，仅建议",
+                fix_command="gnd-vias" if fixable else None,
+                before_state={
+                    "code": issue.code, "designator": issue.designator,
+                    "net": issue.net_name, "fix_designator": issue.designator or "",
+                },
+                pcb_title=pcb.title,
+                constraint_type=issue.constraint_type,
+                fix_permission=issue.fix_permission,
+                alert_class=issue.alert_class,
+                requires_human_review=issue.requires_human_review,
+                evidence={"category": issue.category, "recommendation": issue.recommendation,
+                          "constraint_id": issue.constraint_id,
+                          "datasheet_ref": issue.datasheet_ref, "source": "rules",
+                          "half": issue.half, "related_caps": list(issue.related_caps),
+                          "related_designators": list(issue.related_designators)},
+                location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
+                          "x_mil": issue.x_mil, "y_mil": issue.y_mil,
+                          "designator": issue.designator, "net_name": issue.net_name},
+            ))
+        for cross in gnd.split_crossings:
+            _add(Finding(
+                finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}",
+                legacy_finding_id=f"M5:{cross.kind}:{cross.net_name}:{cross.line_id}:{cross.x_mil:.2f}:{cross.y_mil:.2f}",
+                module="M5", rule=cross.kind,
+                target_ids=(cross.line_id,),
+                title="走线跨地分割", detail=cross.detail,
+                severity=cross.severity, fixable=False,
+                unfixable_reason="跨分割走线无自动修复器，仅建议",
+                before_state={"line_id": cross.line_id, "net": cross.net_name},
+                pcb_title=pcb.title,
+                evidence={"line_id": cross.line_id, "net_name": cross.net_name, "source": "rules"},
+                location={"pcb_title": pcb.title, "layer_id": getattr(cross, "layer_id", None),
+                          "x_mil": cross.x_mil, "y_mil": cross.y_mil, "net_name": cross.net_name},
+            ))
+        for mix in gnd.domain_mixing:
+            _add(Finding(
+                finding_id=f"M5:{mix.kind}:{mix.analog_item}:{mix.power_item}",
+                module="M5", rule=mix.kind,
+                target_ids=(mix.analog_item, mix.power_item),
+                title="模拟/电源域混排", detail=mix.detail,
+                severity=mix.severity, fixable=False,
+                unfixable_reason="域混排无自动修复器，仅建议",
+                before_state={"analog_item": mix.analog_item, "power_item": mix.power_item},
+                pcb_title=pcb.title,
+                evidence={"analog_item": mix.analog_item, "power_item": mix.power_item,
+                          "analog_kind": getattr(mix, "analog_kind", ""),
+                          "distance_mm": getattr(mix, "distance_mm", None),
+                          "recommendation": getattr(mix, "recommendation", ""),
+                          "source": "rules"},
+                location={"pcb_title": pcb.title, "x_mil": getattr(mix, "x_mil", None),
+                          "y_mil": getattr(mix, "y_mil", None)},
+            ))
+        return gnd
 
-    for item in (ground.recognition_coverage or {}).get("unrecognized", []):
+    ground = _run_mod("M5", _step_m5) if _enabled("M5") else None
+
+    for item in ((ground.recognition_coverage or {}) if ground is not None else {}).get("unrecognized", []):
         _add(Finding(
             finding_id=f"RECOGNITION:UNRECOGNIZED_OBJECT:{item.get('kind')}:{item.get('id')}",
             module="RECOGNITION", rule="UNRECOGNIZED_OBJECT",
@@ -741,7 +875,7 @@ def collect_findings(
             location={"pcb_title": pcb.title},
             requires_human_review=True,
         ))
-    elif (pcb.components and silk_report.total_visible == 0
+    elif (silk_report is not None and pcb.components and silk_report.total_visible == 0
           and not silkscreen_coverage.get("degraded")):
         # Components exist but no visible designator silkscreen was
         # audited (hidden by design, absent, or unconverted without a
@@ -765,7 +899,7 @@ def collect_findings(
             location={"pcb_title": pcb.title},
             requires_human_review=True,
         ))
-    if silk_report.total_visible > 0 and not pcb.board_outline:
+    if silk_report is not None and silk_report.total_visible > 0 and not pcb.board_outline:
         _add(Finding(
             finding_id="PARSER:BOARD_OUTLINE_UNKNOWN",
             module="PARSER", rule="BOARD_OUTLINE_UNKNOWN",
@@ -799,27 +933,82 @@ def collect_findings(
         ))
     topo_obj: Any = None
     stitch_obj: Any = None
-    if include_m6 and board_role_table is not None and board_dispatch is not None:
-        from layout_polish.checkers.aggregator import project_m6_findings
-        from layout_polish.checkers.cross_layer import build_cross_layer_topology
-        from layout_polish.checkers.stitching import assess_layer_change_stitching
+    run_m6 = (
+        (include_m6 or (mod_res is not None and mod_res.is_enabled("M6")))
+        and board_role_table is not None and board_dispatch is not None
+    )
+    if run_m6:
+        def _step_m6() -> tuple[Any, Any]:
+            from layout_polish.checkers.aggregator import project_m6_findings
+            from layout_polish.checkers.cross_layer import build_cross_layer_topology
+            from layout_polish.checkers.stitching import assess_layer_change_stitching
 
-        declared = board_role_table.declared_layer_count or 0
-        if board_dispatch.route == "multilayer" or declared >= 4:
-            topo_obj = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
-            stitch_obj = assess_layer_change_stitching(pcb, topo_obj, role_table=board_role_table, config=board_mcfg)
-            rrs = [m.return_risk for m in ground.power_modules if m.return_risk]
-            findings.extend(
-                project_m6_findings(
-                    role_table=board_role_table,
-                    stitching_report=stitch_obj,
-                    return_risks=rrs,
-                    pcb=pcb,
-                    domain=domain,
+            t_obj, s_obj = None, None
+            declared = board_role_table.declared_layer_count or 0
+            if board_dispatch.route == "multilayer" or declared >= 4 or (mod_res is not None and mod_res.is_enabled("M6")):
+                t_obj = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+                s_obj = assess_layer_change_stitching(pcb, t_obj, role_table=board_role_table, config=board_mcfg)
+                rrs = [m.return_risk for m in ground.power_modules if m.return_risk] if ground is not None else []
+                findings.extend(
+                    project_m6_findings(
+                        role_table=board_role_table,
+                        stitching_report=s_obj,
+                        return_risks=rrs,
+                        pcb=pcb,
+                        domain=domain,
+                    )
                 )
+            elif board_role_table.role_disagreements:
+                findings.extend(project_m6_findings(role_table=board_role_table, pcb=pcb, domain=domain))
+            return t_obj, s_obj
+
+        _m6_out = _run_mod("M6", _step_m6)
+        if isinstance(_m6_out, tuple):
+            topo_obj, stitch_obj = _m6_out
+    if mod_res is not None and mod_res.is_enabled("DS"):
+        if _enabled("M3") or _enabled("M5"):
+            ds_cnt = sum(1 for f in findings if f.module == "DS" or f.rule.startswith("DS_"))
+            mod_res.mark_executed("DS", finding_count=ds_cnt)
+        elif ds_sheets_active is not None:
+            def _step_ds() -> None:
+                from layout_polish.checkers.aggregator import project_datasheet_findings
+                from layout_polish.checkers.constraint_checks_m3 import check_ic_constraints
+                from layout_polish.checkers.power_graph import GND_NET_RE
+
+                gnd_names = {n for n in pcb.nets if GND_NET_RE.match(n)} or {"GND"}
+                ds_raw: list[Any] = []
+                for comp in pcb.components.values():
+                    model = (comp_models or {}).get(comp.designator) or comp.attrs.get("Manufacturer Part") or comp.attrs.get("Name") or ""
+                    sheet = ds_sheets_active.lookup(model) if model else None
+                    if sheet is None:
+                        continue
+                    cf, _meas = check_ic_constraints(
+                        pcb, comp, sheet, values_by_des=sch_values, gnd_names=gnd_names,
+                        resolution_ctx=res_ctx, user_constraints=user_constraints, resolution_log=resolution_log,
+                    )
+                    ds_raw.extend(cf)
+                findings.extend(project_datasheet_findings(ds_raw, pcb=pcb, domain=domain))
+            _run_mod("DS", _step_ds)
+    if mod_res is not None and mod_res.is_enabled("SCH") and not _defer_cross_doc:
+        def _step_sch() -> None:
+            from layout_polish.checkers.aggregator import project_schematic_findings
+            from layout_polish.checkers.schematic import audit_schematic
+
+            sch_rep = audit_schematic(schematic, pcb, project_name=pcb.title)
+            findings.extend(project_schematic_findings(sch_rep, pcb, domain=domain))
+        _run_mod("SCH", _step_sch)
+    if mod_res is not None and mod_res.is_enabled("CORR") and not _defer_cross_doc:
+        def _step_corr() -> Any:
+            from layout_polish.checkers.evidence_correlation import correlate_engineering_evidence
+
+            return correlate_engineering_evidence(
+                findings, pcb=pcb, role_table=board_role_table, topology=topo_obj,
+                stitching_report=stitch_obj, diff_audit=diff_audit, decouple_audit=decouple,
+                ground_audit=ground, schematic=schematic, constraint_sheets=ds_sheets_active,
             )
-        elif board_role_table.role_disagreements:
-            findings.extend(project_m6_findings(role_table=board_role_table, pcb=pcb, domain=domain))
+        corr_obj = _run_mod("CORR", _step_corr)
+        if _audit_context_out is not None and corr_obj is not None:
+            _audit_context_out["correlation_report"] = corr_obj
     if _audit_context_out is not None:
         _audit_context_out.update({
             "silk_audit": silk_report,
@@ -832,13 +1021,15 @@ def collect_findings(
             "dispatch": board_dispatch,
             "topology": topo_obj,
             "stitching_report": stitch_obj,
-            "constraint_sheets": eff_sheets,
+            "constraint_sheets": ds_sheets_active,
+            "module_resolution": mod_res,
         })
     return FindingCollection(
         findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,
         pcb_path=str(pcb.pcb_path),
         fingerprint=pcb_fingerprint(pcb),
+        module_statuses=copy.deepcopy(mod_res.statuses) if mod_res is not None else None,
     )
 
 
