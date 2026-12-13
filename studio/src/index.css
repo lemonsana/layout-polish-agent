@@ -97,7 +97,7 @@
   --lp-text: #f4f4f5;
   --lp-text-2: #a1a1aa;
   --lp-text-3: #71717a;
-  --lp-focus-ring: #ffcc00;
+  --lp-focus-ring: rgba(255, 255, 255, 0.35);
 
   --lp-glass-bg: linear-gradient(180deg, rgba(30, 33, 43, 0.84) 0%, rgba(18, 20, 26, 0.76) 100%);
   --lp-glass-line: rgba(255, 255, 255, 0.12);
@@ -277,7 +277,8 @@
   left: 21px;
   bottom: 23px;
   z-index: 50;
-  contain: layout style;
+  contain: layout paint style;
+  will-change: width, height, border-radius;
 }
 
 /* The whole button presses, not just its icon; the open panel never does. */
@@ -291,11 +292,9 @@
   scale: var(--lp-press);
 }
 
-/* The surface clips the trigger, so the ring is drawn on the shell instead. */
-.lp-shell[data-state="closed"]:focus-within {
-  outline: 2px solid var(--lp-focus-ring);
-  outline-offset: 2px;
-}
+/* No focus frame around the system shell: the trigger keeps its own
+   hover/press feedback, and a ring around the morphing shell read as
+   a stray yellow box over the rail. */
 
 .lp-shadow-panel {
   position: absolute;

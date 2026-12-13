@@ -50,6 +50,7 @@ from layout_polish.server.lifecycle import (  # noqa: E402
     parse_bridge_uri,
     read_bridge_state,
     stop_bridge,
+    write_bridge_state,
 )
 
 SAMPLES_DIR = ROOT / "samples"
@@ -988,6 +989,41 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         finally:
             tthread.join(timeout=3)
             temp_httpd.server_close()
+
+    def test_write_bridge_state_permission_error_fails_fast(self) -> None:
+        # Regression: tempfile.mkstemp retries PermissionError on Windows
+        # when the directory looks writable. Security software denying a
+        # frozen exe under %LOCALAPPDATA% therefore spun CPU before the
+        # Studio window appeared. The UUID temp name must fail immediately.
+        with mock.patch(
+            "layout_polish.server.lifecycle.os.open",
+            side_effect=PermissionError("denied"),
+        ) as m_open:
+            with self.assertRaises(PermissionError):
+                write_bridge_state(
+                    "127.0.0.1",
+                    8765,
+                    "token-for-test",
+                    state_dir=self.td_path / "denied_state",
+                )
+        self.assertEqual(m_open.call_count, 1)
+
+    def test_create_server_continues_when_state_file_write_denied(self) -> None:
+        with mock.patch(
+            "layout_polish.server.app.write_bridge_state",
+            side_effect=PermissionError("denied"),
+        ):
+            httpd = create_server(
+                "127.0.0.1",
+                0,
+                backend=BridgeBackend(samples_dirs=[SAMPLES_DIR]),
+                state_dir=self.td_path / "denied_state",
+            )
+        try:
+            self.assertIsNone(httpd.state_file)
+            self.assertGreater(httpd.server_address[1], 0)
+        finally:
+            httpd.server_close()
 
     def test_protocol_uri_parsing_and_dispatch(self) -> None:
         self.assertEqual(parse_bridge_uri("layoutpolish://start"), ("start", 8765))

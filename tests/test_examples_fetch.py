@@ -23,9 +23,13 @@ if str(SRC) not in sys.path:
 
 from layout_polish.examples_fetch import (  # noqa: E402
     ExampleFetchError,
+    configured_cache_dir,
+    effective_cache_dir,
+    example_activation,
     fetch_example,
     list_examples,
     load_manifest,
+    set_examples_cache_dir,
 )
 
 
@@ -201,6 +205,84 @@ class TestFetch(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "unknown_example")
 
 
+class TestStorageAndActivation(unittest.TestCase):
+    def _downloaded_fixture(self, cache: Path, archive: bytes, manifest: dict) -> Path:
+        fetch_example(
+            "fixture-board", cache_dir=cache, manifest=manifest,
+            opener=lambda url: io.BytesIO(archive))
+        return cache / "fixture-board"
+
+    def test_activation_resolves_design_file_and_rejects_not_downloaded(self) -> None:
+        archive = _make_archive({
+            "repo-abc/LICENSE": b"MIT",
+            "repo-abc/hardware/board.kicad_pcb": b"(kicad_pcb)",
+        })
+        manifest = _fixture_manifest(archive)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "examples"
+            with self.assertRaises(ExampleFetchError) as ctx:
+                example_activation("fixture-board", cache_dir=cache, manifest=manifest)
+            self.assertEqual(ctx.exception.code, "not_downloaded")
+
+            board = self._downloaded_fixture(cache, archive, manifest)
+            listing = list_examples(cache_dir=cache, manifest=manifest)
+            item = listing["downloadable"][0]
+            self.assertEqual(item["status"], "downloaded")
+            self.assertEqual(
+                item["design_file"], str(board / "hardware" / "board.kicad_pcb"))
+            self.assertEqual(listing["storage"]["cache_dir"], str(cache))
+
+            activation = example_activation(
+                "fixture-board", cache_dir=cache, manifest=manifest)
+            self.assertEqual(activation["project_ref"], "example:fixture-board")
+            self.assertTrue(activation["read_only"])
+            self.assertEqual(
+                activation["design_file"],
+                str(board / "hardware" / "board.kicad_pcb"))
+
+    def test_storage_switch_copies_downloaded_and_keeps_old(self) -> None:
+        archive = _make_archive({
+            "repo-abc/LICENSE": b"MIT",
+            "repo-abc/hardware/board.kicad_pcb": b"(kicad_pcb)",
+        })
+        manifest = _fixture_manifest(archive)
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "old"
+            new = Path(tmp) / "chosen" / "examples"
+            self._downloaded_fixture(old, archive, manifest)
+            result = set_examples_cache_dir(
+                new,
+                current_cache_dir=old,
+                migrate_existing=True,
+                manifest=manifest,
+                persist=False,
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["migrated"], ["fixture-board"])
+            self.assertTrue((old / "fixture-board").is_dir())
+            self.assertTrue(
+                (new / "fixture-board" / "hardware" / "board.kicad_pcb").is_file())
+            listing = list_examples(cache_dir=new, manifest=manifest)
+            self.assertEqual(listing["downloadable"][0]["status"], "downloaded")
+
+    def test_storage_choice_persists_in_config_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config"
+            chosen = Path(tmp) / "my-examples"
+            with mock.patch.dict(
+                    "os.environ", {"LAYOUT_POLISH_CONFIG_DIR": str(config)}):
+                result = set_examples_cache_dir(
+                    chosen,
+                    current_cache_dir=Path(tmp) / "old",
+                    migrate_existing=False,
+                    persist=True,
+                )
+                self.assertTrue(result["persisted"])
+                self.assertEqual(configured_cache_dir(), chosen)
+                self.assertEqual(effective_cache_dir(), chosen)
+                self.assertEqual(list_examples()["cache_dir"], str(chosen))
+
+
 class TestCli(unittest.TestCase):
     @mock.patch("sys.stdin", io.StringIO())
     def test_examples_list_and_fetch_confirmation_gate(self) -> None:
@@ -240,6 +322,67 @@ class TestStudioBackend(unittest.TestCase):
             refused = backend.studio_examples_fetch({"slug": "minif405-hd"})
             self.assertTrue(refused["confirmation_required"])
             self.assertFalse((Path(tmp) / "examples" / "minif405-hd").exists())
+
+    def test_activate_downloaded_example_and_storage_switch(self) -> None:
+        from layout_polish.server.app import BridgeBackend
+
+        manifest = load_manifest()
+        entry = next(e for e in manifest["downloadable"] if e["slug"] == "minif405-hd")
+        board_text = """(kicad_pcb
+  (version 20260206)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_rect (start 10 10) (end 20 15) (layer "Edge.Cuts"))
+  (segment (start 12 12) (end 14 12) (width 0.25) (layer "F.Cu")
+    (net "/SIG") (uuid "seg-1"))
+  (via (at 14 12) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu")
+    (net "/SIG") (uuid "via-1"))
+)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "examples"
+            board = cache / "minif405-hd" / "hardware"
+            board.mkdir(parents=True)
+            (board / "MiniF405_HD.kicad_pcb").write_text(board_text, encoding="utf-8")
+            (cache / "minif405-hd" / ".layoutpolish-example.json").write_text(
+                json.dumps({
+                    "slug": "minif405-hd",
+                    "pinned_commit": entry["pinned_commit"],
+                    "archive_sha256": entry["archive_sha256"],
+                }),
+                encoding="utf-8",
+            )
+            backend = BridgeBackend(
+                live_snapshot_dir=Path(tmp) / "snap",
+                examples_cache_dir=cache,
+                studio_workspace_dir=Path(tmp) / "ws",
+            )
+            try:
+                bundle = backend.studio_examples_activate({"slug": "minif405-hd"})
+                self.assertEqual(bundle["project"], "example:minif405-hd")
+                self.assertTrue(bundle["read_only"])
+                self.assertEqual(bundle["example"]["name"], entry["name"])
+                self.assertTrue(bundle["geometry"]["tracks"])
+                refreshed = backend.studio_geometry("example:minif405-hd")
+                self.assertEqual(refreshed["project"], "example:minif405-hd")
+                with self.assertRaisesRegex(ValueError, "只读"):
+                    backend.execute(
+                        "silkscreen", "example:minif405-hd", {}, dry_run=True)
+                audit_log = backend.studio_audit_log(
+                    {"project": "example:minif405-hd"})
+                self.assertEqual(audit_log["total"], 0)
+
+                chosen = Path(tmp) / "chosen-examples"
+                switched = backend.studio_examples_storage(
+                    {"path": str(chosen), "migrate_existing": True})
+                self.assertTrue(switched["ok"])
+                self.assertEqual(switched["migrated"], ["minif405-hd"])
+                self.assertEqual(backend.examples_cache_dir, chosen)
+                self.assertTrue((cache / "minif405-hd").is_dir())
+                self.assertTrue((chosen / "minif405-hd").is_dir())
+            finally:
+                backend.cleanup()
 
     def test_examples_http_endpoints_and_health_capabilities(self) -> None:
         import json as _json

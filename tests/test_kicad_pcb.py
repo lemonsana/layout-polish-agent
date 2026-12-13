@@ -180,7 +180,7 @@ class TestMinimalBoard(unittest.TestCase):
     def test_counts_and_mapping(self) -> None:
         pcb, report = parse_kicad_pcb_text(MINIMAL_BOARD, source_name="mini.kicad_pcb")
         self.assertEqual(report.converted, {
-            "segments": 1, "vias": 1, "zones": 1,
+            "segments": 1, "arcs": 0, "vias": 1, "zones": 1,
             "footprints": 1, "pads": 2, "outline_rects": 1,
         })
         self.assertEqual(report.copper_layer_map, {
@@ -370,8 +370,10 @@ class TestUnparsedCounting(unittest.TestCase):
 \t)
 )
 """
-        _, report = parse_kicad_pcb_text(text)
-        self.assertEqual(report.skipped.get("arc_track_not_converted"), 1)
+        pcb, report = parse_kicad_pcb_text(text)
+        self.assertEqual(report.converted.get("arcs"), 1)
+        self.assertEqual(len(pcb.arcs), 1)
+        self.assertIsNone(report.skipped.get("arc_track_not_converted"))
         self.assertEqual(report.unparsed_top_level, {"dimension": 1, "gr_text": 1})
         self.assertEqual(report.unconverted_nested.get("fp_line"), 1)
         self.assertEqual(report.unconverted_nested.get("fp_text"), 1)
@@ -446,6 +448,78 @@ class TestStackupDegradation(unittest.TestCase):
         pcb, _ = parse_kicad_pcb_text(text)
         self.assertEqual(pcb.stackup.completeness, "unknown")
         self.assertEqual(pcb.stackup.copper_layers, [])
+
+
+class TestMultilayerGeometry(unittest.TestCase):
+    """Regression: 6-layer KiCad boards lost arc tracks, outline and
+    per-layer identity in Studio (pads/vias looked missing/floating)."""
+
+    BOARD = """(kicad_pcb
+\t(version 20260206)
+\t(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal)
+\t\t(8 "In3.Cu" signal) (10 "In4.Cu" signal) (2 "B.Cu" signal)
+\t\t(25 "Edge.Cuts" user))
+\t(gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+\t(gr_line (start 20 0) (end 20 8) (layer "Edge.Cuts"))
+\t(gr_arc (start 20 8) (mid 18 10) (end 16 8) (layer "Edge.Cuts"))
+\t(gr_line (start 16 8) (end 0 8) (layer "Edge.Cuts"))
+\t(gr_line (start 0 8) (end 0 0) (layer "Edge.Cuts"))
+\t(arc (start 2 2) (mid 3 3) (end 4 2) (width 0.2) (layer "In3.Cu")
+\t\t(net "SIG") (uuid "arc-1"))
+\t(zone (net "GND") (layers "F.Cu" "B.Cu") (uuid "zone-ml")
+\t\t(polygon (pts (xy 0 0) (xy 20 0) (xy 20 8) (xy 0 8)))
+\t\t(filled_polygon (layer "F.Cu")
+\t\t\t(pts (xy 0 0) (xy 20 0) (xy 20 8) (xy 0 8)))
+\t\t(filled_polygon (layer "B.Cu")
+\t\t\t(pts (xy 0 0) (xy 20 0) (xy 20 8) (xy 0 8))))
+\t(zone (layers "F.Cu" "B.Cu") (uuid "zone-keepout")
+\t\t(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed))
+\t\t(polygon (pts (xy 1 1) (xy 3 1) (xy 3 3) (xy 1 3))))
+\t(via (at 10 4) (size 0.5) (drill 0.2) (layers "F.Cu" "B.Cu")
+\t\t(net "GND") (uuid "via-ml"))
+\t(footprint "X" (layer "F.Cu") (uuid "fp-ml") (at 5 4)
+\t\t(property "Reference" "J1")
+\t\t(pad "" np_thru_hole circle (at 0 0) (size 1.8 1.8)
+\t\t\t(drill 1.8) (layers "*.Cu" "*.Mask") (uuid "pad-hole"))
+\t\t(pad "1" smd roundrect (at 2 0) (size 0.6 2.3)
+\t\t\t(layers "F.Cu") (net "SIG") (uuid "pad-smd")))
+)
+"""
+
+    def test_arc_outline_multilayer_zone_and_keepout(self) -> None:
+        pcb, report = parse_kicad_pcb_text(self.BOARD)
+        self.assertEqual(report.converted["arcs"], 1)
+        self.assertEqual(pcb.arcs[0].layer_id, 17)  # In3.Cu
+        self.assertGreater(len(pcb.arcs[0].points), 2)
+        self.assertTrue(any(t.is_arc for t in pcb.tracks))
+        self.assertEqual(report.converted["outline_lines"], 4)
+        self.assertEqual(report.converted["outline_arcs"], 1)
+        self.assertEqual(len(pcb.board_outline), 1)
+        self.assertEqual(sorted(p.layer_id for p in pcb.pours), [1, 2])
+        self.assertEqual(report.skipped.get("zone_keepout_not_converted"), 1)
+        self.assertIsNone(report.skipped.get("zone_missing_net_or_layer"))
+
+    def test_studio_geometry_copper_layers_pads_vias(self) -> None:
+        from layout_polish.studio.geometry import serialize_pcb_geometry
+
+        pcb, _ = parse_kicad_pcb_text(self.BOARD)
+        geom = serialize_pcb_geometry(pcb)
+        self.assertEqual(
+            [(l["label"], l["name"]) for l in geom["copper_layers"]],
+            [("F", "F.Cu"), ("In1", "In1.Cu"), ("In2", "In2.Cu"),
+             ("In3", "In3.Cu"), ("In4", "In4.Cu"), ("B", "B.Cu")],
+        )
+        self.assertEqual(geom["stats"]["copper_layers"], 6)
+        self.assertEqual(geom["stats"]["arcs"], 1)
+        self.assertEqual(len(geom["outlines"]), 1)
+        hole_pad = next(p for p in geom["pads"] if p["tht"])
+        self.assertEqual(hole_pad["shape"], "circle")
+        self.assertAlmostEqual(hole_pad["hole_w"], 1.8 * MM_TO_MIL, places=1)
+        self.assertEqual(hole_pad["layer_ids"], [1, 15, 16, 17, 18, 2])
+        smd_pad = next(p for p in geom["pads"] if not p["tht"])
+        self.assertEqual(smd_pad["shape"], "roundrect")
+        self.assertEqual(smd_pad["layer_ids"], [1])
+        self.assertEqual(geom["vias"][0]["layer_ids"], [1, 15, 16, 17, 18, 2])
 
 
 if __name__ == "__main__":

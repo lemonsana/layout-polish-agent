@@ -17,7 +17,9 @@ import type {
   ModelVendor,
   OptCommand,
   PreviewResponse,
+  ActivateExampleResponse,
   ExamplesListResponse,
+  ExamplesStorageResponse,
   ProjectEntry,
   RestoreSnapshotResponse,
   SmtCostResponse,
@@ -460,6 +462,23 @@ class StudioApiClient {
     return this.request("/api/studio/examples/fetch", {
       method: "POST",
       body: JSON.stringify({ slug, confirm: true }),
+    });
+  }
+
+  async activateExample(slug: string): Promise<ActivateExampleResponse> {
+    return this.request("/api/studio/examples/activate", {
+      method: "POST",
+      body: JSON.stringify({ slug }),
+    });
+  }
+
+  async setExamplesStorage(
+    path: string,
+    migrateExisting = true
+  ): Promise<ExamplesStorageResponse> {
+    return this.request("/api/studio/examples/storage", {
+      method: "POST",
+      body: JSON.stringify({ path, migrate_existing: migrateExisting }),
     });
   }
 

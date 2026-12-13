@@ -28,6 +28,7 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,10 +59,37 @@ class ExampleFetchError(ValueError):
         self.code = code
 
 
-def default_cache_dir() -> Path:
+def _config_base_dir() -> Path:
     override = os.environ.get(CONFIG_DIR_VAR, "").strip()
-    base = Path(override).expanduser() if override else Path.home() / ".layout_polish"
-    return base / "examples"
+    return Path(override).expanduser() if override else Path.home() / ".layout_polish"
+
+
+def default_cache_dir() -> Path:
+    return _config_base_dir() / "examples"
+
+
+def examples_storage_config_path() -> Path:
+    return _config_base_dir() / "examples-storage.json"
+
+
+def configured_cache_dir() -> Path | None:
+    """User-selected examples storage folder, if one was saved."""
+    path = examples_storage_config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = str(data.get("cache_dir") or "").strip() if isinstance(data, dict) else ""
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    return candidate if candidate.is_absolute() else None
+
+
+def effective_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    if cache_dir:
+        return Path(cache_dir).expanduser()
+    return configured_cache_dir() or default_cache_dir()
 
 
 def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
@@ -123,12 +151,29 @@ def _read_state(board_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def find_example_design_file(board_dir: str | Path) -> Path | None:
+    """Largest KiCad PCB file inside a downloaded example directory."""
+    root = Path(board_dir)
+    if not root.is_dir():
+        return None
+    candidates = [p for p in root.rglob("*.kicad_pcb") if p.is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: (p.stat().st_size, str(p).lower()))
+
+
 def _status_of(entry: dict[str, Any], cache_dir: Path) -> dict[str, Any]:
     board_dir = cache_dir / entry["slug"]
     state = _read_state(board_dir)
+    design_file = find_example_design_file(board_dir)
     if state is None:
         status = "partial" if board_dir.exists() else "not_downloaded"
-        return {"status": status, "path": str(board_dir), "state": None}
+        return {
+            "status": status,
+            "path": str(board_dir),
+            "design_file": str(design_file) if design_file else None,
+            "state": None,
+        }
     matches = (
         state.get("pinned_commit") == entry["pinned_commit"]
         and state.get("archive_sha256") == entry["archive_sha256"]
@@ -136,6 +181,7 @@ def _status_of(entry: dict[str, Any], cache_dir: Path) -> dict[str, Any]:
     return {
         "status": "downloaded" if matches else "stale",
         "path": str(board_dir),
+        "design_file": str(design_file) if design_file else None,
         "state": state,
     }
 
@@ -146,17 +192,147 @@ def list_examples(
 ) -> dict[str, Any]:
     """Offline list/status: bundled three + 29 downloadable. No network."""
     manifest = manifest or load_manifest()
-    cache = Path(cache_dir) if cache_dir else default_cache_dir()
+    cache = effective_cache_dir(cache_dir)
     downloadable = []
     for entry in manifest["downloadable"]:
         item = dict(entry)
         item.update(_status_of(entry, cache))
         downloadable.append(item)
+    configured = configured_cache_dir()
     return {
         "ok": True,
         "cache_dir": str(cache),
+        "storage": {
+            "cache_dir": str(cache),
+            "default_cache_dir": str(default_cache_dir()),
+            "configured": bool(configured and cache == configured),
+            "config_path": str(examples_storage_config_path()),
+        },
         "bundled": list(manifest.get("bundled", [])),
         "downloadable": downloadable,
+    }
+
+
+def example_activation(
+    slug: str,
+    cache_dir: str | Path | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve a downloaded example to the KiCad file Studio should open."""
+    manifest = manifest or load_manifest()
+    entry = _entry(manifest, slug)
+    cache = effective_cache_dir(cache_dir)
+    status = _status_of(entry, cache)
+    if status["status"] != "downloaded":
+        raise ExampleFetchError(
+            "not_downloaded",
+            f"示例板「{entry['name']}」尚未下载，不能启用（当前状态：{status['status']}）",
+        )
+    design_file = status.get("design_file")
+    if not design_file:
+        raise ExampleFetchError(
+            "design_file_missing",
+            f"示例板「{entry['name']}」已下载，但存放目录中没有找到 .kicad_pcb 文件：{status['path']}",
+        )
+    return {
+        "ok": True,
+        "slug": slug,
+        "name": entry["name"],
+        "layers": entry["layers"],
+        "license": entry["license"],
+        "attribution": entry["attribution"],
+        "cache_dir": str(cache),
+        "path": status["path"],
+        "design_file": design_file,
+        "project_ref": f"example:{slug}",
+        "read_only": True,
+        "state": status.get("state"),
+    }
+
+
+def _probe_writable_dir(path: Path) -> None:
+    probe = path / f".layoutpolish-write-test-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, b"ok")
+    finally:
+        os.close(fd)
+        probe.unlink(missing_ok=True)
+
+
+def set_examples_cache_dir(
+    new_cache_dir: str | Path,
+    *,
+    current_cache_dir: str | Path | None = None,
+    migrate_existing: bool = True,
+    manifest: dict[str, Any] | None = None,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Switch examples storage folder, optionally copying downloaded boards.
+
+    Existing boards are copied, never moved/deleted, so changing the
+    folder cannot destroy the previous cache.  A destination board that
+    already exists is left untouched and reported as skipped.
+    """
+    raw = str(new_cache_dir or "").strip().strip('"')
+    if not raw:
+        raise ExampleFetchError("storage_path_required", "请选择示例板存放文件夹")
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        raise ExampleFetchError(
+            "storage_path_not_absolute", f"示例板存放位置必须是绝对路径：{raw}")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        _probe_writable_dir(target)
+    except OSError as exc:
+        raise ExampleFetchError(
+            "storage_not_writable", f"示例板存放文件夹不可写：{target}（{exc}）") from exc
+
+    manifest = manifest or load_manifest()
+    previous = effective_cache_dir(current_cache_dir)
+    migrated: list[str] = []
+    skipped: list[str] = []
+    if migrate_existing and previous.resolve() != target.resolve():
+        for entry in manifest["downloadable"]:
+            slug = str(entry["slug"])
+            src = previous / slug
+            dst = target / slug
+            if not (src / STATE_FILENAME).is_file():
+                continue
+            if dst.exists():
+                skipped.append(slug)
+                continue
+            try:
+                shutil.copytree(src, dst)
+            except OSError as exc:
+                shutil.rmtree(dst, ignore_errors=True)
+                raise ExampleFetchError(
+                    "storage_migration_failed",
+                    f"复制已下载示例板「{entry['name']}」到新文件夹失败，未切换存放位置：{exc}",
+                ) from exc
+            migrated.append(slug)
+
+    if persist:
+        config_path = examples_storage_config_path()
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = config_path.with_name(
+                f".{config_path.name}.{os.getpid()}-{uuid.uuid4().hex}.tmp")
+            tmp.write_text(
+                json.dumps({"cache_dir": str(target)}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8", newline="\n")
+            os.replace(tmp, config_path)
+        except OSError as exc:
+            raise ExampleFetchError(
+                "storage_config_failed", f"保存示例板存放位置失败：{exc}") from exc
+
+    return {
+        "ok": True,
+        "cache_dir": str(target),
+        "previous_cache_dir": str(previous),
+        "migrated": migrated,
+        "skipped": skipped,
+        "persisted": persist,
     }
 
 
@@ -255,7 +431,7 @@ def fetch_example(
     """
     manifest = manifest or load_manifest()
     entry = _entry(manifest, slug)
-    cache = Path(cache_dir) if cache_dir else default_cache_dir()
+    cache = effective_cache_dir(cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     board_dir = cache / slug
 

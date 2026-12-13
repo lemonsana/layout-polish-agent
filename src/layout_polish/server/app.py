@@ -125,6 +125,7 @@ ALLOWED_HANDSHAKE_CLIENTS = frozenset(
     {"jlceda-eext", "layout-polish-ui", "layout-polish-cli", "layout-polish-studio"}
 )
 RULES_MODEL_ID = "rules"
+EXAMPLE_PROJECT_PREFIX = "example:"
 _LOG_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
 _LINK_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _MAX_DRAIN_BYTES = 65536
@@ -1175,7 +1176,9 @@ class BridgeBackend:
         for candidate in (hint, project):
             if not candidate:
                 continue
-            if isinstance(candidate, str) and candidate.startswith(LIVE_PROJECT_PREFIX):
+            if isinstance(candidate, str) and candidate.startswith(
+                (LIVE_PROJECT_PREFIX, EXAMPLE_PROJECT_PREFIX)
+            ):
                 return candidate
             p = Path(candidate)
             if p.exists():
@@ -1300,6 +1303,11 @@ class BridgeBackend:
         spec = COMMAND_SPECS[command]
         if spec["needs_project"] and not project:
             raise ValueError("请先选择工程（点击输入框下方的文件夹图标，或输入 @ 选择）")
+        if isinstance(project, str) and project.startswith(EXAMPLE_PROJECT_PREFIX):
+            raise ValueError(
+                "当前是已启用的第三方 KiCad 示例板，只支持在 Studio 画布上只读查看与体检；"
+                "不能预览/应用改板、生成工程报告或写回。请选择自己的 .eprj3 工程后再操作。"
+            )
         bin_ = self.lceda_bin
         opts = dict(kwargs)
         _yolo = bool(opts.pop("yolo_authorized", False))
@@ -2017,6 +2025,58 @@ class BridgeBackend:
         board_summary["recommendations"] = services.build_board_recommendations(board_summary)
         return board_summary
 
+    def _studio_example_geometry(self, slug: str) -> dict[str, Any]:
+        """Load a downloaded KiCad example onto the Studio canvas (read-only)."""
+        from layout_polish.examples_fetch import example_activation
+        from layout_polish.parser.kicad_pcb import parse_kicad_pcb_file
+
+        activation = example_activation(slug, cache_dir=self.examples_cache_dir)
+        pcb, parse_report = parse_kicad_pcb_file(activation["design_file"])
+        snap = services._audit_single_snapshot(pcb, None, endpoint=None)
+        finding_col = collect_findings(
+            pcb,
+            None,
+            endpoint=None,
+            silk_audit=snap.silk,
+            angles=snap.angles,
+            decouple_audit=snap.decouple,
+            diff_audit=snap.diff_audit,
+            ground_audit=snap.ground,
+        )
+        geom = serialize_pcb_geometry(
+            pcb,
+            silk_audit=snap.silk,
+            angles=snap.angles,
+            decouple_audit=snap.decouple,
+            diff_audit=snap.diff_audit,
+            ground_audit=snap.ground,
+            findings=finding_col,
+        )
+        return {
+            "ok": True,
+            "project": activation["project_ref"],
+            "project_name": activation["name"],
+            "pcb_count": 1,
+            "pcb_index": 0,
+            "pcb_titles": [pcb.title],
+            "geometry": geom,
+            "audit": self._studio_board_audit_dict(snap),
+            "findings": finding_col.to_dict(),
+            "schematic_stats": None,
+            "snapshots": [],
+            "compare_geometry": None,
+            "notices": [
+                "已启用第三方 KiCad 示例板：当前为只读查看与离线体检，"
+                "不会修改示例文件，也不能写回嘉立创工程。"
+            ],
+            "egress": {"status": "offline_rules", "manifest": None},
+            "egress_confirmation_required": False,
+            "egress_manifest": None,
+            "example": activation,
+            "parse_report": parse_report.to_dict(),
+            "read_only": True,
+        }
+
     def studio_geometry(
         self,
         project: str | None,
@@ -2029,6 +2089,9 @@ class BridgeBackend:
         resolved = self.resolve_project(project, None)
         if not resolved:
             raise ValueError("请先选择或导入工程")
+        if resolved.startswith(EXAMPLE_PROJECT_PREFIX):
+            return self._studio_example_geometry(
+                resolved[len(EXAMPLE_PROJECT_PREFIX):].strip())
         live_snap = self._resolve_live_snapshot(resolved)
         target_path: str | Path = live_snap.manifest_path if live_snap is not None else resolved
         eff_pcb_idx = live_snap.active_pcb_index if (live_snap is not None and pcb_index is None) else pcb_index
@@ -2124,6 +2187,8 @@ class BridgeBackend:
         resolved = self.resolve_project(project, None)
         if not resolved:
             raise ValueError("请先选择工程")
+        if resolved.startswith(EXAMPLE_PROJECT_PREFIX):
+            return {"ok": True, "project": resolved, "snapshots": []}
         live_snap = self._resolve_live_snapshot(resolved)
         if live_snap is not None:
             return {"ok": True, "project": resolved, "snapshots": []}
@@ -2138,6 +2203,8 @@ class BridgeBackend:
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择工程")
+        if resolved.startswith(EXAMPLE_PROJECT_PREFIX):
+            raise ValueError("第三方 KiCad 示例板为只读启用，没有可恢复的工程快照。")
         if self._resolve_live_snapshot(resolved) is not None:
             raise ValueError("当前为实时画布快照，不支持本地磁盘恢复；请在嘉立创工作台核对或使用对账")
         snapshot_id = str(payload.get("snapshot_id") or payload.get("snapshot") or "").strip()
@@ -2539,6 +2606,11 @@ class BridgeBackend:
         resolved = self.resolve_project(project, None)
         if not resolved:
             raise ValueError("请先选择或导入工程")
+        if resolved.startswith(EXAMPLE_PROJECT_PREFIX):
+            raise ValueError(
+                "当前是已启用的第三方 KiCad 示例板，只支持只读查看与体检；"
+                "该操作需要自己的 .eprj3 工程。"
+            )
         live_snap = self._resolve_live_snapshot(resolved)
         target_path = Path(live_snap.manifest_path) if live_snap is not None else Path(resolved)
         eff_idx = live_snap.active_pcb_index if (live_snap is not None and pcb_index is None) else pcb_index
@@ -2785,6 +2857,44 @@ class BridgeBackend:
             return {"ok": False, "error": str(exc), "code": exc.code,
                     "status": "failed", "slug": slug}
 
+    def studio_examples_activate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/examples/activate — put a downloaded board on canvas."""
+        slug = str(payload.get("slug") or "").strip()
+        if not slug:
+            raise ValueError("启用示例板需要 slug")
+        return self._studio_example_geometry(slug)
+
+    def studio_examples_storage(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/examples/storage — choose examples folder.
+
+        Downloaded boards are copied to the new folder by default; the
+        old folder is retained.  Production persists the choice in the
+        per-user LayoutPolish config.  An explicitly injected backend
+        cache dir (tests) is updated in-memory only, so tests never
+        rewrite the user's real storage preference.
+        """
+        from layout_polish.examples_fetch import (
+            ExampleFetchError,
+            list_examples,
+            set_examples_cache_dir,
+        )
+
+        path = str(payload.get("path") or "").strip()
+        migrate = payload.get("migrate_existing", True) is not False
+        explicit_backend_dir = self.examples_cache_dir is not None
+        try:
+            result = set_examples_cache_dir(
+                path,
+                current_cache_dir=self.examples_cache_dir,
+                migrate_existing=migrate,
+                persist=not explicit_backend_dir,
+            )
+        except ExampleFetchError as exc:
+            return {"ok": False, "error": str(exc), "code": exc.code}
+        if explicit_backend_dir:
+            self.examples_cache_dir = Path(result["cache_dir"])
+        return {**result, "examples": list_examples(cache_dir=self.examples_cache_dir)}
+
     def studio_audit_log(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GET /api/studio/audit-log — read-only audit-log viewer.
 
@@ -2794,8 +2904,21 @@ class BridgeBackend:
         hash-chain verification. No mutation; events are re-sanitized on
         read so secret keys can never surface here.
         """
-        resolved, target_path, _idx = self._resolve_studio_target(
-            str(payload.get("project") or "").strip() or None)
+        raw_project = str(payload.get("project") or "").strip()
+        if raw_project.startswith(EXAMPLE_PROJECT_PREFIX):
+            return {
+                "ok": True,
+                "project": raw_project,
+                "project_fingerprint": "example-read-only",
+                "total": 0,
+                "offset": 0,
+                "limit": int(payload.get("limit") or 100),
+                "events": [],
+                "chains": [],
+                "chain_ok": False,
+                "note": "第三方 KiCad 示例板为只读启用，不产生写回审计记录。",
+            }
+        resolved, target_path, _idx = self._resolve_studio_target(raw_project or None)
         pcbs = self._project_pcbs(target_path) or []
         pcb_paths = [str(b.pcb_path) for b in pcbs]
         fingerprint = fingerprint_paths(pcb_paths) if pcb_paths else "no-project"
@@ -3309,6 +3432,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/live/sync/request-capture": lambda: self._backend.live_sync_request_capture(payload),
             "/api/live/sync/result": lambda: self._backend.live_sync_result(payload),
             "/api/studio/examples/fetch": lambda: self._backend.studio_examples_fetch(payload),
+            "/api/studio/examples/activate": lambda: self._backend.studio_examples_activate(payload),
+            "/api/studio/examples/storage": lambda: self._backend.studio_examples_storage(payload),
             "/api/models/key": lambda: self._backend.set_model_key(
                 str(payload.get("vendor", RECOMMENDED_VENDOR)),
                 None
@@ -3488,7 +3613,20 @@ def create_server(
     httpd._backend = backend
     if write_state:
         actual_port = int(httpd.server_address[1])
-        httpd.state_file = write_bridge_state(host, actual_port, token, state_dir=state_dir)
+        try:
+            httpd.state_file = write_bridge_state(host, actual_port, token, state_dir=state_dir)
+        except OSError as exc:
+            # The state file only helps other local clients discover the
+            # token. Security software may deny a frozen exe writing under
+            # %LOCALAPPDATA%; that must not prevent Studio itself opening.
+            # The in-page handshake still supplies the token to Studio.
+            httpd.state_file = None
+            try:
+                from layout_polish.studio.diag import diag
+
+                diag(f"create_server: 桥接状态文件写入失败，继续启动：{exc}")
+            except Exception:
+                pass
     return httpd
 
 

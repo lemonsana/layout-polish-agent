@@ -523,6 +523,7 @@ def launch_studio(
         f"frozen={getattr(sys, 'frozen', False)} exe={sys.executable}"
     )
     dist_dir = find_studio_dist_dir()
+    diag(f"launch_studio: 前端目录={dist_dir}")
     if dist_dir is None and not dev_url:
         raise FileNotFoundError(
             "未找到 Studio 前端构建产物（src/layout_polish/studio/web_dist/index.html）。"
@@ -531,7 +532,9 @@ def launch_studio(
 
     # --- Phase 2 adoption: reuse a healthy same-version bridge -------
     if port != 0:
+        diag(f"launch_studio: 检查现有桥接 host={host} port={port}")
         adopted = _adopt_existing_bridge(host, port)
+        diag(f"launch_studio: 现有桥接检查完成 adopted={adopted is not None}")
         if adopted is not None:
             diag(f"launch_studio: 已接管现有桥接 v{adopted['version']}（端口 {adopted['port']}）")
             url = _build_studio_url(
@@ -551,6 +554,13 @@ def launch_studio(
         # let lifecycle handle the old-version restart; never start a
         # second bridge on a random port next to it.
         running_status = _resolve_lifecycle_fn("bridge_status")(host, port) or {}
+        diag(
+            "launch_studio: 桥接状态 "
+            f"running={bool(running_status.get('running'))} "
+            f"version={running_status.get('version')} "
+            f"api_rev={running_status.get('bridge_api_revision')} "
+            f"capabilities={running_status.get('capabilities')}"
+        )
         if running_status.get("running"):
             restarted = _resolve_lifecycle_fn("start_bridge_background")(
                 host, port, lceda_bin=lceda_bin
@@ -581,11 +591,14 @@ def launch_studio(
             # owned by this launch: adopt it, do not shut it down.
             return {"ok": True, "mode": mode, "url": url, "port": int(port), "adopted": True}
 
+    diag("launch_studio: 初始化本地后端")
     backend = BridgeBackend(
         lceda_bin=lceda_bin,
         samples_dirs=default_samples_dirs(),
     )
+    diag("launch_studio: 本地后端初始化完成")
     bind_port = 0 if (port != 0 and _is_tcp_port_open(host, port)) else port
+    diag(f"launch_studio: 创建本地服务 bind_port={bind_port}")
     try:
         httpd = create_server(
             host=host,
@@ -604,6 +617,7 @@ def launch_studio(
         )
 
     actual_port = int(httpd.server_address[1])
+    diag(f"launch_studio: 本地服务已绑定 port={actual_port}")
     token = httpd.session_token
     url = _build_studio_url(host, actual_port, token, project=project, dev_url=dev_url)
 
@@ -613,6 +627,7 @@ def launch_studio(
         daemon=True,
     )
     server_thread.start()
+    diag("launch_studio: 本地服务线程已启动，准备打开窗口")
 
     try:
         mode = _open_studio_window(

@@ -68,8 +68,17 @@ class TestChamferThreshold(unittest.TestCase):
 
 
 class TestKicadLoss(unittest.TestCase):
-    def test_arc_loss_critical_and_d_finding(self) -> None:
+    def test_valid_arc_converted_no_loss(self) -> None:
         pcb, report = parse_kicad_pcb_text(KICAD_WITH_ARC, source_name="arc.kicad_pcb")
+        self.assertEqual(report.converted["arcs"], 1)
+        self.assertEqual(len(pcb.arcs), 1)
+        self.assertEqual(report.loss_report()["critical_loss_count"], 0)
+        collection = collect_findings(pcb)
+        self.assertFalse([f for f in collection.findings if f.module == "PARSER"])
+
+    def test_degenerate_arc_loss_critical_and_d_finding(self) -> None:
+        bad = KICAD_WITH_ARC.replace("(mid 22 12)", "(mid 20 12)")
+        pcb, report = parse_kicad_pcb_text(bad, source_name="bad-arc.kicad_pcb")
         loss = report.loss_report()
         self.assertEqual(loss["critical_loss_count"], 1)
         self.assertLess(loss["parse_coverage_pct"], 100.0)

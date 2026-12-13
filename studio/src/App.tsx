@@ -39,7 +39,7 @@ const OPT_COMMAND_LABELS: Record<OptCommand, string> = {
 };
 
 const DRAWER_W = 308;
-const DRAWER_OMEGA_OPEN = 13;
+const DRAWER_OMEGA_OPEN = 16;
 const DRAWER_OMEGA_CLOSE = 20;
 
 function formatPreviewBanner(command: OptCommand, diff: DiffMeta): string {
@@ -57,12 +57,9 @@ function formatPreviewBanner(command: OptCommand, diff: DiffMeta): string {
 
 const DEFAULT_LAYERS: LayerVisibility = {
   board: true,
-  poursL2: true,
-  poursInner: true,
-  poursL1: true,
-  tracksL2: true,
-  tracksInner: true,
-  tracksL1: true,
+  copper: {},
+  soloCopperLayer: null,
+  tracksAndPours: true,
   pads: true,
   vias: true,
   footprintOutlines: true,
@@ -95,6 +92,7 @@ export function App() {
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [projects, setProjects] = useState<ProjectEntry[]>([]);
   const [selectedProject, setSelectedProject] = useState("");
+  const [activeExampleName, setActiveExampleName] = useState("");
   const [pcbTitles, setPcbTitles] = useState<string[]>([]);
   const [pcbIndex, setPcbIndex] = useState(0);
 
@@ -117,6 +115,28 @@ export function App() {
   const [lastApply, setLastApply] = useState<ApplyResponse | null>(null);
 
   const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
+  // A solo/hidden layer from the previous board must not blank the next
+  // one (e.g. solo In3.Cu on a 6-layer board, then open a 2-layer board).
+  useEffect(() => {
+    const ids = new Set((geometry?.copper_layers || []).map((l) => l.id));
+    if (ids.size === 0) return;
+    setLayers((prev) => {
+      const copper = Object.fromEntries(
+        Object.entries(prev.copper).filter(([id]) => ids.has(Number(id)))
+      );
+      const soloCopperLayer =
+        prev.soloCopperLayer !== null && ids.has(prev.soloCopperLayer)
+          ? prev.soloCopperLayer
+          : null;
+      if (
+        soloCopperLayer === prev.soloCopperLayer &&
+        Object.keys(copper).length === Object.keys(prev.copper).length
+      ) {
+        return prev;
+      }
+      return { ...prev, copper, soloCopperLayer };
+    });
+  }, [geometry?.copper_layers]);
   const [activeModule, setActiveModule] = useState<ModuleId>("ALL");
   const [selectedOverlay, setSelectedOverlay] = useState<OverlayItem | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
@@ -157,14 +177,15 @@ export function App() {
   const drawerSpring = useSpringDriver(drawerOpen ? DRAWER_W : 0, DRAWER_OMEGA_OPEN, (value) => {
     const el = drawerRef.current;
     if (!el) return;
-    el.style.width = `${value.toFixed(2)}px`;
+    el.style.width = `${Math.max(0, value).toFixed(2)}px`;
     el.style.opacity = String(clamp01(value / 120));
   });
 
   useEffect(() => {
     drawerSpring.current?.setTarget(
       drawerOpen ? DRAWER_W : 0,
-      drawerOpen ? DRAWER_OMEGA_OPEN : DRAWER_OMEGA_CLOSE
+      drawerOpen ? DRAWER_OMEGA_OPEN : DRAWER_OMEGA_CLOSE,
+      0.8
     );
   }, [drawerOpen, drawerSpring]);
 
@@ -223,6 +244,7 @@ export function App() {
           pcbIndex: boardIdx === null ? undefined : boardIdx,
           compareSnapshot: snapId,
         });
+        setActiveExampleName(bundle.example?.name || "");
         setGeometry(bundle.geometry);
         setAudit(bundle.audit);
         setFindingsCollection(bundle.findings ?? null);
@@ -347,6 +369,41 @@ export function App() {
     setSelectedSnapshot(null);
     setLastApply(null);
     await loadBoard(path, null, null);
+  };
+
+  const handleActivateExample = async (slug: string) => {
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const bundle = await studioApi.activateExample(slug);
+      setSelectedProject(bundle.project);
+      setActiveExampleName(bundle.example.name);
+      setSelectedSnapshot(null);
+      setLastPreview(null);
+      setLastApply(null);
+      setDiagnosis(null);
+      setSelectedOverlay(null);
+      setSelectedFindingIds([]);
+      setGeometry(bundle.geometry);
+      setAudit(bundle.audit);
+      setFindingsCollection(bundle.findings ?? null);
+      setSnapshots([]);
+      setPcbTitles(bundle.pcb_titles || [bundle.geometry.pcb_title]);
+      setPcbIndex(bundle.pcb_index);
+      setCompareBefore(null);
+      setCompareAfter(null);
+      setDiffMeta(null);
+      setCompareLabel("");
+      setViewportMode("inspect");
+      setSettingsOpen(false);
+      setActiveTab("workspace");
+      setDrawerOpen(true);
+      setValidateNotice(
+        `已启用示例板「${bundle.example.name}」并放到画布上（只读）。存放位置：${bundle.example.design_file}`
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSelectPcbIndex = async (idx: number) => {
@@ -496,6 +553,10 @@ export function App() {
     options: Record<string, unknown>
   ): Promise<PreviewResponse | null> => {
     if (!selectedProject) return null;
+    if (selectedProject.startsWith("example:")) {
+      setBannerError("当前是第三方 KiCad 示例板，只支持只读查看与体检，不能预览改板。请选择自己的 .eprj3 工程。");
+      return null;
+    }
     setBusy(true);
     setBannerError(null);
     try {
@@ -537,6 +598,10 @@ export function App() {
     preview: PreviewResponse | null = lastPreview
   ): Promise<ApplyResponse | null> => {
     if (!selectedProject) return null;
+    if (selectedProject.startsWith("example:")) {
+      setBannerError("当前是第三方 KiCad 示例板，只支持只读查看与体检，不能应用改板。请选择自己的 .eprj3 工程。");
+      return null;
+    }
     if (!preview || preview !== lastPreview || preview.project !== selectedProject ||
         preview.pcb_index !== pcbIndex || preview.command !== command) {
       setBannerError("当前工程或预演已更换，请重新预演后确认。");
@@ -595,6 +660,10 @@ export function App() {
 
   const handleGenerateReport = async () => {
     if (!selectedProject) return;
+    if (selectedProject.startsWith("example:")) {
+      setBannerError("当前是第三方 KiCad 示例板，只支持只读查看与体检，不能生成工程报告。请选择自己的 .eprj3 工程。");
+      return;
+    }
     setBusy(true);
     setBannerError(null);
     try {
@@ -641,6 +710,9 @@ export function App() {
 
   const handleRunAdvise = async (focus: "M2" | "M3" | "M4" | "M5"): Promise<string> => {
     if (!selectedProject) return "请先选择工程";
+    if (selectedProject.startsWith("example:")) {
+      return "当前是第三方 KiCad 示例板，只支持在画布上只读查看与离线体检；逐脚整改方案需要选择自己的 .eprj3 工程。";
+    }
     setBusy(true);
     try {
       const res = await studioApi.runAdvise({
@@ -681,6 +753,21 @@ export function App() {
 
   const handleChatPrompt = async (msg: string) => {
     if (!msg.trim() || busy) return;
+    if (selectedProject.startsWith("example:")) {
+      const stamp = Date.now();
+      setChatHistory((prev) => [
+        ...prev,
+        { id: `${stamp}-u`, role: "user", content: msg },
+        {
+          id: `${stamp}-a`,
+          role: "assistant",
+          content:
+            "当前画布上是第三方 KiCad 示例板，只支持只读查看与离线体检；聊天改板、预览和写回需要先选择自己的 .eprj3 工程。",
+          meta: "只读示例板",
+        },
+      ]);
+      return;
+    }
     const context = diagnosis?.context;
     setDiagnosis(null);
     setSelectedOverlay(null);
@@ -818,7 +905,7 @@ export function App() {
   };
 
   const currentProjectObj = projects.find((p) => p.path === selectedProject);
-  const currentProjectName = currentProjectObj?.name || "";
+  const currentProjectName = activeExampleName || currentProjectObj?.name || "";
   const currentPcbTitle = geometry?.pcb_title || pcbTitles[pcbIndex] || "";
   const issueCount = geometry?.overlays?.length || 0;
 
@@ -940,6 +1027,7 @@ export function App() {
             onRunApply={handleRunApply}
             lastPreview={lastPreview}
             lastApply={lastApply}
+            copperLayers={geometry?.copper_layers || []}
             layers={layers}
             onChangeLayers={setLayers}
             models={models}
@@ -976,6 +1064,7 @@ export function App() {
         models={models}
         onRefreshModels={loadModels}
         bridgeOnline={bridgeOnline}
+        onActivateExample={handleActivateExample}
       />
 
       {dragOver && (

@@ -15,10 +15,10 @@ import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
+import uuid
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,8 +88,25 @@ def write_bridge_state(
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".bridge_{int(port)}_", suffix=".tmp", dir=str(sdir))
-    tmp_path = Path(tmp_name)
+    # Do not use tempfile.mkstemp here: on Windows it retries PermissionError
+    # up to TMP_MAX times when the directory looks writable. Security
+    # software can deny an unsigned frozen exe creating files under
+    # %LOCALAPPDATA%, which turned that retry into a CPU-spinning startup
+    # hang before the Studio window appeared. A UUID name needs only a
+    # bounded FileExists retry; PermissionError must fail fast.
+    fd: int | None = None
+    tmp_path: Path | None = None
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    for _ in range(5):
+        candidate = sdir / f".bridge_{int(port)}_{os.getpid()}_{uuid.uuid4().hex}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        tmp_path = candidate
+        break
+    if fd is None or tmp_path is None:
+        raise FileExistsError(f"无法创建桥接状态临时文件：{sdir}")
     try:
         if os.name != "nt":
             try:

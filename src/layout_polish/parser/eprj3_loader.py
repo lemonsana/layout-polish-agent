@@ -62,6 +62,9 @@ class PadWorld:
     hole_height: float = 0.0
     solder_mask_expansion: float = 0.0
     plated: bool = True
+    # Source pad shape ("rect" / "roundrect" / "circle" / "oval" / ...).
+    # Rendering only; checkers use width/height/hole geometry.
+    shape: str = "rect"
 
 
 _WIDE_UPPER_CHARS = frozenset("WM")

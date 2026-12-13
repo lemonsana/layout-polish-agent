@@ -92,6 +92,10 @@ export interface StudioPad {
   h: number;
   angle: number;
   tht: boolean;
+  shape?: string;
+  hole_w?: number;
+  hole_h?: number;
+  layer_ids?: number[];
 }
 
 export interface StudioVia {
@@ -101,7 +105,17 @@ export interface StudioVia {
   y: number;
   d: number;
   hole_d: number;
+  layer_ids?: number[];
+  via_type?: string;
   is_new?: boolean;
+}
+
+export interface StudioCopperLayer {
+  id: number;
+  name: string;
+  physical_index: number;
+  label: string;
+  position: "top" | "inner" | "bottom" | string;
 }
 
 export interface StudioFootprintOutline {
@@ -226,11 +240,14 @@ export interface StudioGeometry {
     tracks: number;
     arcs: number;
     vias: number;
+    pads?: number;
+    copper_layers?: number;
     pours: number;
     nets: number;
     silkscreen_designators: number;
     silkscreen_strings: number;
   };
+  copper_layers?: StudioCopperLayer[];
   layers: { id: string; label: string }[];
   outlines: [number, number][][];
   cutouts: [number, number][][];
@@ -359,6 +376,9 @@ export interface GeometryBundleResponse {
   egress_confirmation_required?: boolean;
   egress_manifest?: EgressManifest | null;
   egress_rejected?: boolean;
+  example?: ActivatedExample;
+  read_only?: boolean;
+  parse_report?: Record<string, unknown>;
 }
 
 export interface DiffMeta {
@@ -651,12 +671,15 @@ export interface ModelVendor {
 
 export interface LayerVisibility {
   board: boolean;
-  poursL2: boolean;
-  poursInner: boolean;
-  poursL1: boolean;
-  tracksL2: boolean;
-  tracksInner: boolean;
-  tracksL1: boolean;
+  /** Per-copper-layer visibility keyed by model layer id (1, 15, 16, ..., 2).
+   * Missing key = visible, so a newly loaded 6/8-layer board shows all layers. */
+  copper: Record<string, boolean>;
+  /** When set, only this copper layer's tracks/pours/pads/vias are shown. */
+  soloCopperLayer: number | null;
+  /** Global object visibility for tracks + pours. Separate from the
+   * per-layer eye (which also filters pads/vias) so the silkscreen
+   * preset can hide routing while keeping pads/silk visible. */
+  tracksAndPours: boolean;
   pads: boolean;
   vias: boolean;
   footprintOutlines: boolean;
@@ -710,16 +733,57 @@ export interface DownloadableExample {
   archive_bytes: number;
   status: "not_downloaded" | "downloaded" | "stale" | "partial";
   path: string;
+  design_file?: string | null;
   engine_parse: string;
   engine_headline: string;
   notes: string;
 }
 
+export interface ExamplesStorageInfo {
+  cache_dir: string;
+  default_cache_dir: string;
+  configured: boolean;
+  config_path: string;
+}
+
 export interface ExamplesListResponse {
   ok: boolean;
   cache_dir: string;
+  storage?: ExamplesStorageInfo;
   bundled: BundledExample[];
   downloadable: DownloadableExample[];
+}
+
+export interface ActivatedExample {
+  ok: boolean;
+  slug: string;
+  name: string;
+  layers: number;
+  license: string;
+  attribution: string;
+  cache_dir: string;
+  path: string;
+  design_file: string;
+  project_ref: string;
+  read_only: boolean;
+}
+
+export interface ActivateExampleResponse extends GeometryBundleResponse {
+  example: ActivatedExample;
+  read_only: boolean;
+  parse_report?: Record<string, unknown>;
+}
+
+export interface ExamplesStorageResponse {
+  ok: boolean;
+  cache_dir?: string;
+  previous_cache_dir?: string;
+  migrated?: string[];
+  skipped?: string[];
+  persisted?: boolean;
+  examples?: ExamplesListResponse;
+  error?: string;
+  code?: string;
 }
 
 export interface SmtBasicPart {

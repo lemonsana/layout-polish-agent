@@ -10,16 +10,17 @@ module (`checkers.cross_layer`) can run on a KiCad board.
 Scope -- what is converted:
 - `general/thickness`, `layers`, `setup/stackup` (copper / dielectric /
   mask / silk / paste, thickness, material, epsilon_r, loss tangent);
-- `segment` (start/end, width, layer, net);
+- `segment` and track `arc` (start/mid/end, width, layer, net);
 - `via` (position, size, drill, layer list, net, optional `(type ...)`);
-- `zone` (net, layer, priority, outline polygon, `filled_polygon` rings);
+- `zone` (net, single/multi-layer, priority, outline, filled rings);
 - `footprint` / `pad` (reference, position, rotation, pad centres, nets);
-- board outline from `gr_rect` / `gr_poly` on `Edge.Cuts`.
+- board outline from `gr_rect` / `gr_poly` / chained `gr_line` + `gr_arc`
+  on `Edge.Cuts`.
 
 Scope -- what is NOT converted (counted in `KicadParseReport`, never
 silently dropped):
-- track `arc` items, `gr_line` / `gr_arc` / `gr_circle` outlines,
-  `dimension`, `gr_text` and any other top-level head (counted per head);
+- `gr_circle` outlines, `dimension`, `gr_text` and any other top-level
+  head (counted per head);
 - footprint graphics (`fp_line`, `fp_rect`, `fp_text`, `fp_circle`,
   `fp_poly`, `fp_arc`), 3-D `model` blocks, schematic metadata;
 - zone fill settings (`hatch`, `connect_pads`, `min_thickness`, thermal
@@ -82,6 +83,7 @@ from layout_polish.parser.eprj3_loader import (
     CopperPour,
     PadWorld,
     PcbModel,
+    TrackArc,
     TrackSegment,
     ViaItem,
 )
@@ -101,6 +103,7 @@ _METADATA_TOP_LEVEL = frozenset(
 
 # Child heads consumed as fields (not copper constructs) inside each type.
 _SEGMENT_FIELDS = frozenset({"start", "end", "width", "layer", "net", "uuid"})
+_ARC_FIELDS = frozenset({"start", "mid", "end", "width", "layer", "net", "uuid"})
 _VIA_FIELDS = frozenset({"at", "size", "drill", "layers", "layers_locked", "net", "uuid", "type", "remove_unused_layers", "zone_layer"})
 _ZONE_FIELDS = frozenset(
     {"net", "net_name", "layer", "layers", "uuid", "priority", "polygon",
@@ -158,7 +161,8 @@ class KicadParseReport:
         much, which checkers it can affect, and whether it is critical
         (copper objects whose absence can change conclusions)."""
         critical_kinds = {
-            "arc_track_not_converted", "pad_missing_geometry",
+            "arc_track_not_converted", "arc_missing_geometry",
+            "arc_unknown_layer", "arc_missing_net", "pad_missing_geometry",
             "segment_missing_geometry", "segment_unknown_layer",
             "segment_missing_net", "via_missing_geometry",
             "via_missing_layers", "via_unknown_layers", "via_missing_net",
@@ -167,6 +171,9 @@ class KicadParseReport:
         }
         module_map = {
             "arc_track_not_converted": ["M2", "M4", "M5"],
+            "arc_missing_geometry": ["M2", "M4", "M5"],
+            "arc_unknown_layer": ["M2", "M4", "M5"],
+            "arc_missing_net": ["M2", "M4", "M5"],
             "pad_missing_geometry": ["M3", "M5"],
             "custom_pad_primitives_not_converted": ["M3", "M5"],
         }
@@ -185,7 +192,7 @@ class KicadParseReport:
             entries.append({"kind": f"unparsed_top_level:{kind}", "count": count,
                             "critical": False, "affected_modules": []})
         converted_copper = sum(self.converted.get(k, 0)
-                               for k in ("segments", "vias", "zones", "pads"))
+                               for k in ("segments", "arcs", "vias", "zones", "pads"))
         denom = converted_copper + critical_total
         return {
             "source": "kicad",
@@ -528,6 +535,81 @@ def _convert_segment(node: list, idx: int, copper_map: dict[str, int], report: K
     )
 
 
+def _three_point_arc(
+    start: tuple[float, float], mid: tuple[float, float], end: tuple[float, float]
+) -> tuple[list[tuple[float, float]], float, float] | None:
+    """Sample the circular arc through start/mid/end (KiCad arc form).
+
+    Returns (points_mm, signed_sweep_rad, radius_mm). The sweep direction
+    is the one that passes through ``mid``; this matters for arcs over
+    180 degrees, where start/end alone would choose the wrong side.
+    Coordinates stay in KiCad file space (Y-down), like every other
+    object in this adapter.
+    """
+    (x1, y1), (x2, y2), (x3, y3) = start, mid, end
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-12:
+        return None
+    sq1, sq2, sq3 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2, x3 * x3 + y3 * y3
+    cx = (sq1 * (y2 - y3) + sq2 * (y3 - y1) + sq3 * (y1 - y2)) / d
+    cy = (sq1 * (x3 - x2) + sq2 * (x1 - x3) + sq3 * (x2 - x1)) / d
+    radius = math.hypot(x1 - cx, y1 - cy)
+    if radius <= 0:
+        return None
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    a2 = math.atan2(y2 - cy, x2 - cx)
+    a3 = math.atan2(y3 - cy, x3 - cx)
+    ccw_to_mid = (a2 - a1) % (2.0 * math.pi)
+    ccw_to_end = (a3 - a1) % (2.0 * math.pi)
+    sweep = ccw_to_end if ccw_to_mid <= ccw_to_end else ccw_to_end - 2.0 * math.pi
+    if abs(sweep) < 1e-12:
+        sweep = 2.0 * math.pi if ccw_to_mid > 0 else -2.0 * math.pi
+    steps = max(2, min(72, int(math.ceil(abs(math.degrees(sweep)) / 7.5))))
+    points = [
+        (cx + radius * math.cos(a1 + sweep * k / steps),
+         cy + radius * math.sin(a1 + sweep * k / steps))
+        for k in range(steps + 1)
+    ]
+    points[0], points[-1] = start, end
+    return points, sweep, radius
+
+
+def _convert_arc(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> TrackArc | None:
+    start = _xy_atoms(sx.first_child(node, "start"))
+    mid = _xy_atoms(sx.first_child(node, "mid"))
+    end = _xy_atoms(sx.first_child(node, "end"))
+    width = _as_float(_single_atom(sx.first_child(node, "width")))
+    layer_name = _single_atom(sx.first_child(node, "layer"))
+    net = nets.resolve(sx.first_child(node, "net"))
+    if start is None or mid is None or end is None or width is None:
+        _warn(report, f"arc #{idx}: missing start/mid/end/width, skipped")
+        _bump(report.skipped, "arc_missing_geometry")
+        return None
+    if layer_name is None or layer_name not in copper_map:
+        _warn(report, f"arc #{idx}: layer {layer_name!r} is not a mapped copper layer, skipped")
+        _bump(report.skipped, "arc_unknown_layer")
+        return None
+    if net is None:
+        _warn(report, f"arc #{idx}: missing net, skipped")
+        _bump(report.skipped, "arc_missing_net")
+        return None
+    sampled = _three_point_arc(start, mid, end)
+    if sampled is None:
+        _warn(report, f"arc #{idx}: degenerate three-point arc, skipped")
+        _bump(report.skipped, "arc_missing_geometry")
+        return None
+    points_mm, sweep, radius_mm = sampled
+    uuid = _single_atom(sx.first_child(node, "uuid")) or f"arc-{idx}"
+    return TrackArc(
+        arc_id=uuid, net_name=net, layer_id=copper_map[layer_name],
+        start_x=start[0] * MM_TO_MIL, start_y=start[1] * MM_TO_MIL,
+        end_x=end[0] * MM_TO_MIL, end_y=end[1] * MM_TO_MIL,
+        angle=math.degrees(sweep), width=width * MM_TO_MIL,
+        arc_type="KICAD", arc_length=radius_mm * abs(sweep) * MM_TO_MIL,
+        points=[(x * MM_TO_MIL, y * MM_TO_MIL) for x, y in points_mm],
+    )
+
+
 def _convert_via(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> ViaItem | None:
     at = _xy_atoms(sx.first_child(node, "at"))
     size = _as_float(_single_atom(sx.first_child(node, "size")))
@@ -590,41 +672,56 @@ def _copper_names_in_order(copper_map: dict[str, int]) -> list[str]:
     return sorted(copper_map, key=lambda n: (0 if copper_map[n] == 1 else (2 if copper_map[n] == 2 else 1), copper_map[n]))
 
 
-def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> CopperPour | None:
+def _convert_zone(node: list, idx: int, copper_map: dict[str, int], report: KicadParseReport, nets: _NetResolver) -> list[CopperPour]:
+    """Convert one KiCad zone to one pour per copper layer it occupies."""
     net = nets.resolve(sx.first_child(node, "net"), sx.first_child(node, "net_name"))
-    layer_name = _single_atom(sx.first_child(node, "layer"))
-    if net is None or layer_name is None or layer_name not in copper_map:
-        _warn(report, f"zone #{idx}: missing net/layer or non-copper layer {layer_name!r}, skipped")
+    layer_names = sx.child_atoms(node, "layers")
+    single_layer = _single_atom(sx.first_child(node, "layer"))
+    if single_layer:
+        layer_names = [single_layer]
+    copper_names = [name for name in layer_names if name in copper_map]
+    if sx.first_child(node, "keepout") is not None and not net:
+        _bump(report.skipped, "zone_keepout_not_converted")
+        return []
+    if net is None or not copper_names:
+        _warn(report, f"zone #{idx}: missing net/layer or non-copper layers {layer_names!r}, skipped")
         _bump(report.skipped, "zone_missing_net_or_layer")
-        return None
+        return []
     polygon = sx.first_child(node, "polygon")
     outline = _pts_mil(sx.first_child(polygon, "pts") if polygon is not None else None)
     if len(outline) < 3:
-        _warn(report, f"zone #{idx} ({net} on {layer_name}): outline has <3 points, skipped")
+        _warn(report, f"zone #{idx} ({net} on {copper_names!r}): outline has <3 points, skipped")
         _bump(report.skipped, "zone_bad_outline")
-        return None
-    filled: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
+        return []
+    filled_by_layer: dict[str, list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]] = {name: [] for name in copper_names}
+    unlayered: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
     for filled_node in sx.children(node, "filled_polygon"):
         ring = _pts_mil(sx.first_child(filled_node, "pts"))
-        if len(ring) >= 3:
-            filled.append((ring, []))
-    if not filled:
+        if len(ring) < 3:
+            continue
+        ring_layer = _single_atom(sx.first_child(filled_node, "layer"))
+        if ring_layer in filled_by_layer:
+            filled_by_layer[ring_layer].append((ring, []))
+        elif ring_layer is None:
+            unlayered.append((ring, []))
+    if unlayered:
+        for name in copper_names:
+            if not filled_by_layer[name]:
+                filled_by_layer[name].extend(unlayered)
+    if not any(filled_by_layer.values()):
         _bump(report.skipped, "zone_without_filled_polygon")
     uuid = _single_atom(sx.first_child(node, "uuid")) or f"zone-{idx}"
-    # EDA-compatible path: one "L" subpath of numeric pairs (see
-    # geometry2d._iter_pour_polygons). Only a fallback -- filled_regions
-    # above is the primary geometry.
     flat = ["L"]
     for x, y in outline:
         flat.extend([x, y])
-    return CopperPour(
-        pour_id=uuid,
-        net_name=net,
-        layer_id=copper_map[layer_name],
-        name=net,
-        path=[flat],
-        filled_regions=filled,
-    )
+    return [
+        CopperPour(
+            pour_id=uuid if len(copper_names) == 1 else f"{uuid}:{name}",
+            net_name=net, layer_id=copper_map[name], name=net,
+            path=[list(flat)], filled_regions=filled_by_layer[name],
+        )
+        for name in copper_names
+    ]
 
 
 def _convert_pad(
@@ -633,6 +730,7 @@ def _convert_pad(
 ) -> PadWorld | None:
     pad_num = node[1] if len(node) >= 2 and isinstance(node[1], str) else ""
     pad_type = node[2] if len(node) >= 3 and isinstance(node[2], str) else ""
+    pad_shape = node[3] if len(node) >= 4 and isinstance(node[3], str) else "rect"
     at = _xy_atoms(sx.first_child(node, "at"))
     size = sx.first_child(node, "size")
     size_xy = _xy_atoms(size) if size is not None else None
@@ -683,6 +781,7 @@ def _convert_pad(
         angle=world_angle,
         hole_width=hole_w,
         hole_height=hole_h,
+        shape=pad_shape,
     )
 
 
@@ -819,6 +918,18 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
                 _bump(report.unconverted_nested, f"segment:{sx.head(child)}")
     _bump(report.converted, "segments", len(tracks))
 
+    arcs: list[TrackArc] = []
+    for idx, node in enumerate(sx.children(root, "arc")):
+        arc = _convert_arc(node, idx, copper_map, report, resolver)
+        if arc is not None:
+            arcs.append(arc)
+            tracks.extend(arc.to_segments())
+            _note_net(arc.net_name)
+        for child in node[1:]:
+            if isinstance(child, list) and sx.head(child) not in _ARC_FIELDS:
+                _bump(report.unconverted_nested, f"arc:{sx.head(child)}")
+    _bump(report.converted, "arcs", len(arcs))
+
     vias: list[ViaItem] = []
     for idx, node in enumerate(sx.children(root, "via")):
         via = _convert_via(node, idx, copper_map, report, resolver)
@@ -832,10 +943,10 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     pours: list[CopperPour] = []
     for idx, node in enumerate(sx.children(root, "zone")):
-        pour = _convert_zone(node, idx, copper_map, report, resolver)
-        if pour is not None:
-            pours.append(pour)
-            _note_net(pour.net_name)
+        zone_pours = _convert_zone(node, idx, copper_map, report, resolver)
+        if zone_pours:
+            pours.extend(zone_pours)
+            _note_net(zone_pours[0].net_name)
         for child in node[1:]:
             if isinstance(child, list):
                 h = sx.head(child)
@@ -856,22 +967,23 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
 
     # Board outline: Edge.Cuts graphics only. gr_rect -> "R" subpath,
     # gr_poly -> "L" subpath (EDA token format, see geometry2d).
+    # gr_line/gr_arc edges are chained by matching endpoints so a
+    # normal KiCad outline (lines + corner/notch arcs) becomes polygons.
     outline: list[Any] = []
+    outline_edges: list[list[tuple[float, float]]] = []
     for node in root[1:]:
         if not isinstance(node, list):
             continue
         h = sx.head(node)
-        if h in ("segment", "via", "zone", "footprint", "net") or h in _METADATA_TOP_LEVEL:
+        if h in ("segment", "arc", "via", "zone", "footprint", "net") or h in _METADATA_TOP_LEVEL:
             continue
         if h == "gr_rect":
             layer = _single_atom(sx.first_child(node, "layer"))
             start = _xy_atoms(sx.first_child(node, "start"))
             end = _xy_atoms(sx.first_child(node, "end"))
             if layer == "Edge.Cuts" and start is not None and end is not None:
-                outline.append(
-                    [["R", start[0] * MM_TO_MIL, start[1] * MM_TO_MIL,
-                      (end[0] - start[0]) * MM_TO_MIL, (end[1] - start[1]) * MM_TO_MIL, 0, 0]]
-                )
+                outline.append([["R", start[0] * MM_TO_MIL, start[1] * MM_TO_MIL,
+                      (end[0] - start[0]) * MM_TO_MIL, (end[1] - start[1]) * MM_TO_MIL, 0, 0]])
                 _bump(report.converted, "outline_rects")
             else:
                 _bump(report.skipped, "gr_rect_not_edge_cuts_or_bad_geometry")
@@ -886,10 +998,55 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
                 _bump(report.converted, "outline_polys")
             else:
                 _bump(report.skipped, "gr_poly_not_edge_cuts_or_bad_geometry")
-        elif h == "arc":
-            _bump(report.skipped, "arc_track_not_converted")
+        elif h == "gr_line":
+            layer = _single_atom(sx.first_child(node, "layer"))
+            start = _xy_atoms(sx.first_child(node, "start"))
+            end = _xy_atoms(sx.first_child(node, "end"))
+            if layer == "Edge.Cuts" and start is not None and end is not None:
+                outline_edges.append([(start[0] * MM_TO_MIL, start[1] * MM_TO_MIL),
+                                      (end[0] * MM_TO_MIL, end[1] * MM_TO_MIL)])
+                _bump(report.converted, "outline_lines")
+            else:
+                _bump(report.skipped, "gr_line_not_edge_cuts_or_bad_geometry")
+        elif h == "gr_arc":
+            layer = _single_atom(sx.first_child(node, "layer"))
+            start = _xy_atoms(sx.first_child(node, "start"))
+            mid = _xy_atoms(sx.first_child(node, "mid"))
+            end = _xy_atoms(sx.first_child(node, "end"))
+            sampled = _three_point_arc(start, mid, end) if start and mid and end else None
+            if layer == "Edge.Cuts" and sampled is not None:
+                outline_edges.append([(x * MM_TO_MIL, y * MM_TO_MIL) for x, y in sampled[0]])
+                _bump(report.converted, "outline_arcs")
+            else:
+                _bump(report.skipped, "gr_arc_not_edge_cuts_or_bad_geometry")
         else:
             _bump(report.unparsed_top_level, h or "?")
+    def _same_point(a: tuple[float, float], b: tuple[float, float]) -> bool:
+        return abs(a[0] - b[0]) < 0.01 and abs(a[1] - b[1]) < 0.01
+    while outline_edges:
+        chain = outline_edges.pop(0)
+        changed = True
+        while changed and outline_edges:
+            changed = False
+            for i, edge in enumerate(outline_edges):
+                if _same_point(chain[-1], edge[0]):
+                    chain.extend(edge[1:])
+                elif _same_point(chain[-1], edge[-1]):
+                    chain.extend(reversed(edge[:-1]))
+                elif _same_point(chain[0], edge[-1]):
+                    chain = edge[:-1] + chain
+                elif _same_point(chain[0], edge[0]):
+                    chain = list(reversed(edge[1:])) + chain
+                else:
+                    continue
+                outline_edges.pop(i)
+                changed = True
+                break
+        if len(chain) >= 3:
+            flat = ["L"]
+            for x, y in chain:
+                flat.extend([x, y])
+            outline.append([flat])
     if not outline:
         _warn(report, "no Edge.Cuts outline converted; board area will fall back to tracks/components bbox")
 
@@ -923,6 +1080,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
         title=Path(source_name).stem,
         components=components,
         tracks=tracks,
+        arcs=arcs,
         vias=vias,
         pours=pours,
         nets=nets,

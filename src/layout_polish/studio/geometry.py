@@ -10,7 +10,11 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.finding_contract import semantic_fields
-from layout_polish.checkers.copper_index import deduplicate_layer_regions, deduplicate_layer_thermal_spokes
+from layout_polish.checkers.copper_index import (
+    deduplicate_layer_regions,
+    deduplicate_layer_thermal_spokes,
+    resolve_active_copper_layers,
+)
 from layout_polish.optimizers.geometry2d import _iter_pour_polygons, decode_outline_polygons
 from layout_polish.parser.eprj3_loader import PcbModel, silkscreen_bbox_for_pose
 from layout_polish.report.svg_renderer import _compute_view_box
@@ -657,6 +661,29 @@ def serialize_pcb_geometry(
         "svg_viewbox": [round(vx, 2), round(vy, 2), round(vw, 2), round(vh, 2)],
     }
 
+    copper_layer_ids = resolve_active_copper_layers(pcb)
+    copper_layers: list[dict[str, Any]] = []
+    for index, lid in enumerate(copper_layer_ids):
+        info = pcb.layers.get(lid, {}) if isinstance(pcb.layers, dict) else {}
+        name = str(info.get("layerName") or info.get("name") or "")
+        if not name:
+            name = "Top" if lid == 1 else ("Bottom" if lid == 2 else f"Inner{index}")
+        position = "top" if index == 0 else ("bottom" if index == len(copper_layer_ids) - 1 else "inner")
+        short = name[:-3] if name.lower().endswith(".cu") else name
+        if short.lower() in ("top", "toplayer"):
+            short = "F"
+        elif short.lower() in ("bottom", "bottomlayer"):
+            short = "B"
+        elif short.lower().startswith("inner") and short[5:].isdigit():
+            short = f"In{short[5:]}"
+        copper_layers.append({
+            "id": int(lid),
+            "name": name,
+            "physical_index": index + 1,
+            "label": short,
+            "position": position,
+        })
+
     outlines = [_round_pts(poly) for poly in decode_outline_polygons(pcb.board_outline) if len(poly) >= 3]
     cutouts = [_round_pts(poly) for poly in decode_outline_polygons(pcb.board_cutouts) if len(poly) >= 3]
 
@@ -761,6 +788,10 @@ def serialize_pcb_geometry(
                     "h": round(max(4.0, p.height), 2),
                     "angle": round(p.angle, 2),
                     "tht": bool(p.is_through_hole),
+                    "shape": str(getattr(p, "shape", "rect") or "rect"),
+                    "hole_w": round(float(getattr(p, "hole_width", 0.0) or 0.0), 2),
+                    "hole_h": round(float(getattr(p, "hole_height", 0.0) or 0.0), 2),
+                    "layer_ids": list(copper_layer_ids) if p.is_through_hole else [int(p.layer_id)],
                 }
             )
         for gfx in getattr(comp, "outline_graphics", ()):
@@ -795,17 +826,24 @@ def serialize_pcb_geometry(
                 }
             )
 
-    vias: list[dict[str, Any]] = [
-        {
+    vias: list[dict[str, Any]] = []
+    for v in pcb.vias:
+        declared = [int(lid) for lid in (getattr(v, "declared_layers", None) or [])]
+        if declared:
+            via_layer_ids = declared
+        else:
+            unused = {int(lid) for lid in (getattr(v, "unused_inner_layers", None) or [])}
+            via_layer_ids = [lid for lid in copper_layer_ids if lid not in unused] or list(copper_layer_ids)
+        vias.append({
             "id": v.via_id,
             "net": v.net_name,
             "x": round(v.x, 2),
             "y": round(v.y, 2),
             "d": round(max(6.0, v.diameter), 2),
             "hole_d": round(max(3.0, v.hole_diameter), 2),
-        }
-        for v in pcb.vias
-    ]
+            "layer_ids": via_layer_ids,
+            "via_type": str(getattr(v, "via_type", "") or ""),
+        })
 
     strings: list[dict[str, Any]] = [
         {
@@ -861,19 +899,20 @@ def serialize_pcb_geometry(
             "tracks": len(tracks),
             "arcs": len(arcs),
             "vias": len(vias),
+            "pads": len(pads),
+            "copper_layers": len(copper_layers),
             "pours": len(pours),
             "nets": len(pcb.nets),
             "silkscreen_designators": len(designators),
             "silkscreen_strings": len(strings),
         },
+        "copper_layers": copper_layers,
         "layers": [
             {"id": "board", "label": "板框与禁布区"},
-            {"id": "pours-L2", "label": "底层铺铜 (L2)"},
-            {"id": "pours-inner", "label": "内层铺铜"},
-            {"id": "pours-L1", "label": "顶层铺铜 (L1)"},
-            {"id": "tracks-L2", "label": "底层走线 (L2)"},
-            {"id": "tracks-inner", "label": "内层走线"},
-            {"id": "tracks-L1", "label": "顶层走线 (L1)"},
+            *[
+                {"id": f"copper-{layer['id']}", "label": layer["label"]}
+                for layer in copper_layers
+            ],
             {"id": "pads", "label": "焊盘"},
             {"id": "vias", "label": "过孔"},
             {"id": "footprint-outlines", "label": "封装外框"},

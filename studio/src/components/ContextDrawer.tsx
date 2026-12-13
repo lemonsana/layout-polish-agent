@@ -26,6 +26,7 @@ import { AuditLogPanel } from "./AuditLogPanel";
 import { LiveSyncPanel } from "./LiveSyncPanel";
 import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
+import { copperLayerColor, copperLayerDisplayName } from "../lib/copperLayers";
 import type {
   ApplyResponse,
   BoardAudit,
@@ -48,6 +49,7 @@ import type {
   RecommendationItem,
   SelectiveBatchItem,
   SnapshotItem,
+  StudioCopperLayer,
 } from "../types/studio";
 
 interface ContextDrawerProps {
@@ -95,6 +97,7 @@ interface ContextDrawerProps {
   lastPreview: PreviewResponse | null;
   lastApply: ApplyResponse | null;
   // Layers
+  copperLayers?: StudioCopperLayer[];
   layers: LayerVisibility;
   onChangeLayers: (next: LayerVisibility) => void;
   // AI & Report
@@ -124,17 +127,12 @@ interface ContextDrawerProps {
 }
 
 const LAYER_ITEMS: Array<{
-  key: keyof Omit<LayerVisibility, "pourOpacity">;
+  key: "board" | "tracksAndPours" | "pads" | "vias" | "footprintOutlines" | "silkscreen" | "overlays";
   label: string;
   color: string;
 }> = [
   { key: "board", label: "板框与禁布区", color: "#94a3b8" },
-  { key: "poursL1", label: "顶层铺铜 (L1)", color: "#b91c1c" },
-  { key: "poursL2", label: "底层铺铜 (L2)", color: "#1d4ed8" },
-  { key: "poursInner", label: "内层铺铜", color: "#10b981" },
-  { key: "tracksL1", label: "顶层走线 (L1)", color: "#ef4444" },
-  { key: "tracksL2", label: "底层走线 (L2)", color: "#3b82f6" },
-  { key: "tracksInner", label: "内层走线", color: "#06b6d4" },
+  { key: "tracksAndPours", label: "走线与铺铜（全部铜层）", color: "#06b6d4" },
   { key: "pads", label: "焊盘 (SMD/THT)", color: "#f87171" },
   { key: "vias", label: "过孔 (Via)", color: "#34d399" },
   { key: "footprintOutlines", label: "封装外框", color: "#cbd5e1" },
@@ -286,6 +284,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   onRunApply,
   lastPreview,
   lastApply,
+  copperLayers = [],
   layers,
   onChangeLayers,
   models,
@@ -1192,7 +1191,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
       {/* Tab 4: Layers */}
       {activeTab === "layers" && (
         <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-          <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">图层控制</div>
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">图层控制</div>
+            {copperLayers.length > 0 && (
+              <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400">
+                {copperLayers.length} 层板
+              </span>
+            )}
+          </div>
 
           <div className="grid grid-cols-3 gap-1">
             <button
@@ -1200,12 +1206,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               onClick={() =>
                 onChangeLayers({
                   board: true,
-                  poursL2: true,
-                  poursInner: true,
-                  poursL1: true,
-                  tracksL2: true,
-                  tracksInner: true,
-                  tracksL1: true,
+                  copper: {},
+                  soloCopperLayer: null,
+                  tracksAndPours: true,
                   pads: true,
                   vias: true,
                   footprintOutlines: true,
@@ -1224,12 +1227,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 onChangeLayers({
                   ...layers,
                   board: true,
-                  poursL2: false,
-                  poursInner: false,
-                  poursL1: false,
-                  tracksL2: false,
-                  tracksInner: false,
-                  tracksL1: false,
+                  copper: {},
+                  soloCopperLayer: null,
+                  tracksAndPours: false,
                   pads: true,
                   vias: true,
                   footprintOutlines: true,
@@ -1247,12 +1247,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 onChangeLayers({
                   ...layers,
                   board: true,
-                  poursL2: true,
-                  poursInner: true,
-                  poursL1: true,
-                  tracksL2: true,
-                  tracksInner: true,
-                  tracksL1: true,
+                  copper: {},
+                  soloCopperLayer: null,
+                  tracksAndPours: true,
                   pads: true,
                   vias: true,
                   footprintOutlines: false,
@@ -1275,6 +1272,69 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             step={5}
             onChange={(v) => onChangeLayers({ ...layers, pourOpacity: v / 100 })}
           />
+
+          {copperLayers.length > 0 && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between px-0.5 pt-1">
+                <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  铜层（走线 + 铺铜 + 焊盘/过孔按层）
+                </span>
+                {layers.soloCopperLayer !== null && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeLayers({ ...layers, soloCopperLayer: null })}
+                    className="text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                  >
+                    退出单层
+                  </button>
+                )}
+              </div>
+              {copperLayers.map((layer) => {
+                const solo = layers.soloCopperLayer === layer.id;
+                const on = solo || (layers.soloCopperLayer === null && layers.copper[String(layer.id)] !== false);
+                const color = copperLayerColor(layer, layer.id, copperLayers.length);
+                return (
+                  <div
+                    key={layer.id}
+                    className={`flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs transition ${
+                      on
+                        ? "bg-black/[0.05] text-zinc-900 dark:bg-white/[0.07] dark:text-zinc-100"
+                        : "text-zinc-400"
+                    } ${solo ? "ring-1 ring-sky-400/60" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      title={on ? "隐藏这一层" : "显示这一层"}
+                      onClick={() =>
+                        onChangeLayers({
+                          ...layers,
+                          soloCopperLayer: null,
+                          copper: { ...layers.copper, [String(layer.id)]: !(layers.copper[String(layer.id)] !== false) },
+                        })
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: color, opacity: on ? 1 : 0.3 }} />
+                      <span className="truncate font-medium">{copperLayerDisplayName(layer)}</span>
+                      {on ? <Eye className="ml-auto h-3.5 w-3.5 shrink-0 text-zinc-400" /> : <EyeOff className="ml-auto h-3.5 w-3.5 shrink-0 text-zinc-400" />}
+                    </button>
+                    <button
+                      type="button"
+                      title={solo ? "退出单层查看" : "只看这一层"}
+                      onClick={() => onChangeLayers({ ...layers, soloCopperLayer: solo ? null : layer.id })}
+                      className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                        solo
+                          ? "bg-sky-500 text-white"
+                          : "bg-black/[0.05] text-zinc-500 hover:bg-black/[0.1] dark:bg-white/[0.07] dark:text-zinc-400 dark:hover:bg-white/[0.12]"
+                      }`}
+                    >
+                      单层
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <div className="space-y-1">
             {LAYER_ITEMS.map((item) => {

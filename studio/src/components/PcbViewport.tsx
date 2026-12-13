@@ -20,6 +20,7 @@ import type {
   StudioGeometry,
   ViewportMode,
 } from "../types/studio";
+import { copperColorMap, copperLayerColor, copperLayerLabel } from "../lib/copperLayers";
 
 interface PcbViewportProps {
   geometry: StudioGeometry | null;
@@ -66,31 +67,17 @@ function arcToD(arc: StudioArc): string {
   return `M${arc.x1.toFixed(1)},${(-arc.y1).toFixed(1)} L${arc.x2.toFixed(1)},${(-arc.y2).toFixed(1)}`;
 }
 
-function trackColor(layerId: number): string {
-  if (layerId === 1) return "#ef4444";
-  if (layerId === 2) return "#3b82f6";
-  const palette: Record<number, string> = {
-    15: "#eab308",
-    16: "#22c55e",
-    17: "#06b6d4",
-    18: "#a855f7",
-  };
-  return palette[layerId] || "#10b981";
-}
-
-function pourColor(net: string, layerId: number): string {
+function pourColor(net: string, layerColor: string): string {
   const up = (net || "").toUpperCase();
   if (["AGND", "GNDA", "VSSA"].includes(up)) return "#0ea5e9";
   if (["DGND", "GNDD", "VSSD"].includes(up)) return "#3b82f6";
   if (["PGND", "GNDP"].includes(up)) return "#f97316";
-  if (layerId === 2) return "#1d4ed8";
-  if (layerId === 1) return "#b91c1c";
-  return "#10b981";
+  return layerColor;
 }
 
 interface SvgLayerProps {
   geom: StudioGeometry;
-  viewBox: ViewBox;
+  strokeScale: number;
   unitsPerPx: number;
   layers: LayerVisibility;
   activeModule: ModuleId;
@@ -105,7 +92,7 @@ interface SvgLayerProps {
 const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
   ({
     geom,
-    viewBox,
+    strokeScale,
     unitsPerPx,
     layers,
     activeModule,
@@ -116,7 +103,6 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
     showDiffHighlights,
     mirrored = false,
   }) => {
-    const strokeScale = Math.max(1, Math.min(8, Math.max(viewBox.w, viewBox.h) / 500));
     const focusedNets = useMemo(() => {
       if (!layers.overlays || !selectedOverlay || (activeModule !== "ALL" && activeModule !== selectedOverlay.module)) return [];
       if (selectedOverlay.module === "M4") return selectedOverlay.related_nets ?? [];
@@ -125,25 +111,101 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
     const netColor = (net: string, fallback: string) =>
       net === focusedNets[0] ? "#ffda58" : net === focusedNets[1] ? "#55e5ff" : fallback;
 
+    const copperLayers = geom.copper_layers || [];
+    const colorByLayer = useMemo(() => copperColorMap(copperLayers), [geom.copper_layers]);
+    const trackColor = (layerId: number) =>
+      colorByLayer.get(layerId) || copperLayerColor(undefined, layerId, copperLayers.length);
+    const copperVisible = (layerId: number) =>
+      layers.soloCopperLayer !== null
+        ? layerId === layers.soloCopperLayer
+        : layers.copper[String(layerId)] !== false;
+    const anyCopperVisible = (layerIds: number[] | undefined, fallback: number) =>
+      (layerIds && layerIds.length > 0 ? layerIds : [fallback]).some((lid) => copperVisible(lid));
+    // Silk/footprint graphics live on layer 3 (top) / 4 (bottom), which
+    // are separate EDA layers from copper: the copper eye does not hide
+    // them, but single-layer (solo) inspection does.
+    const outerVisible = (gfxLayerId: number) =>
+      layers.soloCopperLayer === null ||
+      layers.soloCopperLayer === (gfxLayerId === 4 ? 2 : 1);
+
     const visibleOverlays = useMemo(() => {
       if (!layers.overlays) return [];
-      if (activeModule === "ALL") return geom.overlays;
-      return geom.overlays.filter((o) => o.module === activeModule);
-    }, [geom.overlays, layers.overlays, activeModule]);
+      return geom.overlays.filter((o) => {
+        if (activeModule !== "ALL" && o.module !== activeModule) return false;
+        if (o.layer_id != null && !copperVisible(o.layer_id)) return false;
+        return true;
+      });
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [geom.overlays, layers.overlays, layers.copper, layers.soloCopperLayer, activeModule]);
 
-    const groupedTracks = useMemo(() => {
-      const l1 = geom.tracks.filter((t) => t.layer_id === 1);
-      const l2 = geom.tracks.filter((t) => t.layer_id === 2);
-      const inner = geom.tracks.filter((t) => t.layer_id >= 15 && t.layer_id <= 46);
-      return { l1, l2, inner };
-    }, [geom.tracks]);
+    const pourPaths = useMemo(
+      () => geom.pours.map((pour) => ({
+        pour,
+        d: [ptsToD(pour.outer, true), ...pour.holes.map((h) => ptsToD(h, true))].join(" "),
+      })),
+      [geom.pours]
+    );
+    const spokePaths = useMemo(
+      () => (geom.pour_spokes || [])
+        .filter((sp) => sp.points.length >= 2)
+        .map((sp) => ({ sp, d: ptsToD(sp.points, false) })),
+      [geom.pour_spokes]
+    );
 
-    const groupedArcs = useMemo(() => {
-      const l1 = geom.arcs.filter((a) => a.layer_id === 1);
-      const l2 = geom.arcs.filter((a) => a.layer_id === 2);
-      const inner = geom.arcs.filter((a) => a.layer_id >= 15 && a.layer_id <= 46);
-      return { l1, l2, inner };
-    }, [geom.arcs]);
+    // Draw copper bottom-to-top so the top layer stays readable; each
+    // physical layer is its own group (2/4/6/8-layer boards alike).
+    // Large boards batch tracks/arcs into a few <path> nodes per
+    // layer/width/colour instead of one SVG node per segment: an
+    // 8-layer board has ~16k segments, and per-segment nodes are what
+    // make panning repaint-bound in WebView2. Small boards keep
+    // per-track hover.
+    const batchTracks = geom.tracks.length + geom.arcs.length > 4000;
+    const copperGroups = useMemo(() => {
+      const order = copperLayers.length > 0
+        ? [...copperLayers].reverse().map((l) => l.id)
+        : [2, ...Array.from({ length: 32 }, (_, i) => 46 - i), 1];
+      const seen = new Set(order);
+      const extra = [...new Set([...geom.tracks, ...geom.arcs].map((t) => t.layer_id))]
+        .filter((lid) => !seen.has(lid));
+      const colorOf = (lid: number) =>
+        colorByLayer.get(lid) || copperLayerColor(undefined, lid, copperLayers.length);
+      return [...extra, ...order].map((lid) => {
+        const trs = geom.tracks.filter((t) => t.layer_id === lid);
+        const arcs = geom.arcs.filter((a) => a.layer_id === lid);
+        const batches = new Map<string, { d: string[]; color: string; w: number; opacity: number }>();
+        if (batchTracks) {
+          const add = (segment: string, color: string, w: number, opacity: number) => {
+            const key = `${color}|${w}|${opacity}`;
+            let batch = batches.get(key);
+            if (!batch) {
+              batch = { d: [], color, w, opacity };
+              batches.set(key, batch);
+            }
+            batch.d.push(segment);
+          };
+          for (const t of trs) {
+            const seg = `M${t.x1.toFixed(1)},${(-t.y1).toFixed(1)} L${t.x2.toFixed(1)},${(-t.y2).toFixed(1)}`;
+            const diffFlag = geom.diff_nets[t.net];
+            if (diffFlag) {
+              add(seg, diffFlag === "WARN" ? "#fb923c" : "#22d3ee",
+                Math.max(8, t.w + 5), diffFlag === "WARN" ? 0.5 : 0.3);
+            }
+            add(seg, t.is_new ? "#4ade80" : netColor(t.net, colorOf(lid)),
+              t.is_new ? Math.max(4, t.w + 2) : t.w, 0.9);
+          }
+          for (const a of arcs) {
+            add(arcToD(a), netColor(a.net, colorOf(lid)), a.w, 0.9);
+          }
+        }
+        return {
+          layerId: lid,
+          trs,
+          arcs,
+          batches: [...batches.entries()].map(([key, b]) => ({ key, ...b, d: b.d.join(" ") })),
+        };
+      }).filter((g) => g.trs.length > 0 || g.arcs.length > 0);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [geom.tracks, geom.arcs, geom.copper_layers, geom.diff_nets, batchTracks, focusedNets, colorByLayer]);
 
     return (
       <>
@@ -185,22 +247,13 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
         )}
 
         <g>
-          {geom.pours.map((pour, idx) => {
-            const isL1 = pour.layer_id === 1;
-            const isL2 = pour.layer_id === 2;
-            const visible = isL1
-              ? layers.poursL1
-              : isL2
-                ? layers.poursL2
-                : layers.poursInner;
-            if (!visible) return null;
-            const dParts = [ptsToD(pour.outer, true)];
-            for (const h of pour.holes) dParts.push(ptsToD(h, true));
-            const c = pourColor(pour.net, pour.layer_id);
+          {pourPaths.map(({ pour, d }, idx) => {
+            if (!layers.tracksAndPours || !copperVisible(pour.layer_id)) return null;
+            const c = pourColor(pour.net, trackColor(pour.layer_id));
             return (
               <path
                 key={`pour-${idx}`}
-                d={dParts.join(" ")}
+                d={d}
                 fill={c}
                 fillOpacity={layers.pourOpacity}
                 fillRule="evenodd"
@@ -210,20 +263,13 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
               />
             );
           })}
-          {(geom.pour_spokes || []).map((sp, idx) => {
-            const isL1 = sp.layer_id === 1;
-            const isL2 = sp.layer_id === 2;
-            const visible = isL1
-              ? layers.poursL1
-              : isL2
-                ? layers.poursL2
-                : layers.poursInner;
-            if (!visible || sp.points.length < 2) return null;
-            const c = pourColor(sp.net, sp.layer_id);
+          {spokePaths.map(({ sp, d }, idx) => {
+            if (!layers.tracksAndPours || !copperVisible(sp.layer_id)) return null;
+            const c = pourColor(sp.net, trackColor(sp.layer_id));
             return (
               <path
                 key={`pour-spoke-${idx}`}
-                d={ptsToD(sp.points, false)}
+                d={d}
                 fill="none"
                 stroke={c}
                 strokeWidth={sp.w}
@@ -234,15 +280,23 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
           })}
         </g>
 
-        {[
-          { show: layers.tracksL2, trs: groupedTracks.l2, arcs: groupedArcs.l2 },
-          { show: layers.tracksInner, trs: groupedTracks.inner, arcs: groupedArcs.inner },
-          { show: layers.tracksL1, trs: groupedTracks.l1, arcs: groupedArcs.l1 },
-        ].map(
-          (grp, gIdx) =>
-            grp.show && (
-              <g key={`trgrp-${gIdx}`}>
-                {grp.trs.map((t) => {
+        {copperGroups.map(
+          (grp) =>
+            layers.tracksAndPours && copperVisible(grp.layerId) && (
+              <g key={`trgrp-${grp.layerId}`}>
+                {batchTracks
+                  ? grp.batches.map((b) => (
+                      <path
+                        key={b.key}
+                        d={b.d}
+                        fill="none"
+                        stroke={b.color}
+                        strokeWidth={b.w}
+                        strokeLinecap="round"
+                        strokeOpacity={b.opacity}
+                      />
+                    ))
+                  : grp.trs.map((t) => {
                   const diffFlag = geom.diff_nets[t.net];
                   const col = trackColor(t.layer_id);
                   return (
@@ -269,14 +323,14 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                         strokeLinecap="round"
                         strokeOpacity={0.9}
                         onMouseEnter={() =>
-                          onHoverInfo(`走线 ${t.net || "NO_NET"} · L${t.layer_id} · ${t.w} mil`)
+                          onHoverInfo(`走线 ${t.net || "NO_NET"} · ${copperLayerLabel(copperLayers, t.layer_id)} · ${t.w} mil`)
                         }
                         onMouseLeave={() => onHoverInfo(null)}
                       />
                     </g>
                   );
-                })}
-                {grp.arcs.map((a) => (
+                    })}
+                {!batchTracks && grp.arcs.map((a) => (
                   <path
                     key={a.id}
                     d={arcToD(a)}
@@ -294,34 +348,52 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
         {layers.pads && (
           <g>
             {geom.pads.map((p) => {
-              const col = p.tht ? "#eab308" : p.layer_id === 2 ? "#60a5fa" : "#f87171";
+              if (!anyCopperVisible(p.layer_ids, p.layer_id)) return null;
+              const col = p.tht ? "#eab308" : trackColor(p.layer_id);
               const sx = p.x;
               const sy = -p.y;
               const rot = Math.abs(p.angle) > 0.1 ? `rotate(${-p.angle} ${sx} ${sy})` : undefined;
+              const shape = (p.shape || "rect").toLowerCase();
+              const holeW = p.hole_w && p.hole_w > 0 ? p.hole_w : p.tht ? Math.min(p.w, p.h) * 0.56 : 0;
+              const holeH = p.hole_h && p.hole_h > 0 ? p.hole_h : holeW;
               return (
                 <g
                   key={p.id}
                   onMouseEnter={() =>
-                    onHoverInfo(`焊盘 ${p.designator}.${p.pad_num} [${p.net || "NC"}]`)
+                    onHoverInfo(`焊盘 ${p.designator}.${p.pad_num} [${p.net || "NC"}] · ${copperLayerLabel(copperLayers, p.layer_id)}`)
                   }
                   onMouseLeave={() => onHoverInfo(null)}
                 >
-                  <rect
-                    x={sx - p.w * 0.5}
-                    y={sy - p.h * 0.5}
-                    width={p.w}
-                    height={p.h}
-                    rx={Math.min(p.w, p.h) * 0.18}
-                    fill={netColor(p.net, col)}
-                    fillOpacity={0.92}
-                    transform={rot}
-                  />
-                  {p.tht && (
-                    <circle
+                  {shape === "circle" || shape === "oval" ? (
+                    <ellipse
                       cx={sx}
                       cy={sy}
-                      r={Math.max(2, Math.min(p.w, p.h) * 0.28)}
+                      rx={p.w * 0.5}
+                      ry={p.h * 0.5}
+                      fill={netColor(p.net, col)}
+                      fillOpacity={0.92}
+                      transform={rot}
+                    />
+                  ) : (
+                    <rect
+                      x={sx - p.w * 0.5}
+                      y={sy - p.h * 0.5}
+                      width={p.w}
+                      height={p.h}
+                      rx={shape === "roundrect" ? Math.min(p.w, p.h) * 0.25 : Math.min(p.w, p.h) * 0.08}
+                      fill={netColor(p.net, col)}
+                      fillOpacity={0.92}
+                      transform={rot}
+                    />
+                  )}
+                  {holeW > 0 && (
+                    <ellipse
+                      cx={sx}
+                      cy={sy}
+                      rx={Math.max(1.5, holeW * 0.5)}
+                      ry={Math.max(1.5, holeH * 0.5)}
                       fill="#070b12"
+                      transform={rot}
                     />
                   )}
                 </g>
@@ -332,30 +404,33 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
 
         {layers.vias && (
           <g>
-            {geom.vias.map((v) => (
-              <g
-                key={v.id}
-                onMouseEnter={() =>
-                  onHoverInfo(`${v.is_new ? "新增过孔" : "过孔"} [${v.net || "NO_NET"}] Ø${v.d} mil`)
-                }
-                onMouseLeave={() => onHoverInfo(null)}
-              >
-                <circle
-                  cx={v.x}
-                  cy={-v.y}
-                  r={v.d * 0.5}
-                  fill={v.is_new ? "#4ade80" : "#34d399"}
-                  fillOpacity={v.is_new ? 1 : 0.85}
-                />
-                <circle cx={v.x} cy={-v.y} r={v.hole_d * 0.5} fill="#070b12" />
-              </g>
-            ))}
+            {geom.vias.map((v) => {
+              if (!anyCopperVisible(v.layer_ids, 1)) return null;
+              return (
+                <g
+                  key={v.id}
+                  onMouseEnter={() =>
+                    onHoverInfo(`${v.is_new ? "新增过孔" : "过孔"} [${v.net || "NO_NET"}] Ø${v.d} mil`)
+                  }
+                  onMouseLeave={() => onHoverInfo(null)}
+                >
+                  <circle
+                    cx={v.x}
+                    cy={-v.y}
+                    r={v.d * 0.5}
+                    fill={v.is_new ? "#4ade80" : "#34d399"}
+                    fillOpacity={v.is_new ? 1 : 0.85}
+                  />
+                  <circle cx={v.x} cy={-v.y} r={v.hole_d * 0.5} fill="#070b12" />
+                </g>
+              );
+            })}
           </g>
         )}
 
         {layers.footprintOutlines && (
           <g>
-            {geom.footprint_outlines.map((gfx, idx) => (
+            {geom.footprint_outlines.filter((gfx) => outerVisible(gfx.layer_id)).map((gfx, idx) => (
               <path
                 key={`fp-${idx}`}
                 d={ptsToD(gfx.points, gfx.closed)}
@@ -372,7 +447,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
 
         {layers.silkscreen && (
           <g>
-            {geom.silkscreen.designators.map((sk) => {
+            {geom.silkscreen.designators.filter((sk) => outerVisible(sk.layer_id)).map((sk) => {
               const cx = (sk.bbox[0] + sk.bbox[2]) * 0.5;
               const cy = -((sk.bbox[1] + sk.bbox[3]) * 0.5);
               const fs = Math.max(14, sk.font_size * 0.92);
@@ -405,7 +480,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                 </text>
               );
             })}
-            {geom.silkscreen.strings.map((st) => {
+            {geom.silkscreen.strings.filter((st) => outerVisible(st.layer_id)).map((st) => {
               const cx = (st.bbox[0] + st.bbox[2]) * 0.5;
               const cy = -((st.bbox[1] + st.bbox[3]) * 0.5);
               const fs = Math.max(14, st.font_size * 0.92);
@@ -662,6 +737,12 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   }, []);
 
   const primaryGeom = compareAfter || geometry;
+  // Force a fresh SVG subtree when the board changes: with thousands of
+  // pad/via nodes, WebView2 can otherwise leave stale large pads from the
+  // previous board painted outside the new board outline.
+  const geometryKey = primaryGeom
+    ? `${primaryGeom.pcb_title}|${primaryGeom.stats.tracks}|${primaryGeom.stats.arcs}|${primaryGeom.pads.length}|${primaryGeom.stats.vias}|${primaryGeom.bounds.min_x},${primaryGeom.bounds.min_y}`
+    : "none";
   const baseViewBox = useMemo<ViewBox>(() => {
     const vb = primaryGeom?.bounds?.svg_viewbox;
     if (!vb) return { x: -100, y: -900, w: 1000, h: 1000 };
@@ -815,6 +896,11 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   }, [compareBefore, compareAfter, diffMeta]);
 
   const strokeScale = Math.max(1, Math.min(8, Math.max(viewBox.w, viewBox.h) / 500));
+  const quantizedStrokeScale = Math.round(strokeScale * 4) / 4;
+  const quantizedUnitsPerPx =
+    unitsPerPx > 0
+      ? Math.exp(Math.round(Math.log(unitsPerPx) / Math.log(1.25)) * Math.log(1.25))
+      : unitsPerPx;
 
   return (
     <main className="relative flex h-full w-full flex-col overflow-hidden bg-[#0C1017]">
@@ -966,7 +1052,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
         className={`relative flex-1 select-none overflow-hidden ${
-          panState ? "cursor-grabbing" : "cursor-grab"
+          panState ? "cursor-grabbing [&_svg]:pointer-events-none" : "cursor-grab"
         }`}
         style={{
           backgroundImage:
@@ -991,8 +1077,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                   <BoardSvgContent
                     geom={compareBefore}
-                    viewBox={viewBox}
-                    unitsPerPx={unitsPerPx}
+                    strokeScale={quantizedStrokeScale}
+                    unitsPerPx={quantizedUnitsPerPx}
                     layers={layers}
                     activeModule={activeModule}
                     selectedOverlay={selectedOverlay}
@@ -1011,8 +1097,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                   <BoardSvgContent
                     geom={compareAfter}
-                    viewBox={viewBox}
-                    unitsPerPx={unitsPerPx}
+                    strokeScale={quantizedStrokeScale}
+                    unitsPerPx={quantizedUnitsPerPx}
                     layers={layers}
                     activeModule={activeModule}
                     selectedOverlay={selectedOverlay}
@@ -1045,8 +1131,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
               <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                 <BoardSvgContent
                   geom={compareAfter}
-                  viewBox={viewBox}
-                  unitsPerPx={unitsPerPx}
+                  strokeScale={quantizedStrokeScale}
+                  unitsPerPx={quantizedUnitsPerPx}
                   layers={{
                     ...layers,
                     silkscreen: false,
@@ -1199,8 +1285,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
               <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                 <BoardSvgContent
                   geom={compareAfter}
-                  viewBox={viewBox}
-                  unitsPerPx={unitsPerPx}
+                  strokeScale={quantizedStrokeScale}
+                  unitsPerPx={quantizedUnitsPerPx}
                   layers={layers}
                   activeModule={activeModule}
                   selectedOverlay={selectedOverlay}
@@ -1220,8 +1306,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                 <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
                   <BoardSvgContent
                     geom={compareBefore}
-                    viewBox={viewBox}
-                    unitsPerPx={unitsPerPx}
+                    strokeScale={quantizedStrokeScale}
+                    unitsPerPx={quantizedUnitsPerPx}
                     layers={layers}
                     activeModule={activeModule}
                     selectedOverlay={selectedOverlay}
@@ -1249,12 +1335,13 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             </div>
           </div>
         ) : (
-          <svg className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
+          <svg key={geometryKey} className="h-full w-full" viewBox={vbStr} preserveAspectRatio="xMidYMid meet">
             <g transform={mirrorTransform} data-mirrored={bottomMirrored ? "true" : "false"}>
               <BoardSvgContent
+                key={geometryKey}
                 geom={primaryGeom}
-                viewBox={viewBox}
-                unitsPerPx={unitsPerPx}
+                strokeScale={quantizedStrokeScale}
+                unitsPerPx={quantizedUnitsPerPx}
                 layers={layers}
                 activeModule={activeModule}
                 selectedOverlay={selectedOverlay}
@@ -1276,7 +1363,10 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             <span>
               {projectName ? `${projectName} · ` : ""}
               {primaryGeom.pcb_title} · {primaryGeom.stats.components} 器件 ·{" "}
-              {primaryGeom.stats.tracks} 走线 · {primaryGeom.stats.vias} 过孔
+              {primaryGeom.stats.copper_layers ? `${primaryGeom.stats.copper_layers} 层 · ` : ""}
+              {primaryGeom.stats.tracks} 走线
+              {primaryGeom.stats.arcs ? ` + ${primaryGeom.stats.arcs} 弧线` : ""} ·{" "}
+              {primaryGeom.pads.length} 焊盘 · {primaryGeom.stats.vias} 过孔
             </span>
           ) : (
             <span>就绪</span>

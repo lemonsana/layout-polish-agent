@@ -11,6 +11,7 @@ interface SystemPanelProps {
   models: ModelVendor[];
   onRefreshModels: () => Promise<void>;
   bridgeOnline: boolean;
+  onActivateExample?: (slug: string) => Promise<void>;
 }
 
 // The trigger is a rail button like the others: 36x36, same radius, no border.
@@ -20,9 +21,15 @@ const TRIGGER_R = 12;
 const PANEL_W = 440;
 const PANEL_H = 560;
 const PANEL_R = 22;
-// Critically damped: the enter settles in about 480ms, the exit in about 290ms.
-const OMEGA_OPEN = 12;
-const OMEGA_CLOSE = 20;
+// Underdamped fluid spring: zeta 0.72 overshoots the target size by
+// about 4% and settles back, which is the visible damping feel. The
+// enter takes about 0.65s to settle, the exit about 0.58s; both run the
+// same curve, the exit just slightly faster. (The previous critically
+// damped omega 9/14 finished 75-77% of the travel in 200-300ms, which
+// read as a pop on open and as no animation at all on close.)
+const OMEGA_OPEN = 11.2;
+const OMEGA_CLOSE = 12.8;
+const ZETA = 0.72;
 
 const QUICK_PRESETS = [
   { label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-3.5-flash-lite" },
@@ -41,6 +48,7 @@ export const SystemPanel: React.FC<SystemPanelProps> = ({
   models,
   onRefreshModels,
   bridgeOnline,
+  onActivateExample,
 }) => {
   const activeModel = models.find((m) => m.id !== "rules");
   const [apiKey, setApiKey] = useState("");
@@ -60,19 +68,52 @@ export const SystemPanel: React.FC<SystemPanelProps> = ({
   const sizeRef = useRef({ w: PANEL_W, h: PANEL_H });
   const wasOpen = useRef(false);
 
-  // One spring value drives width, height, radius, material and content opacity,
-  // so the shape never splits into separately timed parts.
+  // One critically damped spring value drives width, height, radius,
+  // material and content, so the shape never splits into separately
+  // timed parts. The mappings are shaped, not linear: height leads
+  // width and the corner radius leads both, which is what makes the
+  // button read as flowing into the panel instead of scaling up.
+  // Closing runs the same mappings in reverse.
   const apply = useCallback((t: number) => {
     const shell = shellRef.current;
     if (!shell) return;
     const { w, h } = sizeRef.current;
-    shell.style.width = `${(TRIGGER_W + (w - TRIGGER_W) * t).toFixed(2)}px`;
-    shell.style.height = `${(TRIGGER_H + (h - TRIGGER_H) * t).toFixed(2)}px`;
-    shell.style.borderRadius = `${(TRIGGER_R + (PANEL_R - TRIGGER_R) * t).toFixed(2)}px`;
-    if (materialRef.current) materialRef.current.style.opacity = String(clamp01(t / 0.35));
+    // Sign-preserving shaping: the underdamped spring overshoots past
+    // 1 on open and below 0 on close, and the size/radius must follow
+    // it there and settle back instead of clamping flat.
+    const shape = (p: number) => Math.sign(t) * Math.pow(Math.abs(t), p);
+    const tw = shape(1.18);
+    const th = shape(0.82);
+    const tr = shape(0.55);
+    shell.style.width = `${(TRIGGER_W + (w - TRIGGER_W) * tw).toFixed(2)}px`;
+    shell.style.height = `${(TRIGGER_H + (h - TRIGGER_H) * th).toFixed(2)}px`;
+    shell.style.borderRadius = `${(TRIGGER_R + (PANEL_R - TRIGGER_R) * tr).toFixed(2)}px`;
+    if (materialRef.current) {
+      materialRef.current.style.opacity = String(clamp01(t / 0.25));
+      // Ramp the glass blur with the morph; a full 30px backdrop blur
+      // repainting over the PCB canvas every frame is what made the
+      // morph stutter on large boards.
+      const blur = (30 * clamp01(t)).toFixed(1);
+      const saturate = Math.round(100 + 80 * clamp01(t));
+      materialRef.current.style.backdropFilter = `blur(${blur}px) saturate(${saturate}%)`;
+      materialRef.current.style.setProperty("-webkit-backdrop-filter", `blur(${blur}px) saturate(${saturate}%)`);
+    }
     if (panelShadowRef.current) panelShadowRef.current.style.opacity = String(clamp01(t));
-    if (triggerRef.current) triggerRef.current.style.opacity = String(1 - clamp01(t / 0.3));
-    if (bodyRef.current) bodyRef.current.style.opacity = String(clamp01((t - 0.45) / 0.45));
+    if (triggerRef.current) {
+      triggerRef.current.style.opacity = String(1 - clamp01(t / 0.18));
+      triggerRef.current.style.transform = `rotate(${(40 * clamp01(t / 0.4)).toFixed(1)}deg) scale(${(1 - 0.25 * clamp01(t / 0.4)).toFixed(3)})`;
+    }
+    if (bodyRef.current) {
+      // Content stays visible deep into the close morph (until the
+      // shell is most of the way back to button size) instead of
+      // vanishing first and leaving an empty shrinking box.
+      const bodyT = clamp01((t - 0.25) / 0.55);
+      bodyRef.current.style.opacity = String(bodyT);
+      // Do not paint the (heavy) panel content at all while it is
+      // still invisible; visibility flips back as it fades in.
+      bodyRef.current.style.visibility = bodyT > 0 ? "visible" : "hidden";
+      bodyRef.current.style.transform = `translateY(${((1 - bodyT) * 10).toFixed(2)}px)`;
+    }
     if (scrimRef.current) scrimRef.current.style.opacity = String(clamp01(t));
   }, []);
 
@@ -96,7 +137,7 @@ export const SystemPanel: React.FC<SystemPanelProps> = ({
   }, [syncSize]);
 
   useEffect(() => {
-    driver.current?.setTarget(open ? 1 : 0, open ? OMEGA_OPEN : OMEGA_CLOSE);
+    driver.current?.setTarget(open ? 1 : 0, open ? OMEGA_OPEN : OMEGA_CLOSE, ZETA);
   }, [open, driver]);
 
   useEffect(() => {
@@ -367,7 +408,7 @@ export const SystemPanel: React.FC<SystemPanelProps> = ({
                 )}
               </section>
 
-              <ExamplesPanel open={open} />
+              <ExamplesPanel open={open} onActivateExample={onActivateExample} />
 
               <section className="lp-section space-y-2">
                 <div className="flex items-center justify-between gap-2">

@@ -1,8 +1,12 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 
 export interface SpringDriver {
-  /** Retarget the spring. `omega` sets the natural frequency for this flight. */
-  setTarget(target: number, omega?: number): void;
+  /**
+   * Retarget the spring. `omega` sets the natural frequency for this
+   * flight; `zeta` is the damping ratio (1 = critically damped, below
+   * 1 overshoots and settles back, which reads as fluid damping).
+   */
+  setTarget(target: number, omega?: number, zeta?: number): void;
   jump(value: number): void;
   read(): number;
   dispose(): void;
@@ -20,10 +24,12 @@ export function prefersReducedMotion(): boolean {
 }
 
 /**
- * Critically damped spring (damping ratio 1): it never overshoots and retargets
- * mid-flight, so a click during a morph reverses from the current shape instead
- * of snapping. `omega` is the natural frequency in rad/s and settles in about
- * 5.8 / omega seconds.
+ * Damped spring, critically damped by default (zeta 1, no overshoot).
+ * It retargets mid-flight, so a click during a morph reverses from the
+ * current shape instead of snapping. `omega` is the natural frequency
+ * in rad/s; a critically damped flight settles in about 5.8 / omega
+ * seconds, an underdamped one (zeta < 1) overshoots by
+ * exp(-pi*zeta/sqrt(1-zeta^2)) and settles in about 4.6/(zeta*omega).
  */
 export function createSpring(
   initial: number,
@@ -34,6 +40,7 @@ export function createSpring(
   let velocity = 0;
   let target = initial;
   let frequency = omega;
+  let damping = 1;
   let frame = 0;
   let last = 0;
 
@@ -43,10 +50,23 @@ export function createSpring(
     const dt = Math.min(Math.max((now - last) / 1000, 0), MAX_STEP);
     last = now;
     const offset = value - target;
-    const carry = velocity + frequency * offset;
-    const decay = Math.exp(-frequency * dt);
-    velocity = (carry - frequency * (offset + carry * dt)) * decay;
-    value = target + (offset + carry * dt) * decay;
+    if (damping < 1) {
+      // Analytic underdamped step: exact for any dt, keeps velocity
+      // continuous when retargeted mid-flight.
+      const a = damping * frequency;
+      const wd = frequency * Math.sqrt(1 - damping * damping);
+      const decay = Math.exp(-a * dt);
+      const cos = Math.cos(wd * dt);
+      const sin = Math.sin(wd * dt);
+      const b = (velocity + a * offset) / wd;
+      value = target + decay * (offset * cos + b * sin);
+      velocity = decay * (velocity * cos - (a * b + offset * wd) * sin);
+    } else {
+      const carry = velocity + frequency * offset;
+      const decay = Math.exp(-frequency * dt);
+      velocity = (carry - frequency * (offset + carry * dt)) * decay;
+      value = target + (offset + carry * dt) * decay;
+    }
     if (Math.abs(value - target) < REST && Math.abs(velocity) < REST) {
       value = target;
       velocity = 0;
@@ -70,12 +90,14 @@ export function createSpring(
   };
 
   return {
-    setTarget(next, nextOmega) {
+    setTarget(next, nextOmega, nextZeta) {
       if (nextOmega !== undefined) frequency = nextOmega;
-      if (prefersReducedMotion()) {
-        jump(next);
-        return;
-      }
+      if (nextZeta !== undefined) damping = nextZeta;
+      // No prefers-reduced-motion jump: in WebView2 that media query
+      // follows the Windows accessibility animation setting, which
+      // silently turned every Studio spring (system morph, sidebar)
+      // into an instant snap on machines with it off. Studio's morphs
+      // are short, user-triggered and spatial; they always animate.
       if (next === target && !frame) return;
       target = next;
       if (!frame) {
