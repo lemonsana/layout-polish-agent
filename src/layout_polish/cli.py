@@ -34,6 +34,8 @@ from layout_polish.checkers.constraint_manage import (
     show_sheet,
 )
 from layout_polish.checkers.constraint_sheet import ConstraintSheetError, ConstraintSheetStore
+from layout_polish.checkers.multilayer_config import MultilayerConfigError
+from layout_polish.checkers.role_overrides import RoleOverrideError
 from layout_polish.onsite.extract import scaffold_work_order
 from layout_polish.onsite.fetch import fetch_datasheet
 from layout_polish.onsite.identify import BoardInventory, identify_pcb, identify_project
@@ -229,10 +231,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             vendor=args.vendor,
             timeout=args.timeout,
             constraint_sheets=store,
+            multilayer_config=getattr(args, "multilayer_config", None),
+            role_overrides=getattr(args, "role_overrides", None),
+            user_constraints=getattr(args, "user_constraints", None),
+            resolution_log=getattr(args, "resolution_log", None),
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             audit_log=AuditLog(),
             egress_entrypoint="cli",
         )
+    except (MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
+        _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
+               "error": str(exc)}, args.out)
+        return 2
     except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
         _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
                "error": str(exc)}, args.out)
@@ -258,18 +268,27 @@ def cmd_findings(args: argparse.Namespace) -> int:
     """List M1-M5 findings with stable finding_ids (read-only selection source)."""
     try:
         store = _resolve_constraint_sheets(args.constraint_sheets)
-    except ValueError as exc:
-        _emit({"ok": False, "error": str(exc)})
+        payload = services.list_findings(
+            args.project,
+            max_decouple_mm=args.max_decouple_mm,
+            max_gnd_via_mm=args.max_gnd_via_mm,
+            max_skew_mm=args.max_skew_mm,
+            board_margin_mil=args.board_margin_mil,
+            timeout=args.timeout,
+            constraint_sheets=store,
+            multilayer_config=getattr(args, "multilayer_config", None),
+            role_overrides=getattr(args, "role_overrides", None),
+            user_constraints=getattr(args, "user_constraints", None),
+            resolution_log=getattr(args, "resolution_log", None),
+            include_cross_doc=bool(getattr(args, "include_cross_doc", False)),
+            include_m6=bool(getattr(args, "include_m6", False)),
+            aggregate=True if getattr(args, "aggregate", False) else None,
+            bom_path=getattr(args, "bom", None),
+            cpl_path=getattr(args, "cpl", None),
+        )
+    except (ValueError, MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
+        _emit({"ok": False, "error": str(exc)}, getattr(args, "out", None))
         return 1
-    payload = services.list_findings(
-        args.project,
-        max_decouple_mm=args.max_decouple_mm,
-        max_gnd_via_mm=args.max_gnd_via_mm,
-        max_skew_mm=args.max_skew_mm,
-        board_margin_mil=args.board_margin_mil,
-        timeout=args.timeout,
-        constraint_sheets=store,
-    )
     _emit(payload, args.out)
     return 0
 
@@ -954,6 +973,33 @@ def _add_constraint_sheets_arg(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_multilayer_and_resolution_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--multilayer-config",
+        default=None,
+        metavar="PATH",
+        help="可选：多层板规则与缝合窗口配置 JSON 路径（缺省用内置默认值，无效文件大声报错）",
+    )
+    p.add_argument(
+        "--role-overrides",
+        default=None,
+        metavar="PATH",
+        help="可选：多层板铜层角色人工覆写 JSON 路径（按板卡叠层校验，保留机器推断分歧证据）",
+    )
+    p.add_argument(
+        "--user-constraints",
+        default=None,
+        metavar="PATH",
+        help="可选：用户约束 JSON 文件路径（由 constraint-sheets user-add 生成）",
+    )
+    p.add_argument(
+        "--resolution-log",
+        default=None,
+        metavar="PATH",
+        help="可选：冲突裁决记录 JSON 路径（由 constraint-sheets resolve 生成；覆盖 MANDATORY 必需）",
+    )
+
+
 def _add_execution_token_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--execution-token", default=None,
@@ -1056,6 +1102,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--fail-on", choices=["none", "error", "warn"], default="none",
                        help="CI 门禁：error/warn 级发现存在时退出 1（默认 none 恒退出 0）；参数/环境错误退出 2，解析失败退出 3")
     _add_constraint_sheets_arg(p_aud)
+    _add_multilayer_and_resolution_args(p_aud)
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 
@@ -1067,6 +1114,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--board-margin-mil", type=float, default=8.0, help="丝印距板框最小安全内缩间距（mil，默认 8.0）")
     p_fin.add_argument("--timeout", type=int, default=35, help="大模型语义推理超时时间（秒，默认 35）")
     _add_constraint_sheets_arg(p_fin)
+    _add_multilayer_and_resolution_args(p_fin)
+    p_fin.add_argument("--include-cross-doc", action="store_true", help="可选：将只读 SCH/BOM/M6 结果投影入统一 Finding 并输出跨模块冲突汇总")
+    p_fin.add_argument("--include-m6", action="store_true", help="可选：将 4+ 层板 M6 叠层角色/缝合/回流评估映射入统一 Finding")
+    p_fin.add_argument("--aggregate", action="store_true", help="可选：启用纯确定性跨模块去重、冲突与根因汇总（零 LLM 开销）")
+    p_fin.add_argument("--bom", default=None, help="可选：配合 --include-cross-doc 传入外部 BOM 文件路径")
+    p_fin.add_argument("--cpl", default=None, help="可选：配合 --include-cross-doc 传入外部 CPL 文件路径")
     p_fin.add_argument("--out", default=None, help="将 JSON 发现清单保存到文件")
     p_fin.set_defaults(func=cmd_findings)
 

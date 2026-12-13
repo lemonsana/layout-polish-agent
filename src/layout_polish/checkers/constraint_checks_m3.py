@@ -12,6 +12,8 @@ from typing import Any
 
 from ..parser.eprj3_loader import ComponentItem, PcbModel
 from .constraint_checks import (
+    ConstraintFinding,
+    ConstraintResolutionContext,
     _capability_measurements,
     _capability_verdict,
     _caps_on_net,
@@ -23,6 +25,7 @@ from .constraint_checks import (
     _needs_note,
     _pads_by_num,
     _pin_net,
+    resolve_sheet_for_component,
 )
 from .constraint_sheet import ConstraintSheet
 from .power_graph import MIL_TO_MM
@@ -38,9 +41,16 @@ def check_ic_constraints(
     *,
     values_by_des: dict[str, str] | None = None,
     gnd_names: set[str] | None = None,
+    resolution_ctx: ConstraintResolutionContext | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
 ) -> tuple[list[ConstraintFinding], list[dict[str, Any]]]:
     """M3 entry: pin-net match, exposed-pad GND, tab not grounded, INPUT cap
     value, and the input-cap-close measurement for one IC."""
+    sheet, _applied = resolve_sheet_for_component(
+        sheet, comp.designator, resolution_ctx=resolution_ctx,
+        user_constraints=user_constraints, resolution_log=resolution_log,
+    )
     findings: list[ConstraintFinding] = []
     measurements: list[dict[str, Any]] = []
 

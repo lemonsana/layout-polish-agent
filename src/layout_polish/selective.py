@@ -19,10 +19,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from layout_polish.checkers.constraint_checks import build_constraint_resolution_context
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
+from layout_polish.checkers.multilayer_config import resolve_multilayer_context
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.silkscreen import audit_silkscreen
 from layout_polish.finding_contract import alert_counts, semantic_fields
@@ -306,6 +308,11 @@ def collect_findings(
     endpoint: Any = None,
     timeout: int = 35,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: Any = None,
+    role_overrides: Any = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
+    include_m6: bool = False,
 ) -> FindingCollection:
     """Run the existing M1-M5 checkers and map every result to a Finding.
 
@@ -317,7 +324,34 @@ def collect_findings(
     exists for them. ``constraint_sheets=None`` (default) keeps the
     datasheet check off and the output byte-identical to before.
     """
-    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
+    res_ctx = build_constraint_resolution_context(
+        constraint_sheets,
+        user_constraints=user_constraints,
+        resolution_log=resolution_log,
+    )
+    eff_sheets = (
+        constraint_sheets.with_resolution_context(res_ctx)
+        if (constraint_sheets is not None and res_ctx is not None)
+        else constraint_sheets
+    )
+    if res_ctx is not None:
+        go = res_ctx.generic_overrides
+        if "m3_max_decouple_mm" in go and max_decouple_mm == 5.0:
+            max_decouple_mm = go["m3_max_decouple_mm"]
+        if "m3_max_gnd_via_mm" in go and max_gnd_via_mm == 3.0:
+            max_gnd_via_mm = go["m3_max_gnd_via_mm"]
+        if "m4_max_skew_mm" in go and max_skew_mm is None:
+            max_skew_mm = go["m4_max_skew_mm"]
+
+    board_mcfg = None
+    board_role_table = None
+    board_dispatch = None
+    if multilayer_config is not None or role_overrides is not None or include_m6:
+        board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
+            pcb, config=multilayer_config, role_overrides=role_overrides,
+        )
+
+    comp_models, sch_values = _schematic_model_maps(schematic, eff_sheets)
     findings: list[Finding] = []
     domain = board_domain(pcb)
 
@@ -447,9 +481,11 @@ def collect_findings(
         pcb,
         max_dist_mm=max_decouple_mm,
         max_gnd_via_dist_mm=max_gnd_via_mm,
-        constraint_sheets=constraint_sheets,
+        constraint_sheets=eff_sheets,
         component_models=comp_models,
         schematic_values=sch_values,
+        multilayer_config=multilayer_config,
+        role_table=board_role_table,
     )
     for issue in decouple.issues:
         fixable = issue.issue_type in M3_VIA_ISSUE_TYPES
@@ -480,7 +516,8 @@ def collect_findings(
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
     diff_audit = audit_diff_pairs(
-        pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout
+        pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout,
+        multilayer_config=multilayer_config, role_table=board_role_table,
     )
     diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
     for pair in diff_audit.pairs:
@@ -541,7 +578,9 @@ def collect_findings(
         diff_pair_nets=diff_nets,
         endpoint=endpoint,
         timeout=timeout,
-        constraint_sheets=constraint_sheets,
+        constraint_sheets=eff_sheets,
+        multilayer_config=multilayer_config,
+        role_table=board_role_table,
     )
     for issue in ground.issues:
         if issue.finding_source == "summary_only":
@@ -743,6 +782,27 @@ def collect_findings(
             location={"pcb_title": pcb.title},
             requires_human_review=True,
         ))
+    if include_m6 and board_role_table is not None and board_dispatch is not None:
+        from layout_polish.checkers.aggregator import project_m6_findings
+        from layout_polish.checkers.cross_layer import build_cross_layer_topology
+        from layout_polish.checkers.stitching import assess_layer_change_stitching
+
+        declared = board_role_table.declared_layer_count or 0
+        if board_dispatch.route == "multilayer" or declared >= 4:
+            topo = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+            stitch = assess_layer_change_stitching(pcb, topo, role_table=board_role_table, config=board_mcfg)
+            rrs = [m.return_risk for m in ground.power_modules if m.return_risk]
+            findings.extend(
+                project_m6_findings(
+                    role_table=board_role_table,
+                    stitching_report=stitch,
+                    return_risks=rrs,
+                    pcb=pcb,
+                    domain=domain,
+                )
+            )
+        elif board_role_table.role_disagreements:
+            findings.extend(project_m6_findings(role_table=board_role_table, pcb=pcb, domain=domain))
     return FindingCollection(
         findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,

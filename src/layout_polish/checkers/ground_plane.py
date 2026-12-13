@@ -184,6 +184,7 @@ def check_ground_system(
     constraint_sheets: ConstraintSheetStore | None = None,
     multilayer_config: Any | None = None,
     role_table: Any | None = None,
+    role_overrides: Any | None = None,
 ) -> GroundAuditSummary:
     """Audit multi-ground bridges, DCDC/LDO return planes, 2D split crossings & analog/power mixing.
 
@@ -194,7 +195,9 @@ def check_ground_system(
     """
     # Phase 4 hook: dispatch keyed by the role table (never by inferred
     # layer count); the table is built once here and handed to M5.
-    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(pcb, config=multilayer_config, role_table=role_table)
+    _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
+        pcb, config=multilayer_config, role_table=role_table, role_overrides=role_overrides,
+    )
     ground_nets: dict[str, list[str]] = {}
     all_gnd_names: set[str] = set()
 

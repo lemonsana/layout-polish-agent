@@ -768,6 +768,7 @@ def audit_decoupling(
     schematic_values: dict[str, str] | None = None,
     multilayer_config: Any | None = None,
     role_table: Any | None = None,
+    role_overrides: Any | None = None,
 ) -> DecouplingAuditSummary:
     """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via).
 
@@ -785,7 +786,7 @@ def audit_decoupling(
     hook is the routing decision, recorded for the branches to come.
     """
     _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
-        pcb, config=multilayer_config, role_table=role_table
+        pcb, config=multilayer_config, role_table=role_table, role_overrides=role_overrides,
     )
     _dnote = dispatch_note(_mdispatch)
     caps_by_net, all_caps = _collect_decoupling_caps(pcb)
@@ -897,7 +898,7 @@ def _apply_constraint_sheets_m3(
                 or comp.attrs.get("Name")
                 or comp.attrs.get("Value")
             )
-        sheet = store.get(model) if model else None
+        sheet = store.get_for(model, comp.designator) if model else None
         if sheet is None:
             continue
         findings, chip_measurements = check_ic_constraints(

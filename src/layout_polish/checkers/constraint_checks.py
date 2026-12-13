@@ -42,16 +42,29 @@ Split of responsibilities (so M3 and M5 never double-report the same rule):
 
 from __future__ import annotations
 
+import copy
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from ..agent.domain_semantics import PowerModuleCandidate
 from ..optimizers.geometry2d import aabb_distance, pad_world_aabb
 from ..parser.eprj3_loader import ComponentItem, PadWorld, PcbModel
+from .constraint_conflict import (
+    GENERIC_RULES,
+    Conflict,
+    UserConstraint,
+    apply_resolutions,
+    detect_conflicts,
+    load_resolution_log,
+    load_user_constraints,
+)
 from .constraint_sheet import (
     ConstraintSheet,
+    ConstraintSheetStore,
+    normalize_model,
     parse_capacitance_uF,
     parse_inductance_uH,
     parse_nominal_voltage_v,
@@ -61,8 +74,11 @@ from .power_graph import GND_NET_RE, MIL_TO_MM
 
 __all__ = [
     "ConstraintFinding",
+    "ConstraintResolutionContext",
     "NEEDS_SIMULATION",
     "NEEDS_MEASUREMENT",
+    "build_constraint_resolution_context",
+    "resolve_sheet_for_component",
     "_capability_measurements",
     "_capability_verdict",
     "_check_cap_value",
@@ -541,6 +557,9 @@ def _check_cap_value(
         "caps": [f"{d}={v}µF" for d, v in known],
         "unknown_value_caps": unknown,
     }
+    override_meta = constraint.get("_effective_override")
+    if isinstance(override_meta, dict):
+        measured["effective_override"] = dict(override_meta)
     if values_by_des is None:
         return [], _measurement(
             f"cap_value_{net_role}", constraint, sheet, comp.designator,
@@ -555,6 +574,8 @@ def _check_cap_value(
         )
     if total >= min_uF:
         note = f"{net_role} 侧电容 {total}µF，满足数据手册 {min_uF}µF。"
+        if isinstance(override_meta, dict):
+            note = f"{net_role} 侧电容 {total}µF，满足裁决后阈值 {min_uF}µF（来源：{override_meta.get('source', 'user')}）。"
         if unknown:
             note += f"（{', '.join(unknown)} 容值未知，未计入。）"
         return [], _measurement(
@@ -592,11 +613,341 @@ def _check_cap_value(
         **_finding_meta(constraint),
     )
     note = "低于数据手册值；见对应告警。"
+    if isinstance(override_meta, dict):
+        note = f"低于裁决后阈值 {min_uF}µF（来源：{override_meta.get('source', 'user')}）；见对应告警。"
     if unknown:
         note += f"（{', '.join(unknown)} 容值未知，未计入。）"
     return [finding], _measurement(
         f"cap_value_{net_role}", constraint, sheet, comp.designator,
         "MEASURED", measured, note,
     )
+
+
+# ----------------------------------------- P1-8: UserConstraint & resolution_log
+
+
+_DISABLE_TOKENS = frozenset({"false", "disable", "disabled", "waive", "skip"})
+_ENABLE_TOKENS = frozenset({"true", "enable", "enabled"})
+
+
+def _normalize_user_constraints(
+    user_constraints: list[UserConstraint] | str | Path | None,
+) -> list[UserConstraint]:
+    if user_constraints is None:
+        return []
+    if isinstance(user_constraints, (str, Path)):
+        return load_user_constraints(user_constraints)
+    return list(user_constraints)
+
+
+def _normalize_resolution_log(
+    resolution_log: list[dict[str, Any]] | str | Path | None,
+) -> list[dict[str, Any]]:
+    if resolution_log is None:
+        return []
+    if isinstance(resolution_log, (str, Path)):
+        return load_resolution_log(resolution_log)
+    return list(resolution_log)
+
+
+def _apply_override_value(c_copy: dict[str, Any], value: Any) -> bool:
+    """Mutate ``c_copy`` in place according to a resolved UserConstraint value."""
+    if value is False or (isinstance(value, str) and value.strip().lower() in _DISABLE_TOKENS):
+        c_copy["enabled"] = False
+        return True
+    if value is True or (isinstance(value, str) and value.strip().lower() in _ENABLE_TOKENS):
+        c_copy["enabled"] = True
+        return True
+    kind = str(c_copy.get("kind") or "")
+    chk = c_copy.get("check")
+    if not isinstance(chk, dict):
+        return False
+    if kind == "cap_value_min":
+        new_uF: float | None = None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            new_uF = float(value)
+        elif isinstance(value, str):
+            parsed = parse_capacitance_uF(value)
+            if parsed is not None and parsed > 0:
+                new_uF = float(parsed)
+        elif isinstance(value, dict) and "min_uF" in value:
+            cand = value["min_uF"]
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool) and cand > 0:
+                new_uF = float(cand)
+        if new_uF is not None:
+            chk["min_uF"] = new_uF
+            return True
+        return False
+    if kind == "inductor_value_range":
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            lo, hi = float(value[0]), float(value[1])
+            if 0 < lo <= hi:
+                chk["user_range_uH"] = [lo, hi]
+                return True
+        elif isinstance(value, dict) and "l_min_uH" in value and "l_max_uH" in value:
+            lo, hi = float(value["l_min_uH"]), float(value["l_max_uH"])
+            if 0 < lo <= hi:
+                chk["user_range_uH"] = [lo, hi]
+                return True
+        return False
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k != "type":
+                chk[k] = v
+        return bool(value)
+    return False
+
+
+@dataclass
+class ConstraintResolutionContext:
+    """Resolved runtime view of ``UserConstraint`` + ``resolution_log`` (P1-8).
+
+    Precedence rules (strictly enforcing safety discipline):
+    - ``mandatory_override`` (overriding a MANDATORY datasheet constraint):
+      active ONLY when ``resolution_log`` explicitly records ``decision == "user"``
+      for that ``conflict_id`` (``resolve --decision user --confirm --reason ...``).
+    - ``device_override`` (RECOMMENDED/ADVISORY) & ``generic_vs_user``:
+      active when ``resolution_log`` records ``decision == "user"``, OR when
+      unresolved in the log and ``UserConstraint.confirmed=True`` with non-empty
+      ``reason``.  A resolution deciding ``datasheet`` or ``generic`` always
+      keeps the user override inactive.
+    - ``device_vs_device`` (recorded datasheet revision variant):
+      active when ``resolution_log`` records ``decision == "variant"``.
+    """
+
+    user_constraints: list[UserConstraint] = field(default_factory=list)
+    resolution_log: list[dict[str, Any]] = field(default_factory=list)
+    conflicts: list[Conflict] = field(default_factory=list)
+    generic_overrides: dict[str, float] = field(default_factory=dict)
+    active_device_overrides: list[tuple[UserConstraint, Conflict]] = field(default_factory=list)
+    active_variant_resolutions: dict[tuple[str, str], tuple[dict[str, Any], Conflict]] = field(default_factory=dict)
+    applied_overrides: list[dict[str, Any]] = field(default_factory=list)
+    ignored_overrides: list[dict[str, Any]] = field(default_factory=list)
+
+    def resolve_sheet(
+        self, sheet: ConstraintSheet, designator: str = ""
+    ) -> tuple[ConstraintSheet, list[dict[str, Any]]]:
+        """Return ``(effective_sheet, applied_entries)`` without mutating ``sheet``."""
+        norm_mpn = normalize_model(sheet.mpn)
+        norm_des = (designator or "").strip().upper()
+        new_constraints = copy.deepcopy(sheet.constraints)
+        applied: list[dict[str, Any]] = []
+        changed = False
+
+        # 1. Resolved datasheet-variant conflicts (decision == "variant").
+        for c in new_constraints:
+            cid = str(c.get("id") or "")
+            hit = self.active_variant_resolutions.get((norm_mpn, cid))
+            if hit is None:
+                continue
+            entry, conflict = hit
+            if c.get("kind") == "cap_value_min" and isinstance(c.get("check"), dict):
+                val_uF = parse_capacitance_uF(str(entry.get("value") or ""))
+                if val_uF is not None and val_uF > 0:
+                    c["check"]["min_uF"] = float(val_uF)
+                    meta = {
+                        "source": f"variant:{entry.get('revision', '')}",
+                        "conflict_id": conflict.conflict_id,
+                        "decision": "variant",
+                        "reason": str((conflict.resolution or {}).get("reason") or ""),
+                    }
+                    c["_effective_override"] = meta
+                    applied.append({"mpn": sheet.mpn, "constraint_id": cid, "designator": designator, **meta})
+                    changed = True
+
+        # 2. Active user device_override / mandatory_override constraints.
+        for uc, conflict in self.active_device_overrides:
+            if not uc.target_mpn:
+                continue
+            if normalize_model(uc.target_mpn) != norm_mpn and not sheet.matches(uc.target_mpn):
+                continue
+            if uc.target_designator and uc.target_designator.strip().upper() != norm_des:
+                continue
+            for c in new_constraints:
+                if str(c.get("id") or "") != uc.parameter:
+                    continue
+                if _apply_override_value(c, uc.value):
+                    meta = {
+                        "source": f"user:{uc.id}",
+                        "conflict_id": conflict.conflict_id,
+                        "decision": "user",
+                        "value": uc.value,
+                        "reason": str((conflict.resolution or {}).get("reason") or uc.reason),
+                    }
+                    c["_effective_override"] = meta
+                    applied.append({
+                        "mpn": sheet.mpn, "constraint_id": uc.parameter,
+                        "designator": designator, **meta,
+                    })
+                    changed = True
+
+        if not changed:
+            return sheet, applied
+        return replace(sheet, constraints=new_constraints), applied
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "user_constraint_count": len(self.user_constraints),
+            "resolution_log_count": len(self.resolution_log),
+            "generic_overrides": dict(self.generic_overrides),
+            "applied": list(self.applied_overrides),
+            "ignored": list(self.ignored_overrides),
+            "unresolved_conflicts": sum(1 for c in self.conflicts if c.resolution is None),
+        }
+
+
+def build_constraint_resolution_context(
+    store: ConstraintSheetStore | None,
+    *,
+    user_constraints: list[UserConstraint] | str | Path | None = None,
+    resolution_log: list[dict[str, Any]] | str | Path | None = None,
+) -> ConstraintResolutionContext | None:
+    """Load and evaluate ``UserConstraint`` + ``resolution_log`` against ``store``.
+
+    Returns ``None`` when neither input is supplied, keeping default runs untouched.
+    """
+    if user_constraints is None and resolution_log is None:
+        return None
+    ucs = _normalize_user_constraints(user_constraints)
+    log_entries = _normalize_resolution_log(resolution_log)
+    if not ucs and not log_entries:
+        return ConstraintResolutionContext()
+
+    eff_store = store if store is not None else ConstraintSheetStore()
+    conflicts = detect_conflicts(eff_store, ucs)
+    apply_resolutions(conflicts, log_entries)
+
+    ctx = ConstraintResolutionContext(
+        user_constraints=ucs,
+        resolution_log=log_entries,
+        conflicts=conflicts,
+    )
+
+    # Index conflicts by matching criteria.
+    conflict_by_id = {c.conflict_id: c for c in conflicts}
+    uc_by_id = {uc.id: uc for uc in ucs}
+
+    # 1. device_vs_device resolved to "variant".
+    for sheet in eff_store.sheets:
+        for c in sheet.constraints:
+            cid = str(c.get("id") or "")
+            for entry in c.get("conflicting_values") or []:
+                rev = str(entry.get("revision") or "")
+                for conf in conflicts:
+                    if conf.kind != "device_vs_device":
+                        continue
+                    if conf.winner != "variant" or conf.resolution is None:
+                        continue
+                    if f"{sheet.mpn} {cid}" in conf.title and any(
+                        s.get("side") == "variant" and s.get("label") == rev for s in conf.sides
+                    ):
+                        ctx.active_variant_resolutions[(normalize_model(sheet.mpn), cid)] = (entry, conf)
+                        ctx.applied_overrides.append({
+                            "kind": "device_vs_device",
+                            "conflict_id": conf.conflict_id,
+                            "mpn": sheet.mpn,
+                            "constraint_id": cid,
+                            "decision": "variant",
+                            "revision": rev,
+                        })
+
+    # 2. User constraints (generic_override & device_override / mandatory_override).
+    for conf in conflicts:
+        if conf.kind == "generic_vs_user":
+            uc_label = next((s.get("label", "") for s in conf.sides if s.get("side") == "user"), "")
+            uc_id = uc_label.removeprefix("用户约束 ").strip()
+            uc = uc_by_id.get(uc_id)
+            if uc is None:
+                continue
+            if conf.resolution is not None:
+                active = conf.winner == "user"
+                inactive_reason = f"resolved_to_{conf.winner}"
+            else:
+                active = bool(uc.confirmed and uc.reason.strip())
+                inactive_reason = "unconfirmed_generic_override"
+            if active and isinstance(uc.value, (int, float)) and not isinstance(uc.value, bool) and uc.value > 0:
+                ctx.generic_overrides[uc.parameter] = float(uc.value)
+                ctx.applied_overrides.append({
+                    "kind": "generic_override",
+                    "conflict_id": conf.conflict_id,
+                    "user_constraint_id": uc.id,
+                    "parameter": uc.parameter,
+                    "value": float(uc.value),
+                    "basis": "resolution_log" if conf.resolution else "confirmed_user_constraint",
+                })
+            else:
+                ctx.ignored_overrides.append({
+                    "kind": "generic_override",
+                    "conflict_id": conf.conflict_id,
+                    "user_constraint_id": uc.id,
+                    "parameter": uc.parameter,
+                    "reason": inactive_reason if not active else "invalid_numeric_value",
+                })
+        elif conf.kind in ("mandatory_override", "device_override"):
+            uc_label = next((s.get("label", "") for s in conf.sides if s.get("side") == "user"), "")
+            uc_id = uc_label.removeprefix("用户约束 ").strip()
+            uc = uc_by_id.get(uc_id)
+            if uc is None:
+                continue
+            if conf.kind == "mandatory_override":
+                # Hard safety invariant: MANDATORY datasheet constraints are NEVER
+                # overridden without an explicit resolution_log entry deciding "user".
+                active = conf.resolution is not None and conf.winner == "user"
+                inactive_reason = (
+                    f"resolved_to_{conf.winner}" if conf.resolution is not None
+                    else "mandatory_requires_explicit_resolution"
+                )
+            else:
+                if conf.resolution is not None:
+                    active = conf.winner == "user"
+                    inactive_reason = f"resolved_to_{conf.winner}"
+                else:
+                    active = bool(uc.confirmed and uc.reason.strip())
+                    inactive_reason = "unconfirmed_device_override"
+            if active:
+                ctx.active_device_overrides.append((uc, conf))
+                ctx.applied_overrides.append({
+                    "kind": conf.kind,
+                    "conflict_id": conf.conflict_id,
+                    "user_constraint_id": uc.id,
+                    "target_mpn": uc.target_mpn,
+                    "target_designator": uc.target_designator,
+                    "parameter": uc.parameter,
+                    "value": uc.value,
+                    "basis": "resolution_log" if conf.resolution else "confirmed_user_constraint",
+                })
+            else:
+                ctx.ignored_overrides.append({
+                    "kind": conf.kind,
+                    "conflict_id": conf.conflict_id,
+                    "user_constraint_id": uc.id,
+                    "target_mpn": uc.target_mpn,
+                    "parameter": uc.parameter,
+                    "reason": inactive_reason,
+                })
+
+    _ = conflict_by_id
+    return ctx
+
+
+def resolve_sheet_for_component(
+    sheet: ConstraintSheet,
+    designator: str = "",
+    *,
+    resolution_ctx: ConstraintResolutionContext | None = None,
+    user_constraints: list[UserConstraint] | str | Path | None = None,
+    resolution_log: list[dict[str, Any]] | str | Path | None = None,
+) -> tuple[ConstraintSheet, list[dict[str, Any]]]:
+    """Resolve effective sheet constraints for one component (direct-call convenience)."""
+    ctx = resolution_ctx
+    if ctx is None and (user_constraints is not None or resolution_log is not None):
+        ctx = build_constraint_resolution_context(
+            ConstraintSheetStore([sheet]),
+            user_constraints=user_constraints,
+            resolution_log=resolution_log,
+        )
+    if ctx is None:
+        return sheet, []
+    return ctx.resolve_sheet(sheet, designator)
 
 

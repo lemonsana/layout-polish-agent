@@ -801,6 +801,9 @@ class ConstraintSheetStore:
     """
 
     sheets: list[ConstraintSheet] = field(default_factory=list)
+    # Optional runtime UserConstraint + resolution_log context (P1-8);
+    # default None preserves byte-identical behaviour.
+    resolution_ctx: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for idx, sheet in enumerate(self.sheets):
@@ -840,6 +843,21 @@ class ConstraintSheetStore:
             if sheet.matches(model):
                 return sheet
         return None
+
+    def with_resolution_context(self, resolution_ctx: Any) -> ConstraintSheetStore:
+        """Return a shallow clone bound to a runtime constraint-resolution context."""
+        clone = ConstraintSheetStore.__new__(ConstraintSheetStore)
+        clone.sheets = list(self.sheets)
+        clone.resolution_ctx = resolution_ctx
+        return clone
+
+    def get_for(self, model: str | None, designator: str = "") -> ConstraintSheet | None:
+        """Return the effective sheet for ``(model, designator)``, applying any active resolutions."""
+        sheet = self.get(model)
+        if sheet is None or self.resolution_ctx is None:
+            return sheet
+        resolved, _applied = self.resolution_ctx.resolve_sheet(sheet, designator)
+        return resolved
 
     def get_by_mpn(self, mpn: str) -> ConstraintSheet | None:
         """Return the sheet whose MPN matches (normalized), or None."""

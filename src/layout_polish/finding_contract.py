@@ -69,6 +69,17 @@ _RULE_SEMANTICS: dict[tuple[str, str], tuple[str, str, tuple[str, ...], bool]] =
     ("BOM", "BOM_GATE_FAIL"): ("A", "high", ("外部 BOM/CPL 与工程数据的不一致由文件比对确定",), False),
     ("BOM", "BOM_GATE_WARN"): ("B", "medium", ("门禁警告需结合装配变体与贴片策略确认",), True),
     ("BOM", "BOM_GATE_UNMEASURED"): ("D", "unknown", ("缺少外部 BOM/CPL 或必要列，无法完成门禁判断",), True),
+    ("M6", "STITCHING_MISSING"): ("B", "medium", ("换层窗口内未检测到桥接双侧参考面的地过孔，属回流潜在风险，不构成电气安全或 SI 失败判定",), True),
+    ("M6", "STITCHING_DEGRADED_PLANE"): ("B", "medium", ("换层共享或桥接参考面存在分割/混排退化，需结合信号等级复核回流路径",), True),
+    ("M6", "STITCHING_UNJUDGEABLE"): ("D", "unknown", ("参考层角色或铺铜接触数据不足，无法判定换层缝合状态",), True),
+    ("M6", "LAYER_ROLE_UNKNOWN"): ("D", "unknown", ("该层铺铜/走线组合未匹配确定性角色规则，保持 UNKNOWN",), True),
+    ("M6", "LAYER_ROLE_DISAGREEMENT"): ("B", "high", ("人工层角色覆写与机器推断不一致，以人工覆写为准并保留双边证据供复核",), True),
+    ("M6", "RETURN_RISK_BROKEN"): ("A", "high", ("多层电源模块回流走廊由解析 2D 铜皮与叠层角色确定存在断裂；不声明电气安全",), False),
+    ("M6", "RETURN_RISK_POTENTIAL"): ("B", "medium", ("多层电源模块回流完整性未完全建立，属工程设计复核提醒",), True),
+    ("M6", "RETURN_RISK_UNJUDGEABLE"): ("D", "unknown", ("多层电源模块回流评估缺少必要参考层或电容数据，无法判断",), True),
+    ("DS", "DS_CANNOT_JUDGE"): ("D", "unknown", ("数据手册检查缺少必要实测输入，无法判断",), True),
+    ("DS", "DS_NEEDS_SIMULATION"): ("D", "unknown", ("该数据手册要求需仿真验证，二维 PCB 几何不可直接判定",), True),
+    ("DS", "DS_NEEDS_MEASUREMENT"): ("D", "unknown", ("该数据手册要求需上电/仪器实测验证，二维 PCB 几何不可直接判定",), True),
     ("M5", "POWER_MODULE_DCDC"): ("C", "medium", ("电源模块清单为识别结果，不单独构成违规",), False),
     ("M5", "POWER_MODULE_LDO"): ("C", "medium", ("电源模块清单为识别结果，不单独构成违规",), False),
     ("PARSER", "KICAD_PARSE_LOSS"): ("D", "unknown", ("未转换对象可能改变相关模块结论；覆盖率口径见 parse_loss",), True),
@@ -176,3 +187,88 @@ def alert_counts(findings: list[Any]) -> dict[str, int]:
             counts[cls] += 1
     counts["total"] = sum(counts[c] for c in ALERT_CLASSES)
     return counts
+
+
+# Explicit, unambiguous bridge from multilayer certainty verdicts (A/B/C in
+# return_risk.py & stitching.py) to unified alert_class (A/B/C/D).
+#
+# In return_risk / stitching:
+#   - "A" = deterministic assertion (can be EITHER intact/complete OR broken!)
+#   - "B" = potential risk
+#   - "C" = cannot judge (missing data)
+#
+# In finding_contract:
+#   - "A" = deterministic violation / break
+#   - "B" = engineering risk
+#   - "C" = design suggestion (NEVER "cannot judge"!)
+#   - "D" = insufficient information / cannot judge
+#   - None = intact / pass (must NOT emit a Finding)
+_BROKEN_CONCLUSIONS = frozenset({"broken", "violation", "fail", "disconnected"})
+_INTACT_CONCLUSIONS = frozenset({"complete", "intact", "ok", "pass", "bridged", "shared_continuous"})
+
+
+def map_certainty_grade_to_alert_class(
+    verdict: str,
+    *,
+    is_violation: bool | None = None,
+    conclusion: str = "",
+) -> str | None:
+    """Map a return_risk/stitching A/B/C verdict to unified alert_class A/B/C/D or None.
+
+    Returns ``None`` when the verdict deterministically establishes an intact/passing
+    state (so no Finding should be emitted).  ``"C"`` ("cannot judge") ALWAYS maps
+    to unified ``"D"`` ("insufficient information"), never ``"C"`` (suggestion).
+    An unqualified ``"A"`` without ``is_violation`` or ``conclusion`` degrades safely
+    to ``"D"`` rather than guessing violation vs pass.
+    """
+    grade = (verdict or "").strip().upper()
+    conc = (conclusion or "").strip().lower()
+    if grade == "A":
+        if is_violation is True or conc in _BROKEN_CONCLUSIONS:
+            return "A"
+        if is_violation is False or conc in _INTACT_CONCLUSIONS:
+            return None
+        return "D"
+    if grade == "B":
+        return "B"
+    if grade == "C":
+        return "D"
+    return "D"
+
+
+def _field_or_key(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def map_return_risk_verdict(assessment: Any) -> str | None:
+    """Map a ``ReturnRiskAssessment`` (object or dict) to unified alert_class or None."""
+    verdict = str(_field_or_key(assessment, "verdict", "") or "").strip().upper()
+    if verdict == "A":
+        in_half = _field_or_key(assessment, "input_half") or {}
+        out_half = _field_or_key(assessment, "output_half") or {}
+        in_conc = str(_field_or_key(in_half, "conclusion", "") or "").strip().lower()
+        out_conc = str(_field_or_key(out_half, "conclusion", "") or "").strip().lower()
+        reason = str(_field_or_key(assessment, "reason", "") or "").lower()
+        if in_conc == "broken" or out_conc == "broken" or "broken" in reason:
+            return map_certainty_grade_to_alert_class("A", is_violation=True, conclusion="broken")
+        if in_conc == "complete" and out_conc == "complete":
+            return map_certainty_grade_to_alert_class("A", is_violation=False, conclusion="complete")
+        if "complete" in reason:
+            return map_certainty_grade_to_alert_class("A", is_violation=False, conclusion="complete")
+        return map_certainty_grade_to_alert_class("A")
+    return map_certainty_grade_to_alert_class(verdict)
+
+
+def map_stitching_verdict(assessment: Any) -> str | None:
+    """Map a ``StitchingAssessment`` (object or dict) to unified alert_class or None.
+
+    In ``stitching.py``, verdict ``"A"`` is always intact (shared continuous GND
+    plane or bridging via on continuous GND planes), ``"B"`` is potential risk,
+    and ``"C"`` is cannot judge -> unified ``"D"``.
+    """
+    verdict = str(_field_or_key(assessment, "verdict", "") or "").strip().upper()
+    if verdict == "A":
+        return map_certainty_grade_to_alert_class("A", is_violation=False, conclusion="intact")
+    return map_certainty_grade_to_alert_class(verdict)

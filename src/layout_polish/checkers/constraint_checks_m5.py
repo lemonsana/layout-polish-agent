@@ -15,6 +15,7 @@ from ..optimizers.geometry2d import aabb_distance, pad_world_aabb
 from ..parser.eprj3_loader import ComponentItem, PcbModel
 from .constraint_checks import (
     ConstraintFinding,
+    ConstraintResolutionContext,
     _bbox_union,
     _capability_verdict,
     _caps_on_net,
@@ -29,6 +30,7 @@ from .constraint_checks import (
     _pin_net,
     _tab_pad,
     _thermal_pad,
+    resolve_sheet_for_component,
 )
 from .constraint_sheet import (
     ConstraintSheet,
@@ -75,6 +77,9 @@ def apply_module_sheet(
     *,
     values_by_des: dict[str, str] | None = None,
     gnd_names: set[str] | None = None,
+    resolution_ctx: ConstraintResolutionContext | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Run the M5 sheet checks for one module and append the DS findings.
 
@@ -84,7 +89,9 @@ def apply_module_sheet(
     Returns (sheet_mpn, measurements).
     """
     findings, measurements = check_power_module_constraints(
-        pcb, mod, comp, sheet, values_by_des=values_by_des, gnd_names=gnd_names
+        pcb, mod, comp, sheet, values_by_des=values_by_des, gnd_names=gnd_names,
+        resolution_ctx=resolution_ctx, user_constraints=user_constraints,
+        resolution_log=resolution_log,
     )
     for f in findings:
         issues.append(
@@ -117,9 +124,16 @@ def check_power_module_constraints(
     *,
     values_by_des: dict[str, str] | None = None,
     gnd_names: set[str] | None = None,
+    resolution_ctx: ConstraintResolutionContext | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
 ) -> tuple[list[ConstraintFinding], list[dict[str, Any]]]:
     """M5 entry: OUTPUT cap value, inductor value, bootstrap cap, catch
     diode, FB clearance, loop area, thermal vias, tab copper area."""
+    sheet, _applied = resolve_sheet_for_component(
+        sheet, comp.designator, resolution_ctx=resolution_ctx,
+        user_constraints=user_constraints, resolution_log=resolution_log,
+    )
     findings: list[ConstraintFinding] = []
     measurements: list[dict[str, Any]] = []
 
@@ -179,18 +193,23 @@ def _check_inductor(
     if value is None:
         return []
     vout_v = parse_nominal_voltage_v(mod.vout_net)
-    rows = constraint["check"]["vout_table"]
-    row = next((r for r in rows if vout_v is not None and abs(r["vout_v"] - vout_v) < 0.05), None)
-    if row is not None:
-        lo, hi = float(row["l_min_uH"]), float(row["l_max_uH"])
-        basis = f"Table 3 对应行 VOUT={row['vout_v']}V（L {lo}–{hi}µH，C2 {row['c2_uF']}µF）"
+    user_range = constraint["check"].get("user_range_uH")
+    if isinstance(user_range, (list, tuple)) and len(user_range) == 2:
+        lo, hi = float(user_range[0]), float(user_range[1])
+        basis = f"用户约束覆盖范围 {lo}–{hi}µH"
     else:
-        lo = min(float(r["l_min_uH"]) for r in rows)
-        hi = max(float(r["l_max_uH"]) for r in rows)
-        basis = (
-            f"Table 3 并集范围 {lo}–{hi}µH"
-            f"（输出电压 {vout_v}V 不在 Table 3 中，无精确对应行）"
-        )
+        rows = constraint["check"]["vout_table"]
+        row = next((r for r in rows if vout_v is not None and abs(r["vout_v"] - vout_v) < 0.05), None)
+        if row is not None:
+            lo, hi = float(row["l_min_uH"]), float(row["l_max_uH"])
+            basis = f"Table 3 对应行 VOUT={row['vout_v']}V（L {lo}–{hi}µH，C2 {row['c2_uF']}µF）"
+        else:
+            lo = min(float(r["l_min_uH"]) for r in rows)
+            hi = max(float(r["l_max_uH"]) for r in rows)
+            basis = (
+                f"Table 3 并集范围 {lo}–{hi}µH"
+                f"（输出电压 {vout_v}V 不在 Table 3 中，无精确对应行）"
+            )
     if lo <= value <= hi:
         return []
     return [

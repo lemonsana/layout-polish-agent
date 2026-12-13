@@ -373,7 +373,7 @@ def audit_power_modules(
         sheet_mpn: str | None = None
         ds_measurements: list[dict[str, Any]] = []
         if constraint_sheets is not None:
-            sheet = constraint_sheets.get(mod.model)
+            sheet = constraint_sheets.get_for(mod.model, mod.designator)
             if sheet is not None:
                 sheet_mpn, ds_measurements = apply_module_sheet(
                     pcb, mod, ic, sheet, issues,

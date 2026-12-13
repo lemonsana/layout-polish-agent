@@ -29,16 +29,31 @@ from layout_polish.agent.llm_client import RECOMMENDED_VENDOR, resolve_endpoint
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
 from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
+from layout_polish.checkers.aggregator import (
+    aggregate_findings,
+    project_bom_findings,
+    project_m6_findings,
+    project_schematic_findings,
+)
 from layout_polish.checkers.bom_gate import audit_bom_gate
+from layout_polish.checkers.constraint_checks import build_constraint_resolution_context
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.cross_layer import build_cross_layer_topology
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
-from layout_polish.checkers.multilayer_config import MultilayerConfig, load_multilayer_config
+from layout_polish.checkers.multilayer_config import (
+    MultilayerConfig,
+    load_multilayer_config,
+    resolve_multilayer_context,
+)
 from layout_polish.checkers.right_angle import check_right_angles
+from layout_polish.checkers.role_overrides import RoleOverrideFile, load_role_overrides
 from layout_polish.checkers.schematic import audit_schematic
 from layout_polish.checkers.smt_cost import analyze_project_smt_cost
+from layout_polish.checkers.stitching import assess_layer_change_stitching
 from layout_polish.checkers.tapeout import audit_tapeout
+from layout_polish.finding_contract import alert_counts
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
@@ -65,7 +80,9 @@ from layout_polish.selective import (
     FindingCollection,
     Selection,
     allowlist_for_command,
+    board_domain,
     collect_findings,
+    finalize_finding_ids,
     findings_for_designator,
     precheck_selection,
     select_all_fixable,
@@ -690,6 +707,73 @@ def _resolve_project_models(
     return proj.name, proj, proj.pcbs, proj.schematic
 
 
+def _validate_role_overrides_arg(role_overrides: Any) -> Any:
+    """Validate an explicit ``role_overrides`` path/object early (fail loudly)."""
+    if role_overrides is None or isinstance(role_overrides, RoleOverrideFile):
+        return role_overrides
+    if isinstance(role_overrides, (str, Path)):
+        # Syntax/existence check upfront; per-board stackup layer validation runs
+        # inside resolve_multilayer_context for each board's own stackup.
+        load_role_overrides(role_overrides, stackup=None)
+        return Path(role_overrides)
+    raise TypeError(
+        f"role_overrides must be a RoleOverrideFile, a path or None, got {type(role_overrides).__name__}"
+    )
+
+
+def _build_m6_multilayer_summary(
+    pcb: PcbModel,
+    *,
+    mcfg: MultilayerConfig,
+    role_table: Any,
+    dispatch: Any,
+    return_risks: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Build M6_multilayer summary (layer_roles, cross_layer, stitching, unified Findings)."""
+    topo = build_cross_layer_topology(pcb, role_table=role_table, config=mcfg)
+    stitch = assess_layer_change_stitching(pcb, topo, role_table=role_table, config=mcfg)
+    dom = board_domain(pcb)
+    m6_findings = finalize_finding_ids(
+        project_m6_findings(
+            role_table=role_table,
+            stitching_report=stitch,
+            return_risks=return_risks,
+            pcb=pcb,
+            domain=dom,
+        )
+    )
+    non_intact = [a.to_dict() for a in stitch.assessments if a.verdict != "A"]
+    return {
+        "dispatch": dispatch.to_dict(),
+        "layer_roles": {
+            "declared_layer_count": role_table.declared_layer_count,
+            "declared_copper_layers": role_table.declared_copper_layers,
+            "stackup_status": role_table.stackup_status,
+            "layers": {str(lid): e.to_dict() for lid, e in sorted(role_table.layers.items())},
+            "reference_map": {str(lid): refs for lid, refs in sorted(role_table.reference_map.items())},
+            "role_disagreements": [d.to_dict() for d in role_table.role_disagreements],
+            "unknown_layers": [lid for lid, e in sorted(role_table.layers.items()) if e.role == "UNKNOWN"],
+            "notes": list(role_table.notes),
+        },
+        "cross_layer": {
+            "support_status": topo.support_status,
+            "summary": dict(topo.summary),
+            "event_count": len(topo.events),
+            "via_count": len(topo.via_spans),
+            "notes": list(topo.notes),
+        },
+        "stitching": {
+            "window_mm": stitch.window_mm,
+            "summary": dict(stitch.summary),
+            "non_intact_count": len(non_intact),
+            "assessments": non_intact[:50],
+            "notes": list(stitch.notes),
+        },
+        "findings": [f.to_dict() for f in m6_findings],
+        "alert_counts": alert_counts(m6_findings),
+    }
+
+
 def build_audit_report(
     project: str | Path,
     *,
@@ -703,13 +787,16 @@ def build_audit_report(
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
     multilayer_config: MultilayerConfig | str | Path | None = None,
+    role_overrides: RoleOverrideFile | str | Path | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
     allow_cloud_egress: bool = False,
     egress_confirmation_ids: Any = None,
     audit_log: Any = None,
     egress_entrypoint: str = "service",
     consent_store: Any = None,
 ) -> dict[str, Any]:
-    """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers) on target/all PCBs."""
+    """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers + M6 on 4+ layers)."""
     proj = load_eprj3_project(project)
     return build_audit_report_for_project(
         proj,
@@ -723,6 +810,9 @@ def build_audit_report(
         pcb_title=pcb_title,
         constraint_sheets=constraint_sheets,
         multilayer_config=multilayer_config,
+        role_overrides=role_overrides,
+        user_constraints=user_constraints,
+        resolution_log=resolution_log,
         allow_cloud_egress=allow_cloud_egress,
         egress_confirmation_ids=egress_confirmation_ids,
         audit_log=audit_log,
@@ -744,6 +834,9 @@ def build_audit_report_for_project(
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
     multilayer_config: MultilayerConfig | str | Path | None = None,
+    role_overrides: RoleOverrideFile | str | Path | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
     allow_cloud_egress: bool = False,
     egress_confirmation_ids: Any = None,
     audit_log: Any = None,
@@ -766,6 +859,25 @@ def build_audit_report_for_project(
         audit_log=audit_log, entrypoint=egress_entrypoint,
         consent_store=consent_store)
     mcfg = _resolve_multilayer_config_arg(multilayer_config)
+    ov_arg = _validate_role_overrides_arg(role_overrides)
+    res_ctx = build_constraint_resolution_context(
+        constraint_sheets,
+        user_constraints=user_constraints,
+        resolution_log=resolution_log,
+    )
+    eff_sheets = (
+        constraint_sheets.with_resolution_context(res_ctx)
+        if (constraint_sheets is not None and res_ctx is not None)
+        else constraint_sheets
+    )
+    if res_ctx is not None:
+        go = res_ctx.generic_overrides
+        if "m3_max_decouple_mm" in go and max_decouple_mm == 5.0:
+            max_decouple_mm = go["m3_max_decouple_mm"]
+        if "m3_max_gnd_via_mm" in go and max_gnd_via_mm == 3.0:
+            max_gnd_via_mm = go["m3_max_gnd_via_mm"]
+        if "m4_max_skew_mm" in go and max_skew_mm is None:
+            max_skew_mm = go["m4_max_skew_mm"]
     target_pcbs = (
         [p for _idx, p in _select_pcbs_for_report(proj.pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
         if proj.pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip()))
@@ -781,7 +893,12 @@ def build_audit_report_for_project(
         "egress": egress_info,
         "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
     }
+    if res_ctx is not None:
+        report["constraint_resolutions"] = res_ctx.summary()
     for pcb in target_pcbs:
+        board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
+            pcb, config=mcfg, role_overrides=ov_arg,
+        )
         silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
         angles = check_right_angles(pcb)
         # Per-board schematic (onsite pipeline pairing): multi-board
@@ -792,15 +909,16 @@ def build_audit_report_for_project(
         # _board_schematic falls back to the merged schematic when the
         # board does not pair, so single-board projects are byte-identical.
         board_sch = _board_schematic(proj, pcb)
-        comp_models, sch_values = _schematic_model_maps(board_sch, constraint_sheets)
+        comp_models, sch_values = _schematic_model_maps(board_sch, eff_sheets)
         decouple = audit_decoupling(
             pcb,
             max_dist_mm=max_decouple_mm,
             max_gnd_via_dist_mm=max_gnd_via_mm,
-            constraint_sheets=constraint_sheets,
+            constraint_sheets=eff_sheets,
             component_models=comp_models,
             schematic_values=sch_values,
             multilayer_config=mcfg,
+            role_table=board_role_table,
         )
         diff_audit = audit_diff_pairs(
             pcb,
@@ -809,6 +927,7 @@ def build_audit_report_for_project(
             endpoint=endpoint,
             timeout=timeout,
             multilayer_config=mcfg,
+            role_table=board_role_table,
         )
         diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
         gnd = check_ground_system(
@@ -817,8 +936,9 @@ def build_audit_report_for_project(
             diff_pair_nets=diff_nets,
             endpoint=endpoint,
             timeout=timeout,
-            constraint_sheets=constraint_sheets,
+            constraint_sheets=eff_sheets,
             multilayer_config=mcfg,
+            role_table=board_role_table,
         )
         board_summary = {
             "pcb_title": pcb.title,
@@ -845,6 +965,16 @@ def build_audit_report_for_project(
             "parse_loss": pcb.parse_loss or None,
             "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
         }
+        declared_layers = board_role_table.declared_layer_count or 0
+        if board_dispatch.route == "multilayer" or declared_layers >= 4:
+            rrs = [m.return_risk for m in gnd.power_modules if m.return_risk]
+            board_summary["M6_multilayer"] = _build_m6_multilayer_summary(
+                pcb,
+                mcfg=board_mcfg,
+                role_table=board_role_table,
+                dispatch=board_dispatch,
+                return_risks=rrs,
+            )
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
     return report
@@ -1317,6 +1447,15 @@ def list_findings(
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
+    multilayer_config: MultilayerConfig | str | Path | None = None,
+    role_overrides: RoleOverrideFile | str | Path | None = None,
+    user_constraints: Any = None,
+    resolution_log: Any = None,
+    include_cross_doc: bool = False,
+    include_m6: bool = False,
+    aggregate: bool | None = None,
+    bom_path: str | Path | None = None,
+    cpl_path: str | Path | None = None,
     allow_cloud_egress: bool = False,
     egress_confirmation_ids: Any = None,
     egress_entrypoint: str = "service",
@@ -1329,7 +1468,25 @@ def list_findings(
     finding_ids from this output, never from free text. ``constraint_sheets``
     (default None = off) adds advice-only ``DS_*`` findings for chips whose
     model matches a sheet; it never changes the existing findings.
+
+    Optional P1-6 / P1-8 switches (all default-off so existing output
+    is byte-identical):
+    - ``include_cross_doc=True`` projects read-only ``SCH`` / ``BOM`` / ``M6``
+      findings into the unified list.
+    - ``include_m6=True`` projects read-only ``M6`` multilayer findings.
+    - ``aggregate=True`` (or default when cross-doc/M6 projection is enabled)
+      attaches deterministic ``cross_module`` deduplication, conflict, and
+      root-cause links with zero LLM overhead.
+    - ``multilayer_config`` / ``role_overrides`` configure M6 multilayer context.
+    - ``user_constraints`` / ``resolution_log`` apply resolved constraint overrides.
     """
+    mcfg = _resolve_multilayer_config_arg(multilayer_config)
+    ov_arg = _validate_role_overrides_arg(role_overrides)
+    res_ctx = build_constraint_resolution_context(
+        constraint_sheets,
+        user_constraints=user_constraints,
+        resolution_log=resolution_log,
+    )
     name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
@@ -1343,17 +1500,14 @@ def list_findings(
         audit_log=audit_log, entrypoint=egress_entrypoint,
         consent_store=consent_store)
     effective_vendor = vendor if endpoint is not None else "rules"
-    boards = [
-        collect_findings(
+    run_agg = (include_cross_doc or include_m6) if aggregate is None else bool(aggregate)
+    project_dir = _project_dir_for_target(Path(target))
+    boards: list[dict[str, Any]] = []
+    for pcb in pcbs:
+        board_sch = _board_schematic(proj, pcb) if proj is not None else schematic
+        coll = collect_findings(
             pcb,
-            # Per-board schematic: designators repeat across boards and the
-            # merged schematic keeps only the first sheet's component, so
-            # the merged one misresolves chips on every board but the first
-            # (Lin Hai: main-board connector U4 read as an ME6210 LDO, U5
-            # as an NDP23511KC DCDC). Falls back to the merged schematic
-            # when the board does not pair, so single-board projects are
-            # byte-identical.
-            _board_schematic(proj, pcb) if proj is not None else schematic,
+            board_sch,
             max_decouple_mm=max_decouple_mm,
             max_gnd_via_mm=max_gnd_via_mm,
             max_skew_mm=max_skew_mm,
@@ -1361,9 +1515,38 @@ def list_findings(
             endpoint=endpoint,
             timeout=timeout,
             constraint_sheets=constraint_sheets,
-        ).to_dict()
-        for pcb in pcbs
-    ]
+            multilayer_config=mcfg,
+            role_overrides=ov_arg,
+            user_constraints=user_constraints,
+            resolution_log=resolution_log,
+            include_m6=bool(include_m6 or include_cross_doc),
+        )
+        extra_findings: list[Finding] = []
+        dom = board_domain(pcb)
+        if include_cross_doc:
+            sch_rep = audit_schematic(board_sch, pcb, project_name=name)
+            extra_findings.extend(project_schematic_findings(sch_rep, pcb, domain=dom))
+            bom_rep = audit_bom_gate(
+                pcb, board_sch, project_name=name, project_dir=project_dir,
+                bom_path=bom_path, cpl_path=cpl_path,
+            )
+            extra_findings.extend(project_bom_findings(bom_rep, pcb, domain=dom))
+        if extra_findings:
+            coll = FindingCollection(
+                findings=finalize_finding_ids([*coll.findings, *extra_findings]),
+                pcb_title=coll.pcb_title,
+                pcb_path=coll.pcb_path,
+                fingerprint=coll.fingerprint,
+            )
+        board_dict = coll.to_dict()
+        if run_agg:
+            agg = aggregate_findings(coll.findings, pcb=pcb)
+            board_dict["cross_module"] = agg.to_dict()
+            for fd in board_dict["findings"]:
+                rel = agg.related_by_finding.get(fd["finding_id"])
+                if rel:
+                    fd["related_finding_ids"] = list(rel)
+        boards.append(board_dict)
     out: dict[str, Any] = {
         "project": name,
         "vendor": effective_vendor,
@@ -1372,6 +1555,8 @@ def list_findings(
         "board_count": len(boards),
         "boards": boards,
     }
+    if res_ctx is not None:
+        out["constraint_resolutions"] = res_ctx.summary()
     if egress_info.get("notice"):
         out["notices"] = [egress_info["notice"]]
     return out

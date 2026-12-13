@@ -381,20 +381,42 @@ def resolve_multilayer_context(
     *,
     config: MultilayerConfig | str | Path | None = None,
     role_table: Any | None = None,
+    role_overrides: Any | None = None,
 ) -> tuple[MultilayerConfig, Any, MultilayerDispatch]:
     """Build (once) the config + role table + dispatch for one board.
 
     The three checker entries call this so the role table is built at most
     once per entry and the routing decision is identical everywhere.
     ``config`` may be a path, a ``MultilayerConfig``, or ``None``.
+    ``role_overrides`` may be a JSON path, a ``RoleOverrideFile``, or ``None``;
+    an explicit bad path or layer outside the board's declared stackup raises
+    ``RoleOverrideError`` loudly.
     """
     cfg, status = load_multilayer_config(config)
+    ov_file = None
+    if role_overrides is not None:
+        from layout_polish.checkers.role_overrides import RoleOverrideFile, load_role_overrides
+
+        stackup = getattr(pcb, "stackup", None)
+        if isinstance(role_overrides, RoleOverrideFile):
+            ov_file = role_overrides
+        elif isinstance(role_overrides, (str, Path)):
+            ov_file = load_role_overrides(role_overrides, stackup=stackup)
+        else:
+            raise TypeError(
+                f"role_overrides must be a RoleOverrideFile, a path or None, got {type(role_overrides).__name__}"
+            )
     if role_table is None:
         from layout_polish.checkers.layer_roles import identify_layer_roles
 
-        role_table = identify_layer_roles(pcb, config=cfg)
+        role_table = identify_layer_roles(pcb, config=cfg, role_overrides=ov_file)
     dispatch = dispatch_for_board(pcb, config=cfg, role_table=role_table)
     # dispatch_for_board recomputes the config status from the config
     # object; keep the loader's wording (it knows about file paths).
     dispatch.config_status = status
+    if ov_file is not None and len(ov_file) > 0:
+        dis_cnt = len(getattr(role_table, "role_disagreements", []) or [])
+        dispatch.notes.append(
+            f"role overrides applied ({len(ov_file)} layer(s), {dis_cnt} disagreement(s))"
+        )
     return cfg, role_table, dispatch

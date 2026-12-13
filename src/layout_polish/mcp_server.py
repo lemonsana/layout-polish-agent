@@ -19,6 +19,7 @@ from typing import Any, BinaryIO
 
 from layout_polish import __version__, services
 from layout_polish.audit_log import AuditLog
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.agent.eval_matrix import run_multi_model_eval
 from layout_polish.agent.llm_client import (
     DEFAULT_VENDOR_PRESETS,
@@ -158,11 +159,18 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         "pcb_index": {"type": "integer", "description": "Optional 0-based PCB index in a multi-PCB project."},
         "pcb_title": {"type": "string", "description": "Optional PCB title or stem to select."},
     }
+    multilayer_and_constraints = {
+        "multilayer_config": {"type": "string", "description": "Optional multilayer JSON config path (thresholds, support range, stitching window)."},
+        "role_overrides": {"type": "string", "description": "Optional human layer-role override JSON path (validated against declared stackup)."},
+        "constraint_sheets": {"type": "string", "description": "Optional datasheet constraint sheets ('bundled' or directory path; omitted = off)."},
+        "user_constraints": {"type": "string", "description": "Optional user constraints JSON path (from constraint-sheets user-add)."},
+        "resolution_log": {"type": "string", "description": "Optional conflict resolution log JSON path (from constraint-sheets resolve)."},
+    }
     return [
         _tool(
             "audit_pcb",
-            "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane).",
-            {"project": p_proj, **audit_thresh, "allow_cloud_egress": p_egress},
+            "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane, plus M6 multilayer summary on 4+ layer boards).",
+            {"project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints, "allow_cloud_egress": p_egress},
             required=("project",),
             read_only=True,
         ),
@@ -363,8 +371,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "list_findings",
-            "Read-only list of all M1-M5 findings, each with a stable finding_id (the selection source for run_selective_fix).",
-            {"project": p_proj, **audit_thresh, **board_sel, "allow_cloud_egress": p_egress},
+            "Read-only list of all M1-M5 findings (plus optional SCH/BOM/M6 projections and deterministic cross-module conflict aggregation), each with a stable finding_id.",
+            {
+                "project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints,
+                "allow_cloud_egress": p_egress,
+                "include_cross_doc": {"type": "boolean", "default": False, "description": "Project read-only SCH/BOM/M6 findings into the unified list and run cross-module aggregation."},
+                "include_m6": {"type": "boolean", "default": False, "description": "Project read-only M6 multilayer role/stitching/return-risk findings into the unified list."},
+                "aggregate": {"type": "boolean", "description": "Run pure-deterministic cross-module deduplication, conflict, and root-cause aggregation (0 LLM calls)."},
+                "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON path (used with include_cross_doc)."},
+                "cpl_path": {"type": "string", "description": "Optional external CPL CSV/TSV/JSON path (used with include_cross_doc)."},
+            },
             required=("project",),
             read_only=True,
         ),
@@ -484,6 +500,11 @@ class McpServer:
         if name == "audit_pcb":
             args.setdefault("audit_log", self.audit_log)
             args.setdefault("egress_entrypoint", "mcp")
+            if isinstance(args.get("constraint_sheets"), str):
+                cs_val = args["constraint_sheets"]
+                args["constraint_sheets"] = (
+                    ConstraintSheetStore.load_bundled() if cs_val == "bundled" else ConstraintSheetStore.load_dir(cs_val)
+                )
             return services.build_audit_report(args.pop("project"), **args)
         if name == "optimize_silkscreen":
             return services.run_silkscreen(
@@ -531,6 +552,11 @@ class McpServer:
         if name == "list_findings":
             args.setdefault("audit_log", self.audit_log)
             args.setdefault("egress_entrypoint", "mcp")
+            if isinstance(args.get("constraint_sheets"), str):
+                cs_val = args["constraint_sheets"]
+                args["constraint_sheets"] = (
+                    ConstraintSheetStore.load_bundled() if cs_val == "bundled" else ConstraintSheetStore.load_dir(cs_val)
+                )
             return services.list_findings(args.pop("project"), **args)
         if name == "run_selective_fix":
             args.setdefault("egress_entrypoint", "mcp")

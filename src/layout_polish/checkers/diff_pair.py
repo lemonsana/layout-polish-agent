@@ -884,6 +884,7 @@ def audit_diff_pairs(
     timeout: int = 35,
     multilayer_config: Any | None = None,
     role_table: Any | None = None,
+    role_overrides: Any | None = None,
 ) -> DiffPairAuditResult:
     """Audit differential pairs for copper-graph main-path length skew & parallel coupling.
 
@@ -895,7 +896,7 @@ def audit_diff_pairs(
     is the routing decision, recorded for the branches to come.
     """
     _mcfg, _mtable, _mdispatch = resolve_multilayer_context(
-        pcb, config=multilayer_config, role_table=role_table
+        pcb, config=multilayer_config, role_table=role_table, role_overrides=role_overrides,
     )
     _dnote = dispatch_note(_mdispatch)
     segs_by_net = _collect_copper_segments_by_net(pcb)
