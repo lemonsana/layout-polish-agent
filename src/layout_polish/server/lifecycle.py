@@ -27,6 +27,15 @@ from typing import Any
 from layout_polish import __version__
 
 PROTOCOL_SCHEME = "layoutpolish"
+BRIDGE_API_REVISION = 2
+BRIDGE_CAPABILITIES = (
+    "live_canvas",
+    "studio",
+    "studio_examples",
+    "live_sync",
+    "studio_diff",
+)
+REQUIRED_BRIDGE_CAPABILITIES = ("studio_examples", "live_sync")
 TOKEN_HEADER = "X-LayoutPolish-Token"
 TOKEN_ENV_VAR = "LAYOUT_POLISH_TOKEN"
 STATE_DIR_ENV_VAR = "LAYOUT_POLISH_STATE_DIR"
@@ -167,6 +176,7 @@ def bridge_status(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.
                 return {"ok": True, "running": False, "url": url, "version": None, "pid": None}
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and data.get("ok") and data.get("name") == "LayoutPolish Agent":
+                caps = data.get("capabilities")
                 return {
                     "ok": True,
                     "running": True,
@@ -174,10 +184,30 @@ def bridge_status(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.
                     "version": data.get("version"),
                     "pid": data.get("pid"),
                     "live_canvas_supported": bool(data.get("live_canvas_supported", False)),
+                    "bridge_api_revision": int(data.get("bridge_api_revision") or 0),
+                    "capabilities": list(caps) if isinstance(caps, list) else [],
                 }
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         pass
     return {"ok": True, "running": False, "url": url, "version": None, "pid": None}
+
+
+def bridge_is_current(status: dict[str, Any]) -> bool:
+    """Return True when a running bridge matches version and API capabilities."""
+    if not status.get("running"):
+        return False
+    if str(status.get("version") or "") != __version__:
+        return False
+    if not status.get("live_canvas_supported", False):
+        return False
+    rev = status.get("bridge_api_revision")
+    if rev is not None and int(rev) < BRIDGE_API_REVISION:
+        return False
+    if "capabilities" in status:
+        caps = set(status.get("capabilities") or ())
+        if not all(cap in caps for cap in REQUIRED_BRIDGE_CAPABILITIES):
+            return False
+    return True
 
 
 def _resolve_python_executable() -> Path:
@@ -338,13 +368,13 @@ def start_bridge_background(
     restarted_from: str | None = None
     if current["running"]:
         cur_ver = str(current.get("version") or "")
-        if cur_ver == __version__ and current.get("live_canvas_supported", False):
+        if bridge_is_current(current):
             if open_browser:
                 import webbrowser
 
                 webbrowser.open(current["url"] + "/")
             return {**current, "already_running": True}
-        # Running bridge is an older version (e.g. v0.8.0 before Live Canvas) -> gracefully restart
+        # Running bridge is an older version or lacks current API capabilities -> gracefully restart
         restarted_from = cur_ver or "unknown"
         stop_res = stop_bridge(host, port, timeout=4.0, state_dir=state_dir)
         if not stop_res.get("ok") or stop_res.get("running"):
@@ -354,7 +384,10 @@ def start_bridge_background(
                 "already_running": True,
                 "url": current["url"],
                 "version": cur_ver,
-                "error": f"检测到旧版桥接 (v{restarted_from}) 正在占用端口 {port} 且无法自动停止：{stop_res.get('error', '')}",
+                "error": (
+                    f"检测到旧版桥接 (v{restarted_from}, api_rev={current.get('bridge_api_revision', 0)}) "
+                    f"正在占用端口 {port} 且无法自动停止：{stop_res.get('error', '')}"
+                ),
             }
 
     exe = _resolve_python_executable()

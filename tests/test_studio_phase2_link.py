@@ -586,6 +586,14 @@ class TestLauncherAdoption(unittest.TestCase):
         )
         self.assertIsNone(_adopt_existing_bridge("127.0.0.1", 8765))
 
+        stale_same_ver = dict(
+            self._healthy(),
+            bridge_api_revision=0,
+            capabilities=[],
+        )
+        self._patch("layout_polish.studio.launcher.bridge_status", return_value=stale_same_ver)
+        self.assertIsNone(_adopt_existing_bridge("127.0.0.1", 8765))
+
         self._patch("layout_polish.studio.launcher.bridge_status", return_value=self._healthy())
         self._patch("layout_polish.studio.launcher.read_bridge_token", return_value=None)
         self.assertIsNone(_adopt_existing_bridge("127.0.0.1", 8765))
@@ -611,6 +619,7 @@ class TestLauncherAdoption(unittest.TestCase):
         self.assertEqual(got["token"], "tok-lc")
 
     def _patch_window(self) -> None:
+        self._patch("layout_polish.studio.launcher._bridge_watch_thread")
         self._patch("layout_polish.studio.launcher._wait_for_browser_session")
         self._patch(
             "layout_polish.studio.launcher._open_standalone_browser_window",

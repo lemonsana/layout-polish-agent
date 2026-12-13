@@ -334,7 +334,7 @@ def _adopt_existing_bridge(host: str, port: int) -> dict[str, Any] | None:
     status = _resolve_lifecycle_fn("bridge_status")(host, port) or {}
     if not status.get("running"):
         return None
-    if status.get("version") != __version__ or not status.get("live_canvas_supported"):
+    if not lifecycle.bridge_is_current(status):
         return None
     token = _resolve_lifecycle_fn("read_bridge_token")(port)
     if not token:

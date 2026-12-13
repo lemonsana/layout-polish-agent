@@ -241,6 +241,49 @@ class TestStudioBackend(unittest.TestCase):
             self.assertTrue(refused["confirmation_required"])
             self.assertFalse((Path(tmp) / "examples" / "minif405-hd").exists())
 
+    def test_examples_http_endpoints_and_health_capabilities(self) -> None:
+        import json as _json
+        import threading as _threading
+        import urllib.error as _urlerr
+        import urllib.request as _urlreq
+        from layout_polish.server.app import BRIDGE_API_REVISION, BridgeBackend, create_server
+        from layout_polish.server.lifecycle import TOKEN_HEADER, bridge_is_current, bridge_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = BridgeBackend(
+                live_snapshot_dir=Path(tmp) / "snap",
+                examples_cache_dir=Path(tmp) / "examples",
+                studio_workspace_dir=Path(tmp) / "ws",
+            )
+            httpd = create_server("127.0.0.1", 0, backend=backend, write_state=False)
+            t = _threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                status = bridge_status("127.0.0.1", httpd.server_address[1])
+                self.assertEqual(status["bridge_api_revision"], BRIDGE_API_REVISION)
+                self.assertIn("studio_examples", status["capabilities"])
+                self.assertTrue(bridge_is_current(status))
+
+                with self.assertRaises(_urlerr.HTTPError) as unauth:
+                    _urlreq.urlopen(f"{base}/api/studio/examples", timeout=5)
+                self.assertEqual(unauth.exception.code, 401)
+
+                req = _urlreq.Request(
+                    f"{base}/api/studio/examples",
+                    headers={TOKEN_HEADER: httpd.session_token},
+                )
+                with _urlreq.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = _json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertEqual(len(body["bundled"]), 3)
+                self.assertEqual(len(body["downloadable"]), 29)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                backend.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

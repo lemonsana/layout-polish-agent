@@ -16,7 +16,12 @@ export const ExamplesPanel: React.FC<{ open: boolean }> = ({ open }) => {
       setData(await studioApi.getExamples());
       setError("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(
+        msg.toLowerCase().includes("not found")
+          ? "当前连接的本地桥接版本过旧，缺少示例板接口（/api/studio/examples 返回 not found）；请执行 layout-polish bridge restart 或重启 Studio 后重试。"
+          : msg
+      );
     }
   }, []);
 

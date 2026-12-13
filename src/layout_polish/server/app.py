@@ -89,6 +89,8 @@ from layout_polish.parser.epcb2_writer import (
 from layout_polish.parser.eprj3_loader import load_eprj3_project, load_pcb_file
 from layout_polish.optimizers.canvas_ops import canvas_ops_payload_hash
 from layout_polish.server.lifecycle import (
+    BRIDGE_API_REVISION,
+    BRIDGE_CAPABILITIES,
     TOKEN_ENV_VAR,
     TOKEN_HEADER,
     remove_bridge_state,
@@ -259,6 +261,8 @@ class BridgeBackend:
             "live_canvas_supported": True,
             "studio_supported": True,
             "studio_ui_ready": find_studio_dist_dir() is not None,
+            "bridge_api_revision": BRIDGE_API_REVISION,
+            "capabilities": list(BRIDGE_CAPABILITIES),
         }
 
     # ---- live canvas snapshots -----------------------------------------

@@ -341,7 +341,12 @@ class TestT7StudioHttpEndpoints(unittest.TestCase):
                 exp = json.loads(body.decode("utf-8"))
                 self.assertEqual(exp["format"], "svg")
                 # Export lands in the report dir, never the project dir.
-                self.assertTrue(str(tmp_dir / "reports") in exp["output_path"])
+                # Compare resolved paths: Windows 8.3 short paths (e.g. RUNNER~1)
+                # resolve to long paths inside BridgeBackend/services.
+                self.assertEqual(
+                    Path(exp["output_path"]).resolve().parent,
+                    (tmp_dir / "reports").resolve(),
+                )
 
                 st, resp_hdrs, svg_bytes = _http_request(
                     base, exp["download_url"], headers=hdrs,
