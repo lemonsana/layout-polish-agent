@@ -12,6 +12,7 @@ import type {
   ChatMessage,
   ChatPendingAction,
   DiffMeta,
+  FindingCollectionResponse,
   FocusDiagnosis,
   LayerVisibility,
   LiveSyncStatusResponse,
@@ -34,6 +35,7 @@ const OPT_COMMAND_LABELS: Record<OptCommand, string> = {
   "pin-labels": "排针标脚",
   chamfer: "45° 倒角",
   "gnd-vias": "补打地过孔",
+  "selective-fix": "选择性修复",
 };
 
 const DRAWER_W = 308;
@@ -98,6 +100,8 @@ export function App() {
 
   const [geometry, setGeometry] = useState<StudioGeometry | null>(null);
   const [audit, setAudit] = useState<BoardAudit | null>(null);
+  const [findingsCollection, setFindingsCollection] = useState<FindingCollectionResponse | null>(null);
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [selectedSnapshot, setSelectedSnapshot] = useState<string | null>(null);
 
@@ -221,6 +225,8 @@ export function App() {
         });
         setGeometry(bundle.geometry);
         setAudit(bundle.audit);
+        setFindingsCollection(bundle.findings ?? null);
+        setSelectedFindingIds([]);
         setSnapshots(bundle.snapshots || []);
         setPcbTitles(bundle.pcb_titles || [bundle.geometry.pcb_title]);
         setPcbIndex(bundle.pcb_index);
@@ -463,8 +469,23 @@ export function App() {
         model: selectedModel,
         pcb_index: pcbIndex,
       });
-      applyPreviewToCanvas(res);
-      return res;
+      let enriched = res;
+      if (command === "selective-fix" && res.board) {
+        try {
+          const diffRes = await studioApi.diffAction({
+            selective_board: res.board,
+            findings: res.findings?.findings ?? findingsCollection?.findings ?? [],
+            source_label: "selective-preview",
+          });
+          if (diffRes?.diff_view) {
+            enriched = { ...res, diff_view: diffRes.diff_view };
+          }
+        } catch {
+          // Keep inline diff_view returned by preview if /api/studio/diff falls back
+        }
+      }
+      applyPreviewToCanvas(enriched);
+      return enriched;
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
       return null;
@@ -486,6 +507,7 @@ export function App() {
     }
     setBusy(true);
     setBannerError(null);
+    const preFindings = findingsCollection?.findings ?? [];
     try {
       const res = await studioApi.applyAction({
         project: selectedProject,
@@ -495,18 +517,37 @@ export function App() {
         pcb_index: pcbIndex,
         execution_token: preview.execution_token ?? preview.result?.execution_token ?? null,
       });
+      let enrichedApply = res;
+      if (command === "selective-fix" && res.board) {
+        try {
+          const diffRes = await studioApi.diffAction({
+            selective_board: res.board,
+            findings: preFindings,
+            source_label: "selective-apply",
+          });
+          if (diffRes?.diff_view) {
+            enrichedApply = { ...res, diff_view: diffRes.diff_view };
+          }
+        } catch {
+          // Fallback to inline diff_view on ApplyResponse
+        }
+      }
       setLastPreview(null);
-      setLastApply(res);
+      setLastApply(enrichedApply);
       setDiagnosis(null);
       setSelectedOverlay(null);
-      setGeometry(res.geometry);
-      setAudit(res.audit);
-      setSnapshots(res.snapshots || []);
+      setGeometry(enrichedApply.geometry);
+      setAudit(enrichedApply.audit);
+      if (enrichedApply.findings !== undefined) {
+        setFindingsCollection(enrichedApply.findings);
+      }
+      setSelectedFindingIds([]);
+      setSnapshots(enrichedApply.snapshots || []);
       setCompareBefore(null);
       setCompareAfter(null);
       setDiffMeta(null);
       setViewportMode("inspect");
-      return res;
+      return enrichedApply;
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
       return null;
@@ -536,6 +577,29 @@ export function App() {
     if (ov.x !== null && ov.y !== null) {
       setFocusTrigger((n) => n + 1);
     }
+  };
+
+  const handleToggleFindingId = (fid: string) => {
+    setSelectedFindingIds((prev) =>
+      prev.includes(fid) ? prev.filter((id) => id !== fid) : [...prev, fid]
+    );
+  };
+
+  const handleSelectAllFixableFindings = () => {
+    const ids = new Set<string>();
+    for (const f of findingsCollection?.findings || []) {
+      if (f.fixable && f.finding_id) ids.add(f.finding_id);
+    }
+    if (ids.size === 0) {
+      for (const ov of geometry?.overlays || []) {
+        if (ov.fixable && ov.finding_id) ids.add(ov.finding_id);
+      }
+    }
+    setSelectedFindingIds(Array.from(ids));
+  };
+
+  const handleClearFindingIds = () => {
+    setSelectedFindingIds([]);
   };
 
   const handleRunAdvise = async (focus: "M2" | "M3" | "M4" | "M5"): Promise<string> => {
@@ -822,6 +886,11 @@ export function App() {
             pcbIndex={pcbIndex}
             onSelectPcbIndex={(idx) => void handleSelectPcbIndex(idx)}
             audit={audit}
+            findings={findingsCollection}
+            selectedFindingIds={selectedFindingIds}
+            onToggleFindingId={handleToggleFindingId}
+            onSelectAllFixableFindings={handleSelectAllFixableFindings}
+            onClearFindingIds={handleClearFindingIds}
             overlays={geometry?.overlays || []}
             activeModule={activeModule}
             onChangeActiveModule={setActiveModule}

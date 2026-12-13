@@ -30,6 +30,7 @@ import type {
   ChatMessage,
   ChatPendingAction,
   DiffView,
+  FindingCollectionResponse,
   FocusDiagnosis,
   LayerVisibility,
   LiveLinkState,
@@ -66,6 +67,11 @@ interface ContextDrawerProps {
   onSelectPcbIndex: (idx: number) => void;
   // Audit
   audit: BoardAudit | null;
+  findings?: FindingCollectionResponse | null;
+  selectedFindingIds?: string[];
+  onToggleFindingId?: (findingId: string) => void;
+  onSelectAllFixableFindings?: () => void;
+  onClearFindingIds?: () => void;
   overlays: OverlayItem[];
   activeModule: ModuleId;
   onChangeActiveModule: (mod: ModuleId) => void;
@@ -259,6 +265,11 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   pcbIndex,
   onSelectPcbIndex,
   audit,
+  findings = null,
+  selectedFindingIds = [],
+  onToggleFindingId,
+  onSelectAllFixableFindings,
+  onClearFindingIds,
   overlays,
   activeModule,
   onChangeActiveModule,
@@ -325,6 +336,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [includePowerModules, setIncludePowerModules] = useState(true);
 
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
+  const [confirmSelectiveApplyOpen, setConfirmSelectiveApplyOpen] = useState(false);
 
   const [chatInput, setChatInput] = useState("");
   const chatEnd = useRef<HTMLDivElement>(null);
@@ -361,7 +373,25 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     }
   };
 
+  const fixableOverlayCount = useMemo(() => {
+    const uniq = new Set<string>();
+    for (const o of overlays) {
+      if (o.fixable && o.finding_id) uniq.add(o.finding_id);
+    }
+    return findings?.fixable_total ?? uniq.size;
+  }, [overlays, findings]);
+
+  const selectiveCanPreview = projectLoaded && !busy && selectedFindingIds.length > 0;
+  const selectivePreviewReady =
+    projectLoaded &&
+    !busy &&
+    lastPreview?.command === "selective-fix" &&
+    !selectedProject.startsWith("live:");
+
   const currentOptions = (): Record<string, unknown> => {
+    if (optCommand === "selective-fix") {
+      return { finding_ids: selectedFindingIds };
+    }
     if (optCommand === "silkscreen") {
       return {
         pad_margin_mil: padMarginMil,
@@ -698,6 +728,90 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                 </button>
               )}
             </div>
+
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-black/[0.08] bg-black/[0.025] p-2 dark:border-white/[0.08] dark:bg-white/[0.03]">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                  选择性修复 · 可修 {fixableOverlayCount} · 已选 {selectedFindingIds.length}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!projectLoaded || fixableOverlayCount === 0}
+                    onClick={() => {
+                      setConfirmSelectiveApplyOpen(false);
+                      onSelectAllFixableFindings?.();
+                    }}
+                    className="text-zinc-600 underline disabled:opacity-40 dark:text-zinc-300"
+                  >
+                    全选可修
+                  </button>
+                  {selectedFindingIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmSelectiveApplyOpen(false);
+                        onClearFindingIds?.();
+                      }}
+                      className="text-zinc-500 underline dark:text-zinc-400"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={!selectiveCanPreview}
+                  onClick={async () => {
+                    setConfirmSelectiveApplyOpen(false);
+                    await onRunPreview("selective-fix", { finding_ids: selectedFindingIds });
+                  }}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-900 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950"
+                >
+                  <Play className="h-3 w-3" />
+                  预演选中 ({selectedFindingIds.length})
+                </button>
+                {!confirmSelectiveApplyOpen ? (
+                  <button
+                    type="button"
+                    disabled={!selectivePreviewReady}
+                    onClick={() => setConfirmSelectiveApplyOpen(true)}
+                    className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-black/[0.12] bg-black/[0.03] px-2 py-1 text-[11px] font-medium text-zinc-800 transition hover:bg-black/[0.07] disabled:opacity-40 dark:border-white/[0.14] dark:bg-white/[0.05] dark:text-zinc-100"
+                  >
+                    <ShieldCheck className="h-3 w-3 text-emerald-500" />
+                    应用选中
+                  </button>
+                ) : (
+                  <div className="flex flex-1 gap-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setConfirmSelectiveApplyOpen(false);
+                        await onRunApply("selective-fix", { finding_ids: selectedFindingIds });
+                      }}
+                      className="flex-1 rounded-lg bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                    >
+                      确认写回
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSelectiveApplyOpen(false)}
+                      className="rounded-lg border border-black/[0.12] px-2 py-1 text-[11px] text-zinc-600 dark:border-white/[0.14] dark:text-zinc-300"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </div>
+              {selectedProject.startsWith("live:") && lastPreview?.command === "selective-fix" && (
+                <div className="text-[10px] text-amber-600 dark:text-amber-300">
+                  当前为实时画布工程，请在「工作区 → 嘉立创画布联动」点击应用。
+                </div>
+              )}
+            </div>
           </div>
 
           {(activeModule === "ALL" || activeModule === "M5") && Boolean(m5?.split_crossing_count) && (
@@ -737,52 +851,93 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   );
                 }
                 const selected = selectedOverlay?.id === ov.id;
+                const fid = ov.finding_id ?? null;
+                const canCheck = Boolean(ov.fixable && fid && onToggleFindingId);
+                const checked = Boolean(fid && selectedFindingIds.includes(fid));
                 return (
-                  <button
+                  <div
                     key={ov.id}
-                    type="button"
-                    onClick={() => locateEvidence(ov)}
-                    className={`w-full rounded-xl border p-2.5 text-left transition ${
+                    className={`flex items-start gap-2 rounded-xl border p-2.5 transition ${
                       selected
                         ? "border-zinc-900 bg-black/[0.08] dark:border-zinc-300 dark:bg-white/[0.11]"
                         : "border-transparent bg-black/[0.03] hover:border-black/[0.1] dark:bg-white/[0.04] dark:hover:border-white/[0.1]"
                     }`}
                   >
-                    <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400">
-                      <span className="flex items-center gap-1.5 font-medium">
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            ov.severity === "ERROR"
-                              ? "bg-rose-500"
-                              : ov.severity === "WARN"
-                                ? "bg-amber-500"
-                                : "bg-sky-500"
-                          }`}
-                        />
-                        {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
-                      </span>
-                      {ov.x !== null && ov.y !== null && (
-                        <span className="inline-flex items-center gap-0.5 font-mono">
-                          <Crosshair className="h-2.5 w-2.5" />
-                          {ov.x.toFixed(0)},{ov.y.toFixed(0)}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                      {ov.title}
-                    </div>
-                    <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
-                      {ov.detail}
-                    </div>
-                    {ov.confidence && (
-                      <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-500">
-                        证据等级 {ov.confidence.level} · {ov.confidence.basis}
-                        {ov.limitations?.length ? ` · 限制：${ov.limitations.join("；")}` : ""}
-                      </div>
+                    {canCheck && fid && (
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        aria-label={`选择修复 ${ov.title}`}
+                        onChange={() => {
+                          setConfirmSelectiveApplyOpen(false);
+                          onToggleFindingId?.(fid);
+                        }}
+                        className="mt-1 h-3.5 w-3.5 shrink-0 accent-zinc-900 dark:accent-zinc-100"
+                      />
                     )}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => locateEvidence(ov)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400">
+                        <span className="flex flex-wrap items-center gap-1.5 font-medium">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              ov.severity === "ERROR"
+                                ? "bg-rose-500"
+                                : ov.severity === "WARN"
+                                  ? "bg-amber-500"
+                                  : "bg-sky-500"
+                            }`}
+                          />
+                          {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
+                          {ov.fixable ? (
+                            <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] text-emerald-700 dark:text-emerald-300">
+                              可修复{ov.fix_command ? `·${ov.fix_command}` : ""}
+                            </span>
+                          ) : fid ? (
+                            <span
+                              title={ov.unfixable_reason || "仅建议"}
+                              className="rounded bg-black/[0.06] px-1 py-0.5 text-[9px] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400"
+                            >
+                              仅建议
+                            </span>
+                          ) : null}
+                        </span>
+                        {ov.x !== null && ov.y !== null && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 font-mono">
+                            <Crosshair className="h-2.5 w-2.5" />
+                            {ov.x.toFixed(0)},{ov.y.toFixed(0)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                        {ov.title}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                        {ov.detail}
+                      </div>
+                      {ov.confidence && (
+                        <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-500">
+                          证据等级 {ov.confidence.level} · {ov.confidence.basis}
+                          {ov.limitations?.length ? ` · 限制：${ov.limitations.join("；")}` : ""}
+                        </div>
+                      )}
+                    </button>
+                  </div>
                 );
               })
+            )}
+            {lastPreview?.command === "selective-fix" && lastPreview.diff_view && (
+              <div className="pt-2">
+                <DiffViewPanel view={lastPreview.diff_view} />
+              </div>
+            )}
+            {lastApply?.command === "selective-fix" && lastApply.diff_view && (
+              <div className="pt-2">
+                <DiffViewPanel view={lastApply.diff_view} />
+              </div>
             )}
           </div>
         </div>

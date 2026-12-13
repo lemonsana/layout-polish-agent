@@ -1862,6 +1862,10 @@ def _run_selective_board(
             ops = report.get("canvas_ops") or {}
             if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
                 canvas_ops_batches.append({"command": command, "finding_ids": batch_ids, "canvas_ops": ops})
+        elif dry_run:
+            preview_ops = report.get("canvas_ops") or {}
+            if isinstance(preview_ops, dict) and int(preview_ops.get("total_ops", 0) or 0) > 0:
+                batch_info["preview_canvas_ops"] = preview_ops
         applied_actions = report.get("applied") or report.get("placed") or []
         # Defense in depth: the optimizer must not touch anything outside the allowlist.
         for action in applied_actions:

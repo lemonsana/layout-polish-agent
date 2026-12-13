@@ -29,6 +29,53 @@ def _round_pts(pts: list[tuple[float, float]]) -> list[list[float]]:
     return [[round(float(x), 1), round(float(y), 1)] for x, y in pts]
 
 
+def _extract_finding_items(findings: Any) -> list[Any]:
+    if findings is None:
+        return []
+    if hasattr(findings, "findings"):
+        return list(findings.findings)
+    if isinstance(findings, dict) and isinstance(findings.get("findings"), list):
+        return list(findings["findings"])
+    if isinstance(findings, (list, tuple)):
+        return list(findings)
+    return []
+
+
+def _fval(item: Any, key: str, default: Any = None) -> Any:
+    return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
+
+
+def _match_overlay_finding(
+    full_base_id: str,
+    ov: dict[str, Any],
+    by_base: dict[str, list[Any]],
+    used_ids: set[str],
+) -> Any | None:
+    candidates = [
+        item for item in by_base.get(full_base_id, [])
+        if str(_fval(item, "finding_id", "") or "") not in used_ids
+    ]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        ox = ov.get("x")
+        oy = ov.get("y")
+
+        def _dist(item: Any) -> tuple[float, str]:
+            loc = _fval(item, "location") or {}
+            lx = loc.get("x_mil")
+            ly = loc.get("y_mil")
+            if ox is not None and oy is not None and lx is not None and ly is not None:
+                return ((float(lx) - float(ox)) ** 2 + (float(ly) - float(oy)) ** 2, str(_fval(item, "finding_id", "")))
+            return (1e18, str(_fval(item, "finding_id", "")))
+
+        chosen = min(candidates, key=_dist)
+    used_ids.add(str(_fval(chosen, "finding_id", "") or ""))
+    return chosen
+
+
 def _build_overlays(
     pcb: PcbModel,
     *,
@@ -37,9 +84,21 @@ def _build_overlays(
     decouple_audit: DecouplingAuditSummary | None = None,
     diff_audit: DiffPairAuditResult | None = None,
     ground_audit: GroundAuditSummary | None = None,
+    findings: Any = None,
 ) -> list[dict[str, Any]]:
+    from layout_polish.selective import M3_VIA_ISSUE_TYPES, M5_VIA_ISSUE_CODES, board_domain
+
     overlays: list[dict[str, Any]] = []
     comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
+    domain = board_domain(pcb)
+    finding_items = _extract_finding_items(findings)
+    findings_by_base: dict[str, list[Any]] = {}
+    for item in finding_items:
+        fid = str(_fval(item, "finding_id", "") or "")
+        if not fid:
+            continue
+        base = fid.split("#", 1)[0]
+        findings_by_base.setdefault(base, []).append(item)
 
     # M1: Silkscreen issues
     if silk_audit is not None:
@@ -78,6 +137,31 @@ def _build_overlays(
                     detail_parts.append(
                         f"字高 {row['fontSize_mil']} mil / 线宽 {row.get('strokeWidth_mil', '')} mil"
                     )
+                if kind == "PAD_OVERLAP":
+                    base_id = f"M1:PAD_OVERLAP:{des}:{row.get('pad', '')}"
+                elif kind == "SILK_OVERLAP":
+                    base_id = f"M1:SILK_OVERLAP:{des}:{other}"
+                else:
+                    base_id = f"M1:{kind}:{des}"
+                m1_fixable = kind != "UNDERSIZED_TEXT"
+                m1_ev: dict[str, Any] = {
+                    "kind": kind,
+                    "designator": des,
+                    "x_mil": rx,
+                    "y_mil": ry,
+                    "layer_id": row.get("layerId"),
+                    "source": "rules",
+                }
+                if row.get("pad") is not None:
+                    m1_ev["pad"] = row.get("pad")
+                if other:
+                    m1_ev["other_designator"] = other
+                if row.get("angle") is not None:
+                    m1_ev["angle"] = row.get("angle")
+                if row.get("fontSize_mil") is not None:
+                    m1_ev["fontSize_mil"] = row.get("fontSize_mil")
+                if row.get("strokeWidth_mil") is not None:
+                    m1_ev["strokeWidth_mil"] = row.get("strokeWidth_mil")
                 title = f"{des} {label}".strip() if des else label
                 overlays.append(
                     {
@@ -93,12 +177,25 @@ def _build_overlays(
                         "designator": des,
                         "related_designators": [name for name in (other, str(row.get("pad") or "").rpartition(".")[0]) if name],
                         "layer_id": row.get("layerId"),
+                        "_base_id": base_id,
+                        "_fixable": m1_fixable,
+                        "_fix_command": "silkscreen" if m1_fixable else None,
+                        "_unfixable_reason": "" if m1_fixable else "需全局字号归一化，会改动全部丝印，暂不支持单项修复",
+                        "_evidence": m1_ev,
                     }
                 )
 
     # M2: Right / Acute angles
     if angles:
         for idx, ang in enumerate(angles):
+            line_a, line_b = sorted(ang.line_ids)
+            net_class = getattr(ang, "net_class", "")
+            m2_alert_class = (
+                "B"
+                if ang.severity == "ACUTE" or net_class in ("differential", "high_speed", "power")
+                else "C"
+            )
+            m2_fixable = not ang.is_branch
             overlays.append(
                 {
                     "id": f"M2-{idx}",
@@ -114,13 +211,32 @@ def _build_overlays(
                     "y": round(ang.y, 2),
                     "net": ang.net_name,
                     "layer_id": ang.layer_id,
-                    "auto_chamferable": not ang.is_branch,
+                    "line_ids": [line_a, line_b],
+                    "auto_chamferable": m2_fixable,
+                    "_base_id": f"M2:{line_a}:{line_b}",
+                    "_fixable": m2_fixable,
+                    "_fix_command": "chamfer" if m2_fixable else None,
+                    "_unfixable_reason": "T/Y 分叉拐点不可安全倒角" if ang.is_branch else "",
+                    "_alert_class": m2_alert_class,
+                    "_evidence": {
+                        "kind": ang.severity,
+                        "net_name": ang.net_name,
+                        "angle_deg": round(float(ang.angle_deg), 2),
+                        "is_branch": bool(ang.is_branch),
+                        "net_class": net_class,
+                        "line_ids": [line_a, line_b],
+                        "layer_id": ang.layer_id,
+                        "x_mil": round(ang.x, 2),
+                        "y_mil": round(ang.y, 2),
+                        "source": "rules",
+                    },
                 }
             )
 
     # M3: Decoupling issues
     if decouple_audit is not None:
         for idx, iss in enumerate(decouple_audit.issues):
+            m3_fixable = iss.issue_type in M3_VIA_ISSUE_TYPES
             overlays.append(
                 {
                     "id": f"M3-{idx}",
@@ -140,6 +256,26 @@ def _build_overlays(
                     "net": iss.power_net,
                     "related_nets": [iss.gnd_net] if iss.gnd_net else [],
                     "layer_id": iss.layer_id,
+                    "_base_id": f"M3:{iss.ic_designator}:{iss.ic_pad_num}:{iss.issue_type}:{iss.nearest_cap or '-'}",
+                    "_fixable": m3_fixable,
+                    "_fix_command": "gnd-vias" if m3_fixable else None,
+                    "_unfixable_reason": "" if m3_fixable else "该类去耦问题无自动修复器，仅建议",
+                    "_constraint_type": getattr(iss, "constraint_type", "") or "",
+                    "_evidence": {
+                        "kind": iss.issue_type,
+                        "power_net": iss.power_net,
+                        "gnd_net": iss.gnd_net,
+                        "ic_designator": iss.ic_designator,
+                        "ic_pad_num": iss.ic_pad_num,
+                        "nearest_cap": iss.nearest_cap,
+                        "distance_mm": iss.distance_mm,
+                        "gnd_via_distance_mm": iss.gnd_via_distance_mm,
+                        "routing_path": list(iss.routing_path),
+                        "x_mil": round(iss.x_mil, 2) if iss.x_mil is not None else None,
+                        "y_mil": round(iss.y_mil, 2) if iss.y_mil is not None else None,
+                        "layer_id": iss.layer_id,
+                        "source": "rules",
+                    },
                 }
             )
 
@@ -169,6 +305,20 @@ def _build_overlays(
                             "related_nets": [pair.pos_net, pair.neg_net],
                             "layer_id": seg.layer_id,
                             "points": _round_pts(pts),
+                            "_base_id": None,
+                            "_fixable": False,
+                            "_fix_command": None,
+                            "_unfixable_reason": "失耦分叉无自动修复器，仅建议",
+                            "_evidence": {
+                                "kind": "DECOUPLED_SPLIT",
+                                "protocol": pair.protocol,
+                                "pos_net": pair.pos_net,
+                                "neg_net": pair.neg_net,
+                                "length_mm": round(float(seg.length_mm), 3),
+                                "max_spacing_mm": round(float(seg.max_spacing_mm), 3),
+                                "layer_id": seg.layer_id,
+                                "source": getattr(pair, "source", "rules") or "rules",
+                            },
                         }
                     )
             if pair.status != "OK":
@@ -179,6 +329,7 @@ def _build_overlays(
                         focus_x = round((tr.x1 + tr.x2) * 0.5, 2)
                         focus_y = round((tr.y1 + tr.y2) * 0.5, 2)
                         break
+                pair_source = getattr(pair, "source", "rules") or "rules"
                 overlays.append(
                     {
                         "id": f"M4-{idx}",
@@ -194,6 +345,26 @@ def _build_overlays(
                         "y": focus_y,
                         "net": pair.pos_net,
                         "related_nets": [pair.pos_net, pair.neg_net],
+                        "_base_id": f"M4:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
+                        "_fixable": False,
+                        "_fix_command": None,
+                        "_unfixable_reason": "差分对问题无自动修复器，仅建议",
+                        "_confidence_level": getattr(pair, "semantic_confidence_level", "") or "",
+                        "_confidence_basis": getattr(pair, "semantic_confidence_basis", "") or "",
+                        "_source": pair_source,
+                        "_evidence": {
+                            "kind": f"DIFF_{pair.status}",
+                            "protocol": pair.protocol,
+                            "pos_net": pair.pos_net,
+                            "neg_net": pair.neg_net,
+                            "pos_length_mm": pair.pos_length_mm,
+                            "neg_length_mm": pair.neg_length_mm,
+                            "skew_mm": pair.skew_mm,
+                            "threshold_mm": pair.skew_threshold_mm,
+                            "threshold_source": pair.skew_threshold_source,
+                            "semantic_source": pair_source,
+                            "source": pair_source,
+                        },
                     }
                 )
 
@@ -218,6 +389,22 @@ def _build_overlays(
                     "designator": pm.designator,
                     "related_nets": [net for net in (pm.vin_net, pm.vout_net) if net],
                     "layer_id": pm.layer_id,
+                    "_base_id": None,
+                    "_fixable": False,
+                    "_fix_command": None,
+                    "_unfixable_reason": "",
+                    "_evidence": {
+                        "kind": f"POWER_MODULE_{pm.module_type}",
+                        "designator": pm.designator,
+                        "model": pm.model,
+                        "module_type": pm.module_type,
+                        "vin_net": pm.vin_net,
+                        "vout_net": pm.vout_net,
+                        "ic_gnd_coverage_pct": pm.ic_gnd_coverage_pct,
+                        "reference_evidence": dict(getattr(pm, "reference_evidence", {}) or {}),
+                        "via_evidence": dict(getattr(pm, "via_evidence", {}) or {}),
+                        "source": "rules",
+                    },
                 }
             )
         for idx, sc in enumerate(ground_audit.split_crossings):
@@ -244,6 +431,24 @@ def _build_overlays(
                     "from_ground": sc.from_ground,
                     "to_ground": sc.to_ground,
                     "gap_mm": round(sc.gap_mm, 3),
+                    "_base_id": f"M5:{sc.kind}:{sc.net_name}:{sc.line_id}",
+                    "_fixable": False,
+                    "_fix_command": None,
+                    "_unfixable_reason": "跨分割走线无自动修复器，仅建议",
+                    "_evidence": {
+                        "kind": sc.kind,
+                        "line_id": sc.line_id,
+                        "net_name": sc.net_name,
+                        "layer_id": sc.layer_id,
+                        "ref_layer_id": sc.ref_layer_id,
+                        "signal_class": sc.signal_class,
+                        "from_ground": sc.from_ground,
+                        "to_ground": sc.to_ground,
+                        "gap_mm": round(sc.gap_mm, 3),
+                        "x_mil": round(sc.x_mil, 2),
+                        "y_mil": round(sc.y_mil, 2),
+                        "source": "rules",
+                    },
                 }
             )
         for idx, dm in enumerate(ground_audit.domain_mixing):
@@ -266,10 +471,31 @@ def _build_overlays(
                     "designator": dm.analog_item if dm.analog_kind == "COMPONENT" else dm.power_module,
                     "related_designators": [dm.power_module],
                     "net": dm.analog_item if dm.analog_kind == "TRACK" else "",
+                    "_base_id": f"M5:{dm.kind}:{dm.analog_item}:{dm.power_item}",
+                    "_fixable": False,
+                    "_fix_command": None,
+                    "_unfixable_reason": "域混排无自动修复器，仅建议",
+                    "_evidence": {
+                        "kind": dm.kind,
+                        "analog_item": dm.analog_item,
+                        "power_item": dm.power_item,
+                        "analog_kind": dm.analog_kind,
+                        "distance_mm": dm.distance_mm,
+                        "recommendation": dm.recommendation,
+                        "x_mil": round(dm.x_mil, 2),
+                        "y_mil": round(dm.y_mil, 2),
+                        "source": "rules",
+                    },
                 }
             )
         for idx, gi in enumerate(i for i in ground_audit.issues if i.finding_source != "summary_only"):
-            # Avoid duplicating split crossings already emitted above when they share coords/title
+            m5_fixable = gi.code in M5_VIA_ISSUE_CODES
+            anchor = gi.designator or gi.net_name or (f"L{gi.layer_id}" if gi.layer_id is not None else "")
+            m5_base = (
+                f"M5:{gi.code}:{anchor}"
+                + (f":{gi.constraint_id}" if gi.constraint_id else "")
+                + (f":{','.join(sorted(gi.related_caps))}" if gi.related_caps else "")
+            )
             overlays.append(
                 {
                     "id": f"M5-iss-{idx}",
@@ -284,32 +510,128 @@ def _build_overlays(
                     "designator": gi.designator,
                     "related_designators": gi.related_designators,
                     "layer_id": gi.layer_id,
+                    "_base_id": m5_base,
+                    "_fixable": m5_fixable,
+                    "_fix_command": "gnd-vias" if m5_fixable else None,
+                    "_unfixable_reason": "" if m5_fixable else "该类地回流问题无自动修复器，仅建议",
+                    "_alert_class": getattr(gi, "alert_class", "") or "",
+                    "_requires_human_review": getattr(gi, "requires_human_review", None),
+                    "_constraint_type": getattr(gi, "constraint_type", "") or "",
+                    "_evidence": {
+                        "kind": gi.code,
+                        "code": gi.code,
+                        "category": gi.category,
+                        "recommendation": gi.recommendation,
+                        "constraint_id": gi.constraint_id,
+                        "datasheet_ref": gi.datasheet_ref,
+                        "half": gi.half,
+                        "related_caps": list(gi.related_caps),
+                        "related_designators": list(gi.related_designators),
+                        "x_mil": round(gi.x_mil, 2) if gi.x_mil is not None else None,
+                        "y_mil": round(gi.y_mil, 2) if gi.y_mil is not None else None,
+                        "layer_id": gi.layer_id,
+                        "source": "rules",
+                    },
                 }
             )
 
+    # First resolve deterministic finding_ids for overlays (matching collect_findings / finalize_finding_ids).
+    used_fids: set[str] = set()
+    unmatched_by_base: dict[str, list[dict[str, Any]]] = {}
     for ov in overlays:
+        base_id = ov.pop("_base_id", None)
+        ev_raw = ov.pop("_evidence", None) or {}
+        fixable_flag = bool(ov.pop("_fixable", False))
+        fix_cmd = ov.pop("_fix_command", None)
+        unfix_reason = str(ov.pop("_unfixable_reason", "") or "")
+        preset_alert_class = str(ov.pop("_alert_class", "") or "")
+        preset_conf_level = str(ov.pop("_confidence_level", "") or "")
+        preset_conf_basis = str(ov.pop("_confidence_basis", "") or "")
+        preset_source = str(ov.pop("_source", "") or ev_raw.get("source") or "rules")
+        preset_hr = ov.pop("_requires_human_review", None)
+        constraint_type = str(ov.pop("_constraint_type", "") or "")
+
         kind = str(ov.get("kind") or "")
         rule = {
             "ACUTE": "ACUTE_ANGLE", "RIGHT_ANGLE": "RIGHT_ANGLE",
             "DIFF_WARN": "SKEW_OR_COUPLING", "DIFF_UNROUTED": "UNROUTED",
         }.get(kind, kind)
-        sem = semantic_fields(
-            str(ov.get("module") or ""), rule,
-            severity=str(ov.get("severity") or ""),
-            evidence={"kind": kind, "detail": ov.get("detail", ""), "source": "rules"},
-            location={"x_mil": ov.get("x"), "y_mil": ov.get("y"),
-                      "layer_id": ov.get("layer_id"), "net_name": ov.get("net", ""),
-                      "designator": ov.get("designator", "")},
+        ev_merged = {"kind": kind, "detail": ov.get("detail", ""), **ev_raw}
+        loc = {
+            "x_mil": ov.get("x"),
+            "y_mil": ov.get("y"),
+            "layer_id": ov.get("layer_id"),
+            "net_name": ov.get("net", ""),
+            "designator": ov.get("designator", ""),
+        }
+        matched = (
+            _match_overlay_finding(f"{domain}|{base_id}", ov, findings_by_base, used_fids)
+            if base_id and findings_by_base
+            else None
         )
-        ov.update({
-            "alert_class": sem["alert_class"], "confidence": sem["confidence"],
-            "evidence": sem["evidence"], "location": sem["location"],
-            "limitations": sem["limitations"],
-            "requires_human_review": sem["requires_human_review"],
-            "fixable": bool(ov.get("auto_chamferable")) and sem["alert_class"] != "D",
-        })
-        if ov.get("severity") != "INFO":
-            ov["severity"] = sem["severity"]
+        if matched is not None:
+            m_ev = dict(_fval(matched, "evidence") or {})
+            m_loc = dict(_fval(matched, "location") or {})
+            m_fixable = bool(_fval(matched, "fixable", fixable_flag))
+            ov.update({
+                "finding_id": str(_fval(matched, "finding_id")),
+                "alert_class": str(_fval(matched, "alert_class")),
+                "confidence": dict(_fval(matched, "confidence") or {}),
+                "evidence": {**ev_merged, **m_ev},
+                "location": {**loc, **m_loc},
+                "limitations": list(_fval(matched, "limitations") or []),
+                "requires_human_review": bool(_fval(matched, "requires_human_review")),
+                "fixable": m_fixable,
+                "fix_command": _fval(matched, "fix_command") if m_fixable else None,
+                "unfixable_reason": str(_fval(matched, "unfixable_reason") or ("" if m_fixable else unfix_reason)),
+            })
+            if ov.get("severity") != "INFO":
+                ov["severity"] = str(_fval(matched, "severity") or ov.get("severity"))
+        else:
+            sem = semantic_fields(
+                str(ov.get("module") or ""),
+                rule,
+                severity=str(ov.get("severity") or ""),
+                evidence=ev_merged,
+                location=loc,
+                alert_class=preset_alert_class,
+                confidence_level=preset_conf_level,
+                confidence_basis=preset_conf_basis,
+                source=preset_source,
+                requires_human_review=preset_hr,
+                constraint_type=constraint_type,
+            )
+            eff_fixable = fixable_flag and sem["alert_class"] != "D"
+            if sem["alert_class"] == "D" and fixable_flag and not unfix_reason:
+                unfix_reason = "D 类信息不足，不可自动修复"
+            full_base = f"{domain}|{base_id}" if base_id else None
+            ov.update({
+                "finding_id": full_base,
+                "alert_class": sem["alert_class"],
+                "confidence": sem["confidence"],
+                "evidence": sem["evidence"],
+                "location": sem["location"],
+                "limitations": sem["limitations"],
+                "requires_human_review": sem["requires_human_review"],
+                "fixable": eff_fixable,
+                "fix_command": fix_cmd if eff_fixable else None,
+                "unfixable_reason": "" if eff_fixable else unfix_reason,
+            })
+            if ov.get("severity") != "INFO":
+                ov["severity"] = sem["severity"]
+            if full_base is not None:
+                unmatched_by_base.setdefault(full_base, []).append(ov)
+
+    for full_base, group in unmatched_by_base.items():
+        if len(group) <= 1:
+            continue
+        ordered = sorted(
+            group,
+            key=lambda item: (str(item.get("detail") or ""), float(item.get("x") or 0.0), float(item.get("y") or 0.0)),
+        )
+        for idx, item in enumerate(ordered):
+            if idx > 0:
+                item["finding_id"] = f"{full_base}#{idx + 1}"
     return overlays
 
 
@@ -321,6 +643,7 @@ def serialize_pcb_geometry(
     decouple_audit: DecouplingAuditSummary | None = None,
     diff_audit: DiffPairAuditResult | None = None,
     ground_audit: GroundAuditSummary | None = None,
+    findings: Any = None,
 ) -> dict[str, Any]:
     """Serialize `PcbModel` and M1-M5 diagnostic overlays into `studio-geometry-v1` JSON."""
     vx, vy, vw, vh = _compute_view_box(pcb)
@@ -509,6 +832,7 @@ def serialize_pcb_geometry(
         decouple_audit=decouple_audit,
         diff_audit=diff_audit,
         ground_audit=ground_audit,
+        findings=findings,
     )
 
     diff_nets: dict[str, str] = {}

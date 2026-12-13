@@ -1,6 +1,7 @@
 import type {
   ApplyResponse,
   AssemblyExportResponse,
+  DiffView,
   EgressManifest,
   FocusDiagnosis,
   GeometryBundleResponse,
@@ -253,6 +254,13 @@ class StudioApiClient {
     execution_token?: string | null;
   }): Promise<ApplyResponse> {
     return this.postWithEgress("/api/studio/apply", payload as Record<string, unknown>);
+  }
+
+  async diffAction(payload: Record<string, unknown>): Promise<{ ok: boolean; diff_view: DiffView }> {
+    return this.request("/api/studio/diff", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   async runAdvise(payload: {

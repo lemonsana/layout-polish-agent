@@ -2,7 +2,7 @@ export type ThemeMode = "dark" | "light";
 export type ViewportMode = "inspect" | "split" | "side-by-side" | "onion";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
 export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "t7" | "report";
-export type OptCommand = "silkscreen" | "pin-labels" | "chamfer" | "gnd-vias";
+export type OptCommand = "silkscreen" | "pin-labels" | "chamfer" | "gnd-vias" | "selective-fix";
 
 export interface ProjectEntry {
   name: string;
@@ -174,6 +174,47 @@ export interface OverlayItem {
   limitations?: string[];
   requires_human_review?: boolean;
   fixable?: boolean;
+  finding_id?: string | null;
+  fix_command?: string | null;
+  unfixable_reason?: string;
+  related_designators?: string[];
+  line_ids?: [string, string];
+}
+
+export interface FindingItem {
+  finding_id: string;
+  module: string;
+  rule: string;
+  target_ids: string[];
+  title: string;
+  detail: string;
+  severity: string;
+  fixable: boolean;
+  unfixable_reason: string;
+  fix_command: string | null;
+  alert_class: "A" | "B" | "C" | "D";
+  confidence: { level: string; basis: string; source: string };
+  evidence: Record<string, unknown>;
+  location: Record<string, unknown>;
+  limitations: string[];
+  requires_human_review: boolean;
+  legacy_finding_id?: string;
+}
+
+export interface FindingCollectionResponse {
+  pcb_title: string;
+  pcb_path: string;
+  fingerprint: string;
+  total: number;
+  fixable_total: number;
+  alert_counts: Record<string, number>;
+  findings: FindingItem[];
+}
+
+export interface SelectiveBatchItem {
+  command: string;
+  finding_ids: string[];
+  canvas_ops: Record<string, unknown>;
 }
 
 export interface StudioGeometry {
@@ -310,6 +351,7 @@ export interface GeometryBundleResponse {
   pcb_titles: string[];
   geometry: StudioGeometry;
   audit: BoardAudit;
+  findings?: FindingCollectionResponse;
   schematic_stats: Record<string, unknown> | null;
   snapshots: SnapshotItem[];
   compare_geometry: StudioGeometry | null;
@@ -391,6 +433,9 @@ export interface PreviewResponse {
   /** Provenance diff view: exactly the ops this preview generated.
    * Rendered from the repair log, never inferred from two board states. */
   diff_view?: DiffView;
+  board?: Record<string, unknown>;
+  findings?: FindingCollectionResponse;
+  canvas_ops_batches?: SelectiveBatchItem[];
   has_changes?: boolean;
   elapsed_ms: number;
   notices: string[];
@@ -543,6 +588,8 @@ export interface ApplyResponse {
   summary: Record<string, unknown>;
   /** Provenance diff view for what this apply actually wrote back. */
   diff_view?: DiffView;
+  board?: Record<string, unknown>;
+  findings?: FindingCollectionResponse;
   geometry: StudioGeometry;
   audit: BoardAudit;
   snapshots: SnapshotItem[];

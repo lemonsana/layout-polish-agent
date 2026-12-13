@@ -313,6 +313,11 @@ def collect_findings(
     user_constraints: Any = None,
     resolution_log: Any = None,
     include_m6: bool = False,
+    silk_audit: Any = None,
+    angles: Any = None,
+    decouple_audit: Any = None,
+    diff_audit: Any = None,
+    ground_audit: Any = None,
 ) -> FindingCollection:
     """Run the existing M1-M5 checkers and map every result to a Finding.
 
@@ -387,7 +392,7 @@ def collect_findings(
         findings.append(finding)
 
     # --- M1: silkscreen audit (dicts, no dataclass) ---
-    silk_report = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
+    silk_report = silk_audit if silk_audit is not None else audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
     for hit in silk_report.pad_overlaps:
         des = str(hit["designator"])
         pose = _silk_pose(pcb, des)
@@ -448,7 +453,8 @@ def collect_findings(
 
     # --- M2: right/acute angles ---
     track_by_id = {t.line_id: t for t in pcb.tracks}
-    for issue in check_right_angles(pcb):
+    angle_list = angles if angles is not None else check_right_angles(pcb)
+    for issue in angle_list:
         a, b = sorted(issue.line_ids)
         fid = f"M2:{a}:{b}"
         seg_a, seg_b = track_by_id.get(a), track_by_id.get(b)
@@ -477,7 +483,7 @@ def collect_findings(
         ))
 
     # --- M3: decoupling ---
-    decouple = audit_decoupling(
+    decouple = decouple_audit if decouple_audit is not None else audit_decoupling(
         pcb,
         max_dist_mm=max_decouple_mm,
         max_gnd_via_dist_mm=max_gnd_via_mm,
@@ -515,7 +521,7 @@ def collect_findings(
         ))
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
-    diff_audit = audit_diff_pairs(
+    diff_audit = diff_audit if diff_audit is not None else audit_diff_pairs(
         pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout,
         multilayer_config=multilayer_config, role_table=board_role_table,
     )
@@ -579,7 +585,7 @@ def collect_findings(
         ))
 
     # --- M5: ground system ---
-    ground = check_ground_system(
+    ground = ground_audit if ground_audit is not None else check_ground_system(
         pcb,
         schematic,
         diff_pair_nets=diff_nets,

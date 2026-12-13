@@ -80,7 +80,12 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
-from layout_polish.diff_view import build_diff_view_from_payload, build_ops_diff_view
+from layout_polish.diff_view import (
+    build_diff_view_from_payload,
+    build_ops_diff_view,
+    build_selective_diff_view_from_board,
+)
+from layout_polish.selective import collect_findings
 from layout_polish.parser.epcb2_writer import (
     ACTIVE_SESSION_WARNING,
     REBUILD_POUR_WARNING,
@@ -1261,6 +1266,9 @@ class BridgeBackend:
             # generates filtered canvas_ops batches (never touches disk);
             # the JS side applies each batch through the existing Live
             # Canvas transaction and confirms via apply-report/reconcile.
+            opts.setdefault("egress_confirmation_ids", confirm_ids)
+            opts.setdefault("egress_entrypoint", "bridge")
+            opts.setdefault("consent_store", self.consent_store)
             if live_snap is not None:
                 return services.run_selective_fix(  # type: ignore[arg-type]
                     target_project, lceda_bin=bin_, dry_run=True, live=True, **opts
@@ -1878,7 +1886,18 @@ class BridgeBackend:
         # schematic misresolves chips on multi-board projects (Lin Hai
         # main-board connector U4 as an ME6210 LDO). Falls back to merged
         # when the board does not pair; single-board projects unchanged.
-        snap = services._audit_single_snapshot(pcb, services._board_schematic(proj, pcb), endpoint=endpoint)
+        board_sch = services._board_schematic(proj, pcb)
+        snap = services._audit_single_snapshot(pcb, board_sch, endpoint=endpoint)
+        finding_col = collect_findings(
+            pcb,
+            board_sch,
+            endpoint=endpoint,
+            silk_audit=snap.silk,
+            angles=snap.angles,
+            decouple_audit=snap.decouple,
+            diff_audit=snap.diff_audit,
+            ground_audit=snap.ground,
+        )
         geom = serialize_pcb_geometry(
             pcb,
             silk_audit=snap.silk,
@@ -1886,6 +1905,7 @@ class BridgeBackend:
             decouple_audit=snap.decouple,
             diff_audit=snap.diff_audit,
             ground_audit=snap.ground,
+            findings=finding_col,
         )
         audit_dict = self._studio_board_audit_dict(snap)
 
@@ -1915,6 +1935,7 @@ class BridgeBackend:
             "pcb_titles": [p.title for p in proj.pcbs],
             "geometry": geom,
             "audit": audit_dict,
+            "findings": finding_col.to_dict(),
             "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
             "snapshots": snapshots,
             "compare_geometry": compare_geom,
@@ -1957,22 +1978,118 @@ class BridgeBackend:
             self.recent_paths.insert(0, proj_dir)
         return {"ok": True, **imported}
 
+    @staticmethod
+    def _normalize_studio_opts(
+        command: str,
+        payload: dict[str, Any],
+        pcb_index: int | None,
+    ) -> dict[str, Any]:
+        raw_opts = dict(payload.get("options") or {})
+        if pcb_index is not None:
+            raw_opts.setdefault("pcb_index", pcb_index)
+        if payload.get("egress_confirmation_ids"):
+            raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
+        if command == "selective-fix":
+            for key in (
+                "finding_ids",
+                "select_all_fixable",
+                "skip_ids",
+                "allow_unvalidated_write",
+                "keep_partial_success",
+                "request_id",
+            ):
+                if key in payload and payload[key] is not None and key not in raw_opts:
+                    raw_opts[key] = payload[key]
+        return raw_opts
+
+    @staticmethod
+    def _collect_selective_batches(board_res: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        live_batches = board_res.get("canvas_ops_batches") or []
+        batches: list[dict[str, Any]] = [
+            dict(b) for b in live_batches
+            if isinstance(b, dict) and isinstance(b.get("canvas_ops"), dict)
+        ]
+        if not batches:
+            for b in board_res.get("batches") or []:
+                if isinstance(b, dict) and isinstance(b.get("preview_canvas_ops"), dict):
+                    batches.append({
+                        "command": b.get("command") or "",
+                        "finding_ids": list(b.get("finding_ids") or []),
+                        "canvas_ops": b["preview_canvas_ops"],
+                    })
+        if len(batches) == 1:
+            return batches, batches[0]["canvas_ops"]
+        merged: dict[str, Any] = {
+            "command": "selective-fix",
+            "modify_attributes": [],
+            "create_strings": [],
+            "modify_lines": [],
+            "create_lines": [],
+            "create_vias": [],
+            "total_ops": 0,
+        }
+        for batch in batches:
+            ops = batch.get("canvas_ops") or {}
+            for key in ("modify_attributes", "create_strings", "modify_lines", "create_lines", "create_vias"):
+                if isinstance(ops.get(key), list):
+                    merged[key].extend(ops[key])
+            merged["total_ops"] += int(ops.get("total_ops") or 0)
+            if not merged.get("pcb_uuid") and ops.get("pcb_uuid"):
+                merged["pcb_uuid"] = ops["pcb_uuid"]
+        return batches, merged
+
+    @staticmethod
+    def _apply_selective_preview_geometry(
+        before_geom: dict[str, Any],
+        batches: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not batches:
+            return apply_canvas_ops_to_geometry(before_geom, {})
+        if len(batches) == 1:
+            return apply_canvas_ops_to_geometry(before_geom, batches[0].get("canvas_ops") or {})
+        cur_geom = before_geom
+        moved_designators: list[Any] = []
+        added_strings: list[Any] = []
+        modified_tracks: list[Any] = []
+        added_tracks: list[Any] = []
+        added_vias: list[Any] = []
+        for batch in batches:
+            cur_geom, step_diff = apply_canvas_ops_to_geometry(cur_geom, batch.get("canvas_ops") or {})
+            moved_designators.extend(step_diff.get("moved_designators") or [])
+            added_strings.extend(step_diff.get("added_strings") or [])
+            modified_tracks.extend(step_diff.get("modified_tracks") or [])
+            added_tracks.extend(step_diff.get("added_tracks") or [])
+            added_vias.extend(step_diff.get("added_vias") or [])
+        diff_meta = {
+            "moved_designators": moved_designators,
+            "added_strings": added_strings,
+            "modified_tracks": modified_tracks,
+            "added_tracks": added_tracks,
+            "added_vias": added_vias,
+            "summary": {
+                "moved_count": len(moved_designators),
+                "added_strings_count": len(added_strings),
+                "modified_tracks_count": len(modified_tracks),
+                "added_tracks_count": len(added_tracks),
+                "added_vias_count": len(added_vias),
+            },
+        }
+        return cur_geom, diff_meta
+
     def studio_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command") or "").strip().lower()
-        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
-            raise ValueError(f"Studio 预演仅支持 silkscreen / pin-labels / chamfer / gnd-vias，收到：{command}")
+        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix"):
+            raise ValueError(
+                f"Studio 预演仅支持 silkscreen / pin-labels / chamfer / gnd-vias / selective-fix，收到：{command}"
+            )
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择或导入工程")
 
         pcb_index_raw = payload.get("pcb_index")
         pcb_index = int(pcb_index_raw) if pcb_index_raw is not None else None
-        raw_opts = dict(payload.get("options") or {})
-        if pcb_index is not None:
-            raw_opts.setdefault("pcb_index", pcb_index)
+        raw_opts = self._normalize_studio_opts(command, payload, pcb_index)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
-        if payload.get("egress_confirmation_ids"):
-            raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
         notices: list[str] = []
 
         t0 = time.perf_counter()
@@ -1986,11 +2103,12 @@ class BridgeBackend:
         )
         if isinstance(res, dict) and res.get("egress_confirmation_required"):
             return {**res, "project": resolved, "result": res, "notices": notices}
+        if isinstance(res, dict) and res.get("ok") is False:
+            return {**res, "command": command, "project": resolved, "result": res, "notices": notices}
         boards = res.get("boards") or []
         if not boards:
             raise ValueError("未获取到板卡优化结果")
         board_res = boards[0]
-        canvas_ops = board_res.get("canvas_ops") or {}
 
         # D-S2-03: a live preview runs through execute() directly and
         # used to bypass _respond's stamping, so canvas_ops.pcb_uuid came
@@ -2005,7 +2123,27 @@ class BridgeBackend:
 
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
         before_geom = geom_bundle["geometry"]
-        after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
+        findings_list = (geom_bundle.get("findings") or {}).get("findings") or []
+
+        if command == "selective-fix":
+            batches, canvas_ops = self._collect_selective_batches(board_res)
+            after_geom, diff_meta = self._apply_selective_preview_geometry(before_geom, batches)
+            diff_view = build_selective_diff_view_from_board(
+                board_res, findings_list, source_label="selective-preview",
+            )
+            summary: dict[str, Any] = {
+                "selected_count": len(board_res.get("selected") or []),
+                "skipped_count": len(board_res.get("skipped") or []),
+                "batches_count": len(board_res.get("batches") or []),
+                "total_ops": int(canvas_ops.get("total_ops") or 0),
+                "results": list(board_res.get("results") or []),
+            }
+        else:
+            batches = []
+            canvas_ops = board_res.get("canvas_ops") or {}
+            after_geom, diff_meta = apply_canvas_ops_to_geometry(before_geom, canvas_ops)
+            diff_view = build_ops_diff_view(canvas_ops, command=command, mode="preview")
+            summary = board_res.get("summary") or {}
 
         resp: dict[str, Any] = {
             "ok": True,
@@ -2013,20 +2151,24 @@ class BridgeBackend:
             "project": resolved,
             "pcb_index": geom_bundle["pcb_index"],
             "result": res,
-            "summary": board_res.get("summary") or {},
+            "summary": summary,
             "canvas_ops": canvas_ops,
             "before_geometry": before_geom,
             "after_geometry": after_geom,
             "diff_meta": diff_meta,
             # Provenance diff view: renders exactly the ops this preview
-            # generated (before -> after, grouped by op type). No second
-            # board state is read and nothing is inferred; see diff_view.
-            "diff_view": build_ops_diff_view(canvas_ops, command=command, mode="preview"),
+            # generated (before -> after, grouped by op type or finding).
+            # No second board state is read and nothing is inferred.
+            "diff_view": diff_view,
             "execution_token": res.get("execution_token"),
             "ops_hash": res.get("ops_hash"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
             "notices": notices,
         }
+        if command == "selective-fix":
+            resp["board"] = board_res
+            resp["findings"] = geom_bundle.get("findings")
+            resp["canvas_ops_batches"] = batches
         if live_snap is not None:
             resp["live_snapshot_id"] = live_snap.snapshot_id
             resp["live_snapshot"] = live_snap.to_public_dict()
@@ -2034,8 +2176,10 @@ class BridgeBackend:
 
     def studio_apply(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command") or "").strip().lower()
-        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias"):
-            raise ValueError(f"Studio 写回仅支持 silkscreen / pin-labels / chamfer / gnd-vias，收到：{command}")
+        if command not in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix"):
+            raise ValueError(
+                f"Studio 写回仅支持 silkscreen / pin-labels / chamfer / gnd-vias / selective-fix，收到：{command}"
+            )
         resolved = self.resolve_project(payload.get("project"), None)
         if not resolved:
             raise ValueError("请先选择或导入工程")
@@ -2045,22 +2189,23 @@ class BridgeBackend:
 
         pcb_index_raw = payload.get("pcb_index")
         pcb_index = int(pcb_index_raw) if pcb_index_raw is not None else None
-        raw_opts = dict(payload.get("options") or {})
-        if pcb_index is not None:
-            raw_opts.setdefault("pcb_index", pcb_index)
+        raw_opts = self._normalize_studio_opts(command, payload, pcb_index)
         model_id = str(payload.get("model") or RULES_MODEL_ID)
-        if payload.get("egress_confirmation_ids"):
-            raw_opts.setdefault("egress_confirmation_ids", payload["egress_confirmation_ids"])
         notices: list[str] = []
         token = payload.get("execution_token") or raw_opts.get("execution_token")
         if not token:
             return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_MISSING",
                     "error": "未改盘：Studio 写回必须携带预演签发的 execution_token，请先预演确认。",
                     "command": command, "project": resolved}
+        from layout_polish.execution_token import ops_hash as _ops_hash
+        from layout_polish.execution_token import token_nonce as _nonce
+        from layout_polish.execution_token import verify_token as _verify_token
+        if _nonce(str(token)) in self._used_token_nonces:
+            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
+                    "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演。",
+                    "command": command, "project": resolved}
         # Recompute the preview on current state and compare ops hash with
         # the approved token before any write (P0-1).
-        from layout_polish.execution_token import ops_hash as _ops_hash
-        from layout_polish.execution_token import verify_token as _verify_token
         preview_res = self.execute(command, resolved, dict(raw_opts),
                                    dry_run=True, model_id=model_id, notices=[])
         if isinstance(preview_res, dict) and preview_res.get("egress_confirmation_required"):
@@ -2072,11 +2217,10 @@ class BridgeBackend:
             return {"ok": False, "error_code": code_tok,
                     "error": f"未改盘：批准的预演与当前重算不一致（{code_tok}），请重新预演。",
                     "command": command, "project": resolved}
-        from layout_polish.execution_token import token_nonce as _nonce
-        if _nonce(str(token)) in self._used_token_nonces:
-            return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
-                    "error": "未改盘：执行令牌已使用过（重放拒绝），请重新预演。",
-                    "command": command, "project": resolved}
+        before_findings: list[dict[str, Any]] = []
+        if command == "selective-fix":
+            pre_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+            before_findings = list((pre_bundle.get("findings") or {}).get("findings") or [])
         raw_opts["execution_token"] = str(token)
         raw_opts["require_execution_token"] = True
 
@@ -2089,9 +2233,15 @@ class BridgeBackend:
             model_id=model_id,
             notices=notices,
         )
-        if res.get("ok") is False:
-            return {**res, "command": command, "project": resolved}
         boards_check = res.get("boards") or []
+        if res.get("ok") is False:
+            out_err: dict[str, Any] = {**res, "command": command, "project": resolved}
+            if command == "selective-fix" and boards_check and isinstance(boards_check[0], dict):
+                out_err["board"] = boards_check[0]
+                out_err["diff_view"] = build_selective_diff_view_from_board(
+                    boards_check[0], before_findings, source_label="selective-apply",
+                )
+            return out_err
         blocked_board = next(
             (
                 b for b in boards_check
@@ -2121,27 +2271,44 @@ class BridgeBackend:
         boards = res.get("boards") or []
         board_res = boards[0] if boards else {}
         geom_bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
-        # Provenance diff view for what this apply actually wrote back.
-        # Disk apply returns the same canvas_ops shape as preview; an
-        # empty payload renders an empty view with its coverage intact.
-        apply_ops = board_res.get("canvas_ops") or {}
-        diff_view = build_ops_diff_view(apply_ops, command=command, mode="applied")
+        if command == "selective-fix":
+            diff_view = build_selective_diff_view_from_board(
+                board_res, before_findings, source_label="selective-apply",
+            )
+            summary: dict[str, Any] = {
+                "selected_count": len(board_res.get("selected") or []),
+                "skipped_count": len(board_res.get("skipped") or []),
+                "batches_count": len(board_res.get("batches") or []),
+                "results": list(board_res.get("results") or []),
+                "transaction": res.get("transaction"),
+            }
+        else:
+            # Provenance diff view for what this apply actually wrote back.
+            # Disk apply returns the same canvas_ops shape as preview; an
+            # empty payload renders an empty view with its coverage intact.
+            apply_ops = board_res.get("canvas_ops") or {}
+            diff_view = build_ops_diff_view(apply_ops, command=command, mode="applied")
+            summary = board_res.get("summary") or {}
 
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "command": command,
             "project": resolved,
             "pcb_index": geom_bundle["pcb_index"],
             "result": res,
-            "summary": board_res.get("summary") or {},
+            "summary": summary,
             "diff_view": diff_view,
             "geometry": geom_bundle["geometry"],
             "audit": geom_bundle["audit"],
+            "findings": geom_bundle.get("findings"),
             "snapshots": geom_bundle["snapshots"],
             "warnings": res.get("writeback_warnings") or [],
             "notices": notices,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
         }
+        if command == "selective-fix":
+            out["board"] = board_res
+        return out
 
     def studio_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Provenance diff view for records the caller already holds.
