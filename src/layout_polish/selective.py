@@ -318,6 +318,7 @@ def collect_findings(
     decouple_audit: Any = None,
     diff_audit: Any = None,
     ground_audit: Any = None,
+    _audit_context_out: dict[str, Any] | None = None,
 ) -> FindingCollection:
     """Run the existing M1-M5 checkers and map every result to a Finding.
 
@@ -796,6 +797,8 @@ def collect_findings(
             location={"pcb_title": pcb.title},
             requires_human_review=True,
         ))
+    topo_obj: Any = None
+    stitch_obj: Any = None
     if include_m6 and board_role_table is not None and board_dispatch is not None:
         from layout_polish.checkers.aggregator import project_m6_findings
         from layout_polish.checkers.cross_layer import build_cross_layer_topology
@@ -803,13 +806,13 @@ def collect_findings(
 
         declared = board_role_table.declared_layer_count or 0
         if board_dispatch.route == "multilayer" or declared >= 4:
-            topo = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
-            stitch = assess_layer_change_stitching(pcb, topo, role_table=board_role_table, config=board_mcfg)
+            topo_obj = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+            stitch_obj = assess_layer_change_stitching(pcb, topo_obj, role_table=board_role_table, config=board_mcfg)
             rrs = [m.return_risk for m in ground.power_modules if m.return_risk]
             findings.extend(
                 project_m6_findings(
                     role_table=board_role_table,
-                    stitching_report=stitch,
+                    stitching_report=stitch_obj,
                     return_risks=rrs,
                     pcb=pcb,
                     domain=domain,
@@ -817,6 +820,20 @@ def collect_findings(
             )
         elif board_role_table.role_disagreements:
             findings.extend(project_m6_findings(role_table=board_role_table, pcb=pcb, domain=domain))
+    if _audit_context_out is not None:
+        _audit_context_out.update({
+            "silk_audit": silk_report,
+            "angles": angle_list,
+            "decouple_audit": decouple,
+            "diff_audit": diff_audit,
+            "ground_audit": ground,
+            "role_table": board_role_table,
+            "multilayer_config": board_mcfg,
+            "dispatch": board_dispatch,
+            "topology": topo_obj,
+            "stitching_report": stitch_obj,
+            "constraint_sheets": eff_sheets,
+        })
     return FindingCollection(
         findings=finalize_finding_ids(findings),
         pcb_title=pcb.title,

@@ -81,6 +81,9 @@ from layout_polish.agent.llm_client import (
 from layout_polish.agent.recommender import generate_focused_advice
 from layout_polish.agent.summarize import help_text, summarize
 from layout_polish.bridge.lceda_cli import detect_open_eda_sessions
+from layout_polish.checkers.aggregator import aggregate_findings
+from layout_polish.checkers.cross_layer import build_cross_layer_topology
+from layout_polish.checkers.stitching import assess_layer_change_stitching
 from layout_polish.diff_view import (
     build_diff_view_from_payload,
     build_ops_diff_view,
@@ -1997,7 +2000,7 @@ class BridgeBackend:
         )
 
     # ---- Studio Phase 1 endpoints --------------------------------------
-    def _studio_board_audit_dict(self, snap: Any) -> dict[str, Any]:
+    def _studio_board_audit_dict(self, snap: Any, *, m6_summary: dict[str, Any] | None = None) -> dict[str, Any]:
         pcb = snap.pcb
         board_summary = {
             "pcb_title": pcb.title,
@@ -2022,8 +2025,55 @@ class BridgeBackend:
             "M4_diff_pair_audit": snap.diff_audit.to_dict(),
             "M5_ground_system": snap.ground.to_dict(),
         }
+        if m6_summary is not None:
+            board_summary["M6_multilayer"] = m6_summary
         board_summary["recommendations"] = services.build_board_recommendations(board_summary)
         return board_summary
+
+    def _build_studio_cross_module(
+        self,
+        pcb: Any,
+        snap: Any,
+        board_sch: Any,
+        finding_col: Any,
+        ctx_out: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+        role_tbl = ctx_out.get("role_table")
+        mcfg = ctx_out.get("multilayer_config")
+        dispatch = ctx_out.get("dispatch")
+        topo = ctx_out.get("topology")
+        stitch = ctx_out.get("stitching_report")
+        if topo is None and role_tbl is not None and pcb.vias and snap.diff_audit.pairs:
+            topo = build_cross_layer_topology(pcb, role_table=role_tbl, config=mcfg)
+            stitch = assess_layer_change_stitching(pcb, topo, role_table=role_tbl, config=mcfg)
+        m6_summary: dict[str, Any] | None = None
+        if role_tbl is not None and dispatch is not None:
+            declared = role_tbl.declared_layer_count or 0
+            if dispatch.route == "multilayer" or declared >= 4:
+                rrs = [m.return_risk for m in snap.ground.power_modules if m.return_risk]
+                m6_summary = services._build_m6_multilayer_summary(
+                    pcb, mcfg=mcfg, role_table=role_tbl, dispatch=dispatch,
+                    return_risks=rrs, topo=topo, stitch=stitch,
+                )
+        agg = aggregate_findings(
+            finding_col.findings,
+            pcb=pcb,
+            role_table=role_tbl,
+            topology=topo,
+            stitching_report=stitch,
+            diff_audit=snap.diff_audit,
+            decouple_audit=snap.decouple,
+            ground_audit=snap.ground,
+            schematic=board_sch,
+            constraint_sheets=ctx_out.get("constraint_sheets"),
+        )
+        agg_dict = agg.to_dict()
+        findings_dict = finding_col.to_dict()
+        for fd in findings_dict["findings"]:
+            rel = agg.related_by_finding.get(fd["finding_id"])
+            if rel:
+                fd["related_finding_ids"] = list(rel)
+        return findings_dict, agg_dict, m6_summary
 
     def _studio_example_geometry(self, slug: str) -> dict[str, Any]:
         """Load a downloaded KiCad example onto the Studio canvas (read-only)."""
@@ -2033,15 +2083,21 @@ class BridgeBackend:
         activation = example_activation(slug, cache_dir=self.examples_cache_dir)
         pcb, parse_report = parse_kicad_pcb_file(activation["design_file"])
         snap = services._audit_single_snapshot(pcb, None, endpoint=None)
+        ctx_out: dict[str, Any] = {}
         finding_col = collect_findings(
             pcb,
             None,
             endpoint=None,
+            include_m6=True,
             silk_audit=snap.silk,
             angles=snap.angles,
             decouple_audit=snap.decouple,
             diff_audit=snap.diff_audit,
             ground_audit=snap.ground,
+            _audit_context_out=ctx_out,
+        )
+        findings_dict, agg_dict, m6_summary = self._build_studio_cross_module(
+            pcb, snap, None, finding_col, ctx_out,
         )
         geom = serialize_pcb_geometry(
             pcb,
@@ -2060,8 +2116,9 @@ class BridgeBackend:
             "pcb_index": 0,
             "pcb_titles": [pcb.title],
             "geometry": geom,
-            "audit": self._studio_board_audit_dict(snap),
-            "findings": finding_col.to_dict(),
+            "audit": self._studio_board_audit_dict(snap, m6_summary=m6_summary),
+            "findings": findings_dict,
+            "cross_module": agg_dict,
             "schematic_stats": None,
             "snapshots": [],
             "compare_geometry": None,
@@ -2126,15 +2183,21 @@ class BridgeBackend:
         # when the board does not pair; single-board projects unchanged.
         board_sch = services._board_schematic(proj, pcb)
         snap = services._audit_single_snapshot(pcb, board_sch, endpoint=endpoint)
+        ctx_out: dict[str, Any] = {}
         finding_col = collect_findings(
             pcb,
             board_sch,
             endpoint=endpoint,
+            include_m6=True,
             silk_audit=snap.silk,
             angles=snap.angles,
             decouple_audit=snap.decouple,
             diff_audit=snap.diff_audit,
             ground_audit=snap.ground,
+            _audit_context_out=ctx_out,
+        )
+        findings_dict, agg_dict, m6_summary = self._build_studio_cross_module(
+            pcb, snap, board_sch, finding_col, ctx_out,
         )
         geom = serialize_pcb_geometry(
             pcb,
@@ -2145,7 +2208,7 @@ class BridgeBackend:
             ground_audit=snap.ground,
             findings=finding_col,
         )
-        audit_dict = self._studio_board_audit_dict(snap)
+        audit_dict = self._studio_board_audit_dict(snap, m6_summary=m6_summary)
 
         compare_geom: dict[str, Any] | None = None
         if compare_snapshot and live_snap is None:
@@ -2173,7 +2236,8 @@ class BridgeBackend:
             "pcb_titles": [p.title for p in proj.pcbs],
             "geometry": geom,
             "audit": audit_dict,
-            "findings": finding_col.to_dict(),
+            "findings": findings_dict,
+            "cross_module": agg_dict,
             "schematic_stats": proj.schematic.stats() if proj.schematic is not None else None,
             "snapshots": snapshots,
             "compare_geometry": compare_geom,

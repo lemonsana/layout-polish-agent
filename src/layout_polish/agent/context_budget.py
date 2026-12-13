@@ -190,3 +190,68 @@ def verify_advice_grounding(
         if tok not in allowed_tokens:
             invented.append(tok)
     return (len(invented) == 0), sorted(invented)
+
+
+def gate_cross_module_advice_relations(
+    proposals: Any,
+    *,
+    board_context: dict[str, Any] | None = None,
+    known_finding_ids: Iterable[str] = (),
+    known_designators: Iterable[str] = (),
+    known_nets: Iterable[str] = (),
+    known_via_ids: Iterable[str] = (),
+    known_evidence_ids: Iterable[str] = (),
+    deterministic_relations: Iterable[Any] = (),
+) -> dict[str, Any]:
+    """Ground and cap LLM-proposed cross-module relations against deterministic entities."""
+    from layout_polish.checkers.evidence_correlation import gate_llm_cross_module_relations
+
+    fids = {str(x) for x in known_finding_ids if x}
+    des = {str(x) for x in known_designators if x}
+    nets = {str(x) for x in known_nets if x}
+    vias = {str(x) for x in known_via_ids if x}
+    evs = {str(x) for x in known_evidence_ids if x}
+    if isinstance(board_context, dict):
+        cm = board_context.get("cross_module") if isinstance(board_context.get("cross_module"), dict) else {}
+        for rel in cm.get("evidence_relations") or ():
+            if not isinstance(rel, dict):
+                continue
+            fids.update(str(x) for x in rel.get("finding_ids") or () if x)
+            des.update(str(x) for x in rel.get("related_designators") or () if x)
+            nets.update(str(x) for x in rel.get("related_nets") or () if x)
+            vias.update(str(x) for x in rel.get("via_ids") or () if x)
+            evs.update(str(x) for x in rel.get("evidence_ids") or () if x)
+        for fd in board_context.get("findings") or ():
+            if isinstance(fd, dict) and fd.get("finding_id"):
+                fids.add(str(fd["finding_id"]))
+                for tid in fd.get("target_ids") or ():
+                    if tid:
+                        des.add(str(tid))
+                        nets.add(str(tid))
+        blob = json.dumps(board_context, ensure_ascii=False)
+        for m in _DESIGNATOR_TOKEN_RE.finditer(blob):
+            tok = m.group(1).upper()
+            if not _PACKAGE_LIKE_RE.match(tok):
+                des.add(tok)
+        for d in board_context.get("M4_diff_pairs") or ():
+            if isinstance(d, dict):
+                for k in ("pos_net", "neg_net"):
+                    if d.get(k):
+                        nets.add(str(d[k]))
+        for sc in (board_context.get("M5_ground_system") or {}).get("split_crossings") or ():
+            if isinstance(sc, dict) and sc.get("net"):
+                nets.add(str(sc["net"]))
+        for iss in (board_context.get("M3_decoupling_audit") or {}).get("samples") or ():
+            if isinstance(iss, dict) and iss.get("net"):
+                nets.add(str(iss["net"]))
+            if isinstance(iss, dict) and iss.get("nearest_gnd_via_id"):
+                vias.add(str(iss["nearest_gnd_via_id"]))
+    return gate_llm_cross_module_relations(
+        proposals,
+        known_finding_ids=fids,
+        known_designators=des,
+        known_nets=nets,
+        known_via_ids=vias,
+        known_evidence_ids=evs,
+        deterministic_relations=deterministic_relations,
+    )

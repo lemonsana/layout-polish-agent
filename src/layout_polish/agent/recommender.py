@@ -17,6 +17,7 @@ from layout_polish.agent.context_budget import (
     LLM_STATUS_OFFLINE_RULES,
     LLM_STATUS_SUCCEEDED,
     LLM_STATUS_SUCCEEDED_PARTIAL,
+    gate_cross_module_advice_relations,
     serialize_with_char_budget,
     verify_advice_grounding,
 )
@@ -411,6 +412,22 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
     return "综合整改建议", ["请先运行一键体检定位具体问题项。"], {}
 
 
+def gate_llm_cross_module_advice(
+    board: dict[str, Any],
+    proposals: Any,
+    *,
+    known_finding_ids: list[str] | tuple[str, ...] = (),
+    known_via_ids: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Apply the deterministic cross-module evidence gate to LLM relation proposals."""
+    return gate_cross_module_advice_relations(
+        proposals,
+        board_context=board,
+        known_finding_ids=known_finding_ids,
+        known_via_ids=known_via_ids,
+    )
+
+
 def generate_focused_advice(
     board: dict[str, Any],
     focus: str,
@@ -419,11 +436,18 @@ def generate_focused_advice(
 ) -> dict[str, Any]:
     """Return structured remediation advice; uses LLM to synthesize if configured, never invents data."""
     title, deterministic_steps, context = _deterministic_advice_lines(board, focus)
+    cm = board.get("cross_module")
+    if isinstance(cm, dict) and cm.get("evidence_relations"):
+        context = {
+            **context,
+            "cross_module_evidence_relations": list(cm["evidence_relations"])[:12],
+        }
     source = "rules"
     llm_status = LLM_STATUS_OFFLINE_RULES
     llm_summary: str | None = None
     notices: list[str] = []
     context_compacted = False
+    cross_module_gate: dict[str, Any] | None = None
     focus_u = focus.upper()
 
     if endpoint is not None and focus_u == "M5" and len(deterministic_steps) > 1:
@@ -473,6 +497,16 @@ def generate_focused_advice(
             res = call_chat_completion(endpoint, sys_prompt, user_prompt, temperature=0.2, timeout=timeout)
             text = str(res.get("content") or "").strip()
             if text:
+                try:
+                    parsed_obj = extract_json_object(text)
+                except Exception:
+                    parsed_obj = None
+                if isinstance(parsed_obj, dict) and (
+                    "cross_module_relations" in parsed_obj or "relations" in parsed_obj
+                ):
+                    cross_module_gate = gate_cross_module_advice_relations(
+                        parsed_obj, board_context=board,
+                    )
                 grounded, invented = verify_advice_grounding(
                     text, context=context, deterministic_steps=deterministic_steps
                 )
@@ -503,4 +537,6 @@ def generate_focused_advice(
     }
     if context_compacted:
         out["context_budget"] = {"compacted": True, "max_chars": 12000}
+    if cross_module_gate is not None:
+        out["cross_module_gate"] = cross_module_gate
     return out

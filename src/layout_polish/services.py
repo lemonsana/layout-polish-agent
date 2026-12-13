@@ -735,10 +735,12 @@ def _build_m6_multilayer_summary(
     role_table: Any,
     dispatch: Any,
     return_risks: list[Any] | None = None,
+    topo: Any = None,
+    stitch: Any = None,
 ) -> dict[str, Any]:
     """Build M6_multilayer summary (layer_roles, cross_layer, stitching, unified Findings)."""
-    topo = build_cross_layer_topology(pcb, role_table=role_table, config=mcfg)
-    stitch = assess_layer_change_stitching(pcb, topo, role_table=role_table, config=mcfg)
+    topo = topo if topo is not None else build_cross_layer_topology(pcb, role_table=role_table, config=mcfg)
+    stitch = stitch if stitch is not None else assess_layer_change_stitching(pcb, topo, role_table=role_table, config=mcfg)
     dom = board_domain(pcb)
     m6_findings = finalize_finding_ids(
         project_m6_findings(
@@ -802,6 +804,7 @@ def build_audit_report(
     audit_log: Any = None,
     egress_entrypoint: str = "service",
     consent_store: Any = None,
+    aggregate: bool = False,
 ) -> dict[str, Any]:
     """Run the read-only 4+1 audit (M1 silkscreen scan + M2..M5 checkers + M6 on 4+ layers)."""
     proj = load_eprj3_project(project)
@@ -825,6 +828,7 @@ def build_audit_report(
         audit_log=audit_log,
         egress_entrypoint=egress_entrypoint,
         consent_store=consent_store,
+        aggregate=aggregate,
     )
 
 
@@ -849,6 +853,7 @@ def build_audit_report_for_project(
     audit_log: Any = None,
     egress_entrypoint: str = "service",
     consent_store: Any = None,
+    aggregate: bool = False,
 ) -> dict[str, Any]:
     """Same 4+1 audit as :func:`build_audit_report`, but reuses an already-loaded project.
 
@@ -974,7 +979,12 @@ def build_audit_report_for_project(
             "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
         }
         declared_layers = board_role_table.declared_layer_count or 0
-        if board_dispatch.route == "multilayer" or declared_layers >= 4:
+        is_ml = board_dispatch.route == "multilayer" or declared_layers >= 4
+        topo = None
+        stitch = None
+        if is_ml:
+            topo = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+            stitch = assess_layer_change_stitching(pcb, topo, role_table=board_role_table, config=board_mcfg)
             rrs = [m.return_risk for m in gnd.power_modules if m.return_risk]
             board_summary["M6_multilayer"] = _build_m6_multilayer_summary(
                 pcb,
@@ -982,7 +992,46 @@ def build_audit_report_for_project(
                 role_table=board_role_table,
                 dispatch=board_dispatch,
                 return_risks=rrs,
+                topo=topo,
+                stitch=stitch,
             )
+        if aggregate:
+            if topo is None and pcb.vias and diff_audit.pairs:
+                topo = build_cross_layer_topology(pcb, role_table=board_role_table, config=board_mcfg)
+                stitch = assess_layer_change_stitching(pcb, topo, role_table=board_role_table, config=board_mcfg)
+            coll_agg = collect_findings(
+                pcb,
+                board_sch,
+                max_decouple_mm=max_decouple_mm,
+                max_gnd_via_mm=max_gnd_via_mm,
+                max_skew_mm=max_skew_mm,
+                board_margin_mil=board_margin_mil,
+                endpoint=endpoint,
+                timeout=timeout,
+                constraint_sheets=constraint_sheets,
+                multilayer_config=mcfg,
+                role_overrides=ov_arg,
+                user_constraints=user_constraints,
+                resolution_log=resolution_log,
+                include_m6=is_ml,
+                silk_audit=silk,
+                angles=angles,
+                decouple_audit=decouple,
+                diff_audit=diff_audit,
+                ground_audit=gnd,
+            )
+            board_summary["cross_module"] = aggregate_findings(
+                coll_agg.findings,
+                pcb=pcb,
+                role_table=board_role_table,
+                topology=topo,
+                stitching_report=stitch,
+                diff_audit=diff_audit,
+                decouple_audit=decouple,
+                ground_audit=gnd,
+                schematic=board_sch,
+                constraint_sheets=eff_sheets,
+            ).to_dict()
         board_summary["recommendations"] = build_board_recommendations(board_summary)
         report["boards"].append(board_summary)
     return report
@@ -1513,6 +1562,7 @@ def list_findings(
     boards: list[dict[str, Any]] = []
     for pcb in pcbs:
         board_sch = _board_schematic(proj, pcb) if proj is not None else schematic
+        ctx_out: dict[str, Any] | None = {} if run_agg else None
         coll = collect_findings(
             pcb,
             board_sch,
@@ -1528,6 +1578,7 @@ def list_findings(
             user_constraints=user_constraints,
             resolution_log=resolution_log,
             include_m6=bool(include_m6 or include_cross_doc),
+            _audit_context_out=ctx_out,
         )
         extra_findings: list[Finding] = []
         dom = board_domain(pcb)
@@ -1547,8 +1598,32 @@ def list_findings(
                 fingerprint=coll.fingerprint,
             )
         board_dict = coll.to_dict()
-        if run_agg:
-            agg = aggregate_findings(coll.findings, pcb=pcb)
+        if run_agg and ctx_out is not None:
+            role_tbl = ctx_out.get("role_table")
+            topo = ctx_out.get("topology")
+            stitch = ctx_out.get("stitching_report")
+            diff_aud = ctx_out.get("diff_audit")
+            if topo is None and pcb.vias and (
+                len(pcb.active_copper_layers) >= 4 or (diff_aud is not None and diff_aud.pairs)
+            ):
+                if role_tbl is None:
+                    bm, role_tbl, _bd = resolve_multilayer_context(pcb, config=mcfg, role_overrides=ov_arg)
+                else:
+                    bm = ctx_out.get("multilayer_config") or mcfg
+                topo = build_cross_layer_topology(pcb, role_table=role_tbl, config=bm)
+                stitch = assess_layer_change_stitching(pcb, topo, role_table=role_tbl, config=bm)
+            agg = aggregate_findings(
+                coll.findings,
+                pcb=pcb,
+                role_table=role_tbl,
+                topology=topo,
+                stitching_report=stitch,
+                diff_audit=diff_aud,
+                decouple_audit=ctx_out.get("decouple_audit"),
+                ground_audit=ctx_out.get("ground_audit"),
+                schematic=board_sch,
+                constraint_sheets=ctx_out.get("constraint_sheets"),
+            )
             board_dict["cross_module"] = agg.to_dict()
             for fd in board_dict["findings"]:
                 rel = agg.related_by_finding.get(fd["finding_id"])

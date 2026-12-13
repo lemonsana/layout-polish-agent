@@ -93,3 +93,30 @@
   一份真实外部 BOM/CPL（工厂导出）独立验证记录。
 - **GUI/实机最后一公里**：11 项 pending-live + DRC gate + 插件 D 类可见性
   未验前，GUI 链不得声称 L4。
+
+## 全入口工程验证能力矩阵
+
+本表对齐 CLI、MCP Server、Studio (Bridge) 与插件 / Live Canvas 四类产品入口的**真实当前状态与验证边界**；未实机验证项如实标为 pending-live 或 L1/L2，绝不以单元测试或离线 Mock 替代实机结论。
+
+| 能力 / 模块 | CLI | MCP | Studio (Bridge) | 插件 / Live Canvas | 证据等级 (L0–L4) | 真机验证情况 | 本地写回后重读 | DRC 门禁支持 | 差异说明 / 待补项 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| M1 丝印审计与重排（JLCEDA） | 支持（`audit` / `silkscreen`） | 支持（`audit_pcb` / `optimize_silkscreen`） | 支持（`/api/studio/preview` / `apply`） | 支持（`liveApplyCanvasOps`） | **L4** | 真机 29→0（保存/撤销待确认）；Live 单命令组已实机 | 写回后重读 + `format validate` | 仅 CLI 支持 `--verify-drc`（L1 mock，pending-live） | CLI 默认 `dry_run=False`；MCP 默认 `dry_run=True`；Studio/插件先预演发牌 |
+| M1 排针标脚（JLCEDA） | 支持（`pin-labels`） | 支持（`generate_pin_labels`） | 支持（preview/apply） | 支持（`create_strings`） | **L3** | 样本 62/62 人工核对；实机轮次以丝印为主 | 写回后重读 + `format validate` | 仅 CLI 支持 `--verify-drc`（L1 mock，pending-live） | 写回真机轮次 + 独立重读待补 |
+| M1 丝印（KiCad 输入） | 只读报 D 类 | 只读报 D 类 | 只读加载示例板（报 D 类） | 不适用（仅 JLCEDA 画布） | **L0（不适用，D 类明示）** | 不适用 | 不适用（只读） | 不支持 | 28/28 语料报 PARSER `SILKSCREEN_NOT_CONVERTED`，M1=0 不等于无冲突 |
+| M2 倒角检测与安全 45° 倒角 | 支持（`audit` / `chamfer`） | 支持（`audit_pcb` / `chamfer_tracks`） | 支持（preview/apply + 铺铜重建提示） | 支持（`create_lines` / `delete_lines` + 可选重铺铜） | L3 检测 / L2 写回 | 真实工程离线 + Live 单组实机；无磁盘倒角实机回滚记录 | 写回后重读 + `format validate` | 仅 CLI 支持 `--verify-drc`（L1 mock，pending-live） | 铺铜重建后实机状态重读待补 |
+| M3/M5 补地过孔（`gnd-vias`） | 支持（`gnd-vias`） | 支持（`add_ground_vias`） | 支持（preview/apply） | **显式拒绝**（`create_vias` 拦截，LC-01） | L3 检测 / L2 写回 | 离线 3 板 far-via 归零；`pcb_PrimitiveVia.create` 未核实 | 写回后重读 + `format validate` | 仅 CLI 支持 `--verify-drc`（L1 mock，pending-live） | 插件实时建孔前须先走 `lceda-pro doc api` 核实签名 |
+| M4 差分对与 M5 地平面回流审计 | 支持（`audit` / `findings`） | 支持（`audit_pcb` / `list_findings`） | 支持（`studio_geometry` 只读 + 跨模块聚合） | 仅跳点定位 + 显示 | L3（JLCEDA）/ L2（KiCad） | 真板离线校准与对比；仅 2D 几何代理量，不作 SI/EMC 结论 | 不适用（只读） | 不适用（只读） | Batch 1 补齐 Studio 侧跨模块证据关联接线 |
+| M6 多层叠层角色 / 换层 / 缝合分析 | 支持（`audit` / `findings --include-m6`） | 支持（`audit_pcb` / `list_findings(include_m6)`） | 支持（`studio_geometry` 含 M6 投影） | **显式未知**（`LIVE_MULTILAYER_UNKNOWN` E12） | **L4**（4L 角色）/ L2（6/8L 语料）/ L1（M6c 缝合） | 4L 第 6 轮实机一致；6/8L 无人工真值 | 不适用（只读） | 不适用（只读） | 盲/埋孔与 6/8L 人工角色真值待补；Batch 1 补齐 Studio M6 投影 |
+| 选择性修复（`selective-fix`） | 支持（`selective-fix`） | 支持（`run_selective_fix`） | 支持（`/api/studio/selective-fix` / `preview` / `apply`） | 通过 mailbox + `liveApplyCanvasOps` 单批次 | **L4**（磁盘）/ L4（Live 单批） | 第 5 轮 + Batch A 隔离板实机；多批次与持久化一致待强化 | 逐项独立重读验证 + 未选不变性断言 | 尚未接入 `--verify-drc` | 跨入口 `expected_fingerprint`、持久化 nonce 防重放、统一 8 态与 `STATE_UNKNOWN` 对账待 Batch 2 统一补齐 |
+| 原理图 / BOM / 投板检查 | 支持（`schematic-check` / `bom-gate` / `tapeout-check`） | 支持（同名 3 工具 + `list_findings(include_cross_doc)`） | 通过 `list_findings(include_cross_doc)` 与 `cross_module` 消费 | 未暴露独立入口 | L3（SCH）/ L2（BOM） | 林海 482 次比对 / BSD U7 检出；无真实工厂 BOM/CPL | 不适用（只读） | 不适用（只读） | Studio/Bridge 未单独挂 `schematic-check` / `bom-gate` 按钮 |
+| 跨模块工程证据关联（EvidenceCorrelation） | 支持（`audit --aggregate` / `findings --aggregate`） | 支持（`audit_pcb` / `list_findings(aggregate=True)`） | 支持（`studio_geometry` `cross_module`） | 未暴露独立视图 | L1–L2（规则合成与真板离线关联） | 离线 3 板与 4L 基准板验证；LLM 候选强制降级上限 `POTENTIAL` | 不适用（只读） | 不适用（只读） | Batch 1 新增 7 类关系与 4 级可信度；永不提升修复权限 |
+| ECO Diff（`diff_view`） | 未输出独立 diff 视图 | 未输出独立 diff 视图 | 内嵌（`preview` / `apply` / `/api/studio/diff`） | 未展示 | L2（op-log）/ **L0**（跨版本语义 diff 不做） | 24 测试 + ECO closure 测试；未在真机修复流中人工核对 | 链接写回前后 SHA-256 与板指纹 | 不适用 | 仅 Studio 侧消费，CLI/MCP 返回结构尚未附带 `diff_view` |
+| Live Sync 只读队列与 Studio 快照恢复 | — | — | Live Sync L1 只读队列；快照恢复（`/api/studio/snapshots/restore`） | 2s 轮询只读 Sync + mailbox | L1（Live Sync）/ L2（快照恢复） | Live Sync 未实机；Studio 快照恢复仅离线测试 | 恢复后重读 + `format validate` | 不支持 | 快照恢复缺跨进程 `WriteLease`（待 Batch 2 补齐） |
+
+## 跨入口验证能力差异清单
+
+1. **原生 DRC 门禁覆盖不均**：当前 `--verify-drc` 仅接入 CLI 的 4 项批量写回（`silkscreen` / `pin-labels` / `chamfer` / `gnd-vias`，且当前仅 L1 离线降级/mock，pending-live）；`selective-fix`、MCP 与 Studio 均未挂载原生 DRC 门禁。
+2. **多入口写回参数与防重放差异**：CLI 默认 `dry_run=False`（强制令牌），MCP 默认 `dry_run=True`；`studio_apply` 的令牌防重放 nonce 仅存进程内存，尚不跨 CLI/MCP 共享；`studio_restore_snapshot` 写盘前尚未申请跨进程 `WriteLease`（纳入 Batch 2 统一收敛）。
+3. **多层与跨文档能力暴露差异**：Batch 1 已补齐 Studio `studio_geometry` 缺失 `include_m6=True` 与 `aggregate=True` 的接线；但插件 Live Canvas 因缺少本地叠层/铺铜完整上下文，仍显式上报 `LIVE_MULTILAYER_UNKNOWN` (E12) 并拒绝 `create_vias` (LC-01)。
+4. **ECO Diff 可见性差异**：`diff_view.py`（op-log 视图，L2）目前仅在 Studio `preview`/`apply`/`/api/studio/diff` 内嵌，CLI 与 MCP 未单独输出；跨版本语义 diff 为 L0（明确不做）。
+5. **不降标与诚实边界**：上表所有 L0–L4 等级均受本文档「读表规则」约束——**不构成准确率或电性/SI/EMC 签核**；Mock 测试不得包装为真机验证。

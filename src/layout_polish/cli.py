@@ -238,6 +238,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             audit_log=AuditLog(),
             egress_entrypoint="cli",
+            aggregate=bool(getattr(args, "aggregate", False)),
         )
     except (MultilayerConfigError, RoleOverrideError, ConstraintSheetError) as exc:
         _emit({"ok": False, "exit_code": 2, "error_type": "ENV_OR_ARG_ERROR",
@@ -728,6 +729,7 @@ def cmd_advise(args: argparse.Namespace) -> int:
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             audit_log=AuditLog(),
             egress_entrypoint="cli",
+            aggregate=bool(getattr(args, "aggregate", False)),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -758,6 +760,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             audit_log=AuditLog(),
             egress_entrypoint="cli",
+            aggregate=bool(getattr(args, "aggregate", False)),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
@@ -1103,6 +1106,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="CI 门禁：error/warn 级发现存在时退出 1（默认 none 恒退出 0）；参数/环境错误退出 2，解析失败退出 3")
     _add_constraint_sheets_arg(p_aud)
     _add_multilayer_and_resolution_args(p_aud)
+    p_aud.add_argument("--aggregate", action="store_true", help="可选：附加纯确定性跨模块去重、冲突与 7 类工程证据关联汇总（零 LLM 开销）")
     p_aud.add_argument("--out", default=None, help="将 JSON 诊断报告保存到文件")
     p_aud.set_defaults(func=cmd_audit)
 

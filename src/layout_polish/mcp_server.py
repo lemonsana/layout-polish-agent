@@ -170,7 +170,11 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "audit_pcb",
             "Read-only 4+1 PCB audit (M1 silkscreen, M2 angles, M3 decoupling BFS, M4 diff pairs, M5 power/ground plane, plus M6 multilayer summary on 4+ layer boards).",
-            {"project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints, "allow_cloud_egress": p_egress},
+            {
+                "project": p_proj, **audit_thresh, **board_sel, **multilayer_and_constraints,
+                "allow_cloud_egress": p_egress,
+                "aggregate": {"type": "boolean", "default": False, "description": "Optional: attach deterministic cross-module conflict and 7-class evidence correlation summary (0 LLM calls)."},
+            },
             required=("project",),
             read_only=True,
         ),
@@ -377,7 +381,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "allow_cloud_egress": p_egress,
                 "include_cross_doc": {"type": "boolean", "default": False, "description": "Project read-only SCH/BOM/M6 findings into the unified list and run cross-module aggregation."},
                 "include_m6": {"type": "boolean", "default": False, "description": "Project read-only M6 multilayer role/stitching/return-risk findings into the unified list."},
-                "aggregate": {"type": "boolean", "description": "Run pure-deterministic cross-module deduplication, conflict, and root-cause aggregation (0 LLM calls)."},
+                "aggregate": {"type": "boolean", "description": "Run pure-deterministic cross-module deduplication, conflict, root-cause, and 7-class evidence correlation aggregation (0 LLM calls)."},
                 "bom_path": {"type": "string", "description": "Optional external BOM CSV/TSV/JSON path (used with include_cross_doc)."},
                 "cpl_path": {"type": "string", "description": "Optional external CPL CSV/TSV/JSON path (used with include_cross_doc)."},
             },

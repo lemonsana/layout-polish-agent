@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.checkers.evidence_correlation import correlate_engineering_evidence
 from layout_polish.finding_contract import (
     map_return_risk_verdict,
     map_stitching_verdict,
@@ -551,6 +552,10 @@ class CrossModuleAggregation:
     refs_by_finding: dict[str, dict[str, Any]] = field(default_factory=dict)
     hotspots: list[dict[str, Any]] = field(default_factory=list)
     index_summary: dict[str, int] = field(default_factory=dict)
+    evidence_relations: list[dict[str, Any]] = field(default_factory=list)
+    closed_loops: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    silkscreen_priorities: list[dict[str, Any]] = field(default_factory=list)
+    correlation_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -560,6 +565,10 @@ class CrossModuleAggregation:
             "related_by_finding": {k: list(v) for k, v in sorted(self.related_by_finding.items())},
             "hotspots": list(self.hotspots),
             "index_summary": dict(self.index_summary),
+            "evidence_relations": list(self.evidence_relations),
+            "closed_loops": {k: list(v) for k, v in self.closed_loops.items()},
+            "silkscreen_priorities": list(self.silkscreen_priorities),
+            "correlation_summary": dict(self.correlation_summary),
         }
 
 
@@ -568,6 +577,14 @@ def aggregate_findings(
     *,
     pcb: PcbModel | None = None,
     spatial_proximity_mil: float = 250.0,
+    role_table: Any = None,
+    topology: Any = None,
+    stitching_report: Any = None,
+    diff_audit: Any = None,
+    decouple_audit: Any = None,
+    ground_audit: Any = None,
+    schematic: Any = None,
+    constraint_sheets: Any = None,
 ) -> CrossModuleAggregation:
     """Index unified Findings by ``(designator, net_name, bbox_mil)`` and link cross-module items."""
     comps = _comp_map(pcb)
@@ -666,6 +683,15 @@ def aggregate_findings(
                 basis.append(f"共涉网络 {','.join(shared_n)}")
             if spatial_hit and gap is not None:
                 basis.append(f"空间邻近 {gap:.1f} mil")
+            if shared_d and shared_n:
+                rel_type, conf_lvl, conf_basis = "SAME_COMPONENT", "CONFIRMED", "共涉确定器件位号与网络"
+            elif shared_d:
+                rel_type, conf_lvl, conf_basis = "SAME_COMPONENT", "HIGH", "共涉确定器件位号"
+            elif shared_n:
+                rel_type, conf_lvl, conf_basis = "SAME_NET", "HIGH", "共涉确定网络"
+            else:
+                rel_type, conf_lvl = "SAME_SPATIAL_REGION", "POTENTIAL"
+                conf_basis = f"仅空间邻近 {gap:.1f} mil <= {spatial_proximity_mil:.1f} mil，无同器件/同网络确定性关联"
             conflicts.append({
                 "kind": "M3_VS_M5_LAYOUT_CONFLICT",
                 "finding_ids": [f3.finding_id, f5.finding_id],
@@ -673,9 +699,14 @@ def aggregate_findings(
                 "shared_designators": shared_d,
                 "shared_nets": shared_n,
                 "bbox_gap_mil": round(gap, 2) if gap is not None else None,
+                "relation_type": rel_type,
+                "correlation_confidence": conf_lvl,
+                "confidence_basis": conf_basis,
+                "requires_human_review": True,
+                "fix_permission_impact": "READ_ONLY_NO_UPGRADE",
                 "detail": (
                     f"M3 ({f3.rule}) 建议拉近去耦电容/补孔，与 M5 ({f5.rule}) 存在建议权衡冲突"
-                    f"（{'；'.join(basis)}），请工程师人工权衡布局优先级避免加剧跨域混排或跨分割"
+                    f"（{'；'.join(basis)}；关联等级 {conf_lvl}），请工程师人工权衡布局优先级避免加剧跨域混排或跨分割"
                 ),
             })
 
@@ -776,6 +807,28 @@ def aggregate_findings(
                     "finding_ids": [f.finding_id for f in group],
                 })
 
+    corr = correlate_engineering_evidence(
+        findings,
+        pcb=pcb,
+        refs_by_finding=refs_by_id,
+        spatial_proximity_mil=spatial_proximity_mil,
+        role_table=role_table,
+        topology=topology,
+        stitching_report=stitching_report,
+        diff_audit=diff_audit,
+        decouple_audit=decouple_audit,
+        ground_audit=ground_audit,
+        schematic=schematic,
+        constraint_sheets=constraint_sheets,
+    )
+    for rel_obj in corr.evidence_relations:
+        if rel_obj.confidence_level != "UNVERIFIED" and len(rel_obj.finding_ids) >= 2:
+            fids = rel_obj.finding_ids
+            for i in range(len(fids)):
+                for j in range(i + 1, len(fids)):
+                    _link(fids[i], fids[j])
+    corr_dict = corr.to_dict()
+
     return CrossModuleAggregation(
         duplicate_groups=duplicate_groups,
         conflicts=conflicts,
@@ -792,5 +845,10 @@ def aggregate_findings(
             "conflict_count": len(conflicts),
             "causal_link_count": len(causal_links),
             "hotspot_count": len(hotspots),
+            "evidence_relation_count": len(corr.evidence_relations),
         },
+        evidence_relations=corr_dict["evidence_relations"],
+        closed_loops=corr_dict["closed_loops"],
+        silkscreen_priorities=corr_dict["silkscreen_priorities"],
+        correlation_summary=corr_dict["correlation_summary"],
     )
