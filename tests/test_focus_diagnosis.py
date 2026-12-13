@@ -108,3 +108,21 @@ class FocusDiagnosisTests(unittest.TestCase):
             }
         )
         self.assertEqual(res["write_scope"]["changed"], ["R1"])
+
+
+class FocusFirstImportTests(unittest.TestCase):
+    def test_focus_diagnosis_imports_without_server_app_first(self) -> None:
+        # Regression: focus_diagnosis -> studio.geometry -> studio/__init__
+        # -> launcher -> server.app -> focus_diagnosis circular import.
+        import os
+        import subprocess
+        import sys
+
+        env = dict(os.environ)
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [sys.executable, "-c", "import layout_polish.agent.focus_diagnosis"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)

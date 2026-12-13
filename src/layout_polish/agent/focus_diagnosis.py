@@ -10,7 +10,6 @@ from typing import Any
 from layout_polish import services
 from layout_polish.execution_token import canonical_hash, fingerprint_paths
 from layout_polish.parser.eprj3_loader import PcbModel, load_eprj3_project
-from layout_polish.studio.geometry import _build_overlays
 
 
 _TOPICS = {
@@ -102,6 +101,8 @@ def diagnose(target: str, index: int | None, query: FocusQuery, context: Any) ->
         }
     )
     nets = {p.net_name for p in pads if p.net_name} if kind == "component" else {name}
+    from layout_polish.studio.geometry import _build_overlays
+
     snap = services._audit_single_snapshot(pcb, services._board_schematic(project, pcb))
     overlays = _build_overlays(
         pcb,
