@@ -17,6 +17,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.agent.context_budget import (
+    LLM_STATUS_FALLBACK_RULES,
+    LLM_STATUS_OFFLINE_RULES,
+    LLM_STATUS_SKIPPED_UNCONFIGURED,
+    LLM_STATUS_SUCCEEDED,
+    LLM_STATUS_SUCCEEDED_PARTIAL,
+    budget_list,
+    score_component_text,
+)
 from layout_polish.agent.llm_client import (
     ModelEndpoint,
     call_chat_completion,
@@ -132,10 +141,13 @@ class DomainSemanticsResult:
     notices: list[str] = field(default_factory=list)
     adjudications: list[dict[str, Any]] = field(default_factory=list)
     recognition_coverage: dict[str, Any] = field(default_factory=dict)
+    llm_status: str = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "source": self.source,
+            "llm_status": self.llm_status,
             "power_modules": [m.to_dict() for m in self.power_modules],
             "component_domains": dict(self.component_domains),
             "analog_nets": sorted(self.analog_nets),
@@ -145,6 +157,9 @@ class DomainSemanticsResult:
             "adjudications": list(self.adjudications),
             "recognition_coverage": dict(self.recognition_coverage),
         }
+        if self.context_budget:
+            out["context_budget"] = dict(self.context_budget)
+        return out
 
 
 def _comp_blob(pcb_comp: ComponentItem, sc: SchComponent | None) -> tuple[str, str, str]:
@@ -503,32 +518,72 @@ def _classify_domains_and_nets(
     return domains, analog_nets, switching_nets, clock_nets
 
 
-def _build_domain_llm_context(
+def _build_domain_llm_context_with_budget(
     pcb: PcbModel,
     schematic: SchematicModel | None,
     comp_by_des: dict[str, ComponentItem],
-) -> dict[str, Any]:
+    *,
+    priority_designators: set[str] | frozenset[str] = frozenset(),
+    max_components: int = 28,
+    max_nets_per_comp: int = 16,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    scores: dict[str, int] = {}
+    dropped_nets_total = 0
+
     for des in sorted(comp_by_des):
         if re.match(r"^(?:C|R|FB|LED|SW|SCREW|FID|TP|MH)\d", des, re.I):
             continue
         comp = comp_by_des[des]
         sc = schematic.get_component(des) if schematic else None
-        model, _blob, block = _comp_blob(comp, sc)
-        nets = sorted({p.net_name for p in comp.pads if p.net_name})
+        model, blob, block = _comp_blob(comp, sc)
+        raw_nets = sorted({p.net_name for p in comp.pads if p.net_name})
+        kept_nets, dropped_nets = budget_list(
+            raw_nets,
+            max_items=max_nets_per_comp,
+            score_fn=lambda n: 0 if (GND_NET_RE.match(n) or POWER_NET_RE.match(n)) else 2,
+        )
+        dropped_nets_total += dropped_nets
+        score = score_component_text(model, blob, block)
+        if des in priority_designators:
+            score += 4
+        if _ANALOG_IC_EXTRA_RE.search(blob) or _ANALOG_BLOCK_RE.search(block):
+            score += 3
+        scores[des] = score
         rows.append(
             {
                 "designator": des,
                 "model": model,
                 "block": block,
                 "description": (sc.description[:100] if sc else ""),
-                "nets": nets[:12],
+                "nets": kept_nets,
             }
         )
+
+    kept_rows, dropped_comps = budget_list(
+        rows,
+        max_items=max_components,
+        score_fn=lambda r: scores.get(str(r.get("designator") or ""), 1),
+    )
+    budget_meta = {
+        "kept_components": len(kept_rows),
+        "dropped_components": dropped_comps,
+        "dropped_nets": dropped_nets_total,
+        "truncated": bool(dropped_comps or dropped_nets_total),
+    }
     return {
         "pcb_title": pcb.title,
-        "components": rows[:28],
-    }
+        "components": kept_rows,
+    }, budget_meta
+
+
+def _build_domain_llm_context(
+    pcb: PcbModel,
+    schematic: SchematicModel | None,
+    comp_by_des: dict[str, ComponentItem],
+) -> dict[str, Any]:
+    ctx, _budget = _build_domain_llm_context_with_budget(pcb, schematic, comp_by_des)
+    return ctx
 
 
 def infer_domain_semantics(
@@ -545,16 +600,28 @@ def infer_domain_semantics(
         pcb, schematic, comp_by_des, modules
     )
     source = "sch_rules" if schematic is not None else "rules"
+    llm_status = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = {}
     notices: list[str] = []
     adjudications: list[dict[str, Any]] = []
 
     if endpoint is not None and comp_by_des:
         if not is_endpoint_configured(endpoint):
+            llm_status = LLM_STATUS_SKIPPED_UNCONFIGURED
             notices.append(
                 f"未配置 {endpoint.vendor}（{endpoint.api_key_env}），M5 功能域语义识别已自动回退至离线规则引擎。"
             )
         else:
-            ctx = _build_domain_llm_context(pcb, schematic, comp_by_des)
+            prio_des = {m.designator for m in modules}
+            ctx, context_budget = _build_domain_llm_context_with_budget(
+                pcb, schematic, comp_by_des, priority_designators=prio_des
+            )
+            if context_budget.get("truncated"):
+                notices.append(
+                    f"M5 LLM 上下文按优先级裁剪：保留 {context_budget['kept_components']} 器件"
+                    f"（省略 {context_budget['dropped_components']} 低优先器件、"
+                    f"{context_budget['dropped_nets']} 器件网络）。"
+                )
             sys_prompt = (
                 "你是资深硬件 PCB Layout 工程师。根据器件位号、型号、原理图功能框和连接网络，"
                 "标注各核心器件所属功能域（POWER_SWITCHING / POWER_LINEAR / ANALOG / DIGITAL / INTERFACE），"
@@ -576,6 +643,9 @@ def infer_domain_semantics(
                 parsed = extract_json_object(str(res.get("content") or ""))
                 if parsed is not None:
                     source = endpoint.vendor
+                    llm_status = (
+                        LLM_STATUS_SUCCEEDED_PARTIAL if context_budget.get("truncated") else LLM_STATUS_SUCCEEDED
+                    )
                     valid_nets = set(pcb.nets)
                     dom_map = parsed.get("component_domains") or {}
                     if isinstance(dom_map, dict):
@@ -655,8 +725,10 @@ def infer_domain_semantics(
                             "confidence_level": "medium",
                             "reason": "模拟器件连接或网络语义证据通过确定性门"})
                 else:
+                    llm_status = LLM_STATUS_FALLBACK_RULES
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线规则结果。")
             except Exception as exc:
+                llm_status = LLM_STATUS_FALLBACK_RULES
                 notices.append(f"{endpoint.vendor} M5 语义调用失败，已自动回退离线规则：{exc}")
 
     return DomainSemanticsResult(
@@ -669,4 +741,6 @@ def infer_domain_semantics(
         notices=notices,
         adjudications=adjudications,
         recognition_coverage=build_recognition_coverage(pcb, schematic, modules, domains),
+        llm_status=llm_status,
+        context_budget=context_budget,
     )

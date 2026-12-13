@@ -13,6 +13,14 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.agent.context_budget import (
+    LLM_STATUS_FALLBACK_RULES,
+    LLM_STATUS_OFFLINE_RULES,
+    LLM_STATUS_SKIPPED_UNCONFIGURED,
+    LLM_STATUS_SUCCEEDED,
+    LLM_STATUS_SUCCEEDED_PARTIAL,
+    chunk_headers,
+)
 from layout_polish.agent.llm_client import (
     ModelEndpoint,
     call_chat_completion,
@@ -147,16 +155,22 @@ class PinLabelSemanticResult:
     source: str = "rules"
     notices: list[str] = field(default_factory=list)
     adjudications: list[dict[str, Any]] = field(default_factory=list)
+    llm_status: str = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "source": self.source,
+            "llm_status": self.llm_status,
             "header_count": len(self.headers),
             "total_pins": sum(len(h.pin_plans) for h in self.headers),
             "headers": [h.to_dict() for h in self.headers],
             "notices": self.notices,
             "adjudications": list(self.adjudications),
         }
+        if self.context_budget:
+            out["context_budget"] = dict(self.context_budget)
+        return out
 
 
 def sanitize_silkscreen_label(text: str, max_len: int = 8) -> str:
@@ -464,34 +478,17 @@ def infer_header_pin_labels(
         )
 
     source = "rules"
+    llm_status = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = {}
     notices: list[str] = []
     adjudications: list[dict[str, Any]] = []
 
-    # Optional LLM refinement (only send headers that benefit from semantic review, or all headers up to reasonable size)
-    if endpoint is not None:
+    # Optional LLM refinement (bounded batches so multi-header boards never overflow context)
+    if endpoint is not None and header_plans:
         if not is_endpoint_configured(endpoint):
+            llm_status = LLM_STATUS_SKIPPED_UNCONFIGURED
             notices.append(f"未配置 {endpoint.vendor}（{endpoint.api_key_env}），排针语义标脚已自动回退至离线原理图规则引擎。")
         else:
-            llm_payload = {
-                "headers": [
-                    {
-                        "designator": h.designator,
-                        "model": h.model,
-                        "block_title": h.block_title,
-                        "interface_type": h.interface_type,
-                        "pins": [
-                            {
-                                "pin": p.pin_number,
-                                "net": p.net_name,
-                                "peers": p.peers[:3],
-                                "rule_label": p.label,
-                            }
-                            for p in h.pin_plans
-                        ],
-                    }
-                    for h in header_plans
-                ]
-            }
             sys_prompt = (
                 "你是资深 PCB Layout 硬件工程师。根据真实原理图排针/接口连接上下文，为每个排针引脚提炼最准确、简洁的 PCB 丝印标脚文字。\n"
                 "规范要求：\n"
@@ -500,71 +497,122 @@ def infer_header_pin_labels(
                 "3. 严格仅输出 JSON 对象：\n"
                 '{"headers":[{"designator":"H1","interface_type":"I2C","pins":[{"pin":"1","label":"GND","confidence":0.99,"reason":"..."}]}]}'
             )
-            try:
-                res = call_chat_completion(endpoint, sys_prompt, json.dumps(llm_payload, ensure_ascii=False), temperature=0.1, timeout=timeout)
-                parsed = extract_json_object(str(res.get("content") or ""))
-                if parsed is not None and isinstance(parsed.get("headers"), list):
-                    source = endpoint.vendor
-                    by_des = {h.designator: h for h in header_plans}
-                    for h_item in parsed["headers"]:
-                        if not isinstance(h_item, dict):
-                            continue
-                        des = str(h_item.get("designator") or "").strip()
-                        target_h = by_des.get(des)
-                        if target_h is None:
-                            continue
-                        if h_item.get("interface_type"):
-                            target_h.interface_type = str(h_item["interface_type"]).strip()[:24]
-                        plan_by_pin = {p.pin_number: p for p in target_h.pin_plans}
-                        for p_item in h_item.get("pins") or []:
-                            if not isinstance(p_item, dict):
+            batches = chunk_headers(
+                header_plans,
+                pin_count_fn=lambda h: len(h.pin_plans),
+                max_headers_per_batch=6,
+                max_pins_per_batch=48,
+            )
+            context_budget = {
+                "header_count": len(header_plans),
+                "total_pins": sum(len(h.pin_plans) for h in header_plans),
+                "batch_count": len(batches),
+                "chunked": len(batches) > 1,
+            }
+            succeeded_batches = 0
+            failed_batches = 0
+            for batch in batches:
+                llm_payload = {
+                    "headers": [
+                        {
+                            "designator": h.designator,
+                            "model": h.model,
+                            "block_title": h.block_title,
+                            "interface_type": h.interface_type,
+                            "pins": [
+                                {
+                                    "pin": p.pin_number,
+                                    "net": p.net_name,
+                                    "peers": p.peers[:3],
+                                    "rule_label": p.label,
+                                }
+                                for p in h.pin_plans
+                            ],
+                        }
+                        for h in batch
+                    ]
+                }
+                try:
+                    res = call_chat_completion(endpoint, sys_prompt, json.dumps(llm_payload, ensure_ascii=False), temperature=0.1, timeout=timeout)
+                    parsed = extract_json_object(str(res.get("content") or ""))
+                    if parsed is not None and isinstance(parsed.get("headers"), list):
+                        succeeded_batches += 1
+                        source = endpoint.vendor
+                        by_des = {h.designator: h for h in batch}
+                        for h_item in parsed["headers"]:
+                            if not isinstance(h_item, dict):
                                 continue
-                            pnum = str(p_item.get("pin") or "").strip()
-                            plan = plan_by_pin.get(pnum)
-                            if plan is None:
+                            des = str(h_item.get("designator") or "").strip()
+                            target_h = by_des.get(des)
+                            if target_h is None:
                                 continue
-                            # Guardrail: never let LLM corrupt unambiguous power/GND rails
-                            if _normalize_power_label(plan.net_name) is not None:
-                                continue
-                            cand = sanitize_silkscreen_label(str(p_item.get("label") or ""), max_len=8)
-                            if not cand or not _SAFE_SILK_RE.match(cand):
+                            if h_item.get("interface_type"):
+                                target_h.interface_type = str(h_item["interface_type"]).strip()[:24]
+                            plan_by_pin = {p.pin_number: p for p in target_h.pin_plans}
+                            for p_item in h_item.get("pins") or []:
+                                if not isinstance(p_item, dict):
+                                    continue
+                                pnum = str(p_item.get("pin") or "").strip()
+                                plan = plan_by_pin.get(pnum)
+                                if plan is None:
+                                    continue
+                                # Guardrail: never let LLM corrupt unambiguous power/GND rails
+                                if _normalize_power_label(plan.net_name) is not None:
+                                    continue
+                                cand = sanitize_silkscreen_label(str(p_item.get("label") or ""), max_len=8)
+                                if not cand or not _SAFE_SILK_RE.match(cand):
+                                    adjudications.append({"kind": "pin_label", "designator": des,
+                                        "pin": pnum, "candidate": cand, "source": endpoint.vendor,
+                                        "model": endpoint.model, "decision": "rejected",
+                                        "alert_class": "D", "reason": "标签为空或不合丝印字符规范"})
+                                    continue
+                                evidence_text = f"{plan.net_name} {plan.label} {target_h.interface_type}".upper()
+                                tokens = [t for t in re.split(r"[^A-Z0-9+]+", cand) if t]
+                                evidence = bool(tokens) and any(
+                                    t in evidence_text or evidence_text.replace("_", "").find(t) >= 0
+                                    for t in tokens
+                                )
+                                if not evidence:
+                                    adjudications.append({"kind": "pin_label", "designator": des,
+                                        "pin": pnum, "candidate": cand, "rule_label": plan.label,
+                                        "net": plan.net_name, "source": endpoint.vendor,
+                                        "model": endpoint.model, "decision": "candidate",
+                                        "alert_class": "D", "confidence_level": "unknown",
+                                        "llm_self_reported_confidence_ignored": p_item.get("confidence"),
+                                        "reason": "标签与网络/规则标签/接口类型无可验证关联，保留规则标签"})
+                                    continue
+                                plan.label = cand
+                                plan.source = endpoint.vendor
+                                plan.confidence = 0.75
+                                plan.confidence_level = "medium"
+                                plan.confidence_basis = "LLM 候选 + 网络/规则标签/接口类型关联证据；自报分数已忽略"
                                 adjudications.append({"kind": "pin_label", "designator": des,
-                                    "pin": pnum, "candidate": cand, "source": endpoint.vendor,
-                                    "model": endpoint.model, "decision": "rejected",
-                                    "alert_class": "D", "reason": "标签为空或不合丝印字符规范"})
-                                continue
-                            evidence_text = f"{plan.net_name} {plan.label} {target_h.interface_type}".upper()
-                            tokens = [t for t in re.split(r"[^A-Z0-9+]+", cand) if t]
-                            evidence = bool(tokens) and any(
-                                t in evidence_text or evidence_text.replace("_", "").find(t) >= 0
-                                for t in tokens
-                            )
-                            if not evidence:
-                                adjudications.append({"kind": "pin_label", "designator": des,
-                                    "pin": pnum, "candidate": cand, "rule_label": plan.label,
-                                    "net": plan.net_name, "source": endpoint.vendor,
-                                    "model": endpoint.model, "decision": "candidate",
-                                    "alert_class": "D", "confidence_level": "unknown",
+                                    "pin": pnum, "candidate": cand, "net": plan.net_name,
+                                    "source": endpoint.vendor, "model": endpoint.model,
+                                    "decision": "accepted", "alert_class": "C",
+                                    "confidence_level": "medium",
                                     "llm_self_reported_confidence_ignored": p_item.get("confidence"),
-                                    "reason": "标签与网络/规则标签/接口类型无可验证关联，保留规则标签"})
-                                continue
-                            plan.label = cand
-                            plan.source = endpoint.vendor
-                            plan.confidence = 0.75
-                            plan.confidence_level = "medium"
-                            plan.confidence_basis = "LLM 候选 + 网络/规则标签/接口类型关联证据；自报分数已忽略"
-                            adjudications.append({"kind": "pin_label", "designator": des,
-                                "pin": pnum, "candidate": cand, "net": plan.net_name,
-                                "source": endpoint.vendor, "model": endpoint.model,
-                                "decision": "accepted", "alert_class": "C",
-                                "confidence_level": "medium",
-                                "llm_self_reported_confidence_ignored": p_item.get("confidence"),
-                                "reason": "标签与网络/接口语义证据通过确定性门"})
-                            if p_item.get("reason"):
-                                plan.reason = str(p_item["reason"]).strip()[:120]
-                else:
-                    notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线原理图规则标脚。")
-            except Exception as exc:
-                notices.append(f"{endpoint.vendor} 语义调用失败，已自动回退至离线原理图规则标脚：{exc}")
+                                    "reason": "标签与网络/接口语义证据通过确定性门"})
+                                if p_item.get("reason"):
+                                    plan.reason = str(p_item["reason"]).strip()[:120]
+                    else:
+                        failed_batches += 1
+                        notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线原理图规则标脚。")
+                except Exception as exc:
+                    failed_batches += 1
+                    notices.append(f"{endpoint.vendor} 语义调用失败，已自动回退至离线原理图规则标脚：{exc}")
+            if succeeded_batches == len(batches):
+                llm_status = LLM_STATUS_SUCCEEDED
+            elif succeeded_batches > 0:
+                llm_status = LLM_STATUS_SUCCEEDED_PARTIAL
+            else:
+                llm_status = LLM_STATUS_FALLBACK_RULES
 
-    return PinLabelSemanticResult(headers=header_plans, source=source, notices=notices, adjudications=adjudications)
+    return PinLabelSemanticResult(
+        headers=header_plans,
+        source=source,
+        notices=notices,
+        adjudications=adjudications,
+        llm_status=llm_status,
+        context_budget=context_budget,
+    )

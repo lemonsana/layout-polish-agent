@@ -12,7 +12,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from layout_polish.agent.context_budget import (
+    LLM_STATUS_FALLBACK_RULES,
+    LLM_STATUS_OFFLINE_RULES,
+    LLM_STATUS_SUCCEEDED,
+    LLM_STATUS_SUCCEEDED_PARTIAL,
+    serialize_with_char_budget,
+    verify_advice_grounding,
+)
 from layout_polish.agent.llm_client import ModelEndpoint, call_chat_completion
+from layout_polish.agent.semantic import extract_json_object
 
 _DECOUPLE_CN = {
     "REVERSED_ORDER": "先芯片后电容",
@@ -365,12 +374,33 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
                 steps.append(f"【多地系统】{w}")
         if not steps:
             steps.append("当前多地系统与电源地回流平面体检通过。")
+        compact_pms = [
+            {
+                "designator": pm.get("designator"),
+                "model": pm.get("model"),
+                "module_type": pm.get("module_type"),
+                "status": pm.get("status"),
+                "ref_gnd_coverage_pct": pm.get("ref_gnd_coverage_pct"),
+                "issues": [
+                    {
+                        "code": iss.get("code"),
+                        "severity": iss.get("severity"),
+                        "detail": iss.get("detail"),
+                    }
+                    for iss in (pm.get("issues") or [])[:3]
+                    if isinstance(iss, dict)
+                ],
+            }
+            for pm in (gnd.get("power_modules") or [])[:6]
+            if isinstance(pm, dict)
+        ]
         return "多地系统与电源地回流平面整改方案", steps, {
             "ground_topology": gnd.get("ground_topology"),
-            "power_modules": gnd.get("power_modules"),
+            "power_modules": compact_pms,
+            "power_module_total": len(gnd.get("power_modules") or []),
             "split_crossings": (gnd.get("split_crossings") or [])[:10],
             "domain_mixing": (gnd.get("domain_mixing") or [])[:8],
-            "warnings": gnd.get("warnings"),
+            "warnings": (gnd.get("warnings") or [])[:10],
         }
 
     return "综合整改建议", ["请先运行一键体检定位具体问题项。"], {}
@@ -385,10 +415,45 @@ def generate_focused_advice(
     """Return structured remediation advice; uses LLM to synthesize if configured, never invents data."""
     title, deterministic_steps, context = _deterministic_advice_lines(board, focus)
     source = "rules"
+    llm_status = LLM_STATUS_OFFLINE_RULES
     llm_summary: str | None = None
     notices: list[str] = []
+    context_compacted = False
+    focus_u = focus.upper()
 
-    if endpoint is not None and deterministic_steps:
+    if endpoint is not None and focus_u == "M5" and len(deterministic_steps) > 1:
+        # M5 accepts an ordering only (aligned with codex/release-ready guardrail):
+        # never display free text or drop a deterministic rule finding.
+        choices = dict(enumerate(deterministic_steps[:12]))
+        try:
+            res = call_chat_completion(
+                endpoint,
+                '按工程复核优先级排序。只返回 JSON {"order":[0,1,...]}，每个输入编号使用一次。',
+                json.dumps(choices, ensure_ascii=False),
+                temperature=0.0,
+                timeout=timeout,
+            )
+            parsed = extract_json_object(str(res.get("content") or ""))
+            order = parsed.get("order") if isinstance(parsed, dict) else None
+            if not (
+                isinstance(order, list)
+                and all(type(i) is int for i in order)
+                and sorted(order) == list(choices)
+            ):
+                raise ValueError("invalid order")
+            deterministic_steps[: len(order)] = [choices[i] for i in order]
+            source = endpoint.vendor
+            llm_status = (
+                LLM_STATUS_SUCCEEDED_PARTIAL if len(deterministic_steps) > len(order) else LLM_STATUS_SUCCEEDED
+            )
+            llm_summary = f"模型仅排序前 {len(order)} 项，全部 {len(deterministic_steps)} 条建议均来自规则引擎。"
+        except Exception:
+            llm_status = LLM_STATUS_FALLBACK_RULES
+            notices.append("M5 模型排序不可用，保留原始规则建议和顺序。")
+    elif endpoint is not None and deterministic_steps and focus_u != "M5":
+        ctx_json, context_compacted = serialize_with_char_budget(context, max_chars=12000)
+        if context_compacted:
+            notices.append(f"{focus_u} 上下文超出预算，已按上限截断后发送。")
         sys_prompt = (
             "你是资深 PCB Layout 硬件工程师助手。严格依据下面给出的真实确定性体检数据，"
             "输出 3~5 条可直接照做的中文改板建议（优先指出最关键的器件、引脚、网络和实操动作）。"
@@ -396,23 +461,41 @@ def generate_focused_advice(
         )
         user_prompt = (
             f"关注模块：{title}（{focus}）\n"
-            f"真实检出数据：{json.dumps(context, ensure_ascii=False)}\n"
+            f"真实检出数据：{ctx_json}\n"
             f"确定性初步清单：\n" + "\n".join(f"- {s}" for s in deterministic_steps)
         )
         try:
             res = call_chat_completion(endpoint, sys_prompt, user_prompt, temperature=0.2, timeout=timeout)
             text = str(res.get("content") or "").strip()
             if text:
-                llm_summary = text
-                source = endpoint.vendor
+                grounded, invented = verify_advice_grounding(
+                    text, context=context, deterministic_steps=deterministic_steps
+                )
+                if not grounded:
+                    llm_status = LLM_STATUS_FALLBACK_RULES
+                    notices.append(
+                        f"大模型建议包含未检出器件位号（{', '.join(invented[:6])}），已拦截并展示确定性整改清单。"
+                    )
+                else:
+                    llm_summary = text
+                    source = endpoint.vendor
+                    llm_status = LLM_STATUS_SUCCEEDED_PARTIAL if context_compacted else LLM_STATUS_SUCCEEDED
+            else:
+                llm_status = LLM_STATUS_FALLBACK_RULES
+                notices.append("大模型返回为空，已展示本地工程整改清单。")
         except Exception as exc:
+            llm_status = LLM_STATUS_FALLBACK_RULES
             notices.append(f"大模型生成建议失败，已展示本地工程整改清单：{exc}")
 
-    return {
+    out: dict[str, Any] = {
         "title": title,
-        "focus": focus.upper(),
+        "focus": focus_u,
         "source": source,
+        "llm_status": llm_status,
         "llm_advice": llm_summary,
         "steps": deterministic_steps,
         "notices": notices,
     }
+    if context_compacted:
+        out["context_budget"] = {"compacted": True, "max_chars": 12000}
+    return out

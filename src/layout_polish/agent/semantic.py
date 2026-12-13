@@ -18,6 +18,17 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.agent.context_budget import (
+    LLM_STATUS_FALLBACK_RULES,
+    LLM_STATUS_OFFLINE_RULES,
+    LLM_STATUS_SKIPPED_UNCONFIGURED,
+    LLM_STATUS_SUCCEEDED,
+    LLM_STATUS_SUCCEEDED_PARTIAL,
+    budget_list,
+    budget_nets,
+    score_component_text,
+    select_priority_pins,
+)
 from layout_polish.agent.llm_client import (
     ModelEndpoint,
     call_chat_completion,
@@ -187,15 +198,21 @@ class DiffPairSemanticResult:
     source: str = "rules"
     notices: list[str] = field(default_factory=list)
     adjudications: list[dict[str, Any]] = field(default_factory=list)
+    llm_status: str = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "source": self.source,
+            "llm_status": self.llm_status,
             "implicit_pairs": [p.to_dict() for p in self.implicit_pairs],
             "excluded_analog_pairs": [e.to_dict() for e in self.excluded_analog_pairs],
             "notices": self.notices,
             "adjudications": list(self.adjudications),
         }
+        if self.context_budget:
+            out["context_budget"] = dict(self.context_budget)
+        return out
 
 
 def _comp_text(comp: SchComponent) -> str:
@@ -486,14 +503,22 @@ def _expand_through_series_resistors(
     return extras
 
 
-def _build_diff_llm_context(
+def _build_diff_llm_context_with_budget(
     pcb: PcbModel,
     schematic: SchematicModel,
     rule_pairs: list[tuple[str, str, str]],
     pin_to_pcb_net: dict[tuple[str, str], str],
-) -> dict[str, Any]:
-    """Build a concise, zero-noise schematic summary for LLM implicit diff-pair reasoning."""
+    *,
+    max_components: int = 24,
+    max_pins_per_comp: int = 32,
+    max_nets: int = 160,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a priority-budgeted schematic summary for LLM implicit diff-pair reasoning."""
+    rule_nets = {n for _, p, q in rule_pairs for n in (p, q) if n}
     active_comps: list[dict[str, Any]] = []
+    comp_scores: dict[str, int] = {}
+    dropped_pins_total = 0
+
     for des in sorted(schematic.components):
         comp = schematic.components[des]
         # Include ICs, connectors, transceivers, headers — skip passive R/C/L/LED/D/SW/SCREW
@@ -507,20 +532,66 @@ def _build_diff_llm_context(
             pin_rows.append({"pin": pnum, "name": pin.pin_name, "net": net})
         if not pin_rows:
             continue
+        kept_pins, dropped_pins = select_priority_pins(
+            pin_rows, max_pins=max_pins_per_comp, priority_nets=rule_nets
+        )
+        dropped_pins_total += dropped_pins
+        score = score_component_text(comp.display_model, comp.description, comp.block_title)
+        if _is_highspeed_digital_comp(comp) or _MCU_USB_PART_RE.search(_comp_text(comp)):
+            score += 3
+        if any(r.get("net") in rule_nets for r in kept_pins):
+            score += 2
+        comp_scores[des] = score
         active_comps.append(
             {
                 "designator": des,
                 "model": comp.display_model,
                 "description": comp.description[:120],
                 "block": comp.block_title,
-                "pins": pin_rows[:24],
+                "pins": kept_pins,
             }
         )
-    return {
-        "pcb_nets": sorted(n for n in pcb.nets if not _is_power_or_gnd_net(n)),
-        "rule_detected_pairs": [{"protocol": pr, "pos_net": p, "neg_net": n} for pr, p, n in rule_pairs],
-        "active_components": active_comps[:20],
+
+    kept_comps, dropped_comps = budget_list(
+        active_comps,
+        max_items=max_components,
+        score_fn=lambda item: comp_scores.get(str(item.get("designator") or ""), 1),
+    )
+    referenced_nets = {
+        str(p.get("net") or "")
+        for c in kept_comps
+        for p in c.get("pins") or []
+        if p.get("net")
+    } | rule_nets
+    all_sig_nets = [n for n in pcb.nets if not _is_power_or_gnd_net(n)]
+    kept_nets, dropped_nets = budget_nets(
+        all_sig_nets, priority_nets=referenced_nets, max_nets=max_nets
+    )
+    budget_meta = {
+        "kept_components": len(kept_comps),
+        "dropped_components": dropped_comps,
+        "dropped_pins": dropped_pins_total,
+        "kept_nets": len(kept_nets),
+        "dropped_nets": dropped_nets,
+        "truncated": bool(dropped_comps or dropped_pins_total or dropped_nets),
     }
+    ctx = {
+        "pcb_nets": kept_nets,
+        "rule_detected_pairs": [{"protocol": pr, "pos_net": p, "neg_net": n} for pr, p, n in rule_pairs],
+        "active_components": kept_comps,
+    }
+    return ctx, budget_meta
+
+
+def _build_diff_llm_context(
+    pcb: PcbModel,
+    schematic: SchematicModel,
+    rule_pairs: list[tuple[str, str, str]],
+    pin_to_pcb_net: dict[tuple[str, str], str],
+) -> dict[str, Any]:
+    """Build a concise, priority-budgeted schematic summary for LLM implicit diff-pair reasoning."""
+    ctx, _budget = _build_diff_llm_context_with_budget(pcb, schematic, rule_pairs, pin_to_pcb_net)
+    return ctx
 
 
 def _shared_pin_evidence(schematic, net_to_pcb_pins, pos_net, neg_net):
@@ -622,15 +693,24 @@ def infer_semantic_diff_pairs(
     implicit_pairs = [p for p in discovered if frozenset((p.pos_net, p.neg_net)) not in rule_keys]
 
     source = "sch_rules"
+    llm_status = LLM_STATUS_OFFLINE_RULES
+    context_budget: dict[str, Any] = {}
     notices: list[str] = []
     adjudications: list[dict[str, Any]] = []
 
     # 3. Optional LLM semantic enhancement
     if endpoint is not None:
         if not is_endpoint_configured(endpoint):
+            llm_status = LLM_STATUS_SKIPPED_UNCONFIGURED
             notices.append(f"未配置 {endpoint.vendor}（{endpoint.api_key_env}），M4 隐式差分对识别已自动回退至离线原理图规则引擎。")
         else:
-            ctx = _build_diff_llm_context(pcb, schematic, rule_pairs, pin_to_pcb_net)
+            ctx, context_budget = _build_diff_llm_context_with_budget(pcb, schematic, rule_pairs, pin_to_pcb_net)
+            if context_budget.get("truncated"):
+                notices.append(
+                    f"M4 LLM 上下文按优先级裁剪：保留 {context_budget['kept_components']} 器件/"
+                    f"{context_budget['kept_nets']} 网络（省略 {context_budget['dropped_components']} 器件、"
+                    f"{context_budget['dropped_pins']} 低优先引脚、{context_budget['dropped_nets']} 网络）。"
+                )
             sys_prompt = (
                 "你是资深高速 PCB 硬件工程师。根据真实原理图器件型号、引脚名和网络映射，完成两件事：\n"
                 "1. 识别隐式命名（如 PA11/PA12、NET_1/NET_2、$1N1/$1N2 等）的真正高速/总线差分对（USB、CANH/CANL、RS485 A/B、ETH、LVDS、HDMI、MIPI）；注意不要把 CAN_TX/CAN_RX 或 UART_TX/RX 或 I2C SCL/SDA 当成差分对！\n"
@@ -645,6 +725,9 @@ def infer_semantic_diff_pairs(
                 parsed = extract_json_object(str(res.get("content") or ""))
                 if parsed is not None:
                     source = endpoint.vendor
+                    llm_status = (
+                        LLM_STATUS_SUCCEEDED_PARTIAL if context_budget.get("truncated") else LLM_STATUS_SUCCEEDED
+                    )
                     # Process LLM analog exclusions with strict guardrails
                     for item in parsed.get("exclude_analog_pairs") or []:
                         if not isinstance(item, dict):
@@ -742,8 +825,10 @@ def infer_semantic_diff_pairs(
                                 "confidence_level": "unknown",
                                 "reason": "对象不存在、为电源/地网、重复或与确定性排除冲突"})
                 else:
+                    llm_status = LLM_STATUS_FALLBACK_RULES
                     notices.append(f"{endpoint.vendor} 返回内容无法解析为 JSON，已自动保留离线原理图规则结果。")
             except Exception as exc:
+                llm_status = LLM_STATUS_FALLBACK_RULES
                 notices.append(f"{endpoint.vendor} 语义调用失败，已自动回退至离线原理图规则：{exc}")
 
     return DiffPairSemanticResult(
@@ -752,4 +837,6 @@ def infer_semantic_diff_pairs(
         source=source,
         notices=notices,
         adjudications=adjudications,
+        llm_status=llm_status,
+        context_budget=context_budget,
     )
