@@ -2,33 +2,9 @@
 
 > AI Agent 赛道 · `#嘉立创EDA AI生态热身赛` · [CI 运行记录](https://github.com/lemonsana/layout-polish-agent/actions/workflows/ci.yml)
 
-在已有的 `.eprj3` 工程里，定位丝印冲突、去耦拓扑、差分线长和参考地跨缝问题。Studio 把整改建议按风险排序，点击证据可回到板上对应位置。写回前可以逐项核对变化。
+在已有的 `.eprj3` 工程里，定位丝印冲突、去耦拓扑、差分线长和参考地跨缝问题。Studio 把整改建议按风险排序，点击证据可回到板上对应位置。写回前可以逐项核对变化。每条工程判断都标注证据等级与验证边界——凭什么相信它，可以逐项查。
 
-**同一块 USB HUB，用户允许改多少，结果就有多不同。**
-
-| 操作 | 样板实测 | 怎么核对 |
-|---|---|---|
-| 只读体检 | DP2/DM2 长度差 8.757 mm，超出当前 2 mm 阈值 6.757 mm | 查看报告的差分对明细；这是几何测量，不是通信失效判定 |
-| 只调整 R1、C1 的丝印 | 冲突 29 → 27，移动 2 个位号 | 临时副本写回后重读，其他位号、走线和过孔不变 |
-| 全板丝印重排预演 | 冲突 29 → 0，移动 33 个位号 | 查看 `demo_summary.json` 的 `silkscreen` 字段，不写回原板 |
-
-### 先跑只读示例
-
-安装 Python 3.10+ 后运行以下命令。无需 API Key 或第三方 Python 包，未安装嘉立创 CLI 也能运行。
-
-```bash
-git clone https://github.com/lemonsana/layout-polish-agent.git
-cd layout-polish-agent
-python scripts/run_demo.py --skip-validate
-```
-
-用浏览器打开 `out/demo/usb_hub_board_report.html`。要复现第二行，在 Windows 项目根目录运行 `python -m pip install ".[studio]"`，然后运行 `python -m layout_polish.cli studio --project samples/usb_hub_board`。在「AI 副驾驶」输入：
-
-> 先检查，只改 R1、C1 的丝印，不动走线，其他问题只给建议
-
-停在预演即可查看逐项差异。实际写回请使用工程副本，并启动嘉立创 EDA 专业版。中文范围限制由本地规则解析；模型可参与语义识别与建议生成，几何数值由代码计算。
-
-[三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md)
+[三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md) · [验证等级 L0–L4](./docs/VERIFICATION-LEVELS.md) · [示例板（29 块可选下载）](./examples/README.md)
 
 可通过 Studio、嘉立创插件、CLI 或 **20 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
 
@@ -58,7 +34,7 @@ python scripts/run_demo.py --skip-validate
 7. **每层功能识别**：不按层数套规则，而是识别每一层的功能——信号层、地平面、电源层、混合层。判断依据是铺铜网络 + 覆盖率 + 连通性 + 走线统计，线宽与铺铜大小只作佐证，不单独定性。每层角色附证据与置信度。
 8. **跨层连接**：还原过孔类型（通孔 / 盲孔 / 埋孔）与跨层范围，记录每一次换层事件（哪根线、从哪层到哪层、参考层是否变化）。真机实测：林海飞控主控板 86 个换层事件、85 个换层过孔，USB DP/DM 各换层 2 次，坐标逐项核对一致。
 9. **人为确定 + 机器检查**：使用者可以直接指定某一层就是电源层（写 JSON 标注文件），机器仍会跑自己的推断，两边不一致时报出 disagreement、两边证据都摆出来；标注不存在的层会被直接拒绝，不会悄悄忽略。
-10. **KiCad 只读解析**：纯标准库解析 `.kicad_pcb`，可直接读 KiCad 板子跑同一套角色识别与换层分析。实测 ErdemA33 STM32F405 飞控板：角色与手工核对一致，USB 两根线各换层 2 次。
+10. **KiCad 只读解析**：纯标准库解析 `.kicad_pcb`，可直接读 KiCad 板子跑同一套角色识别与换层分析。实测 ErdemA33 STM32F405 飞控板：角色与手工核对一致，USB 两根线各换层 2 次。KiCad ≤7 的数字网络格式（`(net <id>)`）按文件内声明名解析——此前 19 块这类板曾被静默降级（M3/M4 全零、「无地铺铜」误报且无提示），修复后层 UNKNOWN 28/110 → 3/110；无声明/冲突 id 报 PARSER D 类不猜名，KiCad 丝印未转换时 M1 明示不适用，`M1=0` 不等于无冲突。
 11. **支持范围门禁**：2 / 4 / 6 / 8 层支持，10 层及以上明确报“不支持、无法判断”，不硬猜。2 层板输出与旧版逐字节一致，零回归。
 
 ### 在 Studio 里限定丝印修改范围
@@ -83,7 +59,7 @@ python scripts/run_demo.py --skip-validate
 
 - 修复做完，Diff 视图按 `finding_id` 分组展示本次修复会话自己的操作日志：改了什么、改前值、改后值、逐条验证状态，一目了然。
 - 只渲染本次修复的操作日志；FAILED / BLOCKED / SKIPPED 的项永远不会看起来像已应用；你在嘉立创里手动改的东西不在这份 Diff 里，覆盖范围如实说明。
-- 不读第二版板子、不做跨版本对象匹配，算法与 eprj3-lens 的状态匹配语义 Diff 完全不同。通过 `POST /api/studio/diff` 提供，并已内嵌 Studio preview/apply 呈现；磁盘选择性修复的 Diff 由本次会话记录的 applied_actions 渲染，带板指纹/快照/写回哈希链接。未真机核对。
+- 不读第二版板子、不做跨版本对象匹配，算法与 eprj3-lens 的状态匹配语义 Diff 完全不同；**跨版本语义 Diff 为 L0、明确不做**，ECO Diff 只有本次修复的 op-log / 前后记录，不得混称。通过 `POST /api/studio/diff` 提供，并已内嵌 Studio preview/apply 呈现；磁盘选择性修复的 Diff 由本次会话记录的 applied_actions 渲染，带板指纹/快照/写回哈希链接。未真机核对。
 
 ### 新增：数据手册约束单（按芯片查手册，不靠记忆）
 
@@ -108,6 +84,29 @@ python scripts/run_demo.py --skip-validate
 - **原理图级检查 `schematic-check`**（MCP `schematic_check`）：悬空引脚（S1）、悬空网络（S2）、原理图引脚号与 PCB 焊盘号集合不一致（S3）、引脚网名与焊盘网名不一致（S4，别名感知——`PB2` 与 `BOOT1` 这种同网异名不误报）、电源型引脚落在非电源网络（S5）、阻容感值写错格式（S7）。S3/S4 是 ERROR，其余 WARN。实测：3 套样本 0 发现，S4 具名比对 244+164+213 次 0 不一致；林海飞控 5 板 0 发现（S4 比对 482 次）；BSD 板查出雷达模组 U7 在原理图里整排引脚未接线——正是这类脱节最容易废板。
 - **BOM 门禁 `bom-gate`**（MCP `bom_gate`）：在 `tapeout-check` 三方对照（G1 位号、G2 数量）之上加硬门禁——BOM 值与原理图值不一致（G3）、BOM 型号与原理图型号不一致（G4）、不贴件（DNP）出现在 CPL 里（G5）直接 FAIL；PCB 器件缺失于 CPL（G6）先 WARN、`--strict` 升级 FAIL；BOM 封装名与原理图不符（G7）WARN。**缺外部 BOM 判 `UNMEASURED`（退出码 2），绝不靠“自己和自己对得上”冒充 PASS**；CI 场景加 `--require-bom` 升级为 FAIL。
 - 三态退出码与 `tapeout-check` 一致：`PASS=0 / FAIL=1 / UNMEASURED=2`，WARN 不阻塞。变异测试逐项验证判级：删位号、改数量、改值、改型号、DNP 进 CPL 各自触发对应 FAIL。
+- 验证等级 **L2**：证据来自样本派生 BOM/CPL 与损坏变体（缺件/重复位号/封装不符/CPL 出板框/旋转异常/空 CPL 等），尚无真实工厂 BOM/CPL 独立验证，不冒充完整投板门禁已通过。
+
+### 新增：工程可信度体系（验证等级 / 误报漏报分类 / 证据纪律）
+
+「AI 对一块真实 PCB 提出工程判断时，凭什么相信它？」这一问有专门的登记体系，而不是口号：
+
+- **L0–L4 验证等级注册表**（[docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)，35 行）：L0 理论/接口、L1 单元测试、L2 离线样本、L3 真实工程文件、L4 真实 EDA 环境操作+独立复核。每个模块逐项登记当前等级、证据与「升一级需要什么」；等级是证据上限、不是准确率，同一模块对不同输入格式分行登记（如 M1 对嘉立创工程 L4、对 KiCad 输入 L0 不适用并明示）。
+- **误报/漏报分类测试**：M1–M5 各建正常、明确错误、边界、合法设计意图、数据缺失、无法可靠判断六类标注用例（共 43 例），检查合法设计不被误判、真问题不被判安全、信息不足时输出 UNKNOWN / NEEDS_REVIEW 而非强行结论。5 个已知缺陷以 `xfail` 钉住，修好会自动变红提醒，不藏不删。
+- **没有真值集，就不报准确率**：目前无逐 finding 人工标注集，Precision/Recall 不可测，语料计数明确标注 ≠ 准确率；每条关键声称在 [docs/CLAIMS.md](./docs/CLAIMS.md) 对照证据等级。可靠性审计裁决为「有条件可信」——受控试点 + 人工复核，不是无人值守生产。
+- 当前套件：**951 tests OK（skipped=19，xfail=5）@ `608e766`**，数字钉提交；历史数字只代表当时提交。
+
+### 新增：29 块宽松许可示例板（可选下载，默认不下载）
+
+- **4 层 ×10、6 层 ×10、8 层 ×9**，全部宽松许可（MIT / Apache-2.0 / CERN-OHL-P-2.0 / BSD 等），逐块核对 LICENSE 原文、层数直读设计文件、固定上游提交并记录归档 SHA-256。清单见 [examples/README.md](./examples/README.md) 与 `src/layout_polish/examples_manifest.json`。
+- **默认不下载、用户自选**：`layout-polish examples list` 查看，`examples fetch <slug>` 下载前展示许可/署名/体积并确认，校验 SHA-256 后按清单子树解压到本机缓存，哈希不匹配拒绝安装，下载内容永不执行。**仓库零第三方设计文件**；只有作者自绘三块板随软件打包。第三方板保留各自许可，不受本仓库 MIT 覆盖。
+- 引擎逐板实测（离线、无人工真值）：28/29 解析+审计成功，zynqPCB 因 KiCad 5 时代自定义层名解析失败，已如实标注为解析器缺口；逐板 headline 钉在回归 pins 里，缺缓存时诚实 skip。
+- 另有官方参考板 RA6E2（Apache-2.0）仅入仓作离线样本，**不入 wheel、不在可选下载清单**；其原生 DRC 0 违例为历史机器记录，待实机复核。许可未核实的上游示例未入仓，只留引用条目。
+
+### 新增：原生 DRC 门禁与 Live Sync（写回边界再收紧）
+
+- **原生 DRC 门禁 `--verify-drc`**（chamfer / gnd-vias / silkscreen / pin-labels）：在隔离临时副本里跑嘉立创原生 `PCB_Drc.checkDetailed()`，写回前后比对违例、零新增才通过，失败走既有快照回滚 + SHA-256 校验；接入执行令牌与审计日志。它只升级 verification_scope 的 `drc` 一项，**连通性/电气功能仍为 not_verified，DRC 通过不等于电气验证**。当前为自动测试（mock）等级、**待实机验证**；选择性修复尚未接此门禁。
+- **Live Sync 只读队列**：同步通道只承载 navigate / capture_snapshot 等只读命令，写指令在 manager 与 HTTP 双层被拒绝；真正的写回只能委托既有 mailbox + 执行令牌 + 确认体系，无旁路。自动测试已证无写旁路，真机联动待验证。
+- **Studio T7 工具面板 + 镜像/洋葱皮视口**：SMT 基础库平替与装配图入口进 Studio，底面镜像查看与多层透视叠加；新功能先落引擎 + CLI/MCP，Studio 只做显示接线。
 
 ### 两种使用形态：独立软件 × 嘉立创内嵌插件
 
@@ -142,11 +141,37 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **焊接装配位号图 `assembly`**：离线零外链交互 SVG/HTML，底面自动水平镜像且位号正向可读、1 脚极性点、按值/封装分组焊接清单，可浏览器打印存 PDF；可视化辅助，非生产签核。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
 - **ECO Diff 视图**：见上节，修复会话的操作日志渲染，`POST /api/studio/diff`。
+- **原生 DRC 门禁 `--verify-drc` 与 CI 退出码**：见上节；`audit --fail-on error/warn` 给 CI 用（退出码 0/1/2/3，默认 none 恒 0）。
+- **示例板可选下载 `examples`**：29 块宽松许可板默认不下载、用户自选，见上节。
 - **安全底线**：任何写回先建可回滚快照，写回后调 `lceda-pro format validate` 校验；缺 CLI 时默认拒绝写盘并返回结构化错误（`FORMAT_VALIDATOR_UNAVAILABLE`，零写入）；只有显式 `--allow-unvalidated-write` 才允许无校验写盘，且逐项状态降级为 `APPLIED_UNVERIFIED_FORMAT` 不计入 verified，不悄悄写坏你的板子。
 
 ---
 
 <a id="demo-results"></a>
+
+### 实例：同一块 USB HUB，用户允许改多少，结果就有多不同
+
+| 操作 | 样板实测 | 怎么核对 |
+|---|---|---|
+| 只读体检 | DP2/DM2 长度差 8.757 mm，超出当前 2 mm 阈值 6.757 mm | 查看报告的差分对明细；这是几何测量，不是通信失效判定 |
+| 只调整 R1、C1 的丝印 | 冲突 29 → 27，移动 2 个位号 | 临时副本写回后重读，其他位号、走线和过孔不变 |
+| 全板丝印重排预演 | 冲突 29 → 0，移动 33 个位号 | 查看 `demo_summary.json` 的 `silkscreen` 字段，不写回原板 |
+
+#### 先跑只读示例
+
+安装 Python 3.10+ 后运行以下命令。无需 API Key 或第三方 Python 包，未安装嘉立创 CLI 也能运行。
+
+```bash
+git clone https://github.com/lemonsana/layout-polish-agent.git
+cd layout-polish-agent
+python scripts/run_demo.py --skip-validate
+```
+
+用浏览器打开 `out/demo/usb_hub_board_report.html`。要复现第二行，在 Windows 项目根目录运行 `python -m pip install ".[studio]"`，然后运行 `python -m layout_polish.cli studio --project samples/usb_hub_board`。在「AI 副驾驶」输入：
+
+> 先检查，只改 R1、C1 的丝印，不动走线，其他问题只给建议
+
+停在预演即可查看逐项差异。实际写回请使用工程副本，并启动嘉立创 EDA 专业版。中文范围限制由本地规则解析；模型可参与语义识别与建议生成，几何数值由代码计算。
 
 ## 二、一键复现实测总表（3 套真实 `.eprj3` 工程）
 
@@ -327,6 +352,23 @@ python -m layout_polish.cli bridge stop
 python -m layout_polish.cli serve --open
 ```
 
+```powershell
+# 12. 示例板：列出 29 块可选下载板（默认不下载）/ 按 slug 下载（先展示许可/署名/体积并确认，校验 SHA-256）
+python -m layout_polish.cli examples list
+python -m layout_polish.cli examples fetch <slug>
+
+# 13. SMT 基础库平替估算（只读；静态目录快照，节省为估算）/ 焊接装配位号图（离线 SVG/HTML，非生产签核）
+python -m layout_polish.cli smt-cost samples/stm32f405_board
+python -m layout_polish.cli assembly samples/stm32f405_board --out assembly.html
+
+# 14. 原生 DRC 门禁写回（隔离副本 DRC 前后比对；待实机验证，电气仍 not_verified）/ CI 门禁退出码
+python -m layout_polish.cli silkscreen samples/usb_hub_board --verify-drc
+python -m layout_polish.cli audit samples/stm32f405_board --fail-on error
+
+# 15. 导出 AI 宿主 MCP 配置（Claude Code / Codex / Cursor 等，配合用户态 SKILL.md）
+python -m layout_polish.cli mcp-config --client claude --skill-path
+```
+
 ### 数据手册约束单命令
 
 ```powershell
@@ -400,7 +442,7 @@ Remove-Item Env:LAYOUT_POLISH_OFFLINE_ONLY -ErrorAction SilentlyContinue; Remove
 python -m unittest discover -s tests -v
 ```
 
-离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu / Windows + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。历史实测数字（`36c49d36` 时 646 tests、skipped=14）只代表当时提交，不冒充当前 HEAD；当前数字以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
+离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu / Windows + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。当前套件数字：**951 tests OK（skipped=19，xfail=5）@ `608e766`**；历史数字只代表当时提交，不冒充当前 HEAD，后续以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
@@ -414,7 +456,7 @@ python -m unittest discover -s tests -v
 
 ## 六、目标验收表
 
-完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)，覆盖 M1–M5 检出与写回、Live Canvas 事务与回滚、选择性修复逐条验证、多层板叠层/角色/换层、Studio 联动回写、以及 demo 一键复现的通过标准。验收数字以本节与第二节的实测表为准，不写没有跑过的数据；每条关键声称的证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)，真板证据清单与哈希见 [evidence/](./evidence/README.md)。
+完整量化目标验收表见 [ACCEPTANCE.md](./ACCEPTANCE.md)，覆盖 M1–M5 检出与写回、Live Canvas 事务与回滚、选择性修复逐条验证、多层板叠层/角色/换层、Studio 联动回写、以及 demo 一键复现的通过标准。验收数字以本节与第二节的实测表为准，不写没有跑过的数据；每条关键声称的证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)，模块验证等级见 [docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)，真板证据清单与哈希见 [evidence/](./evidence/README.md)。演示视频**尚未录制**（仅有脚本 `docs/demo-video-script.md`），不以截图或文字冒充视频交付。
 
 ---
 
