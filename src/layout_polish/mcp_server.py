@@ -364,7 +364,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "list_findings",
             "Read-only list of all M1-M5 findings, each with a stable finding_id (the selection source for run_selective_fix).",
-            {"project": p_proj, **audit_thresh, **board_sel},
+            {"project": p_proj, **audit_thresh, **board_sel, "allow_cloud_egress": p_egress},
             required=("project",),
             read_only=True,
         ),
@@ -373,6 +373,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "Fix ONLY the given finding_ids (or all fixable ones with select_all_fixable); unselected objects are never modified. Prechecks and per-item verification included (defaults to dry_run=true).",
             {
                 "project": p_proj, **write_opts, **board_sel, **audit_thresh,
+                "allow_cloud_egress": p_egress,
                 "finding_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids to fix (from list_findings)."},
                 "select_all_fixable": {"type": "boolean", "default": False, "description": "Select every fixable finding (unfixable ones stay excluded)."},
                 "skip_ids": {"type": "array", "items": {"type": "string"}, "description": "Finding ids the user actively skips."},
@@ -471,6 +472,10 @@ class McpServer:
         if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
                     "add_ground_vias", "run_selective_fix") and not bool(args.get("dry_run", True)):
             args["require_execution_token"] = True
+        if name == "run_workflow_pipeline":
+            # Always enforce execution_token on any real write step (both top-level
+            # dry_run=False and per-step {"dry_run": False} overrides).
+            args["require_execution_token"] = True
         if name in ("optimize_silkscreen", "generate_pin_labels", "chamfer_tracks",
                     "add_ground_vias", "run_selective_fix", "run_workflow_pipeline"):
             args.setdefault("audit_log", self.audit_log)
@@ -524,8 +529,11 @@ class McpServer:
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )
         if name == "list_findings":
+            args.setdefault("audit_log", self.audit_log)
+            args.setdefault("egress_entrypoint", "mcp")
             return services.list_findings(args.pop("project"), **args)
         if name == "run_selective_fix":
+            args.setdefault("egress_entrypoint", "mcp")
             return services.run_selective_fix(
                 args.pop("project"), dry_run=bool(args.pop("dry_run", True)), lceda_bin=self._effective_lceda(args), **args
             )

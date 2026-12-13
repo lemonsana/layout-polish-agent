@@ -107,6 +107,34 @@ def _attach_execution_token(result, binding):
     return result
 
 
+def _resolve_bulk_unvalidated_opt(
+    opts: dict[str, Any],
+    *,
+    dry_run: bool,
+    lceda_bin: str | None,
+) -> tuple[str | None, str | None]:
+    """Honor explicit ``allow_unvalidated_write=True`` on bulk writeback commands.
+
+    Default ``False`` keeps existing fail-closed ``Epcb2Writer`` rollback +
+    ``LCEDA_NOT_FOUND`` behavior unchanged. When ``allow_unvalidated_write=True``
+    and ``lceda-pro`` is unavailable, explicitly downgrade validation and return
+    ``("unvalidated-explicit-opt-in", notice)``.
+    """
+    allow_unval = bool(opts.pop("allow_unvalidated_write", False))
+    if dry_run or not allow_unval or not opts.get("validate", True):
+        return None, None
+    try:
+        LcedaCli(executable=lceda_bin)
+        return None, None
+    except Exception:
+        opts["validate"] = False
+        return (
+            "unvalidated-explicit-opt-in",
+            "显式允许无校验写盘（allow_unvalidated_write）：未找到 lceda-pro，"
+            "未做官方 format validate，结果降级为未验证",
+        )
+
+
 # ---- P1-7 persistent audit log integration -------------------------------
 # Entry points (CLI/MCP/server) pass ``audit_log`` (AuditLog | path | True
 # for the per-user default) plus ``audit_entrypoint`` /
@@ -953,7 +981,8 @@ def run_pin_labels(
     _tok = opts.pop("execution_token", None)
     _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
-    opts.pop("allow_unvalidated_write", None)
+    _unval_mode, _unval_note = _resolve_bulk_unvalidated_opt(
+        opts, dry_run=dry_run, lceda_bin=lceda_bin)
     _allow_egress = bool(opts.pop("allow_cloud_egress", False))
     _egress_ids = opts.pop("egress_confirmation_ids", None)
     _egress_entrypoint = opts.pop("egress_entrypoint", None)
@@ -980,44 +1009,50 @@ def run_pin_labels(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
-    _verify_drc = bool(opts.pop("verify_drc", False))
-    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
-                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
-    reports = []
-    for pcb in pcbs:
-        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
-        if pairing == "unpaired-merged-fallback" and not dry_run:
-            reports.append({
-                "pcb_title": pcb.title, "schematic_pairing": pairing,
-                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
-                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图写标脚（dry-run 可预览）",
-            })
-            continue
-        rep = generate_pin_labels(
-            pcb, board_sch, designators=designators, endpoint=endpoint,
-            dry_run=dry_run, lceda_bin=lceda_bin, **opts,
-        ).to_dict()
-        rep["schematic_pairing"] = pairing
-        reports.append(rep)
-    result = {
-        "project": name,
-        "vendor": effective_vendor,
-        "requested_vendor": vendor,
-        "egress": egress_info,
-        "notices": [egress_info["notice"]] if egress_info.get("notice") else [],
-        "has_schematic": schematic is not None,
-        "dry_run": dry_run,
-        "board_count": len(reports),
-        "boards": reports,
-    }
-    if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(
-            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
-                            dry_run=dry_run, before=_drc_before_snap,
-                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
-        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
+    try:
+        _verify_drc = bool(opts.pop("verify_drc", False))
+        _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                       dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
+        reports = []
+        for pcb in pcbs:
+            board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+            if pairing == "unpaired-merged-fallback" and not dry_run:
+                reports.append({
+                    "pcb_title": pcb.title, "schematic_pairing": pairing,
+                    "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                    "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图写标脚（dry-run 可预览）",
+                })
+                continue
+            rep = generate_pin_labels(
+                pcb, board_sch, designators=designators, endpoint=endpoint,
+                dry_run=dry_run, lceda_bin=lceda_bin, **opts,
+            ).to_dict()
+            rep["schematic_pairing"] = pairing
+            reports.append(rep)
+        result = {
+            "project": name,
+            "vendor": effective_vendor,
+            "requested_vendor": vendor,
+            "egress": egress_info,
+            "notices": [n for n in (egress_info.get("notice"), _unval_note) if n],
+            "has_schematic": schematic is not None,
+            "dry_run": dry_run,
+            "board_count": len(reports),
+            "boards": reports,
+        }
+        if _unval_mode:
+            result["format_validation"] = _unval_mode
+        if dry_run:
+            return _audit_preview(_actx, _attach_execution_token(
+                _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                                dry_run=dry_run, before=_drc_before_snap,
+                                lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+        return _audit_finish(_actx, _apply_drc_gate(
+            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+    finally:
+        if _lease is not None:
+            _lease.release()
 
 
 def run_silkscreen(
@@ -1036,7 +1071,8 @@ def run_silkscreen(
     _tok = opts.pop("execution_token", None)
     _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
-    opts.pop("allow_unvalidated_write", None)
+    _unval_mode, _unval_note = _resolve_bulk_unvalidated_opt(
+        opts, dry_run=dry_run, lceda_bin=lceda_bin)
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "silkscreen", pcbs, dict(opts), dry_run=dry_run,
@@ -1052,19 +1088,26 @@ def run_silkscreen(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
-    _verify_drc = bool(opts.pop("verify_drc", False))
-    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
-                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
-    reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(
-            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
-                            dry_run=dry_run, before=_drc_before_snap,
-                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
-        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
+    try:
+        _verify_drc = bool(opts.pop("verify_drc", False))
+        _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                       dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
+        reports = [optimize_silkscreen(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
+        result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if _unval_mode:
+            result["format_validation"] = _unval_mode
+            result["notices"] = [_unval_note]
+        if dry_run:
+            return _audit_preview(_actx, _attach_execution_token(
+                _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                                dry_run=dry_run, before=_drc_before_snap,
+                                lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+        return _audit_finish(_actx, _apply_drc_gate(
+            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+    finally:
+        if _lease is not None:
+            _lease.release()
 
 
 def run_chamfer(
@@ -1083,7 +1126,8 @@ def run_chamfer(
     _tok = opts.pop("execution_token", None)
     _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
-    opts.pop("allow_unvalidated_write", None)
+    _unval_mode, _unval_note = _resolve_bulk_unvalidated_opt(
+        opts, dry_run=dry_run, lceda_bin=lceda_bin)
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "chamfer", pcbs, dict(opts), dry_run=dry_run,
@@ -1099,19 +1143,26 @@ def run_chamfer(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
-    _verify_drc = bool(opts.pop("verify_drc", False))
-    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
-                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
-    reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
-    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(
-            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
-                            dry_run=dry_run, before=_drc_before_snap,
-                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
-        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
+    try:
+        _verify_drc = bool(opts.pop("verify_drc", False))
+        _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                       dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
+        reports = [chamfer_pcb(pcb, dry_run=dry_run, lceda_bin=lceda_bin, **opts).to_dict() for pcb in pcbs]
+        result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if _unval_mode:
+            result["format_validation"] = _unval_mode
+            result["notices"] = [_unval_note]
+        if dry_run:
+            return _audit_preview(_actx, _attach_execution_token(
+                _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                                dry_run=dry_run, before=_drc_before_snap,
+                                lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+        return _audit_finish(_actx, _apply_drc_gate(
+            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+    finally:
+        if _lease is not None:
+            _lease.release()
 
 
 def run_gnd_vias(
@@ -1130,7 +1181,8 @@ def run_gnd_vias(
     _tok = opts.pop("execution_token", None)
     _drc_cli = opts.pop("drc_cli", None)
     _req = bool(opts.pop("require_execution_token", False))
-    opts.pop("allow_unvalidated_write", None)
+    _unval_mode, _unval_note = _resolve_bulk_unvalidated_opt(
+        opts, dry_run=dry_run, lceda_bin=lceda_bin)
     _audit = _pop_audit_opts(opts)
     _binding, _refusal = _token_gate(
         "gnd-vias", pcbs, dict(opts),
@@ -1146,32 +1198,39 @@ def run_gnd_vias(
         _lease, _lease_refusal = _acquire_write_lease(pcbs, "bulk", _tok)
         if _lease_refusal is not None:
             return {"project": name, "dry_run": dry_run, **_lease_refusal}
-    _verify_drc = bool(opts.pop("verify_drc", False))
-    _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
-                                   dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
-    reports = []
-    for pcb in pcbs:
-        board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
-        if pairing == "unpaired-merged-fallback" and not dry_run:
-            reports.append({
-                "pcb_title": pcb.title, "schematic_pairing": pairing,
-                "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
-                "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图加地过孔（dry-run 可预览）",
-            })
-            continue
-        rep = place_gnd_vias(pcb, schematic=board_sch, dry_run=dry_run,
-                             lceda_bin=lceda_bin, **opts).to_dict()
-        rep["schematic_pairing"] = pairing
-        reports.append(rep)
-    result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
-    if dry_run:
-        return _audit_preview(_actx, _attach_execution_token(
-            _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
-                            dry_run=dry_run, before=_drc_before_snap,
-                            lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
-    return _lease_release(_lease, _audit_finish(_actx, _apply_drc_gate(
-        result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
-        before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli)))
+    try:
+        _verify_drc = bool(opts.pop("verify_drc", False))
+        _drc_before_snap = _drc_before(target, pcbs, verify_drc=_verify_drc,
+                                       dry_run=dry_run, lceda_bin=lceda_bin, drc_cli=_drc_cli)
+        reports = []
+        for pcb in pcbs:
+            board_sch, pairing = _board_schematic_status(proj, pcb) if proj is not None else (schematic, "none")
+            if pairing == "unpaired-merged-fallback" and not dry_run:
+                reports.append({
+                    "pcb_title": pcb.title, "schematic_pairing": pairing,
+                    "status": "BLOCKED", "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                    "error": "多板工程该板未配对到自己的原理图，拒绝用合并原理图加地过孔（dry-run 可预览）",
+                })
+                continue
+            rep = place_gnd_vias(pcb, schematic=board_sch, dry_run=dry_run,
+                                 lceda_bin=lceda_bin, **opts).to_dict()
+            rep["schematic_pairing"] = pairing
+            reports.append(rep)
+        result = {"project": name, "dry_run": dry_run, "board_count": len(reports), "boards": reports}
+        if _unval_mode:
+            result["format_validation"] = _unval_mode
+            result["notices"] = [_unval_note]
+        if dry_run:
+            return _audit_preview(_actx, _attach_execution_token(
+                _apply_drc_gate(result, target, pcbs, verify_drc=_verify_drc,
+                                dry_run=dry_run, before=_drc_before_snap,
+                                lceda_bin=lceda_bin, drc_cli=_drc_cli), _binding))
+        return _audit_finish(_actx, _apply_drc_gate(
+            result, target, pcbs, verify_drc=_verify_drc, dry_run=dry_run,
+            before=_drc_before_snap, lceda_bin=lceda_bin, drc_cli=_drc_cli))
+    finally:
+        if _lease is not None:
+            _lease.release()
 
 
 def list_findings(
@@ -1181,10 +1240,16 @@ def list_findings(
     max_gnd_via_mm: float = 3.0,
     max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
+    vendor: str = "rules",
     timeout: int = 35,
     pcb_index: int | None = None,
     pcb_title: str | None = None,
     constraint_sheets: ConstraintSheetStore | None = None,
+    allow_cloud_egress: bool = False,
+    egress_confirmation_ids: Any = None,
+    egress_entrypoint: str = "service",
+    audit_log: Any = None,
+    consent_store: Any = None,
 ) -> dict[str, Any]:
     """List every M1-M5 finding with a stable finding_id (read-only).
 
@@ -1196,6 +1261,16 @@ def list_findings(
     name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    endpoint = None if vendor.lower() == "rules" else resolve_endpoint(vendor)
+    if vendor.lower() != "rules" and endpoint is None:
+        raise ValueError(f"未知模型厂商：{vendor}")
+    endpoint, egress_info = _egress_gate(
+        endpoint, purpose="audit_semantics", pcbs=pcbs,
+        allow_cloud_egress=allow_cloud_egress,
+        egress_confirmation_ids=egress_confirmation_ids,
+        audit_log=audit_log, entrypoint=egress_entrypoint,
+        consent_store=consent_store)
+    effective_vendor = vendor if endpoint is not None else "rules"
     boards = [
         collect_findings(
             pcb,
@@ -1211,12 +1286,23 @@ def list_findings(
             max_gnd_via_mm=max_gnd_via_mm,
             max_skew_mm=max_skew_mm,
             board_margin_mil=board_margin_mil,
+            endpoint=endpoint,
             timeout=timeout,
             constraint_sheets=constraint_sheets,
         ).to_dict()
         for pcb in pcbs
     ]
-    return {"project": name, "board_count": len(boards), "boards": boards}
+    out: dict[str, Any] = {
+        "project": name,
+        "vendor": effective_vendor,
+        "requested_vendor": vendor,
+        "egress": egress_info,
+        "board_count": len(boards),
+        "boards": boards,
+    }
+    if egress_info.get("notice"):
+        out["notices"] = [egress_info["notice"]]
+    return out
 
 
 # In-memory idempotency registry for selective-fix requests, keyed by
@@ -1788,11 +1874,28 @@ def run_selective_fix(
     name, proj, pcbs, schematic = _resolve_project_models(target)
     if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
         pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+    _sel_vendor = str(opts.pop("vendor", "rules") or "rules")
+    _sel_allow_egress = bool(opts.pop("allow_cloud_egress", False))
+    _sel_egress_ids = opts.pop("egress_confirmation_ids", None)
+    _sel_egress_ep = str(opts.pop("egress_entrypoint", None) or _audit.get("entrypoint", "service"))
+    _sel_consent = opts.pop("consent_store", None)
+    _sel_endpoint = None if _sel_vendor.lower() == "rules" else resolve_endpoint(_sel_vendor)
+    if _sel_vendor.lower() != "rules" and _sel_endpoint is None:
+        raise ValueError(f"未知模型厂商：{_sel_vendor}")
+    _sel_endpoint, _sel_egress_info = _egress_gate(
+        _sel_endpoint, purpose="audit_semantics", pcbs=pcbs,
+        allow_cloud_egress=_sel_allow_egress,
+        egress_confirmation_ids=_sel_egress_ids,
+        audit_log=_audit.get("log"),
+        entrypoint=_sel_egress_ep,
+        consent_store=_sel_consent)
+    _sel_effective_vendor = _sel_vendor if _sel_endpoint is not None else "rules"
     audit_opts = {
         "max_decouple_mm": max_decouple_mm,
         "max_gnd_via_mm": max_gnd_via_mm,
         "max_skew_mm": max_skew_mm,
         "board_margin_mil": board_margin_mil,
+        "endpoint": _sel_endpoint,
         "timeout": timeout,
         "constraint_sheets": constraint_sheets,
     }
@@ -1816,8 +1919,9 @@ def run_selective_fix(
             "select_all_fixable": bool(select_all_fixable),
             "skip_ids": sorted(_split_ids(skip_ids)),
             "pcb_index": pcb_index, "pcb_title": pcb_title,
+            "vendor": _sel_effective_vendor,
             "audit_opts": {k: v for k, v in audit_opts.items()
-                           if k != "constraint_sheets"},
+                           if k not in ("constraint_sheets", "endpoint")},
             "optimizer_opts": {k: v for k, v in opts.items() if k != "validate"},
             "allow_unvalidated_write": bool(allow_unvalidated_write),
             "keep_partial_success": keep_partial_success,
@@ -1898,12 +2002,15 @@ def run_selective_fix(
         raise
     result = {
         "project": name,
+        "vendor": _sel_effective_vendor,
+        "requested_vendor": _sel_vendor,
+        "egress": _sel_egress_info,
         "dry_run": dry_run,
         "live": live,
         "request_id": request_id,
         "board_count": len(boards),
         "boards": boards,
-        "notices": [validation_note] if validation_note else [],
+        "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
     if dry_run or live:
         return _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
@@ -2495,6 +2602,8 @@ def run_workflow_pipeline(
     notices: list[str] = []
     if planned_obj is not None and planned_obj.errors:
         notices.extend(planned_obj.errors)
+    _tok = audit_opts.pop("execution_token", None)
+    _req = bool(audit_opts.pop("require_execution_token", False))
     _egress_kw = {
         "allow_cloud_egress": bool(audit_opts.pop("allow_cloud_egress", allow_cloud_egress)),
         "egress_confirmation_ids": audit_opts.pop(
@@ -2503,15 +2612,73 @@ def run_workflow_pipeline(
         "egress_entrypoint": str(audit_opts.get("audit_entrypoint") or "workflow"),
     }
 
+    has_any_write_step = False
     has_real_write_before_report = False
     seen_real_write = False
     for step in resolved_steps:
         step_writes = bool(COMMAND_SPECS.get(step.command, {}).get("writes"))
+        if step_writes:
+            has_any_write_step = True
         step_dry = dry_run if step.dry_run is None else bool(step.dry_run)
         if step_writes and not step_dry:
             seen_real_write = True
         if step.command == "report" and seen_real_write and "compare_after" not in step.options:
             has_real_write_before_report = True
+
+    _wf_binding: dict[str, Any] | None = None
+    if has_any_write_step or seen_real_write or _tok:
+        _, _wf_pcbs = resolve_pcbs(target_path)
+        if _wf_pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+            _wf_pcbs = [
+                p for _idx, p in _select_pcbs_for_report(
+                    _wf_pcbs, pcb_index=pcb_index, pcb_title=pcb_title
+                )
+            ]
+        _wf_bind_opts = {
+            "steps": [
+                {
+                    "command": s.command,
+                    "options": dict(s.options),
+                    "compare_with_initial": bool(s.compare_with_initial),
+                }
+                for s in resolved_steps
+            ],
+            "vendor": vendor,
+            "pcb_index": pcb_index,
+            "pcb_title": pcb_title,
+            "all_boards": all_boards,
+            "extra_opts": {
+                k: v for k, v in audit_opts.items()
+                if k not in (
+                    "audit_log", "audit_entrypoint", "audit_authorization",
+                    "allow_cloud_egress", "egress_confirmation_ids",
+                    "allow_unvalidated_write", "drc_cli", "validate",
+                    "dry_run", "execution_token", "require_execution_token",
+                    "report_out",
+                )
+            },
+        }
+        _wf_binding, _wf_refusal = _token_gate(
+            "workflow",
+            _wf_pcbs,
+            _wf_bind_opts,
+            dry_run=not seen_real_write,
+            execution_token=_tok,
+            require_execution_token=_req,
+        )
+        if _wf_refusal is not None:
+            return {
+                "project": str(target_path),
+                "dry_run": dry_run,
+                "planned_steps": [s.command for s in resolved_steps],
+                "completed_steps": 0,
+                "total_steps": len(resolved_steps),
+                "elapsed_ms": round((time.perf_counter() - t_total) * 1000),
+                "notices": notices,
+                "plan": planned_obj.to_dict() if planned_obj is not None else None,
+                "steps": [],
+                **_wf_refusal,
+            }
 
     snap_ctx: tempfile.TemporaryDirectory[str] | None = None
     baseline_target: Path | None = None
@@ -2544,11 +2711,11 @@ def run_workflow_pipeline(
                         dry_run=step_dry,
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
+                        pcb_index=opts.pop("pcb_index", pcb_index),
+                        pcb_title=opts.pop("pcb_title", pcb_title),
                         lceda_bin=lceda_bin,
                         **{**audit_opts, **opts},
                     )
-                    if not step_dry:
-                        writes_executed = True
                 elif cmd == "pin-labels":
                     res = run_pin_labels(
                         target_path,
@@ -2556,25 +2723,36 @@ def run_workflow_pipeline(
                         dry_run=step_dry,
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
+                        pcb_index=opts.pop("pcb_index", pcb_index),
+                        pcb_title=opts.pop("pcb_title", pcb_title),
                         timeout=int(opts.pop("timeout", timeout)),
                         lceda_bin=lceda_bin,
                         **{**audit_opts, **opts,
                            "allow_cloud_egress": _egress_kw["allow_cloud_egress"],
                            "egress_confirmation_ids": _egress_kw["egress_confirmation_ids"]},
                     )
-                    if not step_dry:
-                        writes_executed = True
                 elif cmd == "chamfer":
                     res = run_chamfer(
                         target_path,
                         dry_run=step_dry,
                         validate=bool(opts.pop("validate", validate)),
                         backup_dir=opts.pop("backup_dir", backup_dir),
+                        pcb_index=opts.pop("pcb_index", pcb_index),
+                        pcb_title=opts.pop("pcb_title", pcb_title),
                         lceda_bin=lceda_bin,
                         **{**audit_opts, **opts},
                     )
-                    if not step_dry:
-                        writes_executed = True
+                elif cmd == "gnd-vias":
+                    res = run_gnd_vias(
+                        target_path,
+                        dry_run=step_dry,
+                        validate=bool(opts.pop("validate", validate)),
+                        backup_dir=opts.pop("backup_dir", backup_dir),
+                        pcb_index=opts.pop("pcb_index", pcb_index),
+                        pcb_title=opts.pop("pcb_title", pcb_title),
+                        lceda_bin=lceda_bin,
+                        **{**audit_opts, **opts},
+                    )
                 elif cmd == "report":
                     out_opt = opts.pop("out", None) or report_out
                     if out_opt is None:
@@ -2617,17 +2795,24 @@ def run_workflow_pipeline(
                 else:
                     raise ValueError(f"工作流不支持步骤：{cmd}")
 
+                step_ok = not (isinstance(res, dict) and res.get("ok") is False)
+                if step_writes and not step_dry and step_ok:
+                    writes_executed = True
                 step_records.append(
                     {
                         "index": idx,
                         "command": cmd,
                         "label": step.label,
-                        "ok": True,
+                        "ok": step_ok,
                         "dry_run": step_dry,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
                         "result": res,
                     }
                 )
+                if not step_ok:
+                    all_ok = False
+                    if stop_on_error:
+                        break
             except Exception as exc:
                 all_ok = False
                 step_records.append(
@@ -2647,7 +2832,7 @@ def run_workflow_pipeline(
         if snap_ctx is not None:
             snap_ctx.cleanup()
 
-    return {
+    out = {
         "ok": all_ok,
         "project": str(target_path),
         "dry_run": dry_run,
@@ -2659,6 +2844,9 @@ def run_workflow_pipeline(
         "plan": planned_obj.to_dict() if planned_obj is not None else None,
         "steps": step_records,
     }
+    if has_any_write_step and not seen_real_write and _wf_binding is not None:
+        _attach_execution_token(out, _wf_binding)
+    return out
 
 
 LCEDA_INSTALL_HINT = (

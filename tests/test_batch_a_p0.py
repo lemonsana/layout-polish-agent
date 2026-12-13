@@ -455,5 +455,94 @@ class P06MailboxGateTests(unittest.TestCase):
             self.assertEqual(store.get_request(rec["request_id"])["status"], "void")
 
 
+class P0AuditFixRegressionTests(unittest.TestCase):
+    def test_bulk_allow_unvalidated_write_opt_in_downgrades(self) -> None:
+        import hashlib
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        from layout_polish.parser.epcb2_writer import Epcb2ValidationError
+
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "usb_hub_board"
+            shutil.copytree(root / "samples/usb_hub_board", board)
+            pcb_file = board / "pcb/PCB1.epcb2"
+            before = hashlib.sha256(pcb_file.read_bytes()).hexdigest()
+
+            err = FileNotFoundError("no cli")
+            with mock.patch("layout_polish.bridge.lceda_cli.LcedaCli.discover_executable", side_effect=err):
+                with self.assertRaises(Epcb2ValidationError) as ctx:
+                    services.run_chamfer(board, dry_run=False, validate=True)
+                self.assertEqual(ctx.exception.code, "LCEDA_NOT_FOUND")
+                self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before)
+
+                res = services.run_chamfer(
+                    board, dry_run=False, validate=True, allow_unvalidated_write=True
+                )
+            self.assertEqual(res.get("format_validation"), "unvalidated-explicit-opt-in")
+            self.assertTrue(res.get("notices"))
+            self.assertNotEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), before)
+
+    def test_studio_apply_propagates_board_level_blocked_refusal(self) -> None:
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        from layout_polish.execution_token import token_nonce
+        from layout_polish.server.app import BridgeBackend
+
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            board = td_path / "usb_hub_board"
+            shutil.copytree(root / "samples/usb_hub_board", board)
+            backend = BridgeBackend(
+                live_snapshot_dir=td_path / "snap",
+                env_path=td_path / ".env",
+                report_dir=td_path / "reports",
+                studio_workspace_dir=td_path / "ws",
+            )
+            preview = backend.studio_preview({
+                "project": str(board),
+                "command": "gnd-vias",
+                "options": {},
+                "model": "rules",
+                "pcb_index": 0,
+            })
+            token = preview["execution_token"]
+            blocked_res = {
+                "project": "usb_hub_board",
+                "dry_run": False,
+                "board_count": 1,
+                "boards": [{
+                    "pcb_title": "PCB1",
+                    "status": "BLOCKED",
+                    "error_code": "SCHEMATIC_PAIRING_UNVERIFIED",
+                    "error": "多板工程该板未配对到自己的原理图，拒绝写入",
+                }],
+            }
+            orig_execute = backend.execute
+
+            def _fake_exec(cmd, proj, opts, *, dry_run, **kw):
+                if dry_run:
+                    return orig_execute(cmd, proj, opts, dry_run=True, **kw)
+                return blocked_res
+
+            with mock.patch.object(backend, "execute", side_effect=_fake_exec):
+                applied = backend.studio_apply({
+                    "project": str(board),
+                    "command": "gnd-vias",
+                    "options": {},
+                    "model": "rules",
+                    "pcb_index": 0,
+                    "execution_token": token,
+                })
+            self.assertFalse(applied["ok"])
+            self.assertEqual(applied["error_code"], "SCHEMATIC_PAIRING_UNVERIFIED")
+            self.assertNotIn(token_nonce(token), backend._used_token_nonces)
+
+
 if __name__ == "__main__":
     unittest.main()

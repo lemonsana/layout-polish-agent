@@ -2068,6 +2068,25 @@ class BridgeBackend:
         )
         if res.get("ok") is False:
             return {**res, "command": command, "project": resolved}
+        boards_check = res.get("boards") or []
+        blocked_board = next(
+            (
+                b for b in boards_check
+                if isinstance(b, dict)
+                and b.get("error_code")
+                and b.get("status") in ("BLOCKED", "FAILED")
+            ),
+            None,
+        )
+        if blocked_board is not None:
+            return {
+                "ok": False,
+                "error_code": blocked_board["error_code"],
+                "error": blocked_board.get("error") or f"未改盘：{blocked_board['error_code']}",
+                "command": command,
+                "project": resolved,
+                "result": res,
+            }
         self._used_token_nonces.add(_nonce(str(token)))
         self._annotate_writeback_warnings(
             command,

@@ -265,11 +265,16 @@ def _gate_bom_consistency(
 
 
 def _check_bom_values(
-    rows: list[_BomRow], schematic: SchematicModel | None, dnp_des: set[str]
+    rows: list[_BomRow],
+    schematic: SchematicModel | None,
+    dnp_des: set[str],
+    cols: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """G3: BOM nominal value vs schematic value, R/C/L only."""
     if not rows:
         return {"status": STATUS_UNMEASURED, "reason": "外部 BOM 无数据行，无法核对值"}
+    if cols is not None and cols.get("value") is None:
+        return {"status": STATUS_UNMEASURED, "reason": "BOM 缺少值列（Value/值/参数），无法核对 R/C/L 参数"}
     if schematic is None:
         return {"status": STATUS_UNMEASURED, "reason": "未加载原理图，无法核对 BOM 值"}
     mismatches: list[dict[str, Any]] = []
@@ -408,22 +413,33 @@ _CPL_EXEMPT_PREFIX_RE = re.compile(r"^(MH|TP|H)\d", re.IGNORECASE)
 
 
 def _check_cpl_completeness(
-    pcb: PcbModel, cpl_des: set[str] | None, *, strict: bool
+    pcb: PcbModel,
+    cpl_des: set[str] | None,
+    *,
+    strict: bool,
+    dnp_des: set[str] | None = None,
 ) -> dict[str, Any]:
     """G6: PCB parts missing from CPL would not be populated.
 
     WARN in v1 (test points, mounting holes and hand-soldered parts
     are legitimately absent); --strict promotes unexplained absences
-    to FAIL. Likely-intentional absences (MH/TP/H prefix, no pads)
-    are listed separately and never fail even under --strict.
+    to FAIL. Confirmed DNP parts (dnp_des) are intentionally unpopulated
+    and exempted so G6 does not deadlock against G5 (dnp_in_cpl).
+    Likely-intentional absences (MH/TP/H prefix, no pads) are listed
+    separately and never fail even under --strict.
     """
     if cpl_des is None:
         return {"status": STATUS_UNMEASURED, "reason": "未发现 CPL 文件，无法核对贴片完整性"}
+    dnp_set = dnp_des or set()
     missing: list[str] = []
     likely_intentional: list[str] = []
+    dnp_exempted: list[str] = []
     for comp in pcb.components.values():
         des = (comp.designator or "").strip()
         if not des or des in cpl_des:
+            continue
+        if des in dnp_set:
+            dnp_exempted.append(des)
             continue
         if _CPL_EXEMPT_PREFIX_RE.match(des) or not comp.pads:
             likely_intentional.append(des)
@@ -431,19 +447,27 @@ def _check_cpl_completeness(
             missing.append(des)
     missing.sort()
     likely_intentional.sort()
+    dnp_exempted.sort()
     if not missing and not likely_intentional:
-        return {"status": STATUS_PASS, "missing_from_cpl": [], "likely_intentional": []}
+        return {
+            "status": STATUS_PASS,
+            "missing_from_cpl": [],
+            "likely_intentional": [],
+            "dnp_exempted": dnp_exempted,
+        }
     if strict and missing:
         return {
             "status": STATUS_FAIL,
             "missing_from_cpl": missing,
             "likely_intentional": likely_intentional,
+            "dnp_exempted": dnp_exempted,
             "reason": f"{len(missing)} 个 PCB 器件缺失于 CPL 不会被贴片（如 {', '.join(missing[:5])}）",
         }
     return {
         "status": STATUS_WARN,
         "missing_from_cpl": missing,
         "likely_intentional": likely_intentional,
+        "dnp_exempted": dnp_exempted,
         "reason": (
             f"{len(missing)} 个 PCB 器件缺失于 CPL（如 {', '.join(missing[:5])}）；"
             f"另有 {len(likely_intentional)} 个疑似故意不贴（安装孔/测试点/无焊盘）"
@@ -599,12 +623,12 @@ def audit_bom_gate(
             for key in ("bom_values", "bom_mpn"):
                 checks[key] = {"status": STATUS_UNMEASURED, "reason": "BOM 无法解析，见 bom_consistency"}
         else:
-            checks["bom_values"] = _check_bom_values(rows, schematic, dnp_des)
+            checks["bom_values"] = _check_bom_values(rows, schematic, dnp_des, cols=cols)
             checks["bom_mpn"] = _check_bom_mpn(rows, cols, schematic, dnp_des)
         warnings.extend(_lcsc_warnings(rows, cols))
 
     checks["dnp_in_cpl"] = _check_dnp_in_cpl(dnp_des, cpl_des)
-    checks["cpl_completeness"] = _check_cpl_completeness(pcb, cpl_des, strict=strict)
+    checks["cpl_completeness"] = _check_cpl_completeness(pcb, cpl_des, strict=strict, dnp_des=dnp_des)
     if external_bom and rows:
         checks["bom_footprint"] = _check_bom_footprint(rows, cols, schematic, dnp_des)
     else:

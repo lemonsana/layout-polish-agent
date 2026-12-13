@@ -250,6 +250,30 @@ class TestBomGateBatch2(unittest.TestCase):
             self.assertEqual(res2["checks"]["bom_footprint"]["status"], "WARN")
             self.assertEqual(res2["status"], "PASS")  # WARN never blocks
 
+    def test_g6_dnp_on_pcb_absent_from_cpl_passes_under_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rows = _bom_rows()
+            next(r for r in rows if r["Designator"] == "R1")["Value"] = "DNP"
+            cpl = [r for r in _cpl_rows() if r["Designator"] != "R1"]
+            res = self._run(Path(td), rows, cpl, strict=True)
+            self.assertEqual(res["checks"]["dnp_in_cpl"]["status"], "PASS")
+            self.assertEqual(res["checks"]["cpl_completeness"]["status"], "PASS", msg=str(res["checks"]))
+            self.assertEqual(res["checks"]["cpl_completeness"]["missing_from_cpl"], [])
+            self.assertEqual(res["checks"]["cpl_completeness"]["dnp_exempted"], ["R1"])
+            self.assertEqual(res["status"], "PASS", msg=str(res["checks"]))
+            self.assertEqual(res["exit_code"], 0)
+
+    def test_g3_missing_value_column_is_unmeasured(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rows = [{k: v for k, v in r.items() if k != "Value"} for r in _bom_rows()]
+            bom = _write_csv(td_path / "bom.csv", [f for f in BOM_FIELDS if f != "Value"], rows)
+            cpl = _write_csv(td_path / "cpl.csv", CPL_FIELDS, _cpl_rows())
+            res = services.run_bom_gate(BOARD, bom_path=bom, cpl_path=cpl)
+            self.assertEqual(res["checks"]["bom_values"]["status"], "UNMEASURED")
+            self.assertEqual(res["status"], "UNMEASURED")
+            self.assertEqual(res["exit_code"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

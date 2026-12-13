@@ -303,6 +303,7 @@ def collect_findings(
     max_gnd_via_mm: float = 3.0,
     max_skew_mm: float | None = None,
     board_margin_mil: float = 8.0,
+    endpoint: Any = None,
     timeout: int = 35,
     constraint_sheets: ConstraintSheetStore | None = None,
 ) -> FindingCollection:
@@ -478,7 +479,9 @@ def collect_findings(
         ))
 
     # --- M4: diff pairs (advice-only: no fixer exists) ---
-    diff_audit = audit_diff_pairs(pcb, schematic=schematic, warn_skew_mm=max_skew_mm, timeout=timeout)
+    diff_audit = audit_diff_pairs(
+        pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout
+    )
     diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
     for pair in diff_audit.pairs:
         if pair.status == "OK":
@@ -536,6 +539,7 @@ def collect_findings(
         pcb,
         schematic,
         diff_pair_nets=diff_nets,
+        endpoint=endpoint,
         timeout=timeout,
         constraint_sheets=constraint_sheets,
     )

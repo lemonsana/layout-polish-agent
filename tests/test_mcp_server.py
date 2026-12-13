@@ -689,6 +689,118 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
             self.assertEqual(to_payload["checks"]["bom_consistency"]["status"], "PASS")
             self.assertEqual(to_payload["checks"]["cpl_placement"]["status"], "UNMEASURED")
 
+    def test_mcp_run_workflow_pipeline_requires_execution_token(self) -> None:
+        server = McpServer()
+        with tempfile.TemporaryDirectory() as td:
+            board_copy = Path(td) / "usb_hub_board"
+            shutil.copytree(SAMPLES_DIR / "usb_hub_board", board_copy)
+            pcb_file = board_copy / "pcb" / "PCB1.epcb2"
+            sha_orig = hashlib.sha256(pcb_file.read_bytes()).hexdigest()
+
+            def _call(arguments: dict) -> dict:
+                resp = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 201,
+                        "method": "tools/call",
+                        "params": {"name": "run_workflow_pipeline", "arguments": arguments},
+                    }
+                )
+                assert resp is not None and not resp["result"]["isError"], resp
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            # 1. Top-level dry_run=False without token -> refused, zero writes
+            refused = _call({
+                "project": str(board_copy),
+                "steps": ["chamfer"],
+                "dry_run": False,
+                "validate": False,
+            })
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+
+            # 2. Step-level {"dry_run": False} bypass under dry_run=True -> ALSO refused
+            bypass = _call({
+                "project": str(board_copy),
+                "steps": [{"command": "chamfer", "dry_run": False}],
+                "dry_run": True,
+                "validate": False,
+            })
+            self.assertFalse(bypass["ok"])
+            self.assertEqual(bypass["error_code"], "AUTHORIZATION_TOKEN_MISSING")
+            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+
+            # 3. Dry-run preview issues execution_token
+            preview = _call({
+                "project": str(board_copy),
+                "steps": ["chamfer"],
+                "dry_run": True,
+            })
+            self.assertTrue(preview["ok"])
+            token = preview.get("execution_token")
+            self.assertTrue(token)
+            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+
+            # 4. Mismatched steps with preview token -> AUTHORIZATION_STALE, zero writes
+            stale = _call({
+                "project": str(board_copy),
+                "steps": ["silkscreen"],
+                "dry_run": False,
+                "validate": False,
+                "execution_token": token,
+            })
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["error_code"], "AUTHORIZATION_STALE")
+            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+
+            # 5. Matching steps + valid token -> succeeds and writes disk
+            applied = _call({
+                "project": str(board_copy),
+                "steps": ["chamfer"],
+                "dry_run": False,
+                "validate": False,
+                "execution_token": token,
+            })
+            self.assertTrue(applied["ok"], applied)
+            self.assertNotEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+
+    def test_mcp_list_findings_accepts_vendor_and_enforces_egress(self) -> None:
+        server = McpServer()
+        board = str(SAMPLES_DIR / "usb_hub_board")
+
+        # 1. Explicit vendor="rules" (previously raised TypeError)
+        resp_rules = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {"name": "list_findings", "arguments": {"project": board, "vendor": "rules"}},
+            }
+        )
+        assert resp_rules is not None and not resp_rules["result"]["isError"], resp_rules
+        payload_rules = json.loads(resp_rules["result"]["content"][0]["text"])
+        self.assertEqual(payload_rules["vendor"], "rules")
+        self.assertEqual(payload_rules["board_count"], 1)
+        self.assertGreater(len(payload_rules["boards"][0]["findings"]), 0)
+
+        # 2. Unconfirmed cloud vendor falls back to offline rules with zero network requests
+        with mock.patch("layout_polish.agent.llm_client.urllib.request.urlopen") as m_open:
+            resp_cloud = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {"name": "list_findings", "arguments": {"project": board, "vendor": "DeepSeek"}},
+                }
+            )
+        m_open.assert_not_called()
+        assert resp_cloud is not None and not resp_cloud["result"]["isError"], resp_cloud
+        payload_cloud = json.loads(resp_cloud["result"]["content"][0]["text"])
+        self.assertEqual(payload_cloud["vendor"], "rules")
+        self.assertEqual(payload_cloud["requested_vendor"], "DeepSeek")
+        self.assertEqual(payload_cloud["egress"]["status"], "confirmation_required_fallback_rules")
+
 
 if __name__ == "__main__":
     unittest.main()
