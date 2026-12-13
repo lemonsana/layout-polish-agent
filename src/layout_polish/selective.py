@@ -519,7 +519,14 @@ def collect_findings(
         pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=endpoint, timeout=timeout,
         multilayer_config=multilayer_config, role_table=board_role_table,
     )
-    diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
+    if any(row.get("decision") == "accepted" for row in diff_audit.semantic_adjudications):
+        _m5_diff = audit_diff_pairs(
+            pcb, schematic=schematic, warn_skew_mm=max_skew_mm, endpoint=None, timeout=timeout,
+            multilayer_config=multilayer_config, role_table=board_role_table,
+        )
+        diff_nets = {n for p in _m5_diff.pairs for n in (p.pos_net, p.neg_net)}
+    else:
+        diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
     for pair in diff_audit.pairs:
         if pair.status == "OK":
             continue
@@ -581,19 +588,20 @@ def collect_findings(
         constraint_sheets=eff_sheets,
         multilayer_config=multilayer_config,
         role_table=board_role_table,
+        role_overrides=role_overrides,
     )
     for issue in ground.issues:
         if issue.finding_source == "summary_only":
             continue
         fixable = issue.code in M5_VIA_ISSUE_CODES
-        anchor = issue.designator or issue.net_name or ""
+        anchor = issue.designator or issue.net_name or (f"L{issue.layer_id}" if issue.layer_id is not None else "")
         _add(Finding(
             finding_id=(f"M5:{issue.code}:{anchor}"
                         + (f":{issue.constraint_id}" if issue.constraint_id else "")
                         + (f":{','.join(sorted(issue.related_caps))}" if issue.related_caps else "")),
             legacy_finding_id=f"M5:{issue.code}:{anchor}:{_fmt_coord(issue.x_mil)}:{_fmt_coord(issue.y_mil)}",
             module="M5", rule=issue.code,
-            target_ids=(issue.designator,) if issue.designator else (issue.net_name,),
+            target_ids=(issue.designator,) if issue.designator else ((issue.net_name,) if issue.net_name else (anchor,)),
             title=issue.title, detail=issue.detail,
             severity=issue.severity, fixable=fixable,
             unfixable_reason="" if fixable else "该类地回流问题无自动修复器，仅建议",

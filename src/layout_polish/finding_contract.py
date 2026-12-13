@@ -36,6 +36,8 @@ _RULE_SEMANTICS: dict[tuple[str, str], tuple[str, str, tuple[str, ...], bool]] =
     ("M4", "DECOUPLED_SPLIT"): ("B", "medium", ("耦合采样为几何代理量；未做 SI 仿真",), False),
     ("M4", "SEMANTIC_CANDIDATE"): ("D", "unknown", ("语义候选未经确定性拓扑证据准入",), True),
     ("M5", "GROUND_ISOLATION_INTENT_UNKNOWN"): ("D", "unknown", ("隔离意图无法由现有数据确定，禁止据此跨隔离桥接",), True),
+    ("M5", "REFERENCE_UNRESOLVED"): ("D", "unknown", ("未确定相邻地参考，不能据此判断回流连续性",), True),
+    ("M5", "RETURN_VIA_UNVERIFIED"): ("D", "unknown", ("过孔跨度或落地证据不足，未证明电气连通",), True),
     ("M5", "MISSING_SINGLE_POINT_BRIDGE"): ("B", "medium", ("地系统分类含命名启发式；汇接策略需结合系统接地设计",), True),
     ("M5", "MULTIPLE_GROUND_BRIDGES"): ("B", "medium", ("桥接关系确定；地环路影响取决于系统结构",), True),
     ("M5", "NO_GROUND_POUR"): ("B", "high", ("铺铜存在性确定；是否需要地平面取决于电路与 EMC 要求",), False),

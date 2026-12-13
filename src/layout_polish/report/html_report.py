@@ -271,17 +271,18 @@ def _build_power_module_rows(gnd_s) -> list[str]:
         st_cls = f"badge-{pm.status.lower()}"
         ind_txt = f"{pm.inductor} ({pm.inductor_gnd_coverage_pct:.1f}%)" if pm.inductor and pm.inductor_gnd_coverage_pct is not None else (pm.inductor or "-")
         via_txt = f"{pm.ic_gnd_via_mm:.2f}mm" if pm.ic_gnd_via_mm is not None else "无"
-        cont_txt = "连续" if pm.return_path_continuous else "存在割裂/断路"
+        if pm.ic_gnd_coverage_pct is None or any(i.code == "RETURN_VIA_UNVERIFIED" for i in pm.issues):
+            via_txt = "待核查"
         intr_txt = ", ".join(pm.ref_layer_intruding_nets) or "无"
         pm_rows_html.append(
             f"<tr>"
             f"<td><b>{_esc(pm.designator)}</b><br><span class='muted'>{_esc(pm.model)}</span></td>"
             f"<td>{_esc(pm.module_type)} / {_esc(pm.topology)}</td>"
-            f"<td>L{pm.layer_id} → 参考 L{pm.ref_layer_id if pm.ref_layer_id is not None else '-'}</td>"
-            f"<td><b>{pm.ic_gnd_coverage_pct:.1f}%</b></td>"
+            f"<td>L{pm.layer_id} → 参考 {_esc(pm.reference_label)}</td>"
+            f"<td><b>{pm.coverage_label}</b></td>"
             f"<td>{_esc(ind_txt)}</td>"
             f"<td>{_esc(via_txt)} (3mm内 {pm.ic_gnd_vias_nearby} 颗)</td>"
-            f"<td>{_esc(cont_txt)}</td>"
+            f"<td>{_esc(pm.return_label)}</td>"
             f"<td>{_esc(intr_txt)}</td>"
             f"<td><span class='badge {st_cls}'>{_esc(pm.status)}</span></td>"
             f"</tr>"

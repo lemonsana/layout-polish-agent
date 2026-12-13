@@ -12,20 +12,9 @@ from layout_polish.checkers.power_plane_models import (
     BBox, GroundIssue, PowerModuleReport, _comp_pads_bbox)
 from layout_polish.checkers.return_risk import attach_return_risks
 from layout_polish.optimizers.geometry2d import pad_world_aabb, point_to_segment_distance
-from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment, ViaItem
-def _power_issue(
-    code: str, severity: str, title: str, detail: str, recommendation: str,
-    *, x_mil: float | None = None, y_mil: float | None = None,
-    layer_id: int | None = None, net_name: str = "", designator: str = "",
-    half: str = "", related_caps: list[str] | None = None,
-    related_designators: list[str] | None = None,
-) -> GroundIssue:
-    return GroundIssue(
-        code=code, severity=severity, category="POWER_PLANE", title=title,
-        detail=detail, recommendation=recommendation, x_mil=x_mil, y_mil=y_mil,
-        layer_id=layer_id, net_name=net_name, designator=designator,
-        half=half, related_caps=list(related_caps or []),
-        related_designators=list(related_designators or []))
+from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, TrackSegment
+from layout_polish.checkers.m5_reference import GroundPlanes, choose_reference
+from layout_polish.checkers.power_vias import _check_power_vias, _nearest_gnd_via, _power_issue
 
 def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
     x1, y1, x2, y2 = box
@@ -36,13 +25,6 @@ def _segment_intersects_bbox(tr: TrackSegment, box: BBox) -> bool:
         return True
     radius = math.hypot(x2 - x1, y2 - y1) * 0.5
     return point_to_segment_distance(cx, cy, tr.x1, tr.y1, tr.x2, tr.y2) <= radius
-
-def _nearest_gnd_via(pads: list[PadWorld], gnd_vias: list[ViaItem], *,
-                     within_mm: float = 3.0) -> tuple[float | None, int]:
-    if not pads or not gnd_vias:
-        return (None, 0)
-    min_dists = [min(math.hypot(v.x - p.x, v.y - p.y) * MIL_TO_MM for p in pads) for v in gnd_vias]
-    return (min(min_dists), sum(1 for d in min_dists if d <= within_mm))
 
 def _closest_pad_pair(pads_a: list[PadWorld], pads_b: list[PadWorld]) -> tuple[PadWorld, PadWorld, float] | None:
     best: tuple[PadWorld, PadWorld, float] | None = None
@@ -147,87 +129,6 @@ def _append_coverage_issues(
             )
         )
 
-def _check_power_vias(
-    pcb: PcbModel, comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
-    mod: PowerModuleCandidate, ic: ComponentItem, ic_gnd_pads: list[PadWorld],
-    thermal_pads: list[PadWorld], target_gnd: str, all_gnd_names: set[str], is_dcdc: bool,
-) -> tuple[float | None, int, float | None]:
-    same_gnd_vias = [v for v in pcb.vias if v.net_name == target_gnd]
-    smd_ic_gnd = [p for p in ic_gnd_pads if not p.is_through_hole]
-    ic_gnd_via_mm, vias_nearby = _nearest_gnd_via(smd_ic_gnd or ic_gnd_pads, same_gnd_vias, within_mm=3.0)
-
-    if smd_ic_gnd:
-        via_thr = 2.5 if is_dcdc else 3.0
-        if ic_gnd_via_mm is None:
-            issues.append(
-                _power_issue(
-                    "MISSING_POWER_GND_VIA", "ERROR",
-                    f"{mod.designator} 缺少同网络 {target_gnd} 回流过孔",
-                    f"电源芯片 {mod.designator} 接地焊盘无同网络 {target_gnd} 过孔连接参考平面。",
-                    f"紧贴 {mod.designator} GND 焊盘放置 1~2 颗 {target_gnd} 过孔直连参考地平面。",
-                    x_mil=smd_ic_gnd[0].x, y_mil=smd_ic_gnd[0].y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
-                )
-            )
-        elif ic_gnd_via_mm > via_thr:
-            issues.append(
-                _power_issue(
-                    "FAR_POWER_GND_VIA", "WARN",
-                    f"{mod.designator} GND 过孔偏远（{ic_gnd_via_mm:.2f}mm）",
-                    f"{mod.designator} 接地焊盘距最近 {target_gnd} 过孔 {ic_gnd_via_mm:.2f}mm（建议 ≤ {via_thr:.1f}mm）。",
-                    f"在 {mod.designator} GND 焊盘 1.5mm 内就近补打 {target_gnd} 过孔，缩短功率地回流回路。",
-                    x_mil=smd_ic_gnd[0].x, y_mil=smd_ic_gnd[0].y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
-                )
-            )
-        if thermal_pads and vias_nearby < 2:
-            issues.append(
-                _power_issue(
-                    "INSUFFICIENT_THERMAL_VIAS", "WARN",
-                    f"{mod.designator} 散热焊盘地过孔偏少（3mm 内仅 {vias_nearby} 颗）",
-                    f"{mod.designator} 具备散热焊盘但 3mm 内仅检测到 {vias_nearby} 颗 {target_gnd} 过孔。",
-                    f"在 {mod.designator} 散热焊盘区域补齐至少 2~4 颗 {target_gnd} 过孔至底层/内层地平面。",
-                    x_mil=ic.x, y_mil=ic.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
-                )
-            )
-
-    cap_via_thr = 3.0 if is_dcdc else 3.5
-    cap_dists: list[float] = []
-    far_caps: list[tuple[str, float, PadWorld]] = []
-    for cdes in mod.input_caps + mod.output_caps:
-        ccomp = comp_by_des.get(cdes)
-        if ccomp is None:
-            continue
-        cg_pads = [p for p in ccomp.pads if p.net_name in all_gnd_names and not p.is_through_hole]
-        if not cg_pads:
-            continue
-        d_mm, _ = _nearest_gnd_via(cg_pads, [v for v in pcb.vias if v.net_name == cg_pads[0].net_name])
-        if d_mm is not None:
-            cap_dists.append(d_mm)
-            if d_mm > cap_via_thr:
-                far_caps.append((cdes, d_mm, cg_pads[0]))
-    cap_gnd_via_max = max(cap_dists) if cap_dists else None
-    # P2-2: one issue per far capacitor.  The old aggregate named the
-    # worst cap, so fixing it silently re-anchored the finding to the
-    # second-worst cap; per-cap issues keep identity and verification
-    # per object.  Return-risk consumes structured half/related_caps.
-    for cdes, d_mm, pad in sorted(far_caps, key=lambda x: x[0]):
-        half = ("both" if cdes in mod.input_caps and cdes in mod.output_caps
-                else "input" if cdes in mod.input_caps else "output")
-        issues.append(
-            _power_issue(
-                "FAR_CAP_GND_VIA", "WARN",
-                f"{mod.designator} 滤波电容 {cdes} 地过孔偏远（{d_mm:.2f}mm）",
-                f"{mod.designator} 关联电容 {cdes} 的 GND 焊盘距最近同网地过孔 {d_mm:.2f}mm，"
-                f"超过 {cap_via_thr:.1f}mm，易放大高频开关回流环路。",
-                f"在 {cdes} 的 GND 焊盘旁 1.5mm 内就近补打 {pad.net_name} 过孔，"
-                "使该电容地直接回流至地平面。",
-                x_mil=pad.x, y_mil=pad.y, layer_id=ic.layer_id,
-                net_name=pad.net_name, designator=cdes,
-                half=half, related_caps=[cdes],
-                related_designators=[mod.designator, cdes],
-            )
-        )
-    return ic_gnd_via_mm, vias_nearby, cap_gnd_via_max
-
 def _check_return_corridors(
     comp_by_des: dict[str, ComponentItem], issues: list[GroundIssue],
     mod: PowerModuleCandidate, ic: ComponentItem, ic_gnd_pads: list[PadWorld],
@@ -248,7 +149,7 @@ def _check_return_corridors(
                 "RETURN_PATH_BROKEN", "ERROR",
                 f"{mod.designator} 输入/输出电容与芯片地网络不一致",
                 f"{mod.designator} 使用 {target_gnd}，但其滤波电容接入了不同地网络 {sorted(cap_gnd_nets)}，破坏高频电流就近回流。",
-                f"将 {mod.designator} 与其输入/输出滤波电容统一连接至同一功率参考地（如 {target_gnd}）。",
+                f"核对 {mod.designator} 手册和地网隔离意图，确认电容的目标地；不要直接跨域并地。",
                 x_mil=ic.x, y_mil=ic.y, layer_id=ic.layer_id, net_name=target_gnd, designator=mod.designator,
                 half="both", related_caps=[*mod.input_caps, *mod.output_caps],
                 related_designators=[mod.designator, *mod.input_caps, *mod.output_caps],
@@ -301,6 +202,7 @@ def audit_power_modules(
     schematic_values: dict[str, str] | None = None,
     role_table: Any | None = None,
     multilayer_config: Any | None = None,
+    planes: GroundPlanes | None = None,
 ) -> list[PowerModuleReport]:
     """Audit reference-layer GND coverage, thermal/return vias, and Cin->IC->Cout continuity.
 
@@ -315,6 +217,12 @@ def audit_power_modules(
     attached. ``role_table`` / ``multilayer_config`` avoid rebuilding them.
     """
     comp_by_des = {c.designator: c for c in pcb.components.values() if c.designator}
+    if planes is None and pcb.stackup.copper_layers and len(pcb.stackup.copper_layers) > 2:
+        from layout_polish.checkers.multilayer_config import resolve_multilayer_context
+        multilayer_config, role_table, dispatch = resolve_multilayer_context(
+            pcb, config=multilayer_config, role_table=role_table)
+        if dispatch.route == "multilayer":
+            planes = GroundPlanes(pcb, role_table, all_gnd_names)
     gnd_layers = set(gnd_indices_by_layer.keys())
     reports: list[PowerModuleReport] = []
 
@@ -323,9 +231,17 @@ def audit_power_modules(
         if ic is None:
             continue
         ic_box = _comp_pads_bbox(ic)
-        ref_layer = find_reference_layer(ic.layer_id, active_layers, gnd_layers)
-        ref_idx = gnd_indices_by_layer.get(ref_layer) if ref_layer is not None else None
-        same_idx = gnd_indices_by_layer.get(ic.layer_id)
+        ic_gnd_pads = [p for p in ic.pads if p.net_name in all_gnd_names]
+        target_gnd = mod.gnd_net or (ic_gnd_pads[0].net_name if ic_gnd_pads else "GND")
+        indices = gnd_indices_by_layer
+        choice = None
+        if planes:
+            ic_gnd_pads = [p for p in ic_gnd_pads if p.net_name == target_gnd]
+            indices = planes.indices(target_gnd) if ic_gnd_pads else {}
+            choice = choose_reference(planes.table, ic.layer_id, set(indices))
+        ref_layer = choice.layer_id if choice else find_reference_layer(ic.layer_id, active_layers, gnd_layers)
+        ref_idx = indices.get(ref_layer) if ref_layer is not None else None
+        same_idx = indices.get(ic.layer_id)
 
         ic_cov = (ref_idx.box_coverage_ratio(ic_box) * 100.0) if ref_idx is not None else 0.0
         ind_comp = comp_by_des.get(mod.inductor) if mod.inductor else None
@@ -358,16 +274,24 @@ def audit_power_modules(
 
         issues: list[GroundIssue] = []
         is_dcdc = mod.module_type == "DCDC"
-        _append_coverage_issues(issues, mod, ic, ind_comp, ref_layer, ic_cov, ind_cov, t_cov, intruding, is_dcdc)
-
-        ic_gnd_pads = [p for p in ic.pads if p.net_name in all_gnd_names]
-        target_gnd = mod.gnd_net or (ic_gnd_pads[0].net_name if ic_gnd_pads else "GND")
-        ic_gnd_via_mm, vias_nearby, cap_gnd_via_max = _check_power_vias(
-            pcb, comp_by_des, issues, mod, ic, ic_gnd_pads, thermal_pads, target_gnd, all_gnd_names, is_dcdc
-        )
-        in_to_ic_mm, ic_to_out_mm, return_ok = _check_return_corridors(
-            comp_by_des, issues, mod, ic, ic_gnd_pads, target_gnd, all_gnd_names, ref_layer, ref_idx, same_idx, is_dcdc
-        )
+        if choice and ref_idx is None:
+            ic_cov = ind_cov = t_cov = None
+            ic_gnd_via_mm = cap_gnd_via_max = in_to_ic_mm = ic_to_out_mm = return_ok = None
+            via_evidence, vias_nearby = {}, 0
+            issues.append(GroundIssue(
+                "REFERENCE_UNRESOLVED", "WARN", "POWER_PLANE", f"{mod.designator} 地参考待确认",
+                f"{mod.designator}（{target_gnd}）：{choice.reason}。未测量覆盖率及回流走廊。",
+                "核对芯片地脚、叠层角色和同网实铺铜。", x_mil=ic.x, y_mil=ic.y, layer_id=ic.layer_id,
+                net_name=target_gnd, designator=mod.designator, alert_class="D", requires_human_review=True))
+        else:
+            _append_coverage_issues(issues, mod, ic, ind_comp, ref_layer, ic_cov, ind_cov, t_cov, intruding, is_dcdc)
+            ic_gnd_via_mm, vias_nearby, cap_gnd_via_max, via_evidence = _check_power_vias(
+                pcb, comp_by_des, issues, mod, ic, ic_gnd_pads, thermal_pads, target_gnd, all_gnd_names,
+                is_dcdc, planes, ref_layer)
+            in_to_ic_mm, ic_to_out_mm, return_ok = _check_return_corridors(
+                comp_by_des, issues, mod, ic, ic_gnd_pads, target_gnd, all_gnd_names, ref_layer, ref_idx, same_idx, is_dcdc)
+            if planes and return_ok and (in_to_ic_mm is None or ic_to_out_mm is None):
+                return_ok = None
 
         # Datasheet-constraint sheet (M5 subset), gated on the store.
         sheet_mpn: str | None = None
@@ -393,6 +317,7 @@ def audit_power_modules(
                 input_to_ic_gnd_mm=in_to_ic_mm, ic_to_output_gnd_mm=ic_to_out_mm,
                 return_path_continuous=return_ok, ref_layer_intruding_nets=sorted(intruding),
                 status=status, issues=issues,
+                reference_evidence=choice.to_dict() if choice else {}, via_evidence=via_evidence,
                 constraint_sheet_mpn=sheet_mpn, datasheet_measurements=ds_measurements,
             )
         )

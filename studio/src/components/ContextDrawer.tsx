@@ -30,6 +30,7 @@ import type {
   ChatMessage,
   ChatPendingAction,
   DiffView,
+  FocusDiagnosis,
   LayerVisibility,
   LiveLinkState,
   LivePush,
@@ -95,6 +96,7 @@ interface ContextDrawerProps {
   adviseFocus: "M2" | "M3" | "M4" | "M5";
   onChangeAdviseFocus: (focus: "M2" | "M3" | "M4" | "M5") => void;
   chatHistory: ChatMessage[];
+  diagnosis: FocusDiagnosis | null;
   onAdviseInChat: (focus: "M2" | "M3" | "M4" | "M5") => Promise<void>;
   onChatPrompt: (msg: string) => Promise<void>;
   onApplyChatAction: (messageId: string, action: ChatPendingAction) => Promise<void>;
@@ -278,6 +280,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   adviseFocus,
   onChangeAdviseFocus,
   chatHistory,
+  diagnosis,
   onAdviseInChat,
   onChatPrompt,
   onApplyChatAction,
@@ -1162,7 +1165,39 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   }`}
                 >
                   {m.meta && <div className="mb-1 text-[10px] opacity-60">{m.meta}</div>}
-                  <div className="whitespace-pre-wrap">{m.content}</div>
+                  <div className="whitespace-pre-wrap break-words">{m.content}</div>
+                  {diagnosis && m.diagnosis === diagnosis && diagnosis.pcb_index === pcbIndex && (
+                    <div className="mt-2 space-y-2 border-t border-black/10 pt-2 dark:border-white/10">
+                      <details open={diagnosis.connections.length <= 4}>
+                        <summary className="cursor-pointer text-[11px]">连接焊盘 · {diagnosis.connections.length}</summary>
+                        <div className="mt-1 max-h-24 overflow-y-auto break-words font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
+                          {diagnosis.connections.join("、") || "未解析到焊盘"}
+                        </div>
+                      </details>
+                      {diagnosis.evidence.length > 0 && (
+                        <div className="max-h-52 divide-y divide-black/10 overflow-y-auto dark:divide-white/10">
+                          {diagnosis.evidence.map((item) => (
+                            <button type="button" key={item.id} disabled={busy || item.x == null || item.y == null}
+                              aria-pressed={item.id === selectedOverlay?.id} onClick={() => locateEvidence(item)}
+                              className="block w-full break-words rounded px-1 py-1.5 text-left text-[11px] hover:bg-black/5 aria-pressed:bg-amber-400/15 dark:hover:bg-white/10">
+                              {item.x == null || item.y == null ? "无坐标 · " : <LocateFixed className="mr-1 inline h-3 w-3" />}
+                              {item.title}
+                              <div className="mt-0.5 text-zinc-500 dark:text-zinc-400">{item.detail}</div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                        <span className="max-w-full break-words font-mono">{diagnosis.context.name}</span>
+                        {["去耦", "差分", "回流", "全部"].filter((topic) => topic !== diagnosis.topic).map((topic) => (
+                          <button key={topic} type="button" disabled={busy} onClick={() => void onChatPrompt(`那${topic}呢？`)}
+                            className="rounded bg-black/5 px-1.5 py-1 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/20">
+                            {topic}<ArrowUpRight className="ml-0.5 inline h-3 w-3" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {pa && (
                     <div className="mt-2 space-y-1.5 rounded-lg border border-black/[0.08] bg-black/[0.03] p-2 dark:border-white/[0.1] dark:bg-black/25">
                       {scope && (
@@ -1268,7 +1303,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="说「补打地过孔」「重排丝印」或 /audit ..."
+              placeholder="检查 U3 的去耦、DP2 有哪些问题？"
               className="min-w-0 flex-1 rounded-lg border border-black/[0.1] bg-black/[0.035] px-2.5 py-1.5 text-xs outline-none dark:border-white/[0.1] dark:bg-white/[0.05] dark:text-zinc-100"
             />
             <button

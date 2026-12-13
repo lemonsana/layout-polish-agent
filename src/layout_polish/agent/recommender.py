@@ -353,18 +353,23 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
     if focus_u == "M5":
         gnd = board.get("M5_ground_system") or {}
         steps: list[str] = []
-        for pm in (gnd.get("power_modules") or [])[:6]:
-            if pm.get("status") != "OK":
-                for iss in (pm.get("issues") or [])[:3]:
-                    steps.append(f"【电源模块 {pm.get('designator')}({pm.get('model')})】{iss.get('detail')} → {iss.get('recommendation')}")
+        for iss in gnd.get("issues") or []:
+            if iss.get("category") == "MULTI_GROUND" or (iss.get("code") == "REFERENCE_UNRESOLVED" and not iss.get("designator")):
+                steps.append(f"【{iss['title']}】{iss['detail']} → {iss['recommendation']}")
+        for pm in gnd.get("power_modules") or []:
+            for iss in pm.get("issues") or []:
+                steps.append(f"【电源模块 {pm.get('designator')}({pm.get('model')})】{iss.get('detail')} → {iss.get('recommendation')}")
+            risk = pm.get("return_risk") or {}
+            if risk.get("verdict") == "C" and not pm.get("issues"):
+                steps.append(f"【{pm['designator']} 回流待确认】核对输入输出电容、地过孔和参考层，现有证据不足。")
         for sc in (gnd.get("split_crossings") or [])[:6]:
             steps.append(
                 f"【跨参考缝隙 {sc.get('net')}】L{sc.get('layerId')} 跨越 L{sc.get('ref_layerId')} "
                 f"{sc.get('gap_mm')}mm 缝隙（{sc.get('x_mil')}, {sc.get('y_mil')} mil）："
                 + (
-                    f"严禁跨越 {sc.get('from_ground')}/{sc.get('to_ground')} 沟槽，请改由单点汇接处上方走线。"
+                    f"先核对 {sc.get('from_ground')}/{sc.get('to_ground')} 隔离意图，优先检查绕行路径，勿直接跨地桥接。"
                     if sc.get("kind") == "CROSS_GROUND_DOMAIN"
-                    else f"请绕避 L{sc.get('ref_layerId')} 铜皮缺口并在两侧就近补打地过孔缝合回流。"
+                    else f"优先绕避 L{sc.get('ref_layerId')} 铜皮缺口，复核同网回流和过孔跨度。"
                 )
             )
         for dm in (gnd.get("domain_mixing") or [])[:5]:
@@ -373,7 +378,7 @@ def _deterministic_advice_lines(board: dict[str, Any], focus: str) -> tuple[str,
             for w in (gnd.get("warnings") or []):
                 steps.append(f"【多地系统】{w}")
         if not steps:
-            steps.append("当前多地系统与电源地回流平面体检通过。")
+            steps.append("当前范围未检出地回流告警，不代表完整电气验证。")
         compact_pms = [
             {
                 "designator": pm.get("designator"),

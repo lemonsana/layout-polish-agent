@@ -2,9 +2,8 @@
 
 Strictly adheres to ADR-001 & ADR-009:
 - Deterministic `.esch2` + PCB pad/inductor rules provide full offline capability.
-- Optional LLM enrichment (`Google-Gemini` default via `llm_client.py`) refines
-  domain classification (ANALOG / POWER_SWITCHING / POWER_LINEAR / DIGITAL) and
-  unlisted regulator ICs, validated against real PCB designators & nets.
+- Optional LLM labels are compared with rule evidence for review only.
+  They cannot reclassify a net or component used by the M5 measurements.
 - Never computes or fabricates 2D coverage/distance numbers; all geometric math stays
   in `checkers/power_plane.py` & `checkers/copper_index.py`.
 """
@@ -514,6 +513,12 @@ def _classify_domains_and_nets(
     for net in pcb.nets:
         if _CLOCK_NET_RE.match(net):
             clock_nets.add(net)
+        elif (
+            re.search(r"(?:^|_)(?:SENSE|ADC|AIN|ANALOG|OP_?OUT|I_?OUT)\d*(?:_|$)", net, re.I)
+            and not (GND_NET_RE.match(net) or POWER_NET_RE.match(net) or _DIGITAL_BUS_NET_RE.match(net))
+            and net not in switching_nets
+        ):
+            analog_nets.add(net)
 
     return domains, analog_nets, switching_nets, clock_nets
 
@@ -641,7 +646,11 @@ def infer_domain_semantics(
                     timeout=timeout,
                 )
                 parsed = extract_json_object(str(res.get("content") or ""))
-                if parsed is not None:
+                if (
+                    parsed is not None
+                    and isinstance(parsed.get("component_domains", {}), dict)
+                    and isinstance(parsed.get("analog_nets", []), list)
+                ):
                     source = endpoint.vendor
                     llm_status = (
                         LLM_STATUS_SUCCEEDED_PARTIAL if context_budget.get("truncated") else LLM_STATUS_SUCCEEDED
@@ -689,12 +698,11 @@ def infer_domain_semantics(
                                     "alert_class": "D", "confidence_level": "unknown",
                                     "reason": "缺少确定性功能域证据，未改变规则集合"})
                                 continue
-                            domains[d_clean] = v_clean
                             adjudications.append({"kind": "component_domain", "designator": d_clean,
                                 "candidate": v_clean, "source": endpoint.vendor,
-                                "model": endpoint.model, "decision": "accepted",
-                                "alert_class": "B", "confidence_level": "medium",
-                                "reason": evidence})
+                                "model": endpoint.model, "decision": "candidate",
+                                "alert_class": "D", "confidence_level": "unknown",
+                                "reason": evidence + "；仅供复核，不改变 M5 规则集合"})
                     for net in parsed.get("analog_nets") or []:
                         n_clean = str(net).strip()
                         if (n_clean not in valid_nets or GND_NET_RE.match(n_clean)
@@ -705,20 +713,13 @@ def infer_domain_semantics(
                                 "decision": "rejected", "alert_class": "D",
                                 "reason": "网络不存在或为电源/地网"})
                             continue
-                        connected = [c.designator for c in comp_by_des.values()
-                                     if any(pad.net_name == n_clean for pad in c.pads)]
-                        analog_evidence = (
-                            any(domains.get(d) == "ANALOG" for d in connected)
-                            or bool(re.search(r"(SENSE|ADC|AIN|VREF|ANALOG|OP_?OUT|I_?OUT)", n_clean, re.I))
-                        )
-                        if not analog_evidence:
+                        if n_clean not in analog_nets:
                             adjudications.append({"kind": "analog_net", "net": n_clean,
                                 "source": endpoint.vendor, "model": endpoint.model,
                                 "decision": "candidate", "alert_class": "D",
                                 "confidence_level": "unknown",
-                                "reason": "缺少模拟器件连接或网络语义证据，未加入模拟集合"})
+                                "reason": "未被离线规则确认，不改变 M5 信号分类"})
                             continue
-                        analog_nets.add(n_clean)
                         adjudications.append({"kind": "analog_net", "net": n_clean,
                             "source": endpoint.vendor, "model": endpoint.model,
                             "decision": "accepted", "alert_class": "B",

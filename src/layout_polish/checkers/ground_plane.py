@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
 from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
+from layout_polish.checkers.m5_reference import GroundPlanes, ReferenceChoice, choose_reference
 from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import MIL_TO_MM, POWER_NET_RE
 from layout_polish.checkers.power_plane import (
@@ -54,6 +55,8 @@ class GroundAuditSummary:
     semantic_source: str = "rules"
     notices: list[str] = field(default_factory=list)
     recognition_coverage: dict[str, Any] = field(default_factory=dict)
+    reference_choices: dict[int, ReferenceChoice] = field(default_factory=dict)
+    model_review: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +92,9 @@ class GroundAuditSummary:
             "domain_zones": self.domain_zones,
             "notices": list(self.notices),
             "recognition_coverage": dict(self.recognition_coverage),
+            **({"reference_choices": {str(lid): c.to_dict() for lid, c in self.reference_choices.items()}}
+               if self.reference_choices else {}),
+            **({"model_review": self.model_review} if self.model_review else {}),
         }
 
 
@@ -203,7 +209,7 @@ def check_ground_system(
 
     for net in pcb.nets:
         for domain, pat in GND_CLASS_PATTERNS.items():
-            if pat.match(net):
+            if pat.match(net.rsplit("/", 1)[-1]):
                 ground_nets.setdefault(domain, []).append(net)
                 all_gnd_names.add(net)
                 break
@@ -220,7 +226,8 @@ def check_ground_system(
     else:
         ground_topology = "UNIFIED_GND"
 
-    active_layers = resolve_active_copper_layers(pcb)
+    planes = GroundPlanes(pcb, _mtable, all_gnd_names) if _mdispatch.route == "multilayer" else None
+    active_layers = list(_mtable.declared_copper_layers) if planes else resolve_active_copper_layers(pcb)
 
     # 1. Explicit multi-ground single-point bridge analysis
     bridge_components: list[str] = []
@@ -331,11 +338,26 @@ def check_ground_system(
             )
 
     # 2. Build 2D copper layer spatial index per ground-poured layer
-    gnd_indices_by_layer: dict[int, CopperLayerIndex] = {}
-    for lid in sorted(ground_pours_by_layer):
-        idx = CopperLayerIndex(pcb, lid, allowed_nets=all_gnd_names)
-        if idx.regions:
-            gnd_indices_by_layer[lid] = idx
+    choices: dict[int, ReferenceChoice] = {}
+    if planes:
+        gnd_indices_by_layer = planes.indices()
+        for lid in sorted({t.layer_id for t in pcb.tracks if t.net_name and t.net_name not in all_gnd_names}):
+            choice = choose_reference(_mtable, lid, set(gnd_indices_by_layer))
+            choices[lid] = choice
+            if choice.layer_id is None:
+                detail = f"L{lid} 未判定跨缝：{choice.reason}。"
+                warnings.append(detail)
+                issues.append(GroundIssue(
+                    "REFERENCE_UNRESOLVED", "WARN", "POWER_PLANE",
+                    f"L{lid} 地参考待确认", detail, "核对物理叠层与实铺铜，再复查走线参考面。",
+                    layer_id=lid, alert_class="D", requires_human_review=True,
+                ))
+    else:
+        gnd_indices_by_layer = {}
+        for lid in sorted(ground_pours_by_layer):
+            idx = CopperLayerIndex(pcb, lid, allowed_nets=all_gnd_names)
+            if idx.regions:
+                gnd_indices_by_layer[lid] = idx
 
     # 3. Power module & functional domain semantics (offline rules + optional LLM)
     semantics = infer_domain_semantics(pcb, schematic, endpoint=endpoint, timeout=timeout)
@@ -361,7 +383,7 @@ def check_ground_system(
     power_reports = audit_power_modules(
         pcb, semantics.power_modules, gnd_indices_by_layer, active_layers, all_gnd_names,
         constraint_sheets=constraint_sheets, schematic_values=schematic_values,
-        role_table=_mtable, multilayer_config=_mcfg,
+        role_table=_mtable, multilayer_config=_mcfg, planes=planes,
     )
     for pr in power_reports:
         issues.extend(pr.issues)
@@ -378,6 +400,7 @@ def check_ground_system(
         analog_nets=semantics.analog_nets,
         switching_nets=semantics.switching_nets,
         clock_nets=semantics.clock_nets,
+        references={lid: choice.layer_id for lid, choice in choices.items()} if planes else None,
     )
     cross_domain_cnt = sum(1 for c in split_crossings if c.kind == "CROSS_GROUND_DOMAIN")
     sw_split_cnt = sum(1 for c in split_crossings if c.kind == "SW_NODE_SPLIT_CROSSING")
@@ -471,4 +494,6 @@ def check_ground_system(
         semantic_source=semantics.source,
         notices=list(semantics.notices) + ([n] if (n := dispatch_note(_mdispatch)) else []),
         recognition_coverage=dict(semantics.recognition_coverage),
+        reference_choices=choices,
+        model_review=semantics.adjudications,
     )

@@ -99,7 +99,7 @@ class PowerModuleReport:
     gnd_net: str
     input_caps: list[str]
     output_caps: list[str]
-    ic_gnd_coverage_pct: float
+    ic_gnd_coverage_pct: float | None
     inductor_gnd_coverage_pct: float | None
     thermal_pad_gnd_coverage_pct: float | None
     ic_gnd_via_mm: float | None
@@ -107,7 +107,7 @@ class PowerModuleReport:
     cap_gnd_via_max_mm: float | None
     input_to_ic_gnd_mm: float | None
     ic_to_output_gnd_mm: float | None
-    return_path_continuous: bool
+    return_path_continuous: bool | None
     ref_layer_intruding_nets: list[str]
     status: str  # "OK" | "WARN" | "ERROR"
     issues: list[GroundIssue] = field(default_factory=list)
@@ -119,6 +119,24 @@ class PowerModuleReport:
     # boards keep byte-identical output). Stored as a plain dict so this
     # models module does not import the assessment module.
     return_risk: dict[str, Any] | None = None
+    reference_evidence: dict[str, Any] = field(default_factory=dict)
+    via_evidence: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def coverage_label(self) -> str:
+        return "未测量" if self.ic_gnd_coverage_pct is None else f"{self.ic_gnd_coverage_pct:.1f}%"
+
+    @property
+    def return_label(self) -> str:
+        if self.return_path_continuous is None or (self.return_risk or {}).get("verdict") == "C":
+            return "未判定"
+        return "走廊连续" if self.return_path_continuous else "走廊分割或地网不一致"
+
+    @property
+    def reference_label(self) -> str:
+        ref = f"L{self.ref_layer_id}" if self.ref_layer_id is not None else "未判定"
+        reason = self.reference_evidence.get("reason")
+        return f"{ref}（{reason}）" if reason else ref
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -137,7 +155,7 @@ class PowerModuleReport:
             "gnd_net": self.gnd_net,
             "input_caps": list(self.input_caps),
             "output_caps": list(self.output_caps),
-            "ic_gnd_coverage_pct": round(self.ic_gnd_coverage_pct, 1),
+            "ic_gnd_coverage_pct": round(self.ic_gnd_coverage_pct, 1) if self.ic_gnd_coverage_pct is not None else None,
             "inductor_gnd_coverage_pct": (
                 round(self.inductor_gnd_coverage_pct, 1)
                 if self.inductor_gnd_coverage_pct is not None
@@ -168,6 +186,9 @@ class PowerModuleReport:
         # attached); 2-layer boards serialize byte-identically to before.
         if self.return_risk is not None:
             out["return_risk"] = dict(self.return_risk)
+        if self.reference_evidence:
+            out["reference_evidence"] = self.reference_evidence
+            out["via_evidence"] = self.via_evidence
         return out
 
 

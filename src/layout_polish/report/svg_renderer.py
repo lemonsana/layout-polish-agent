@@ -489,9 +489,9 @@ def _render_svg_overlay_m5(out, ground_audit, stroke_scale) -> None:
                 f'<rect x="{bx1 - 14:.1f}" y="{-by2 - 14:.1f}" width="{(bx2 - bx1) + 28:.1f}" '
                 f'height="{(by2 - by1) + 28:.1f}" fill="{col}" fill-opacity="0.12" stroke="{col}" '
                 f'stroke-width="{2.6 * stroke_scale:.1f}" rx="{8 * stroke_scale:.1f}">'
-                f'<title>M5 {pm.designator}({pm.model}) GND={pm.ic_gnd_coverage_pct:.1f}%</title></rect>'
+                f'<title>M5 {_esc(pm.designator)}({_esc(pm.model)}) GND={pm.coverage_label}</title></rect>'
             )
-            lbl = f"{pm.designator} {pm.module_type} GND:{pm.ic_gnd_coverage_pct:.0f}%"
+            lbl = f"{pm.designator} {pm.module_type} GND:{pm.coverage_label}"
             out.append(
                 f'<text x="{bx1 - 10:.1f}" y="{-by2 - 22:.1f}" fill="{col}" font-size="{16 * stroke_scale:.1f}" '
                 f'font-weight="700" font-family="sans-serif">{_esc(lbl)}</text>'

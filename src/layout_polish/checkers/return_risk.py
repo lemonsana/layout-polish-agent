@@ -237,7 +237,7 @@ def assess_module_return_risk(
         "module_layer": report.layer_id,
         "module_layer_role": module_role,
         "ref_dielectric_mil": dielectric_mil,
-        "ic_gnd_coverage_pct": round(report.ic_gnd_coverage_pct, 1),
+        "ic_gnd_coverage_pct": round(report.ic_gnd_coverage_pct, 1) if report.ic_gnd_coverage_pct is not None else None,
         "inductor_gnd_coverage_pct": (
             round(report.inductor_gnd_coverage_pct, 1)
             if report.inductor_gnd_coverage_pct is not None
@@ -252,6 +252,9 @@ def assess_module_return_risk(
         "stackup_status": role_table.stackup_status,
         "dispatch_route": dispatch_route,
     }
+    if report.reference_evidence:
+        evidence["reference_choice"] = report.reference_evidence
+        evidence["via_evidence"] = report.via_evidence
 
     input_half = _assess_half(
         name="input", caps=list(report.input_caps),
@@ -305,6 +308,8 @@ def assess_module_return_risk(
     # C: the reference plane cannot be established, or a half could not be
     # judged and no half is broken (BSD U4 pre-fix: output half C).
     unjudgeable: list[str] = []
+    if any(i.code == "RETURN_VIA_UNVERIFIED" for i in report.issues) or report.via_evidence.get("unverified_caps"):
+        unjudgeable.append("same-net via span or reference copper contact unverified")
     if role_table.stackup_status == "unknown":
         unjudgeable.append("stackup unknown, so the reference-plane mapping has no declared basis")
     if ref_layer is None:
@@ -344,7 +349,7 @@ def assess_module_return_risk(
             reason=(
                 "deterministic: return loop complete -- both halves "
                 "continuous, IC GND coverage meets the M5 threshold, "
-                f"a GND via connects the IC to a continuous GND plane (L{ref_layer})"
+                f"a nearby GND via is geometrically consistent with the reference plane (L{ref_layer}); electrical connectivity not verified"
             ),
         )
 

@@ -2,6 +2,7 @@ import type {
   ApplyResponse,
   AssemblyExportResponse,
   EgressManifest,
+  FocusDiagnosis,
   GeometryBundleResponse,
   LiveLinkApplyPayload,
   LiveLinkLocatePayload,
@@ -274,6 +275,7 @@ class StudioApiClient {
     project: string | null;
     message: string;
     model: string;
+    diagnosis_context?: FocusDiagnosis["context"];
     include_studio_preview?: boolean;
     pcb_index?: number;
   }): Promise<{
@@ -282,6 +284,7 @@ class StudioApiClient {
     options?: Record<string, unknown>;
     pending_write?: boolean;
     studio_preview?: PreviewResponse;
+    diagnosis?: FocusDiagnosis;
     notices: string[];
   }> {
     return this.postWithEgress("/api/chat", { ...payload, yolo: false });

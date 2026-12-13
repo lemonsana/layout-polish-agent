@@ -87,6 +87,7 @@ def audit_split_plane_crossings(
     analog_nets: set[str],
     switching_nets: set[str],
     clock_nets: set[str],
+    references: dict[int, int | None] | None = None,
 ) -> list[SplitPlaneCrossing]:
     """Detect traces crossing distinct ground domains or reference-plane slots in exact 2D."""
     gnd_layers = set(gnd_indices_by_layer.keys())
@@ -97,7 +98,7 @@ def audit_split_plane_crossings(
     track_layers = sorted({tr.layer_id for tr in pcb.tracks if tr.net_name and tr.net_name not in all_gnd_names})
 
     for lid in track_layers:
-        ref_layer = find_reference_layer(lid, active_layers, gnd_layers)
+        ref_layer = references.get(lid) if references is not None else find_reference_layer(lid, active_layers, gnd_layers)
         if ref_layer is None or ref_layer not in gnd_indices_by_layer:
             continue
         ref_idx = gnd_indices_by_layer[ref_layer]

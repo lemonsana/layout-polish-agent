@@ -117,6 +117,13 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
     mirrored = false,
   }) => {
     const strokeScale = Math.max(1, Math.min(8, Math.max(viewBox.w, viewBox.h) / 500));
+    const focusedNets = useMemo(() => {
+      if (!layers.overlays || !selectedOverlay || (activeModule !== "ALL" && activeModule !== selectedOverlay.module)) return [];
+      if (selectedOverlay.module === "M4") return selectedOverlay.related_nets ?? [];
+      return selectedOverlay.ref_layer_id != null && selectedOverlay.net ? [selectedOverlay.net] : [];
+    }, [selectedOverlay, layers.overlays, activeModule]);
+    const netColor = (net: string, fallback: string) =>
+      net === focusedNets[0] ? "#ffda58" : net === focusedNets[1] ? "#55e5ff" : fallback;
 
     const visibleOverlays = useMemo(() => {
       if (!layers.overlays) return [];
@@ -257,7 +264,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                         y1={-t.y1}
                         x2={t.x2}
                         y2={-t.y2}
-                        stroke={t.is_new ? "#4ade80" : col}
+                        stroke={t.is_new ? "#4ade80" : netColor(t.net, col)}
                         strokeWidth={t.is_new ? Math.max(4, t.w + 2) : t.w}
                         strokeLinecap="round"
                         strokeOpacity={0.9}
@@ -274,7 +281,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                     key={a.id}
                     d={arcToD(a)}
                     fill="none"
-                    stroke={trackColor(a.layer_id)}
+                    stroke={netColor(a.net, trackColor(a.layer_id))}
                     strokeWidth={a.w}
                     strokeLinecap="round"
                     strokeOpacity={0.9}
@@ -305,7 +312,7 @@ const BoardSvgContent: React.FC<SvgLayerProps> = React.memo(
                     width={p.w}
                     height={p.h}
                     rx={Math.min(p.w, p.h) * 0.18}
-                    fill={col}
+                    fill={netColor(p.net, col)}
                     fillOpacity={0.92}
                     transform={rot}
                   />

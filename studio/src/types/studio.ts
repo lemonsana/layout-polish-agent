@@ -161,6 +161,7 @@ export interface OverlayItem {
   designator?: string;
   layer_id?: number | null;
   auto_chamferable?: boolean;
+  related_nets?: string[];
   ref_layer_id?: number;
   signal_class?: string;
   from_ground?: string;
@@ -598,6 +599,15 @@ export interface ChatMessage {
   content: string;
   meta?: string;
   pendingAction?: ChatPendingAction;
+  diagnosis?: FocusDiagnosis;
+}
+
+export interface FocusDiagnosis {
+  context: { board: string; kind: "component" | "net"; name: string };
+  topic: string;
+  pcb_index: number;
+  connections: string[];
+  evidence: OverlayItem[];
 }
 
 export interface BundledExample {

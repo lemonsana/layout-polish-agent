@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 from layout_polish import __version__, services
 from layout_polish.agent.chat_scope import parse_chat_scope, resolve_silk_targets, silk_scope_preview
+from layout_polish.agent.focus_diagnosis import diagnose, parse_focus_query
 from layout_polish.audit_log import AuditLog, AuditLogError, token_hash as _audit_token_hash
 from layout_polish.agent.eval_matrix import (
     DEFAULT_LOG_OUT,
@@ -1688,6 +1689,24 @@ class BridgeBackend:
         _yolo_chat = bool(payload.get("yolo", False))
         notices: list[str] = []
         confirm_ids = self._egress_ids(payload.get("egress_confirmation_ids"))
+
+        query = parse_focus_query(message)
+        if query is not None:
+            project = self.resolve_project(payload.get("project"), None)
+            reply = {"ok": True, "command": None, "project": project, "pending_write": False,
+                     "pending_live_apply": False, "intent": Intent(None).to_dict(), "notices": []}
+            if not project:
+                return {**reply, "reply": "请先选择一块 PCB。"}
+            live = self._resolve_live_snapshot(project)
+            index = payload.get("pcb_index")
+            if index is None and live is not None:
+                index = live.active_pcb_index
+            try:
+                data = diagnose(live.manifest_path if live else project, int(index) if index is not None else None,
+                                query, payload.get("diagnosis_context"))
+            except ValueError as exc:
+                return {**reply, "reply": str(exc)}
+            return {**reply, "reply": data["summary"], "diagnosis": data}
 
         scope = parse_chat_scope(message)
         if scope is not None:

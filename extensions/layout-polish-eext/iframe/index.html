@@ -3077,7 +3077,8 @@ body.win-gesture {
       (gnd.power_modules || []).forEach((pm) => {
         const ctr = bboxCenter(pm.bbox_mil);
         detailLines.push({
-          text: "[M5 电源·" + pm.status + "] " + pm.designator + "(" + (pm.model || pm.topology) + ") 参考 GND 覆盖率 " + (pm.ic_gnd_coverage_pct ?? pm.ref_gnd_coverage_pct ?? 0) + "%",
+          text: "[M5 电源·" + pm.status + "] " + pm.designator + "(" + (pm.model || pm.topology) + ") 参考 GND 覆盖率 " +
+            ((pm.ic_gnd_coverage_pct ?? pm.ref_gnd_coverage_pct) == null ? "未测量" : (pm.ic_gnd_coverage_pct ?? pm.ref_gnd_coverage_pct) + "%"),
           x_mil: ctr ? ctr[0] : null,
           y_mil: ctr ? ctr[1] : null,
           label: "M5 电源模块 " + pm.designator,

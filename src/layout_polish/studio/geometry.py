@@ -91,6 +91,7 @@ def _build_overlays(
                         "y": ry,
                         "bbox": bbox,
                         "designator": des,
+                        "related_designators": [name for name in (other, str(row.get("pad") or "").rpartition(".")[0]) if name],
                         "layer_id": row.get("layerId"),
                     }
                 )
@@ -135,7 +136,9 @@ def _build_overlays(
                     "x": round(iss.x_mil, 2) if iss.x_mil is not None else None,
                     "y": round(iss.y_mil, 2) if iss.y_mil is not None else None,
                     "designator": iss.ic_designator,
+                    "related_designators": [name for name in (iss.nearest_cap, *iss.daisy_chain_caps) if name],
                     "net": iss.power_net,
+                    "related_nets": [iss.gnd_net] if iss.gnd_net else [],
                     "layer_id": iss.layer_id,
                 }
             )
@@ -163,6 +166,7 @@ def _build_overlays(
                             "x": round(mid[0], 2),
                             "y": round(mid[1], 2),
                             "net": pair.pos_net,
+                            "related_nets": [pair.pos_net, pair.neg_net],
                             "layer_id": seg.layer_id,
                             "points": _round_pts(pts),
                         }
@@ -189,6 +193,7 @@ def _build_overlays(
                         "x": focus_x,
                         "y": focus_y,
                         "net": pair.pos_net,
+                        "related_nets": [pair.pos_net, pair.neg_net],
                     }
                 )
 
@@ -202,15 +207,16 @@ def _build_overlays(
                     "module": "M5",
                     "severity": pm.status if pm.status in ("ERROR", "WARN") else "INFO",
                     "kind": f"POWER_MODULE_{pm.module_type}",
-                    "title": f"{pm.designator} ({pm.model}) GND 覆盖 {pm.ic_gnd_coverage_pct:.0f}%",
+                    "title": f"{pm.designator} ({pm.model}) GND 覆盖 {pm.coverage_label}",
                     "detail": (
                         f"{pm.module_type} · VIN={pm.vin_net or '-'} VOUT={pm.vout_net or '-'} "
-                        f"· 回流{'连续' if pm.return_path_continuous else '割裂'}"
+                        f"· 参考 {pm.reference_label} · 回流{pm.return_label}"
                     ),
                     "x": round((bx1 + bx2) * 0.5, 2),
                     "y": round((by1 + by2) * 0.5, 2),
                     "bbox": [round(v, 2) for v in pm.bbox_mil],
                     "designator": pm.designator,
+                    "related_nets": [net for net in (pm.vin_net, pm.vout_net) if net],
                     "layer_id": pm.layer_id,
                 }
             )
@@ -240,7 +246,7 @@ def _build_overlays(
                     "gap_mm": round(sc.gap_mm, 3),
                 }
             )
-        for idx, dm in enumerate(ground_audit.domain_mixing[:30]):
+        for idx, dm in enumerate(ground_audit.domain_mixing):
             overlays.append(
                 {
                     "id": f"M5-mix-{idx}",
@@ -257,10 +263,12 @@ def _build_overlays(
                         round(dm.power_x_mil, 2),
                         round(dm.power_y_mil, 2),
                     ],
-                    "designator": dm.analog_item,
+                    "designator": dm.analog_item if dm.analog_kind == "COMPONENT" else dm.power_module,
+                    "related_designators": [dm.power_module],
+                    "net": dm.analog_item if dm.analog_kind == "TRACK" else "",
                 }
             )
-        for idx, gi in enumerate([i for i in ground_audit.issues if i.finding_source != "summary_only"][:40]):
+        for idx, gi in enumerate(i for i in ground_audit.issues if i.finding_source != "summary_only"):
             # Avoid duplicating split crossings already emitted above when they share coords/title
             overlays.append(
                 {
@@ -274,6 +282,7 @@ def _build_overlays(
                     "y": round(gi.y_mil, 2) if gi.y_mil is not None else None,
                     "net": gi.net_name,
                     "designator": gi.designator,
+                    "related_designators": gi.related_designators,
                     "layer_id": gi.layer_id,
                 }
             )

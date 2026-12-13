@@ -40,7 +40,7 @@ from layout_polish.checkers.constraint_checks import build_constraint_resolution
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.cross_layer import build_cross_layer_topology
 from layout_polish.checkers.decoupling import audit_decoupling
-from layout_polish.checkers.diff_pair import audit_diff_pairs
+from layout_polish.checkers.diff_pair import DiffPairAuditResult, audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.multilayer_config import (
     MultilayerConfig,
@@ -677,6 +677,13 @@ def _apply_drc_gate(result, target, pcbs, *, verify_drc, dry_run, before,
     return result
 
 
+def _m5_diff_nets(pcb: PcbModel, schematic: SchematicModel | None, audit: DiffPairAuditResult) -> set[str]:
+    """Accepted M4 model additions/exclusions must not change M5 gap thresholds."""
+    if any(row.get("decision") == "accepted" for row in audit.semantic_adjudications):
+        audit = audit_diff_pairs(pcb, schematic=schematic, endpoint=None)
+    return {net for pair in audit.pairs for net in (pair.pos_net, pair.neg_net)}
+
+
 def resolve_pcbs(target: str | Path) -> tuple[str, list[PcbModel]]:
     """Accept an `.eprj3` directory / `.eprj3` file / single `.epcb2` and return `(name, pcbs)`."""
     name, pcbs, _sch = resolve_project_models(target)
@@ -929,7 +936,7 @@ def build_audit_report_for_project(
             multilayer_config=mcfg,
             role_table=board_role_table,
         )
-        diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
+        diff_nets = _m5_diff_nets(pcb, board_sch, diff_audit)
         gnd = check_ground_system(
             pcb,
             board_sch,
@@ -937,8 +944,9 @@ def build_audit_report_for_project(
             endpoint=endpoint,
             timeout=timeout,
             constraint_sheets=eff_sheets,
-            multilayer_config=mcfg,
+            multilayer_config=board_mcfg,
             role_table=board_role_table,
+            role_overrides=ov_arg,
         )
         board_summary = {
             "pcb_title": pcb.title,
@@ -2375,7 +2383,7 @@ def _audit_single_snapshot(
         timeout=timeout,
         multilayer_config=mcfg,
     )
-    diff_nets = {n for p in diff_audit.pairs for n in (p.pos_net, p.neg_net)}
+    diff_nets = _m5_diff_nets(pcb, schematic, diff_audit)
     gnd = check_ground_system(
         pcb,
         schematic,

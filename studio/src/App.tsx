@@ -12,6 +12,7 @@ import type {
   ChatMessage,
   ChatPendingAction,
   DiffMeta,
+  FocusDiagnosis,
   LayerVisibility,
   LiveSyncStatusResponse,
   ModelVendor,
@@ -108,6 +109,7 @@ export function App() {
 
   const [optCommand, setOptCommand] = useState<OptCommand>("silkscreen");
   const [lastPreview, setLastPreview] = useState<PreviewResponse | null>(null);
+  const [diagnosis, setDiagnosis] = useState<FocusDiagnosis | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResponse | null>(null);
 
   const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
@@ -201,6 +203,7 @@ export function App() {
   const loadBoard = useCallback(
     async (projectPath: string, boardIdx: number | null = null, snapId: string | null = null) => {
       if (!projectPath) return;
+      setDiagnosis(null);
       setBusy(true);
       setBannerError(null);
       setValidateNotice(null);
@@ -436,6 +439,7 @@ export function App() {
   };
 
   const applyPreviewToCanvas = (res: PreviewResponse) => {
+    setDiagnosis(null);
     setLastPreview(res);
     setCompareBefore(res.before_geometry);
     setCompareAfter(res.after_geometry);
@@ -493,6 +497,8 @@ export function App() {
       });
       setLastPreview(null);
       setLastApply(res);
+      setDiagnosis(null);
+      setSelectedOverlay(null);
       setGeometry(res.geometry);
       setAudit(res.audit);
       setSnapshots(res.snapshots || []);
@@ -561,6 +567,7 @@ export function App() {
 
   const handleAdviseInChat = async (focus: "M2" | "M3" | "M4" | "M5") => {
     if (!selectedProject || busy) return;
+    setDiagnosis(null);
     setAdviseFocus(focus);
     const text = await handleRunAdvise(focus);
     const stamp = Date.now();
@@ -573,6 +580,9 @@ export function App() {
 
   const handleChatPrompt = async (msg: string) => {
     if (!msg.trim() || busy) return;
+    const context = diagnosis?.context;
+    setDiagnosis(null);
+    setSelectedOverlay(null);
     setLastPreview(null);
     setCompareBefore(null);
     setCompareAfter(null);
@@ -583,15 +593,19 @@ export function App() {
     setBusy(true);
     let reply = "完成";
     let pendingAction: ChatPendingAction | undefined;
+    let resultDiagnosis: FocusDiagnosis | undefined;
     try {
       const res = await studioApi.runChat({
         project: selectedProject || null,
         message: msg,
+        diagnosis_context: context,
         model: selectedModel,
         include_studio_preview: Boolean(selectedProject),
         pcb_index: pcbIndex,
       });
       reply = res.reply || "完成";
+      resultDiagnosis = res.diagnosis;
+      setDiagnosis(resultDiagnosis ?? null);
       const sp = res.studio_preview;
       if (
         sp &&
@@ -622,7 +636,8 @@ export function App() {
         id: `${Date.now()}-a`,
         role: "assistant",
         content: reply,
-        meta: pendingAction?.preview?.write_scope ? "本地范围检查" : selectedModel,
+        meta: resultDiagnosis ? "本地只读诊断" : pendingAction?.preview?.write_scope ? "本地范围检查" : selectedModel,
+        diagnosis: resultDiagnosis,
         pendingAction,
       },
     ]);
@@ -828,6 +843,7 @@ export function App() {
             adviseFocus={adviseFocus}
             onChangeAdviseFocus={setAdviseFocus}
             chatHistory={chatHistory}
+            diagnosis={diagnosis}
             onAdviseInChat={handleAdviseInChat}
             onChatPrompt={handleChatPrompt}
             onApplyChatAction={handleApplyFromChat}
