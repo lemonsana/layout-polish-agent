@@ -28,7 +28,31 @@ jobs:
       - name: Install wheel build backend
         run: python -m pip install "setuptools>=68" wheel
       - name: Offline test suite (external-evidence and live-EDA tests skip with reasons)
-        run: python -m unittest discover -s tests
+        shell: bash
+        run: |
+          set +e
+          python -u -m unittest discover -s tests > suite.log 2>&1
+          code=$?
+          tail -n 100 suite.log
+          if [ $code -ne 0 ]; then
+            # Surface failing test names as annotations so they are
+            # visible without authenticated log access (run #7/#8
+            # windows failure was undiagnosable from annotations).
+            grep -E '^(FAIL|ERROR): ' suite.log | head -n 50 | while IFS= read -r line; do
+              echo "::error title=Offline suite failure::$line"
+            done
+            grep -E '^(Ran |OK|FAILED)' suite.log | while IFS= read -r line; do
+              echo "::error title=Offline suite summary::$line"
+            done
+          fi
+          exit $code
+      - name: Upload suite log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-log-${{ matrix.os }}
+          path: suite.log
+          if-no-files-found: ignore
       - name: Frontend freshness (web_dist + plugin copies)
         run: python scripts/check_frontend_freshness.py
       - name: Wheel package-data and clean-venv install smoke
