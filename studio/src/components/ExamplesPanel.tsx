@@ -230,7 +230,7 @@ export const ExamplesPanel: React.FC<ExamplesPanelProps> = ({ open, onActivateEx
               return (
                 <div
                   key={b.slug}
-                  className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                  className="overflow-hidden rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-950"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="min-w-0 text-zinc-800 dark:text-zinc-100">
@@ -283,7 +283,7 @@ export const ExamplesPanel: React.FC<ExamplesPanelProps> = ({ open, onActivateEx
                       </button>
                     )}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-zinc-500">
+                  <div className="mt-0.5 break-words text-[11px] leading-relaxed text-zinc-500 [overflow-wrap:anywhere]">
                     {b.attribution} · {b.engine_headline}
                   </div>
                   {b.status === "downloaded" && (
