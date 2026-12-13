@@ -1,7 +1,7 @@
 export type ThemeMode = "dark" | "light";
 export type ViewportMode = "inspect" | "split" | "side-by-side" | "onion";
 export type ModuleId = "ALL" | "M1" | "M2" | "M3" | "M4" | "M5";
-export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "t7" | "report";
+export type RailTab = "workspace" | "audit" | "optimize" | "layers" | "ai" | "t7" | "report" | "auditlog";
 export type OptCommand = "silkscreen" | "pin-labels" | "chamfer" | "gnd-vias" | "selective-fix";
 
 export interface ProjectEntry {
@@ -839,4 +839,39 @@ export interface LiveSyncStatusResponse {
   sessions: LiveSyncSession[];
   pending_commands: number;
   recent_commands: LiveSyncCommand[];
+}
+
+// ---- Audit log viewer (read-only; hash-chained JSONL per project) ----
+
+export interface AuditLogEvent {
+  event_type?: string;
+  at?: number;
+  status?: string;
+  command?: string;
+  entrypoint?: string;
+  summary: string;
+  log_file: string;
+  event_hash?: string;
+  corrupt_line?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AuditLogChain {
+  file: string;
+  ok: boolean;
+  events: number;
+  broken_at: number | null;
+  reason: string;
+}
+
+export interface AuditLogResponse {
+  ok: boolean;
+  project: string;
+  project_fingerprint: string;
+  total: number;
+  offset: number;
+  limit: number;
+  events: AuditLogEvent[];
+  chains: AuditLogChain[];
+  chain_ok: boolean;
 }

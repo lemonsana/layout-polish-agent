@@ -1,5 +1,6 @@
 import type {
   ApplyResponse,
+  AuditLogResponse,
   AssemblyExportResponse,
   DiffView,
   EgressManifest,
@@ -476,6 +477,15 @@ class StudioApiClient {
         ...(pcbIndex != null ? { pcb_index: pcbIndex } : {}),
       }),
     });
+  }
+
+  async getAuditLog(project: string, limit = 100, offset = 0): Promise<AuditLogResponse> {
+    const qs = new URLSearchParams({
+      project,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return this.request(`/api/studio/audit-log?${qs.toString()}`);
   }
 
   async exportAssembly(payload: {

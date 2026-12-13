@@ -22,6 +22,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { AuditLogPanel } from "./AuditLogPanel";
 import { LiveSyncPanel } from "./LiveSyncPanel";
 import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
@@ -1626,6 +1627,11 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* Tab: 审计日志 (read-only viewer; engine via API) */}
+      {activeTab === "auditlog" && (
+        <AuditLogPanel project={selectedProject} projectLoaded={projectLoaded} />
       )}
     </div>
   );

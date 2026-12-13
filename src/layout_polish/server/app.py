@@ -2785,6 +2785,41 @@ class BridgeBackend:
             return {"ok": False, "error": str(exc), "code": exc.code,
                     "status": "failed", "slug": slug}
 
+    def studio_audit_log(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """GET /api/studio/audit-log — read-only audit-log viewer.
+
+        Lists the open project's persistent audit events (authorization /
+        execution / verification / rollback / reconcile) merged across
+        the fingerprint files its history fragmented into, with per-file
+        hash-chain verification. No mutation; events are re-sanitized on
+        read so secret keys can never surface here.
+        """
+        resolved, target_path, _idx = self._resolve_studio_target(
+            str(payload.get("project") or "").strip() or None)
+        pcbs = self._project_pcbs(target_path) or []
+        pcb_paths = [str(b.pcb_path) for b in pcbs]
+        fingerprint = fingerprint_paths(pcb_paths) if pcb_paths else "no-project"
+        live_snap = self._resolve_live_snapshot(resolved)
+        pcb_uuids = []
+        if live_snap is not None:
+            uuid = str(getattr(live_snap, "active_pcb_uuid", "") or "")
+            if uuid:
+                pcb_uuids.append(uuid)
+                import hashlib as _hl
+                # Live events are keyed by sha256("live:<uuid>"); the
+                # uuid match in list_events_for_project covers the file,
+                # this just keeps the fingerprint label honest.
+                fingerprint = _hl.sha256(f"live:{uuid}".encode()).hexdigest()
+        try:
+            limit = int(payload.get("limit") or 100)
+            offset = int(payload.get("offset") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit/offset 非法") from exc
+        view = self.audit_log.list_events_for_project(
+            fingerprint, pcb_paths=pcb_paths, pcb_uuids=pcb_uuids,
+            limit=limit, offset=offset)
+        return {"ok": True, "project": resolved, **view}
+
 
 def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
@@ -3159,6 +3194,15 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             pcb_raw = (qs.get("pcb_index") or [None])[0]
             self._dispatch(lambda: self._backend.studio_smt_cost(
                 {"project": proj_arg, "pcb_index": pcb_raw}))
+        elif path == "/api/studio/audit-log":
+            if not self._token_ok():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            self._dispatch(lambda: self._backend.studio_audit_log({
+                "project": (qs.get("project") or [""])[0] or None,
+                "limit": (qs.get("limit") or [None])[0],
+                "offset": (qs.get("offset") or [None])[0],
+            }))
         elif path.startswith("/reports/"):
             if not self._token_ok(allow_query_token=True):
                 return

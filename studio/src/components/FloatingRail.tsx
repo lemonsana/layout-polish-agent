@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  ScrollText,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -43,6 +44,7 @@ const RAIL_ITEMS: Array<{
   { id: "ai", label: "AI 副驾驶", icon: Sparkles },
   { id: "t7", label: "SMT 降本与装配图", icon: Coins },
   { id: "report", label: "诊断报告", icon: FileText },
+  { id: "auditlog", label: "审计日志", icon: ScrollText },
 ];
 
 const INDICATOR_OMEGA = 16;

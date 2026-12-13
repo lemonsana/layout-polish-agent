@@ -245,7 +245,10 @@ class AuditLog:
 
     def verify_chain(self, project_fingerprint: str) -> dict[str, Any]:
         """Recompute the hash chain; report the first broken link."""
-        events = self.read_events(project_fingerprint)
+        return self._verify_events(self.read_events(project_fingerprint))
+
+    @staticmethod
+    def _verify_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         prev = ""
         for idx, event in enumerate(events):
             if event.get("corrupt_line"):
@@ -372,6 +375,120 @@ class AuditLog:
             "stream_count": len(stream_results),
             "shards": shards,
             "streams": stream_results,
+        }
+
+    # -- project viewer --------------------------------------------------
+    @staticmethod
+    def _norm_path(value: Any) -> str:
+        return os.path.normcase(os.path.abspath(str(value or "")))
+
+    @classmethod
+    def _event_board_paths(cls, event: dict[str, Any]) -> set[str]:
+        paths: set[str] = set()
+        for key in ("boards_before", "boards"):
+            rows = event.get(key)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("pcb_path"):
+                        paths.add(cls._norm_path(row["pcb_path"]))
+        if event.get("pcb_path"):
+            paths.add(cls._norm_path(event["pcb_path"]))
+        return paths
+
+    @staticmethod
+    def event_summary(event: dict[str, Any]) -> str:
+        """One-line human summary for viewers; facts only, no inference."""
+        etype = str(event.get("event_type") or "event")
+        bits: list[str] = []
+        if event.get("command"):
+            bits.append(str(event["command"]))
+        if event.get("status"):
+            bits.append(str(event["status"]))
+        if event.get("entrypoint"):
+            bits.append(f"via {event['entrypoint']}")
+        findings = event.get("finding_ids")
+        if isinstance(findings, list) and findings:
+            bits.append(f"{len(findings)} findings")
+        if event.get("dry_run"):
+            bits.append("dry-run")
+        if event.get("error"):
+            bits.append(str(event["error"])[:120])
+        return f"{etype}" + (f" · {' · '.join(bits)}" if bits else "")
+
+    def list_events_for_project(
+        self,
+        project_fingerprint: str,
+        *,
+        pcb_paths: Iterable[str | Path] = (),
+        pcb_uuids: Iterable[str] = (),
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Read-only merged view of one project's audit events.
+
+        The fingerprint hashes board file *contents*, so it changes after
+        every writeback and one project's history fragments across several
+        JSONL files. A file belongs to the project when it is the current
+        fingerprint's file, or any event in it references one of the
+        project's board paths / live PCB uuids. All events of a belonging
+        file are included (started/finished pairs stay together); chains
+        are verified per file on the raw records, while returned events
+        are re-sanitized so a hand-edited log cannot leak secret keys.
+        """
+        want_paths = {self._norm_path(p) for p in pcb_paths if str(p)}
+        want_uuids = {str(u) for u in pcb_uuids if str(u)}
+        own_file = self.path_for(project_fingerprint).name
+        merged: list[dict[str, Any]] = []
+        chains: list[dict[str, Any]] = []
+        try:
+            files = sorted(self.base_dir.glob("*.jsonl"))
+        except OSError:
+            files = []
+        for path in files:
+            if path.name in ("no-project.jsonl", "unknown.jsonl") \
+                    and path.name != own_file:
+                continue  # shared buckets: not attributable to one project
+            events: list[dict[str, Any]] = []
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    events.append({"corrupt_line": True})
+                    continue
+                if isinstance(item, dict):
+                    events.append(item)
+            belongs = path.name == own_file or any(
+                (want_paths & self._event_board_paths(e))
+                or str(e.get("pcb_uuid") or "") in want_uuids
+                for e in events if not e.get("corrupt_line"))
+            if not belongs:
+                continue
+            verdict = self._verify_events(events)
+            chains.append({"file": path.name, **verdict})
+            for event in events:
+                clean = _sanitize(dict(event))
+                clean["summary"] = self.event_summary(clean)
+                clean["log_file"] = path.name
+                merged.append(clean)
+        merged.sort(key=lambda e: float(e.get("at") or 0), reverse=True)
+        total = len(merged)
+        limit = max(1, min(int(limit or 100), 500))
+        offset = max(0, int(offset or 0))
+        return {
+            "project_fingerprint": project_fingerprint,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "events": merged[offset:offset + limit],
+            "chains": chains,
+            "chain_ok": all(c["ok"] for c in chains),
         }
 
     # -- retention -------------------------------------------------------

@@ -1,5 +1,7 @@
 # 开发进度与会话交接日志（PROGRESS.md）
 
+> **最新进度（2026-12-13 · Studio 审计日志入口）**：侧边栏新增「审计日志」页（`AuditLogPanel`，显示接线 only）。引擎 `AuditLog.list_events_for_project` 跨指纹文件合并当前工程事件（指纹按板内容哈希、写回后变化，历史碎片化——按 boards_before 板路径 / live uuid 归属合并，无关工程与 no-project 共享桶不入），逐文件哈希链校验、篡改明示 broken_at，读取时二次脱敏；服务端只读 `GET /api/studio/audit-log`（token 守卫，无写端点）。插件三份副本不加此 UI（Studio 显示面，避免第四维护面）。`tests/test_studio_audit_log.py` 7 项；GUI 点击流 pending-live。本地提交未推送。
+
 > **最新进度（2026-12-12 · Stage 3-3 Live Sync 安全版，分支集成收口）**：`server/live_sync.py` 会话注册表 + 只读指令队列（仅 `navigate`/`capture_snapshot`；`apply_canvas_ops` 等写指令在 manager 层明确拒绝 `WRITE_COMMAND_REFUSED`）。`POST /api/live/sync/apply` 只委托既有 mailbox（预演登记批次 + payload hash + 执行令牌 + 冻结检查 + 审计 + 插件端确认），裸 command 预演后直写被拒；无旁路通道。Studio 工作区新增 LiveSyncPanel（连接状态/加载/重抓，无写按钮）；插件三份副本（dist 入口、server static、iframe 由 build_eext 同步）新增只读 sync 轮询，未知/写 kind 报失败绝不执行。分支的 Studio 直写接线（handleApplyToJlceda/定位按钮）与插件 apply 执行、铺铜警告降级均丢弃——今日 mailbox 联动与「要求重铺铜但 API 缺失即拒绝」为准。Live Sync 真机行为 pending-live（本环境无 GUI，未验证）。Stage 3 三步完成，本地提交未推送。
 
 > **最新进度（2026-12-12 · Stage 3-2 Studio 前端接线）**：T7 工具进当前 Studio：图标栏新增「SMT 降本与装配图」页（`T7ToolsPanel`，显示接线 only，引擎走 `POST /api/studio/smt-cost` 与 `/api/studio/assembly-export`，导出落 report 目录经 `/reports/<token>` 预览/下载）；视口新增底面镜像（位号反补偿正向 + BOTTOM VIEW (MIRRORED) 徽标、光标/聚焦坐标镜像校正）与洋葱皮对比（旧丝印红灰/新丝印黄绿/位移矢量）。分支 web_dist 未采用，`npm run build`（tsc 干净）重建 + freshness manifest 更新。插件三份副本不加 T7 UI：SMT/装配图为 Studio 显示面，插件经 API 即可达，避免三份副本再增一面（维护规则）。Live Sync 安全版为下一步。
