@@ -137,21 +137,43 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
                 self.assertNotIn("芯片 U5", f["detail"])
 
     def test_list_findings_power_board_buck_not_ldo(self) -> None:
-        """Power board: U1 is a DCDC buck (77.8% WARN, new); U4 is a DCDC
-        buck too (28.4% ERROR) -- never an LDO."""
+        """Power board: U1/U4 are DCDC bucks -- never LDOs. Since
+        6f76dd4 (ADR-018) M5 measures coverage only against an adjacent
+        own-net solid pour; the adjacent L15 is UNUSED_DECLARED, so
+        coverage is honestly unmeasured (REFERENCE_UNRESOLVED, D class)
+        instead of the old non-adjacent-reference 77.8%/28.4%
+        LOW_REF_GND_COVERAGE values."""
         payload = services.list_findings(self.manifest)
         power = _board(payload, POWER_TITLE)
-        self.assertEqual(power["total"], 11)  # 12 -2 Stage2b 误报消除 +1 a2fba1e SILKSCREEN_COVERAGE_UNKNOWN D 类
-        lows = {f["finding_id"].split(":")[2]: f for f in _m5_low_ref(power)}
-        self.assertEqual(set(lows), {"U1", "U4"})
-        self.assertIn("DCDC 芯片 U1", lows["U1"]["detail"])
-        self.assertIn("77.8%", lows["U1"]["detail"])
-        self.assertEqual(lows["U1"]["severity"], "WARN")
-        self.assertIn("DCDC 芯片 U4", lows["U4"]["detail"])
-        self.assertIn("28.4%", lows["U4"]["detail"])
+        self.assertEqual(power["total"], 14)  # 11 +3 net: 6f76dd4/ADR-018 replaces measured-coverage M5 findings with 7 REFERENCE_UNRESOLVED D (U1-U5 + L1/L2 slot)
+        self.assertEqual(_m5_low_ref(power), [])
+        unres = {f["finding_id"].split(":")[2]: f for f in power["findings"]
+                 if f["rule"] == "REFERENCE_UNRESOLVED"}
+        self.assertEqual(set(unres), {"L1", "L2", "U1", "U2", "U3", "U4", "U5"})
+        for des in ("U1", "U4"):
+            self.assertEqual(unres[des]["severity"], "WARN")
+            self.assertEqual(unres[des]["alert_class"], "D")
+            self.assertIn(f"{des}（GND）", unres[des]["detail"])
+            self.assertIn("L15=UNUSED_DECLARED", unres[des]["detail"])
+            self.assertIn("未测量覆盖率", unres[des]["detail"])
+        self.assertIn("L15=UNUSED_DECLARED", unres["L1"]["detail"])
+        self.assertIn("L16=UNUSED_DECLARED", unres["L2"]["detail"])
         for f in power["findings"]:
             if f["module"] == "M5":
                 self.assertNotIn("LDO 芯片 U4", f["detail"])
+        # Unresolved findings no longer name the module type, so the
+        # pairing discrimination is pinned on the audit modules: paired
+        # schematic reads U1/U4 as DCDC (merged reads both as LDO, see
+        # the contrast test), with coverage unmeasured (null, ADR-018).
+        snap = services._audit_single_snapshot(
+            self.by_title[POWER_TITLE],
+            services._board_schematic(self.project, self.by_title[POWER_TITLE]),
+        )
+        mods = {m.designator: m for m in snap.ground.power_modules}
+        self.assertEqual(mods["U1"].module_type, "DCDC")
+        self.assertEqual(mods["U4"].module_type, "DCDC")
+        self.assertIsNone(mods["U1"].ic_gnd_coverage_pct)
+        self.assertIsNone(mods["U4"].ic_gnd_coverage_pct)
 
     def test_list_findings_with_sheets_no_spurious_ds(self) -> None:
         """With all four sheets, the phantom models no longer trigger DS
@@ -187,10 +209,27 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
 
         power_pcb = self.by_title[POWER_TITLE]
         merged_power = collect_findings(power_pcb, self.project.schematic, constraint_sheets=self.store4)
-        power_lows = {f.finding_id.split(":")[2]: f for f in merged_power.findings if f.rule == "LOW_REF_GND_COVERAGE"}
-        self.assertIn("LDO 芯片 U4", power_lows["U4"].detail)
+        # 6f76dd4/ADR-018: the power board's adjacent L15 is
+        # UNUSED_DECLARED, so even the merged wiring no longer surfaces
+        # the phantom LDO as a measured LOW_REF_GND_COVERAGE detail --
+        # U4 is REFERENCE_UNRESOLVED (D class, coverage unmeasured).
+        # The control still discriminates via the 2 spurious DS
+        # findings and the phantom module types below.
+        power_lows = [f for f in merged_power.findings if f.rule == "LOW_REF_GND_COVERAGE"]
+        self.assertEqual(power_lows, [])
+        power_unres = {f.finding_id.split(":")[2]: f for f in merged_power.findings
+                       if f.rule == "REFERENCE_UNRESOLVED"}
+        self.assertEqual(set(power_unres), {"L1", "L2", "U1", "U2", "U3", "U4", "U5"})
+        self.assertEqual(power_unres["U4"].severity, "WARN")
+        self.assertEqual(power_unres["U4"].alert_class, "D")
+        self.assertIn("U4（GND）", power_unres["U4"].detail)
+        self.assertIn("未测量覆盖率", power_unres["U4"].detail)
         power_ds = [f for f in merged_power.findings if f.rule.startswith("DS_")]
         self.assertEqual(len(power_ds), 2)
+        merged_snap = services._audit_single_snapshot(power_pcb, self.project.schematic)
+        merged_mods = {m.designator: m for m in merged_snap.ground.power_modules}
+        self.assertEqual(merged_mods["U1"].module_type, "LDO")  # phantom
+        self.assertEqual(merged_mods["U4"].module_type, "LDO")  # phantom
 
     def test_selective_fix_baseline_fresh_verify_agree(self) -> None:
         """list_findings -> selective-fix (dry-run) on the main board:
@@ -232,7 +271,8 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
     def test_studio_geometry_per_board_audit(self) -> None:
         """The Studio snapshot audit pairs the same way: main board shows
         the real U3 LDO 0.0% ERROR and no U4/U5 phantoms; power board
-        shows U1 as a DCDC buck."""
+        shows U1 as a DCDC buck whose coverage is unmeasured since
+        6f76dd4/ADR-018 (adjacent L15 UNUSED_DECLARED), not 77.8%."""
         env_file = self.tmp / ".env"
         env_file.write_text("", encoding="utf-8")
         backend = BridgeBackend(
@@ -248,9 +288,17 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
 
         power_idx = next(i for i, p in enumerate(self.project.pcbs) if p.title == POWER_TITLE)
         geom_power = backend.studio_geometry(self.manifest, pcb_index=power_idx)
-        power_details = [i.get("detail", "") for i in geom_power["audit"]["M5_ground_system"].get("issues", [])]
-        self.assertTrue(any("DCDC 芯片 U1" in d and "77.8%" in d for d in power_details))
+        power_m5 = geom_power["audit"]["M5_ground_system"]
+        power_details = [i.get("detail", "") for i in power_m5.get("issues", [])]
+        self.assertTrue(any("U1（GND）" in d and "L15=UNUSED_DECLARED" in d
+                            and "未测量覆盖率" in d for d in power_details))
+        self.assertFalse(any("77.8%" in d for d in power_details))
         self.assertFalse(any("LDO 芯片 U4" in d for d in power_details))
+        power_mods = {m["designator"]: m for m in power_m5.get("power_modules", [])}
+        self.assertEqual(power_mods["U1"]["module_type"], "DCDC")
+        self.assertEqual(power_mods["U4"]["module_type"], "DCDC")
+        self.assertIsNone(power_mods["U1"]["ic_gnd_coverage_pct"])
+        self.assertEqual(power_mods["U1"]["status"], "WARN")
 
 
 class TestPerBoardPairingZeroDifference(unittest.TestCase):
@@ -361,7 +409,7 @@ class TestRunReportPairingLinhai(unittest.TestCase):
         by_title = {b["board_title"]: b for b in payload["boards"]}
         power = by_title[POWER_TITLE]
         self.assertEqual(power["before_metrics"]["m5_power_modules"], 5)
-        self.assertEqual(power["before_metrics"]["m5_issues"], 5)  # 7 -2 Stage2b 误报消除
+        self.assertEqual(power["before_metrics"]["m5_issues"], 8)  # 5 -> 8: 6f76dd4/ADR-018, 7 REFERENCE_UNRESOLVED D (U1-U5 + L1/L2 slot, coverage unmeasured) + 1 domain-mixing
 
 
 if __name__ == "__main__":

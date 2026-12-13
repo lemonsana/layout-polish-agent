@@ -14,9 +14,11 @@ the defect-1 fix):
   now audited: inductor over a split plane 66.7%, return distance
   19.1 mm). Before the defect-1 fix the output half was C "for the
   wrong reason" (vout_net misjudged as GND, output_caps empty).
-- Post-fix PCB1_1 M5 issues: 7 WARNs, 0 ERRORs -- the 6 from the BSD
+- Post-fix PCB1_1 M5 issues: 11 WARNs, 0 ERRORs -- the 6 from the BSD
   report plus LONG_GND_RETURN_LOOP U4 (19.1 mm), which only becomes
-  visible once the output half is audited at all.
+  visible once the output half is audited at all, plus 3 from the
+  per-capacitor FAR_CAP_GND_VIA split, plus 1 REFERENCE_UNRESOLVED
+  (D class, L2 slot crossing; 6f76dd4/ADR-018).
 
 BSD/Lin Hai tests need the real `.epro2` files (see test_stackup.py
 header); they skip cleanly when the evidence files are absent.
@@ -290,14 +292,23 @@ class TestReturnRiskBSD(unittest.TestCase):
         self.assertIn("split reference plane", rr["output_half"]["reason"])
 
     def test_pcb1_1_m5_issue_count_post_fix(self) -> None:
-        """10 WARNs, 0 ERRORs: the 6 from the BSD report plus
+        """11 WARNs, 0 ERRORs: the 6 from the BSD report plus
         LONG_GND_RETURN_LOOP U4, plus 3 from Batch E P2-2 splitting the
         aggregate FAR_CAP_GND_VIA into one issue per far capacitor
-        (5 caps instead of 2 module aggregates)."""
+        (5 caps instead of 2 module aggregates), plus 1
+        REFERENCE_UNRESOLVED from 6f76dd4/ADR-018 (L2 slot crossing:
+        adjacent L16 is UNUSED_DECLARED, so the crossing is honestly
+        unjudged, D class -- the U3/U4 modules still resolve to L15)."""
         m5 = self.by_title["PCB1_1"]["M5_ground_system"]
         self.assertEqual(m5["error_count"], 0)
         codes = [i["code"] for i in m5["issues"]]
-        self.assertEqual(len(codes), 10)
+        self.assertEqual(len(codes), 11)  # 10 +1 REFERENCE_UNRESOLVED D (6f76dd4/ADR-018)
+        self.assertTrue(all(i["severity"] == "WARN" for i in m5["issues"]))
+        unres = [i for i in m5["issues"] if i["code"] == "REFERENCE_UNRESOLVED"]
+        self.assertEqual(len(unres), 1)
+        self.assertEqual(unres[0]["alert_class"], "D")
+        self.assertIn("L2 未判定跨缝", unres[0]["detail"])
+        self.assertIn("L16=UNUSED_DECLARED", unres[0]["detail"])
         far = [i for i in m5["issues"] if i["code"] == "FAR_CAP_GND_VIA"]
         self.assertEqual(len(far), 5)
         self.assertTrue(all(len(i.get("related_caps") or []) == 1 for i in far))
@@ -327,16 +338,34 @@ class TestReturnRiskLinhai(unittest.TestCase):
         u3 = self._modules("主控板V2.1-4层")["U3"]
         self.assertEqual(u3["return_risk"]["verdict"], "B")
 
-    def test_power_board_u1_dcdc_is_B(self) -> None:
+    def test_power_board_u1_dcdc_is_C_reference_unresolved(self) -> None:
+        """6f76dd4/ADR-018: coverage is measured only against an
+        adjacent own-net solid pour; adjacent L15 is UNUSED_DECLARED,
+        so no reference can be established -- verdict C (cannot judge),
+        coverage null, status WARN. The old B rested on a non-adjacent
+        reference measurement."""
         u1 = self._modules("电源板V2.0")["U1"]
-        self.assertEqual(u1["return_risk"]["verdict"], "B")
+        self.assertEqual(u1["module_type"], "DCDC")
+        self.assertEqual(u1["status"], "WARN")
+        self.assertIsNone(u1["ic_gnd_coverage_pct"])
+        self.assertEqual(u1["return_risk"]["verdict"], "C")
+        self.assertIn("no reference layer could be established",
+                      u1["return_risk"]["reason"])
 
-    def test_power_board_u2_dcdc_is_B_despite_ok_status(self) -> None:
-        """U2's legacy M5 status is OK (100% coverage, 0.93 mm via) but the
-        verdict is B: its reference is a mixed pour, not a GND plane."""
+    def test_power_board_u2_dcdc_is_C_reference_unresolved_not_ok(self) -> None:
+        """U2's legacy M5 status was OK (100% coverage, 0.93 mm via
+        against a non-adjacent reference) with verdict B for the mixed
+        pour. Since 6f76dd4/ADR-018 the adjacent L15 is
+        UNUSED_DECLARED, so nothing is measured: status WARN, coverage
+        null, verdict C (cannot judge) -- never OK/B on an unmeasured
+        reference."""
         u2 = self._modules("电源板V2.0")["U2"]
-        self.assertEqual(u2["status"], "OK")
-        self.assertEqual(u2["return_risk"]["verdict"], "B")
+        self.assertEqual(u2["module_type"], "DCDC")
+        self.assertEqual(u2["status"], "WARN")
+        self.assertIsNone(u2["ic_gnd_coverage_pct"])
+        self.assertEqual(u2["return_risk"]["verdict"], "C")
+        self.assertIn("no reference layer could be established",
+                      u2["return_risk"]["reason"])
 
 
 if __name__ == "__main__":
