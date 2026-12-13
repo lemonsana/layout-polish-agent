@@ -31,11 +31,15 @@ FORBIDDEN_PARTS = (".env", "samples/", "_raw_epro2", ".epcb2", ".esch2", ".epro2
 
 
 def build_wheel(out_dir: Path) -> Path:
-    subprocess.run(
+    res = subprocess.run(
         [sys.executable, "-m", "pip", "wheel", str(ROOT), "-w", str(out_dir),
-         "--no-deps", "--no-build-isolation", "-q"],
-        check=True, capture_output=True, text=True, timeout=300,
+         "--no-deps", "--no-build-isolation", "--no-cache-dir", "-q"],
+        capture_output=True, text=True, timeout=300,
     )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"pip wheel failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:800]}"
+        )
     wheels = sorted(out_dir.glob("*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"expected exactly one wheel, got {wheels}")
