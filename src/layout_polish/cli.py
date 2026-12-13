@@ -914,6 +914,24 @@ def cmd_bridge(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_audit_log(args: argparse.Namespace) -> int:
+    """Inspect or verify persistent hash-chained audit logs (read-only)."""
+    try:
+        payload = services.run_audit_log(
+            args.audit_action,
+            project=args.project,
+            pcb_index=args.pcb_index,
+            pcb_title=args.pcb_title,
+            audit_dir=args.audit_dir,
+            limit=args.limit,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    _emit(payload, args.out)
+    return 0 if payload.get("ok") else 1
+
+
 def _resolve_constraint_sheets(value: str | None) -> ConstraintSheetStore | None:
     """Resolve ``--constraint-sheets``: None = off, ``bundled`` = shipped sheets, else a directory path.
 
@@ -1371,6 +1389,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
     p_asm.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
     p_asm.set_defaults(func=cmd_assembly)
+
+    p_al = sub.add_parser("audit-log", help="只读查询与校验本地哈希链审计日志（list / show / verify）")
+    p_al.add_argument("audit_action", choices=["list", "show", "verify"], help="操作：list / show / verify")
+    p_al.add_argument("project", nargs="?", default=None, help="可选：限定单个 .eprj3/.epcb2 工程的连续审计链")
+    p_al.add_argument("--pcb-index", type=int, default=None, help="多 PCB 工程时指定 0-based 板卡索引")
+    p_al.add_argument("--pcb-title", default=None, help="多 PCB 工程时按板名或文件名选择")
+    p_al.add_argument("--audit-dir", default=None, help="可选：自定义审计日志目录（默认用户数据目录）")
+    p_al.add_argument("--limit", type=int, default=50, help="show 模式最多展示最近 N 条事件（默认 50）")
+    p_al.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
+    p_al.set_defaults(func=cmd_audit_log)
 
     return p
 

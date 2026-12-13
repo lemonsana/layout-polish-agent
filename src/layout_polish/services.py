@@ -43,7 +43,7 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
-from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, token_hash
+from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, project_stream_key, token_hash
 from layout_polish.egress import (
     authorize_egress,
     authorized_endpoint,
@@ -232,8 +232,10 @@ def _audit_begin(audit: dict[str, Any], command: str, pcbs, *,
     if log is None:
         return None, None
     fingerprint = fingerprint_paths([p.pcb_path for p in pcbs])
+    stream = project_stream_key([p.pcb_path for p in pcbs])
     ctx = {
         "log": log, "command": command, "fingerprint": fingerprint,
+        "project_stream": stream,
         "request_id": request_id or uuid.uuid4().hex,
         "entrypoint": audit.get("entrypoint", "service"),
         "boards_before": _audit_boards_before(pcbs),
@@ -257,6 +259,7 @@ def _audit_begin(audit: dict[str, Any], command: str, pcbs, *,
             "command": command,
             "entrypoint": ctx["entrypoint"],
             "project_fingerprint": fingerprint,
+            "project_stream": stream,
             "finding_ids": ctx["finding_ids"],
             "execution_token_hash": ctx["token_hash"],
             "ops_hash": (binding or {}).get("ops_hash"),
@@ -332,6 +335,7 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
         "command": ctx["command"],
         "entrypoint": ctx["entrypoint"],
         "project_fingerprint": ctx["fingerprint"],
+        "project_stream": ctx["project_stream"],
         "finding_ids": ctx["finding_ids"],
         "execution_token_hash": ctx["token_hash"],
         "ops_hash": result.get("ops_hash") or ctx["binding"].get("ops_hash"),
@@ -374,8 +378,10 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
     result["audit"] = {
         "request_id": ctx["request_id"],
         "project_fingerprint": ctx["fingerprint"],
+        "project_stream": ctx["project_stream"],
         "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
         "event_hash": stored.get("event_hash"),
+        "stream_seq": stored.get("stream_seq"),
     }
     return result
 
@@ -391,6 +397,7 @@ def _audit_preview(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[s
             "command": ctx["command"],
             "entrypoint": ctx["entrypoint"],
             "project_fingerprint": ctx["fingerprint"],
+            "project_stream": ctx["project_stream"],
             "finding_ids": ctx["finding_ids"],
             "execution_token_hash": token_hash(result.get("execution_token")),
             "ops_hash": result.get("ops_hash"),
@@ -402,9 +409,74 @@ def _audit_preview(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[s
     result["audit"] = {
         "request_id": ctx["request_id"],
         "project_fingerprint": ctx["fingerprint"],
+        "project_stream": ctx["project_stream"],
         "log_path": str(ctx["log"].path_for(ctx["fingerprint"])),
     }
     return result
+
+
+def run_audit_log(
+    action: str = "verify",
+    *,
+    project: str | Path | None = None,
+    pcb_index: int | None = None,
+    pcb_title: str | None = None,
+    audit_dir: str | Path | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read-only inspection and hash-chain verification for persistent audit logs."""
+    act = (action or "verify").strip().lower()
+    if act not in ("list", "show", "verify"):
+        raise ValueError(f"不支持的 audit-log 操作：{action}（可选 list / show / verify）")
+    log = AuditLog(audit_dir) if audit_dir is not None else AuditLog()
+    stream: str | None = None
+    if project is not None:
+        _name, pcbs = resolve_pcbs(project)
+        if pcbs and (pcb_index is not None or (pcb_title is not None and pcb_title.strip())):
+            pcbs = [p for _idx, p in _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title)]
+        stream = project_stream_key([p.pcb_path for p in pcbs])
+    if act == "list":
+        shards = log.list_logs()
+        if stream is not None:
+            shards = [s for s in shards if stream in s["project_streams"]]
+        return {
+            "ok": all(s["chain_ok"] for s in shards),
+            "action": "list",
+            "audit_dir": str(log.base_dir),
+            "project_stream": stream,
+            "shard_count": len(shards),
+            "shards": shards,
+        }
+    if act == "show":
+        if stream is not None:
+            events = log.read_project_history(stream)
+            verdict = log.verify_project_chain(stream)
+            return {
+                "ok": verdict["ok"],
+                "action": "show",
+                "audit_dir": str(log.base_dir),
+                "project_stream": stream,
+                "total_events": len(events),
+                "events": events[-max(1, int(limit)):],
+                "verification": verdict,
+            }
+        all_events: list[dict[str, Any]] = []
+        for path in log._iter_log_files():
+            all_events.extend(log._read_path(path))
+        all_events.sort(key=lambda e: float(e.get("at") or 0.0))
+        verdict = log.verify_all()
+        return {
+            "ok": verdict["ok"],
+            "action": "show",
+            "audit_dir": str(log.base_dir),
+            "total_events": len(all_events),
+            "events": all_events[-max(1, int(limit)):],
+            "verification": verdict,
+        }
+    if stream is not None:
+        verdict = log.verify_project_chain(stream)
+        return {"action": "verify", "audit_dir": str(log.base_dir), **verdict}
+    return {"action": "verify", **log.verify_all()}
 
 
 
@@ -2897,35 +2969,37 @@ def run_tapeout_check(
     cpl_pos_tol_mm: float = 1.5,
     rot_tol_deg: float = 5.0,
 ) -> dict[str, Any]:
-    """Lightweight three-way tapeout signoff (`.esch2`/`.epcb2`/BOM/CPL) with tri-state output."""
+    """Lightweight three-way tapeout signoff (`.esch2`/`.epcb2`/BOM/CPL) with tri-state output.
+
+    Uses the board's own paired schematic sheet (``_board_schematic_status``),
+    so multi-board projects do not cross-contaminate designators across boards.
+    """
     target_path = Path(target)
-    name, pcbs, schematic = resolve_project_models(target_path)
+    name, proj, pcbs, merged_sch = _resolve_project_models(target_path)
     if not pcbs:
         raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
 
     selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
     _idx, pcb = selected[0]
-
-    if target_path.is_dir():
-        project_dir: Path | None = target_path
-    elif target_path.suffix.lower() == ".eprj3":
-        project_dir = target_path.parent
-    elif target_path.parent.name.lower() == "pcb":
-        project_dir = target_path.parent.parent
-    else:
-        project_dir = target_path.parent
+    schematic, pairing = _board_schematic_status(proj, pcb) if proj is not None else (merged_sch, "none")
 
     report = audit_tapeout(
         pcb,
         schematic,
         project_name=name,
-        project_dir=project_dir,
+        project_dir=_project_dir_for_target(target_path),
         bom_path=bom_path,
         cpl_path=cpl_path,
         cpl_pos_tol_mm=cpl_pos_tol_mm,
         rot_tol_deg=rot_tol_deg,
     )
-    return report.to_dict()
+    out = report.to_dict()
+    out["schematic_pairing"] = pairing
+    if pairing == "unpaired-merged-fallback":
+        out.setdefault("warnings", []).append(
+            "多板工程该板未配对到独立原理图页，已降级使用合并原理图（可能存在跨板位号重叠风险）"
+        )
+    return out
 
 
 def _project_dir_for_target(target_path: Path) -> Path:
@@ -2947,7 +3021,7 @@ def run_schematic_check(
 ) -> dict[str, Any]:
     """Schematic-level audit (S1/S2/S3/S4/S5/S7) for one board of a project.
 
-    Uses the board's own paired schematic sheet (``_board_schematic``),
+    Uses the board's own paired schematic sheet (``_board_schematic_status``),
     not the merged project schematic, so multi-board projects audit each
     board against its own sheet.
     """
@@ -2957,8 +3031,14 @@ def run_schematic_check(
         raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
     selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
     _idx, pcb = selected[0]
-    schematic = _board_schematic(proj, pcb) if proj is not None else None
-    return audit_schematic(schematic, pcb, project_name=name).to_dict()
+    schematic, pairing = _board_schematic_status(proj, pcb) if proj is not None else (None, "none")
+    out = audit_schematic(schematic, pcb, project_name=name).to_dict()
+    out["schematic_pairing"] = pairing
+    if pairing == "unpaired-merged-fallback":
+        out.setdefault("warnings", []).append(
+            "多板工程该板未配对到独立原理图页，已降级使用合并原理图（可能存在跨板位号重叠风险）"
+        )
+    return out
 
 
 def run_bom_gate(
@@ -2975,9 +3055,8 @@ def run_bom_gate(
 ) -> dict[str, Any]:
     """BOM gate (G1-G7) for one board; missing external BOM is UNMEASURED.
 
-    Unlike ``run_tapeout_check`` this resolves the board's own paired
-    schematic sheet, so value/MPN comparison uses the right sheet on
-    multi-board projects.
+    Resolves the board's own paired schematic sheet (``_board_schematic_status``)
+    and surfaces ``schematic_pairing`` in the output.
     """
     target_path = Path(target)
     name, proj, pcbs, _merged = _resolve_project_models(target_path)
@@ -2985,7 +3064,7 @@ def run_bom_gate(
         raise FileNotFoundError(f"工程 {target} 中未找到 PCB 文件")
     selected = _select_pcbs_for_report(pcbs, pcb_index=pcb_index, pcb_title=pcb_title, all_boards=False)
     _idx, pcb = selected[0]
-    schematic = _board_schematic(proj, pcb) if proj is not None else None
+    schematic, pairing = _board_schematic_status(proj, pcb) if proj is not None else (None, "none")
     report = audit_bom_gate(
         pcb,
         schematic,
@@ -2998,7 +3077,13 @@ def run_bom_gate(
         cpl_pos_tol_mm=cpl_pos_tol_mm,
         rot_tol_deg=rot_tol_deg,
     )
-    return report.to_dict()
+    out = report.to_dict()
+    out["schematic_pairing"] = pairing
+    if pairing == "unpaired-merged-fallback":
+        out.setdefault("warnings", []).append(
+            "多板工程该板未配对到独立原理图页，已降级使用合并原理图（可能存在跨板位号重叠风险）"
+        )
+    return out
 
 
 def _doctor_config_info() -> dict[str, Any]:

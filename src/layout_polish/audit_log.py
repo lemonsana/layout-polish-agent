@@ -145,11 +145,24 @@ class AuditLog:
         record.setdefault("at", time.time())
         record["audit_version"] = AUDIT_LOG_VERSION
         fp = str(record.get("project_fingerprint") or "unknown")
+        stream = str(record.get("project_stream") or "").strip()
         path = self.path_for(fp)
         try:
             self.base_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise AuditLogError(f"审计日志目录不可写：{self.base_dir}（{exc}）") from exc
+        if stream:
+            safe_stream = re.sub(r"[^A-Za-z0-9_.-]+", "_", stream)[:128]
+            stream_lock_path = self.base_dir / f".stream_{safe_stream}.lock"
+            with _lock_for(stream_lock_path):
+                with _FileLock(stream_lock_path):
+                    prev_seq, prev_stream_hash = self._last_stream_state(stream)
+                    record["stream_seq"] = prev_seq + 1
+                    record["prev_stream_event_hash"] = prev_stream_hash
+                    return self._append_to_shard(path, record)
+        return self._append_to_shard(path, record)
+
+    def _append_to_shard(self, path: Path, record: dict[str, Any]) -> dict[str, Any]:
         with _lock_for(path):
             with _FileLock(path.with_suffix(".jsonl.lock")):
                 prev_hash = self._last_hash(path)
@@ -166,6 +179,46 @@ class AuditLog:
                 except OSError as exc:
                     raise AuditLogError(f"审计日志写入失败：{path}（{exc}）") from exc
         return record
+
+    def _iter_log_files(self) -> list[Path]:
+        try:
+            return sorted(self.base_dir.glob("*.jsonl"))
+        except OSError:
+            return []
+
+    @staticmethod
+    def _read_path(path: Path) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return events
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                events.append({"corrupt_line": True})
+                continue
+            if isinstance(item, dict):
+                events.append(item)
+        return events
+
+    def _last_stream_state(self, project_stream: str) -> tuple[int, str]:
+        best_key: tuple[int, float] = (0, -1.0)
+        best_hash = ""
+        for p in self._iter_log_files():
+            for ev in self._read_path(p):
+                if ev.get("project_stream") != project_stream:
+                    continue
+                seq = int(ev.get("stream_seq") or 0)
+                at = float(ev.get("at") or 0.0)
+                if (seq, at) > best_key:
+                    best_key = (seq, at)
+                    best_hash = str(ev.get("event_hash") or "")
+        return best_key[0], best_hash
 
     @staticmethod
     def _last_hash(path: Path) -> str:
@@ -188,24 +241,7 @@ class AuditLog:
 
     # -- reading ---------------------------------------------------------
     def read_events(self, project_fingerprint: str) -> list[dict[str, Any]]:
-        path = self.path_for(project_fingerprint)
-        events: list[dict[str, Any]] = []
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return events
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-            except ValueError:
-                events.append({"corrupt_line": True})
-                continue
-            if isinstance(item, dict):
-                events.append(item)
-        return events
+        return self._read_path(self.path_for(project_fingerprint))
 
     def verify_chain(self, project_fingerprint: str) -> dict[str, Any]:
         """Recompute the hash chain; report the first broken link."""
@@ -225,6 +261,118 @@ class AuditLog:
                         "reason": "event_hash_mismatch"}
             prev = str(event.get("event_hash") or "")
         return {"ok": True, "events": len(events), "broken_at": None, "reason": ""}
+
+    def list_logs(self) -> list[dict[str, Any]]:
+        """List every audit shard in ``base_dir`` with verification summary."""
+        out: list[dict[str, Any]] = []
+        for path in self._iter_log_files():
+            fp = path.stem
+            events = self._read_path(path)
+            streams = sorted({str(e.get("project_stream")) for e in events if e.get("project_stream")})
+            latest_at = max((float(e.get("at") or 0.0) for e in events), default=0.0)
+            verdict = self.verify_chain(fp)
+            out.append({
+                "project_fingerprint": fp,
+                "path": str(path),
+                "events": len(events),
+                "project_streams": streams,
+                "latest_at": latest_at,
+                "chain_ok": verdict["ok"],
+                "broken_at": verdict["broken_at"],
+                "reason": verdict["reason"],
+            })
+        return out
+
+    def read_project_history(self, project_stream: str) -> list[dict[str, Any]]:
+        """Return all events for ``project_stream`` across shards in chain order."""
+        items: list[dict[str, Any]] = []
+        for path in self._iter_log_files():
+            for ev in self._read_path(path):
+                if ev.get("project_stream") == project_stream:
+                    items.append(ev)
+        items.sort(key=lambda e: (int(e.get("stream_seq") or 0), float(e.get("at") or 0.0)))
+        return items
+
+    def verify_project_chain(self, project_stream: str) -> dict[str, Any]:
+        """Verify both per-shard chains and cross-shard stream continuity."""
+        shards: list[str] = []
+        events: list[dict[str, Any]] = []
+        for path in self._iter_log_files():
+            shard_events = self._read_path(path)
+            matched = [e for e in shard_events if e.get("project_stream") == project_stream]
+            if not matched:
+                continue
+            fp = path.stem
+            shards.append(fp)
+            shard_verdict = self.verify_chain(fp)
+            if not shard_verdict["ok"]:
+                return {
+                    "ok": False,
+                    "project_stream": project_stream,
+                    "events": len(matched),
+                    "shards": len(shards),
+                    "broken_shard": fp,
+                    "broken_at": shard_verdict["broken_at"],
+                    "reason": f"shard_{shard_verdict['reason']}",
+                }
+            events.extend(matched)
+        events.sort(key=lambda e: (int(e.get("stream_seq") or 0), float(e.get("at") or 0.0)))
+        prev_stream_hash = ""
+        for idx, event in enumerate(events):
+            expected_seq = idx + 1
+            if int(event.get("stream_seq") or 0) != expected_seq:
+                return {
+                    "ok": False,
+                    "project_stream": project_stream,
+                    "events": len(events),
+                    "shards": len(shards),
+                    "broken_at": idx,
+                    "reason": "stream_seq_gap",
+                }
+            if str(event.get("prev_stream_event_hash") or "") != prev_stream_hash:
+                return {
+                    "ok": False,
+                    "project_stream": project_stream,
+                    "events": len(events),
+                    "shards": len(shards),
+                    "broken_at": idx,
+                    "reason": "stream_prev_hash_mismatch",
+                }
+            expect = canonical_hash(
+                {k: v for k, v in event.items() if k != "event_hash"})
+            if expect != event.get("event_hash"):
+                return {
+                    "ok": False,
+                    "project_stream": project_stream,
+                    "events": len(events),
+                    "shards": len(shards),
+                    "broken_at": idx,
+                    "reason": "event_hash_mismatch",
+                }
+            prev_stream_hash = str(event.get("event_hash") or "")
+        return {
+            "ok": True,
+            "project_stream": project_stream,
+            "events": len(events),
+            "shards": len(shards),
+            "broken_at": None,
+            "reason": "",
+        }
+
+    def verify_all(self) -> dict[str, Any]:
+        """Verify every shard and every cross-shard project stream."""
+        shards = self.list_logs()
+        streams = sorted({s for item in shards for s in item["project_streams"]})
+        stream_results = [self.verify_project_chain(s) for s in streams]
+        all_ok = all(item["chain_ok"] for item in shards) and all(r["ok"] for r in stream_results)
+        return {
+            "ok": all_ok,
+            "audit_dir": str(self.base_dir),
+            "shard_count": len(shards),
+            "stream_count": len(stream_results),
+            "shards": shards,
+            "streams": stream_results,
+        }
 
     # -- retention -------------------------------------------------------
     @staticmethod
@@ -270,6 +418,20 @@ class AuditLog:
             except OSError:
                 continue
         return removed
+
+
+def project_stream_key(paths: Iterable[str | Path]) -> str:
+    """Stable, privacy-safe stream identifier for a project across edits.
+
+    Derived from canonicalized target paths (never storing raw paths), so
+    consecutive repairs on the same board chain continuously across
+    per-fingerprint shards.
+    """
+    norm = sorted(os.path.normcase(os.path.realpath(str(Path(p)))) for p in paths)
+    if not norm:
+        return "proj_unknown"
+    digest = hashlib.sha256("\n".join(norm).encode("utf-8")).hexdigest()[:32]
+    return f"proj_{digest}"
 
 
 def token_hash(token: str | None) -> str | None:

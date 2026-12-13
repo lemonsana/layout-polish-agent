@@ -211,6 +211,56 @@ class TestTapeoutCheck(unittest.TestCase):
             self.assertEqual(rc0, 0)
             self.assertEqual(json.loads(buf0.getvalue())["status"], "PASS")
 
+    def test_multiboard_tapeout_and_schematic_use_per_board_pairing(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from layout_polish.parser.esch2_loader import merge_schematics
+
+        p_stm = load_eprj3_project(SAMPLES_DIR / "stm32f405_board")
+        p_usb = load_eprj3_project(SAMPLES_DIR / "usb_hub_board")
+        pcb0, sch0 = p_stm.pcbs[0], p_stm.schematic
+        pcb1, sch1 = p_usb.pcbs[0], p_usb.schematic
+        assert sch0 is not None and sch1 is not None
+        merged = merge_schematics([sch0, sch1])
+
+        # 1. Paired 2-board project: board 1 must pair to sch1, not merged
+        paired_proj = SimpleNamespace(
+            name="dual_board", pcbs=[pcb0, pcb1], schematic=merged, schematics=[sch0, sch1]
+        )
+        with mock.patch.object(
+            services, "_resolve_project_models",
+            return_value=("dual_board", paired_proj, [pcb0, pcb1], merged),
+        ):
+            res_to = services.run_tapeout_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+            res_sc = services.run_schematic_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+            res_bg = services.run_bom_gate(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+
+        self.assertEqual(res_to["schematic_pairing"], "paired")
+        self.assertEqual(res_to["checks"]["sch_pcb_designators"]["status"], "PASS", msg=str(res_to["checks"]))
+        self.assertEqual(res_sc["schematic_pairing"], "paired")
+        self.assertEqual(res_sc["status"], "PASS", msg=str(res_sc))
+        self.assertEqual(res_bg["schematic_pairing"], "paired")
+
+        # 2. Unpaired 2-board project: explicitly surfaces unpaired-merged-fallback + warning
+        unpaired_proj = SimpleNamespace(
+            name="dual_board", pcbs=[pcb0, pcb1], schematic=merged, schematics=[sch0]
+        )
+        with mock.patch.object(
+            services, "_resolve_project_models",
+            return_value=("dual_board", unpaired_proj, [pcb0, pcb1], merged),
+        ):
+            res_to_u = services.run_tapeout_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+            res_sc_u = services.run_schematic_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+            res_bg_u = services.run_bom_gate(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
+
+        for label, payload in (("tapeout", res_to_u), ("schematic", res_sc_u), ("bom_gate", res_bg_u)):
+            self.assertEqual(payload["schematic_pairing"], "unpaired-merged-fallback", label)
+            self.assertTrue(
+                any("合并原理图" in w for w in (payload.get("warnings") or [])),
+                f"{label} missing fallback warning: {payload.get('warnings')}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

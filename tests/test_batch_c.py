@@ -190,6 +190,82 @@ class TestAuditLogSelective(BatchCTestBase):
         files = list(audit_dir.glob("*.jsonl"))
         self.assertGreaterEqual(len(files), 2)
 
+    def test_consecutive_repairs_form_continuous_project_stream_and_cli_verifies(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from layout_polish.cli import main as cli_main
+
+        board = self.copy_board()
+        m2_id = self.fixable_m2(board)
+        audit_dir = self.td / "audit"
+        log = AuditLog(audit_dir)
+
+        # Repair #1: chamfer (modifies PCB -> fp1)
+        run1 = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[m2_id], request_id="stream-r1",
+            audit_log=log, audit_entrypoint="test",
+        )
+        self.assertTrue(run1["boards"][0]["ok"], run1)
+        fp1 = run1["audit"]["project_fingerprint"]
+        stream = run1["audit"]["project_stream"]
+        self.assertTrue(stream.startswith("proj_"))
+
+        # Repair #2: silkscreen (modifies PCB again -> fp2 != fp1, SAME project_stream)
+        proj = load_eprj3_project(board)
+        fc = collect_findings(proj.pcbs[0], proj.schematic)
+        m1_id = next(f.finding_id for f in fc.findings if f.module == "M1" and f.fixable)
+        run2 = services.run_selective_fix(
+            board, validate=False, allow_unvalidated_write=True,
+            finding_ids=[m1_id], request_id="stream-r2",
+            audit_log=log, audit_entrypoint="test",
+        )
+        self.assertTrue(run2["boards"][0]["ok"], run2)
+        fp2 = run2["audit"]["project_fingerprint"]
+        self.assertNotEqual(fp2, fp1)
+        self.assertEqual(run2["audit"]["project_stream"], stream)
+
+        # Cross-shard continuous stream verification
+        history = AuditLog(audit_dir).read_project_history(stream)
+        self.assertGreaterEqual(len(history), 4)
+        self.assertEqual([e["stream_seq"] for e in history], list(range(1, len(history) + 1)))
+        for idx in range(1, len(history)):
+            self.assertEqual(history[idx]["prev_stream_event_hash"], history[idx - 1]["event_hash"])
+        verdict = AuditLog(audit_dir).verify_project_chain(stream)
+        self.assertTrue(verdict["ok"], verdict)
+        self.assertGreaterEqual(verdict["shards"], 2)
+
+        # CLI audit-log verify / show / list
+        buf_v = io.StringIO()
+        with redirect_stdout(buf_v):
+            rc_v = cli_main(["audit-log", "verify", str(board), "--audit-dir", str(audit_dir)])
+        self.assertEqual(rc_v, 0)
+        self.assertTrue(json.loads(buf_v.getvalue())["ok"])
+
+        buf_s = io.StringIO()
+        with redirect_stdout(buf_s):
+            rc_s = cli_main(["audit-log", "show", str(board), "--audit-dir", str(audit_dir)])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(json.loads(buf_s.getvalue())["total_events"], len(history))
+
+        buf_l = io.StringIO()
+        with redirect_stdout(buf_l):
+            rc_l = cli_main(["audit-log", "list", "--audit-dir", str(audit_dir)])
+        self.assertEqual(rc_l, 0)
+        self.assertGreaterEqual(json.loads(buf_l.getvalue())["shard_count"], 2)
+
+        # Deleting shard #1 breaks cross-shard stream continuity -> detected by verify & CLI exit 1
+        AuditLog(audit_dir).path_for(fp1).unlink()
+        broken = AuditLog(audit_dir).verify_project_chain(stream)
+        self.assertFalse(broken["ok"])
+        self.assertEqual(broken["reason"], "stream_seq_gap")
+
+        buf_bad = io.StringIO()
+        with redirect_stdout(buf_bad):
+            rc_bad = cli_main(["audit-log", "verify", str(board), "--audit-dir", str(audit_dir)])
+        self.assertEqual(rc_bad, 1)
+        self.assertFalse(json.loads(buf_bad.getvalue())["ok"])
+
 
 class TestVerificationScope(BatchCTestBase):
     def test_scope_never_claims_drc_or_connectivity(self) -> None:
