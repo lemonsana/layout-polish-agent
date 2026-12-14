@@ -234,7 +234,7 @@ def _assemble_packet(
     def _cscore(des: str) -> int:
         return score_component_text(comp_models.get(des, ""), comp_values.get(des, "")) + (10 if des in anchor_des else 0) + (4 if any(r.get("net") in anchor_nets for r in pin_rows.get(des, ())) else 0)
 
-    kept_des, comps_drop = budget_list(all_des, max_items=max(1, max_components), score_fn=_cscore)
+    kept_des, comps_drop = ([], len(all_des)) if max_components <= 0 else budget_list(all_des, max_items=max_components, score_fn=_cscore)
     comp_entries, pins_drop = [], 0
     for des in kept_des:
         kp, dp = select_priority_pins(pin_rows.get(des, []), max_pins=max_pins, priority_nets=anchor_nets)
@@ -242,7 +242,8 @@ def _assemble_packet(
         c_obj = comp_by_des.get(des)
         comp_entries.append({"designator": des, "layer_id": _attr(c_obj, "layer_id", 1) if c_obj else 1, "model": comp_models.get(des, ""), "value": comp_values.get(des, ""), "pins": kp})
 
-    kept_nets, nets_drop = budget_nets(set(_attr(pcb, "nets", ()) or () if pcb else ()) | anchor_nets, priority_nets=anchor_nets, max_nets=max(1, max_nets))
+    all_nets_union = set(_attr(pcb, "nets", ()) or () if pcb else ()) | anchor_nets
+    kept_nets, nets_drop = ([], len(all_nets_union)) if max_nets <= 0 else budget_nets(all_nets_union, priority_nets=anchor_nets, max_nets=max_nets)
     kept_cons, cons_drop = budget_list(constraints, max_items=max(0, max_constraints))
     trace = {"finding_ids": sorted({x for x in fids if x}), "relation_ids": sorted({x for x in rids if x}), "evidence_ids": sorted({x for x in evs if x}), "anchor_designators": sorted(anchor_des), "anchor_nets": sorted(anchor_nets)}
     pid = f"PKT:{hashlib.sha256(f'{task_focus}|{batch_index}|{trace}'.encode('utf-8')).hexdigest()[:10]}"
@@ -253,7 +254,8 @@ def _assemble_packet(
         traceability=trace, truncated_counts={"components_dropped": comps_drop, "nets_dropped": nets_drop, "pins_dropped": pins_drop, "findings_dropped": 0, "relations_dropped": 0, "constraints_dropped": cons_drop},
         batch_index=batch_index, batch_total=batch_total,
     )
-    pkt.char_count = len(pkt.to_json())
+    for _ in (1, 2, 3):
+        pkt.char_count = len(pkt.to_json())
     return pkt
 
 
@@ -297,7 +299,7 @@ def chunk_context_packets(
     def _fit(f_batch: list[dict[str, Any]], r_batch: list[dict[str, Any]], idx: int, total: int) -> EngineeringContextPacket:
         b_des = set(prep["d_set"]) | {f["designator"] for f in f_batch if f["designator"]} | {d for r in r_batch for d in r["related_designators"]}
         b_cons = [c for c in all_cons if not b_des or not c.get("designator") or c["designator"] in b_des]
-        tiers = ((max_components_per_batch, max_nets_per_batch, max_pins_per_component, 120, 8), (4, 16, 8, 80, 6), (2, 8, 4, 48, 4), (1, 4, 2, 24, 2))
+        tiers = ((max_components_per_batch, max_nets_per_batch, max_pins_per_component, 120, 8), (4, 16, 8, 80, 6), (2, 8, 4, 48, 4), (1, 4, 2, 24, 2), (0, 0, 0, 24, 0))
         for c_cap, n_cap, p_cap, d_lim, k_cap in tiers:
             pkt = _assemble_packet(
                 pcb, prep, [{**f, "detail": f["detail"][:d_lim]} for f in f_batch],
@@ -313,7 +315,7 @@ def chunk_context_packets(
     ordered_f = sorted(sel_f, key=lambda x: (x["module"], x["designator"], x["net"], x["finding_id"]))
     batches, cur_f, cur_r, cur_r_ids, covered_r = [], [], [], set(), set()
     for f in ordered_f:
-        if (cur_f or cur_r) and _fit([*cur_f, f], cur_r, max(10, len(batches)), max(10, len(batches) + 1)).char_count > max_chars:
+        if (cur_f or cur_r) and _fit([*cur_f, f], cur_r, max(100, len(batches)), max(100, len(batches) + 1)).char_count > max_chars:
             batches.append((cur_f, cur_r)); covered_r.update(r["relation_id"] for r in cur_r)
             cur_f, cur_r, cur_r_ids = [f], [], set()
         else:
@@ -321,7 +323,7 @@ def chunk_context_packets(
         for r in rel_by_fid.get(f["finding_id"], ()):
             if r["relation_id"] in covered_r or r["relation_id"] in cur_r_ids:
                 continue
-            if (cur_f or cur_r) and _fit(cur_f, [*cur_r, r], max(10, len(batches)), max(10, len(batches) + 1)).char_count > max_chars:
+            if (cur_f or cur_r) and _fit(cur_f, [*cur_r, r], max(100, len(batches)), max(100, len(batches) + 1)).char_count > max_chars:
                 batches.append((cur_f, cur_r)); covered_r.update(r["relation_id"] for r in cur_r)
                 cur_f, cur_r, cur_r_ids = [], [r], {r["relation_id"]}
             else:
@@ -329,7 +331,7 @@ def chunk_context_packets(
     if cur_f or cur_r:
         batches.append((cur_f, cur_r)); covered_r.update(r["relation_id"] for r in cur_r)
     for r in (r for r in sel_r if r["relation_id"] not in covered_r):
-        if batches and _fit(batches[-1][0], [*batches[-1][1], r], max(10, len(batches) - 1), max(10, len(batches))).char_count <= max_chars:
+        if batches and _fit(batches[-1][0], [*batches[-1][1], r], max(100, len(batches) - 1), max(100, len(batches))).char_count <= max_chars:
             batches[-1][1].append(r)
         else:
             batches.append(([], [r]))

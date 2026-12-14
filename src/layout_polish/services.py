@@ -2278,7 +2278,7 @@ def list_findings(
                 corr_related_map = agg.related_by_finding
                 if coll.module_statuses is not None:
                     coll.module_statuses["CORR"] = make_status_entry(
-                        "CORR", EXECUTED, finding_count=len(agg.relations),
+                        "CORR", EXECUTED, finding_count=len(agg.evidence_relations),
                         elapsed_ms=round((time.perf_counter() - t_corr) * 1000),
                     )
             except Exception as exc:
@@ -4431,6 +4431,52 @@ def run_staged_workflow(target: str | Path, **kwargs: Any) -> dict[str, Any]:
 
     kwargs.setdefault("adapter", _build_workflow_adapter())
     return _engine_run(target, **kwargs)
+
+
+def build_board_cross_module_bundle(
+    pcb: Any,
+    snap: Any,
+    board_sch: Any,
+    finding_col: FindingCollection,
+    ctx_out: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Assemble Studio findings, 7-class cross-module correlation, and M6 summary."""
+    role_tbl = ctx_out.get("role_table")
+    mcfg = ctx_out.get("multilayer_config")
+    dispatch = ctx_out.get("dispatch")
+    topo = ctx_out.get("topology")
+    stitch = ctx_out.get("stitching_report")
+    if topo is None and role_tbl is not None and pcb.vias and snap.diff_audit.pairs:
+        topo = build_cross_layer_topology(pcb, role_table=role_tbl, config=mcfg)
+        stitch = assess_layer_change_stitching(pcb, topo, role_table=role_tbl, config=mcfg)
+    m6_summary: dict[str, Any] | None = None
+    if role_tbl is not None and dispatch is not None:
+        declared = role_tbl.declared_layer_count or 0
+        if dispatch.route == "multilayer" or declared >= 4:
+            rrs = [m.return_risk for m in snap.ground.power_modules if m.return_risk]
+            m6_summary = _build_m6_multilayer_summary(
+                pcb, mcfg=mcfg, role_table=role_tbl, dispatch=dispatch,
+                return_risks=rrs, topo=topo, stitch=stitch,
+            )
+    agg = aggregate_findings(
+        finding_col.findings,
+        pcb=pcb,
+        role_table=role_tbl,
+        topology=topo,
+        stitching_report=stitch,
+        diff_audit=snap.diff_audit,
+        decouple_audit=snap.decouple,
+        ground_audit=snap.ground,
+        schematic=board_sch,
+        constraint_sheets=ctx_out.get("constraint_sheets"),
+    )
+    agg_dict = agg.to_dict()
+    findings_dict = finding_col.to_dict()
+    for fd in findings_dict["findings"]:
+        rel = agg.related_by_finding.get(fd["finding_id"])
+        if rel:
+            fd["related_finding_ids"] = list(rel)
+    return findings_dict, agg_dict, m6_summary
 
 
 def resume_staged_workflow(workflow_id: str, **kwargs: Any) -> dict[str, Any]:

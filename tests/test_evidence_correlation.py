@@ -170,7 +170,8 @@ class TestSevenRelationsAndFourConfidenceLevels(unittest.TestCase):
         gnd = GroundAuditSummary({}, {}, [], [], power_modules=[pm])
         dec = DecouplingAuditSummary([
             DecouplingIssue("U1", "1", "+3V3", "C5", 7.0, "TOO_FAR", nearest_gnd_via_id="v_c5"),
-        ], 1, 1, {"TOO_FAR": 1}, {}, {})
+            DecouplingIssue("U1", "2", "+3V3", None, 0.0, "MISSING_CAP", nearest_gnd_via_id=None),
+        ], 1, 2, {"TOO_FAR": 1, "MISSING_CAP": 1}, {}, {})
 
         all_findings = [f_m3_u1, f_m5_u1, f_m3_c6, f_m5_u9, f_m4, f_m5_usb, f_m1, *f_m6_stitch, *f_ds]
         agg = aggregate_findings(
@@ -193,6 +194,7 @@ class TestSevenRelationsAndFourConfidenceLevels(unittest.TestCase):
         for lvl in CORRELATION_CONFIDENCE_LEVELS:
             self.assertGreater(by_conf[lvl], 0, f"Missing confidence level {lvl}")
         self.assertTrue(all(r["fix_permission_impact"] == FIX_PERMISSION_NO_UPGRADE for r in agg.evidence_relations))
+        self.assertFalse(any("None" in r["related_designators"] or "None" in r["via_ids"] for r in agg.evidence_relations))
 
 
 class TestClosedLoopsAndLlmGate(unittest.TestCase):
@@ -248,6 +250,7 @@ class TestClosedLoopsAndLlmGate(unittest.TestCase):
         listed = services.list_findings(SAMPLES / "stm32f405_board", constraint_sheets=store, include_cross_doc=True, aggregate=True)
         cm = listed["boards"][0]["cross_module"]
         self.assertGreater(len([r for r in cm["evidence_relations"] if r["relation_type"] == "SAME_POWER_DOMAIN"]), 0)
+        self.assertFalse(any("None" in (r.get("related_designators") or ()) or "None" in (r.get("via_ids") or ()) for r in cm["evidence_relations"]))
 
         # Real bundled AMS1117-3.3 constraint sheet end-to-end binding with M3/M5
         pcb = PcbModel(
@@ -262,8 +265,6 @@ class TestClosedLoopsAndLlmGate(unittest.TestCase):
             "U1": SchComponent("U1", part_number="AMS1117-3.3", value="AMS1117-3.3"),
             "C1": SchComponent("C1", value="10uF"),
         })
-        from layout_polish.checkers.decoupling import audit_decoupling as _ad
-        _ = _ad
         dec = audit_decoupling(pcb, constraint_sheets=store, component_models={"U1": "AMS1117-3.3"}, schematic_values={"U1": "AMS1117-3.3", "C1": "10uF"})
         gnd = check_ground_system(pcb, sch, constraint_sheets=store)
         coll = collect_findings(pcb, sch, constraint_sheets=store, decouple_audit=dec, ground_audit=gnd)
@@ -364,7 +365,6 @@ class TestClosedLoopsAndLlmGate(unittest.TestCase):
         self.assertIn("cross_module_gate", out)
         self.assertEqual(out["cross_module_gate"]["accepted_relations"][0]["confidence_level"], "POTENTIAL")
 
-
 class TestStudioCliMcpIntegrationAndNonRegression(unittest.TestCase):
     def test_studio_geometry_cli_mcp_and_default_non_regression(self) -> None:
         self.assertEqual(len(TOOL_DEFINITIONS), 20)
@@ -394,7 +394,6 @@ class TestStudioCliMcpIntegrationAndNonRegression(unittest.TestCase):
 
         mcp_rep = McpServer().dispatch_tool("audit_pcb", {"project": str(board_dir), "aggregate": True})
         self.assertIn("cross_module", mcp_rep["boards"][0])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,11 @@ def fval(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
+def _fstr(obj: Any, key: str) -> str:
+    val = fval(obj, key, "")
+    return "" if val is None else str(val).strip()
+
+
 def is_ground_net(name: str) -> bool:
     s = (name or "").strip().rsplit("/", 1)[-1]
     return bool(s and _GND_RE.match(s))
@@ -245,31 +250,34 @@ def rule_power_domain_and_datasheet_closure(
     dec_ds = list(fval(decouple_audit, "datasheet_measurements") or []) if decouple_audit is not None else []
     specs, loops = [], []
     for pm in pms:
-        pm_des = str(fval(pm, "designator", "")).strip()
-        vin, vout = str(fval(pm, "vin_net", "")).strip(), str(fval(pm, "vout_net", "")).strip()
-        sw, gnd = str(fval(pm, "sw_net", "")).strip(), str(fval(pm, "gnd_net", "")).strip()
+        pm_des = _fstr(pm, "designator")
+        vin, vout = _fstr(pm, "vin_net"), _fstr(pm, "vout_net")
+        sw, gnd = _fstr(pm, "sw_net"), _fstr(pm, "gnd_net")
         domain_id = f"{pm_des}:{vin or '-'}->{vout or '-'}"
         members = {pm_des} | {str(v).strip() for v in (fval(pm, "inductor"), fval(pm, "catch_diode"), *(fval(pm, "input_caps") or ()), *(fval(pm, "output_caps") or ())) if v and str(v).strip()}
+        members.discard("")
         sig_nets = {n for n in (vin, vout, sw) if n and not is_ground_net(n)}
         via_ids = {str((fval(pm, "via_evidence") or {}).get("nearest_id") or "").strip()} - {""}
         matched_dec = []
         for iss in dec_issues:
-            ic, cap = str(fval(iss, "ic_designator", "") or fval(iss, "ic", "")).strip(), str(fval(iss, "nearest_cap", "")).strip()
-            pnet = str(fval(iss, "power_net", "") or fval(iss, "net", "")).strip()
+            ic = _fstr(iss, "ic_designator") or _fstr(iss, "ic")
+            cap = _fstr(iss, "nearest_cap")
+            pnet = _fstr(iss, "power_net") or _fstr(iss, "net")
             if ic in members or (cap and cap in members) or (pnet and pnet in {vout, sw}):
                 matched_dec.append(iss)
                 members.update(x for x in (ic, cap, *(fval(iss, "daisy_chain_caps") or ())) if x and str(x).strip())
-                if str(fval(iss, "nearest_gnd_via_id", "")).strip():
-                    via_ids.add(str(fval(iss, "nearest_gnd_via_id", "")).strip())
+                gvid = _fstr(iss, "nearest_gnd_via_id")
+                if gvid:
+                    via_ids.add(gvid)
         matched_f = []
         for f in findings:
-            if str(fval(f, "module", "")) in ("M3", "M5", "M6", "DS", "SCH", "BOM"):
-                r = refs_by_id.get(str(fval(f, "finding_id", ""))) or {}
+            if _fstr(f, "module") in ("M3", "M5", "M6", "DS", "SCH", "BOM"):
+                r = refs_by_id.get(_fstr(f, "finding_id")) or {}
                 if (set(r.get("designators") or ()) & members) or (set(r.get("nets") or ()) & sig_nets):
                     matched_f.append(f)
                     via_ids |= finding_anchors(f)[2]
-        ds_meas = [m for m in [*(fval(pm, "datasheet_measurements") or ()), *dec_ds] if str(fval(m, "designator", "")).strip() in members]
-        ds_f = [f for f in matched_f if fval(f, "module") == "DS" or str(fval(f, "rule", "")).startswith("DS_")]
+        ds_meas = [m for m in [*(fval(pm, "datasheet_measurements") or ()), *dec_ds] if _fstr(m, "designator") in members]
+        ds_f = [f for f in matched_f if fval(f, "module") == "DS" or _fstr(f, "rule").startswith("DS_")]
         pm_issues, rr_verdict = list(fval(pm, "issues") or []), str((fval(pm, "return_risk") or {}).get("verdict") or "")
         if not (matched_f or matched_dec or ds_meas or pm_issues or rr_verdict in ("B", "C")):
             continue
@@ -292,7 +300,7 @@ def rule_power_domain_and_datasheet_closure(
             "requires_human_review": conf_dom != "CONFIRMED" or bool(ds_f),
             "detail": f"电源域 {domain_id} 关联 {len(fids)} 条告警（M3 去耦 {len(matched_dec)} 项、M5 问题 {len(pm_issues)} 项），成员 {', '.join(sorted(members))}。",
         })
-        cids = sorted({str(fval(m, "constraint_id", "")).strip() for m in ds_meas} | {str((fval(f, "evidence") or {}).get("constraint_id") or "").strip() for f in ds_f} - {""})
+        cids = sorted({_fstr(m, "constraint_id") for m in ds_meas} | {str((fval(f, "evidence") or {}).get("constraint_id") or "").strip() for f in ds_f} - {""})
         if ds_meas or ds_f:
             all_unj = all(str(fval(m, "verdict", "")) in _UNJ_VERDICTS for m in ds_meas) and all(str(fval(f, "rule", "")) in _UNJ_DS for f in ds_f)
             ds_conf = "UNVERIFIED" if all_unj else ("CONFIRMED" if cids and (fids or ds_meas) else "HIGH")
@@ -320,7 +328,7 @@ def _classify_silk_tier(des: str, comp: Any, sch_comp: Any, power_mods: set[str]
         attrs = fval(comp, "attrs") or {}
         parts.extend([str(attrs.get("Name") or ""), str(attrs.get("Value") or ""), str(attrs.get("Footprint Name") or "")])
     if sch_comp is not None:
-        parts.extend([str(fval(sch_comp, k, "")) for k in ("part_number", "device_title", "symbol_title", "description", "footprint_name")])
+        parts.extend([_fstr(sch_comp, k) for k in ("part_number", "device_title", "symbol_title", "description", "footprint_name")])
     blob = " ".join(p for p in parts if p).lower()
     pads = list(fval(comp, "pads") or []) if comp is not None else []
     sch_pins = (fval(sch_comp, "pins") or {}) if sch_comp is not None else {}
@@ -345,7 +353,7 @@ def rule_silkscreen_semantic_priority(
         return [], [], []
     comps = {(fval(c, "designator") or "").strip(): c for c in (fval(pcb, "components") or {}).values() if fval(c, "designator")} if pcb is not None else {}
     sch_comps = dict(fval(schematic, "components") or {}) if schematic is not None else {}
-    power_mods = {str(fval(m, "designator", "")) for m in (fval(ground_audit, "power_modules") or [])} if ground_audit is not None else set()
+    power_mods = {_fstr(m, "designator") for m in (fval(ground_audit, "power_modules") or [])} - {""}
     specs, priorities = [], []
     for f in m1_list:
         fid, rule, bs = str(fval(f, "finding_id", "")), str(fval(f, "rule", "")), fval(f, "before_state") or {}

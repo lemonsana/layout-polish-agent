@@ -154,10 +154,11 @@ class TestModuleRegistryAndScheduling(unittest.TestCase):
 
         with mock.patch("layout_polish.selective.check_right_angles", wraps=selective.check_right_angles) as f_m2, \
              mock.patch("layout_polish.selective.audit_diff_pairs", wraps=selective.audit_diff_pairs) as f_m4:
-            fin = services.list_findings(BOARD_STM, modules=["M3", "M5"])
+            fin = services.list_findings(BOARD_STM, modules=["M3", "M5", "CORR"])
         self.assertEqual((f_m2.call_count, f_m4.call_count), (0, 0))
         fst = fin["boards"][0]["module_statuses"]
-        self.assertEqual((fst["M3"]["status"], fst["M5"]["status"]), (EXECUTED, EXECUTED))
+        self.assertEqual((fst["M3"]["status"], fst["M5"]["status"], fst["CORR"]["status"]), (EXECUTED, EXECUTED, EXECUTED))
+        self.assertEqual(fst["CORR"]["finding_count"], len(fin["boards"][0]["cross_module"]["evidence_relations"]))
         for mod in ("M1", "M2", "M4"):
             self.assertEqual(fst[mod]["status"], SKIPPED_NOT_REQUESTED)
         self.assertFalse({"M1", "M2", "M4"} & {f["module"] for f in fin["boards"][0]["findings"]})
@@ -328,6 +329,7 @@ class TestContextPacketAndDenseChunking(unittest.TestCase):
         union_fids, union_rids, union_eids = set(), set(), set()
         for ch in chunks:
             self.assertLessEqual(ch.char_count, 4000)
+            self.assertEqual(ch.char_count, len(ch.to_json()))
             self.assertLessEqual(len(ch.to_json()), 4000)
             self.assertGreater(ch.truncated_counts["components_dropped"], 0)
             self.assertGreater(ch.truncated_counts["nets_dropped"], 0)

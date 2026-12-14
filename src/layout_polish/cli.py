@@ -783,7 +783,6 @@ def cmd_report(args: argparse.Namespace) -> int:
             allow_cloud_egress=bool(getattr(args, "allow_cloud_egress", False)),
             audit_log=AuditLog(),
             egress_entrypoint="cli",
-            aggregate=bool(getattr(args, "aggregate", False)),
         )
     except ValueError as exc:
         known = ", ".join(p.vendor for p in DEFAULT_VENDOR_PRESETS)
