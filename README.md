@@ -489,6 +489,6 @@ python -m unittest discover -s tests -v
 | :--- | ---: | :--- |
 | MCP 工具 | 21 | `mcp_server.TOOL_DEFINITIONS` |
 | 模型预设 | 10 | `agent.llm_client.PRESET_COUNT` |
-| Python 源码模块 | 132 | `src/layout_polish/**/*.py` |
-| 测试函数（静态） | 1125 | `tests/test_*.py` 中 `test_*` 函数 |
+| Python 源码模块 | 136 | `src/layout_polish/**/*.py` |
+| 测试函数（静态） | 1170 | `tests/test_*.py` 中 `test_*` 函数 |
 <!-- DOC-COUNTS:END -->
