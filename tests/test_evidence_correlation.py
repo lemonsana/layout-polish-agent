@@ -367,7 +367,7 @@ class TestClosedLoopsAndLlmGate(unittest.TestCase):
 
 class TestStudioCliMcpIntegrationAndNonRegression(unittest.TestCase):
     def test_studio_geometry_cli_mcp_and_default_non_regression(self) -> None:
-        self.assertEqual(len(TOOL_DEFINITIONS), 20)
+        self.assertEqual(len(TOOL_DEFINITIONS), 21)
         board_dir = SAMPLES / "stm32f405_board"
         base_findings = services.list_findings(board_dir)
         self.assertNotIn("cross_module", base_findings["boards"][0])

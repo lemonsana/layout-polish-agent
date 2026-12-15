@@ -300,7 +300,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         by_id = self.findings_map(board)
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
         before = _hash_tree(board)
-        with patch("layout_polish.services.place_gnd_vias", side_effect=RuntimeError("injected failure")):
+        with patch("layout_polish.service_selective.place_gnd_vias", side_effect=RuntimeError("injected failure")):
             res = services.run_selective_fix(board, validate=False, allow_unvalidated_write=True, finding_ids=[via.finding_id], request_id="t07")
         b = res["boards"][0]
         self.assertFalse(b["ok"])
@@ -315,7 +315,7 @@ class TestSelectiveExecution(SelectiveFixTestBase):
         m2 = [f for f in by_id.values() if f.module == "M2" and f.fixable][0]
         m1 = [f for f in by_id.values() if f.module == "M1" and f.fixable][0]
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
-        with patch("layout_polish.services.place_gnd_vias", side_effect=RuntimeError("injected failure")):
+        with patch("layout_polish.service_selective.place_gnd_vias", side_effect=RuntimeError("injected failure")):
             res = services.run_selective_fix(
                 board, validate=False, allow_unvalidated_write=True, finding_ids=[m2.finding_id, m1.finding_id, via.finding_id], request_id="t08"
             )

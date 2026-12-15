@@ -228,8 +228,9 @@ class TestTapeoutCheck(unittest.TestCase):
         paired_proj = SimpleNamespace(
             name="dual_board", pcbs=[pcb0, pcb1], schematic=merged, schematics=[sch0, sch1]
         )
+        from layout_polish import service_tools
         with mock.patch.object(
-            services, "_resolve_project_models",
+            service_tools, "_resolve_project_models",
             return_value=("dual_board", paired_proj, [pcb0, pcb1], merged),
         ):
             res_to = services.run_tapeout_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)
@@ -247,7 +248,7 @@ class TestTapeoutCheck(unittest.TestCase):
             name="dual_board", pcbs=[pcb0, pcb1], schematic=merged, schematics=[sch0]
         )
         with mock.patch.object(
-            services, "_resolve_project_models",
+            service_tools, "_resolve_project_models",
             return_value=("dual_board", unpaired_proj, [pcb0, pcb1], merged),
         ):
             res_to_u = services.run_tapeout_check(SAMPLES_DIR / "usb_hub_board", pcb_index=1)

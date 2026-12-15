@@ -11,7 +11,7 @@
 
 | 声称 | 证据等级 | 依据 |
 | :--- | :--- | :--- |
-| MCP 工具 20 个 | 自动测试 | 代码 `mcp_server.TOOL_DEFINITIONS`，`scripts/check_docs.py` 校验文档计数 |
+| MCP 工具 21 个 | 自动测试 | 代码 `mcp_server.TOOL_DEFINITIONS`，`scripts/check_docs.py` 校验文档计数 |
 | 模型预设 10 家、已实测 2 家（Gemini 8/8、DeepSeek 7/8），其余 8 家未实测 | 样本（固定 3 板 8 任务） | `docs/benchmarks/multi_model_eval_log.json`（哈希入 evidence manifest）；缺省只测当前 `.env` 单 endpoint |
 | `lceda-pro` 声称最低 V4.1.70；实机验证 V4.1.123 / V4.1.128；其余未验证 | 真机（两版本） | `bridge/lceda_cli.py` 兼容矩阵单一事实源；低于最低版写回拒绝，未验证版警告放行 |
 | 扩展 `engines.eda ^3.2.0` 与 EDA 产品版本是两条轴 | 自动测试 | extension manifest + doctor 兼容矩阵输出 |

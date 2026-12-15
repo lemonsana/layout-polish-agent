@@ -6,7 +6,7 @@
 
 [三板实测](#demo-results) · [故障与整改对照](./examples/faulty-vs-fixed/README.md) · [验收表](./ACCEPTANCE.md) · [能力与证据](./docs/CLAIMS.md) · [验证等级 L0–L4](./docs/VERIFICATION-LEVELS.md) · [示例板（29 块可选下载）](./examples/README.md)
 
-可通过 Studio、嘉立创插件、CLI 或 **20 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
+可通过 Studio、嘉立创插件、CLI 或 **21 个 MCP 工具**使用。模型评测、版本兼容与多层板验证范围见下文。其中 6/8 层角色/事件/缝合数字为 KiCad 板离线首跑、无人工真值，不是真机验证结论（证据等级见 [docs/CLAIMS.md](./docs/CLAIMS.md)）。
 
 在 Claude Code / Codex / Cursor 等 AI 宿主里用：`python -m layout_polish.cli mcp-config --client claude --skill-path` 导出可直接粘贴的 MCP 配置，配合用户态 Skill [SKILL.md](./SKILL.md)（或 [skills/layout-polish/SKILL.md](./skills/layout-polish/SKILL.md)）零额外 API Key 挂载，默认离线 rules、dry_run 预演后才写回。
 
@@ -93,7 +93,7 @@
 - **L0–L4 验证等级注册表**（[docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)，35 行）：L0 理论/接口、L1 单元测试、L2 离线样本、L3 真实工程文件、L4 真实 EDA 环境操作+独立复核。每个模块逐项登记当前等级、证据与「升一级需要什么」；等级是证据上限、不是准确率，同一模块对不同输入格式分行登记（如 M1 对嘉立创工程 L4、对 KiCad 输入 L0 不适用并明示）。
 - **误报/漏报分类测试**：M1–M5 各建正常、明确错误、边界、合法设计意图、数据缺失、无法可靠判断六类标注用例（共 43 例），检查合法设计不被误判、真问题不被判安全、信息不足时输出 UNKNOWN / NEEDS_REVIEW 而非强行结论。5 个已知缺陷以 `xfail` 钉住，修好会自动变红提醒，不藏不删。
 - **没有真值集，就不报准确率**：目前无逐 finding 人工标注集，Precision/Recall 不可测，语料计数明确标注 ≠ 准确率；每条关键声称在 [docs/CLAIMS.md](./docs/CLAIMS.md) 对照证据等级。可靠性审计裁决为「有条件可信」——受控试点 + 人工复核，不是无人值守生产。
-- 当前套件：**951 tests OK（skipped=19，xfail=5）@ `608e766`**，数字钉提交；历史数字只代表当时提交。
+- 当前套件：以 CI 与本地 `python -m unittest discover -s tests` 实跑为准；工具/模块/测试函数计数由 `scripts/check_docs.py` 自动校验（见文末自动计数区块），历史数字只代表当时提交。
 
 ### 新增：29 块宽松许可示例板（可选下载，默认不下载）
 
@@ -137,7 +137,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 - **可视化红线报告 `report`**：零依赖 SVG/HTML 诊断报告，可双击打开；支持 `--compare-after` 生成整改前后对比视图。
 - **多厂商大模型横向评测 `eval-models`**：10 家 OpenAI 兼容厂商预设，同一提交、同一 3 套真实工程、8 项结构化任务横评（缺省只测当前 `.env` 单 endpoint），已实测 Gemini 8/8 PASS、DeepSeek 7/8 PARTIAL。
 - **`.epro2` 规范解包**：云端导出的 `.epro2` 一键转为标准 `.eprj3` 目录，严格遵循官方 Y 轴翻转规范，默认自动脱敏。
-- **20 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
+- **21 个 MCP 工具**：体检、丝印、倒角、签核、原理图检查、BOM 门禁、评测、选择性修复都可被 AI Agent 直接调用，CLI、Studio、插件三端共用同一服务层。
 - **SMT 基础库平替建议 `smt-cost`**：扩展库 0402/0603/0805 阻容按实测焊盘几何严校验英制封装后匹配基础库件，估算每组省下的扩展库换料费；目录为 2026-12-07 静态快照（非实时立创数据），节省为估算、换料前须人工核实库别/封装/引脚，条件匹配（精密/耐压/近值）不计入节省。
 - **焊接装配位号图 `assembly`**：离线零外链交互 SVG/HTML，底面自动水平镜像且位号正向可读、1 脚极性点、按值/封装分组焊接清单，可浏览器打印存 PDF；可视化辅助，非生产签核。
 - **数据手册约束单 `constraint-sheets`**：见上节，`--constraint-sheets bundled` 接入体检，`layout-polish constraint-sheets` 管理约束单与现场生成。
@@ -443,7 +443,7 @@ Remove-Item Env:LAYOUT_POLISH_OFFLINE_ONLY -ErrorAction SilentlyContinue; Remove
 python -m unittest discover -s tests -v
 ```
 
-离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu / Windows + Python 3.12）每次推送跑证据校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。当前套件数字：**951 tests OK（skipped=19，xfail=5）@ `608e766`**；历史数字只代表当时提交，不冒充当前 HEAD，后续以 CI 与本地实跑为准。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
+离线全量口径：CI（`.github/workflows/ci.yml`，Ubuntu / Windows + Python 3.10 / 3.12 矩阵）每次推送跑证据校验 + 文档计数校验 + 全量离线套件 + demo + 前端新鲜度 + wheel 安装冒烟；默认 clone 无外部真板证据、无 `lceda-pro` 时相关测试按三类原因 skip（`external_evidence_absent` / `live_lceda_absent` / `fast_mode`，见 [evidence/README.md](./evidence/README.md)）。另有 `lceda-live` 集成 job：主机无 `lceda-pro` 时明确 skip（不会被当作成功门禁），存在时执行 live 写入/回滚测试。工具/模块/测试函数计数以文末自动计数区块与 CI 的 `scripts/check_docs.py` 校验为准；历史测试数字只代表当时提交。6/8 层 KiCad 两测试在 `KICAD_6L8L_APPROVED=1` 下运行，缺批准时自动 skip。
 
 | 测试案例 | 工程目录 | 工程特点 | 实测能力验证（均可在 `run_demo.py` 输出中找到对应项） |
 | :--- | :--- | :--- | :--- |
@@ -481,3 +481,14 @@ python -m unittest discover -s tests -v
 ## 九、个人愿景
 
 > 本项目使用 gemini 模型测试为主，但我相信等正式发布时，国模也已有能完成布线任务的模型，我留下了座位，等待未来的它们落座。
+
+## 自动校验的计数
+
+<!-- DOC-COUNTS:BEGIN -->
+| 指标 | 数值 | 计算来源 |
+| :--- | ---: | :--- |
+| MCP 工具 | 21 | `mcp_server.TOOL_DEFINITIONS` |
+| 模型预设 | 10 | `agent.llm_client.PRESET_COUNT` |
+| Python 源码模块 | 132 | `src/layout_polish/**/*.py` |
+| 测试函数（静态） | 1125 | `tests/test_*.py` 中 `test_*` 函数 |
+<!-- DOC-COUNTS:END -->

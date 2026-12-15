@@ -18,7 +18,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from layout_polish import selective, services  # noqa: E402
+from layout_polish import approvals, selective, services  # noqa: E402
 from layout_polish.agent import workflow_engine  # noqa: E402
 from layout_polish.agent.context_packet import chunk_context_packets, merge_batch_summaries  # noqa: E402
 from layout_polish.agent.module_registry import (  # noqa: E402
@@ -138,7 +138,7 @@ class TestModuleRegistryAndScheduling(unittest.TestCase):
             self.assertEqual(MODULE_REGISTRY[mid].permission, PERMISSION_READ_ONLY)
         for mid in ("M1", "M2", "M3", "M5"):
             self.assertEqual(MODULE_REGISTRY[mid].permission, PERMISSION_SELECTIVE_FIX)
-        self.assertEqual(len(TOOL_DEFINITIONS), 20)
+        self.assertEqual(len(TOOL_DEFINITIONS), 21)
 
     def test_on_demand_modules_spy_zero_calls_and_statuses(self) -> None:
         with mock.patch("layout_polish.services.check_right_angles", wraps=services.check_right_angles) as s_m2, \
@@ -263,7 +263,11 @@ class TestStagedWorkflowEngine(unittest.TestCase):
 
     def test_readonly_skip_and_cli_mcp_bridge_staged_workflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
-            os.environ, {"LAYOUT_POLISH_AUDIT_DIR": str(Path(tmp) / "audit")},
+            os.environ, {
+                "LAYOUT_POLISH_AUDIT_DIR": str(Path(tmp) / "audit"),
+                "LAYOUT_POLISH_APPROVAL_DIR": str(Path(tmp) / "approvals"),
+                "LAYOUT_POLISH_LEASE_DIR": str(Path(tmp) / "leases"),
+            },
         ):
             proj_cli = _copy_sample(tmp, "proj_cli")
             proj_mcp = _copy_sample(tmp, "proj_mcp")
@@ -296,11 +300,9 @@ class TestStagedWorkflowEngine(unittest.TestCase):
                 "allow_unvalidated_write": True, "validate": False, "checkpoint_dir": str(cp_dir),
             })
             self.assertEqual(mcp_s6["status"], "AWAITING_CONFIRMATION")
-            mcp_s9 = srv.dispatch_tool("run_workflow_pipeline", {
-                "resume": True, "workflow_id": mcp_s6["workflow_id"], "confirm": True,
-                "execution_token": mcp_s6["execution_token"],
-                "selected_finding_ids": [mcp_s6["candidate_fixable_ids"][0]], "checkpoint_dir": str(cp_dir),
-            })
+            mcp_op = mcp_s6["operation_id"]
+            approvals.approve_operation(mcp_op, approver="test")
+            mcp_s9 = srv.dispatch_tool("execute_approved_operation", {"operation_id": mcp_op})
             self.assertTrue(mcp_s9["ok"] and mcp_s9["skipped_stages"] == [1, 2, 3, 4, 5])
 
             backend = BridgeBackend(samples_dirs=[proj_br], audit_dir=Path(tmp) / "audit", live_snapshot_dir=Path(tmp) / "live")

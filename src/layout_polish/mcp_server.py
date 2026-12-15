@@ -9,6 +9,7 @@ remediation advice, validation, project discovery, and multi-step workflow execu
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import sys
@@ -17,7 +18,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from layout_polish import __version__, services
+from layout_polish import __version__, approvals, services
 from layout_polish.audit_log import AuditLog
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.agent.eval_matrix import run_multi_model_eval
@@ -46,7 +47,9 @@ SERVER_INSTRUCTIONS = (
     "LayoutPolish Agent MCP Server for JLCEDA Pro (.eprj3 / .epcb2). "
     "Use audit_pcb for read-only M1-M5 checks; writeback tools "
     "(optimize_silkscreen, generate_pin_labels, chamfer_tracks, add_ground_vias, run_workflow_pipeline) "
-    "default to dry_run=true for safety and only modify disk when dry_run=false is explicitly passed."
+    "default to dry_run=true. A dry-run/staged preview is queued for human approval and returns "
+    "operation_id; after a human approves it via the local 'layout-polish approvals approve' CLI, "
+    "call execute_approved_operation with only that operation_id. Direct dry_run=false calls are rejected."
 )
 
 
@@ -446,6 +449,15 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
             required=("project", "out"),
         ),
+        _tool(
+            "execute_approved_operation",
+            "Execute a previously previewed write operation after a human approves it in the local approval queue. "
+            "Only the opaque operation_id is accepted; stored tool arguments and the preview token come from the server-side queue.",
+            {
+                "operation_id": {"type": "string", "description": "Opaque operation_id returned by an approved preview."},
+            },
+            required=("operation_id",),
+        ),
     ]
 
 
@@ -509,7 +521,119 @@ class McpServer:
         raw = args.pop("lceda_bin", None)
         return str(raw) if raw else self.lceda_bin
 
+    @staticmethod
+    def _requires_human_approval(name: str, args: dict[str, Any]) -> bool:
+        """Return True when a model call asks for a real disk-mutating operation."""
+        if name != "run_workflow_pipeline":
+            return not bool(args.get("dry_run", True))
+        if bool(args.get("resume")):
+            return True
+        if bool(args.get("staged")):
+            return bool(args.get("confirm")) and not bool(args.get("dry_run", False))
+        if not bool(args.get("dry_run", True)):
+            return True
+        steps = args.get("steps")
+        if isinstance(steps, list):
+            return any(isinstance(step, dict) and step.get("dry_run") is False for step in steps)
+        return False
+
+    def _execute_approved_operation(self, operation_id: str) -> dict[str, Any]:
+        try:
+            approvals.claim_operation(operation_id)
+        except approvals.ApprovalError as exc:
+            return {"ok": False, "error_code": exc.code, "error": exc.message, "operation_id": operation_id}
+        try:
+            record = approvals.get_execution_record(operation_id)
+            tool_name = str(record.get("tool") or "")
+            stored_args = dict(record.get("arguments") or {})
+            token = str((record.get("preview") or {}).get("execution_token") or "")
+            if not approvals.is_write_tool(tool_name) or not token:
+                raise approvals.ApprovalError("APPROVAL_INVALID_RECORD", "审批记录缺少有效的工具或预览令牌")
+            stored_args["dry_run"] = False
+            stored_args["execution_token"] = token
+            if tool_name == "run_workflow_pipeline":
+                stored_args["confirm"] = True
+                preview = record.get("preview") or {}
+                if (
+                    stored_args.get("staged")
+                    and preview.get("status") == "AWAITING_CONFIRMATION"
+                    and preview.get("workflow_id")
+                ):
+                    # A staged preview created a checkpoint; executing the
+                    # approval must resume that exact workflow instead of
+                    # re-running Stages 1-6 and minting a new workflow_id.
+                    selected_ids = list(stored_args.get("selected_finding_ids") or [])
+                    select_all = bool(stored_args.get("select_all_fixable", False))
+                    if not selected_ids and not select_all:
+                        candidates = list(preview.get("candidate_fixable_ids") or [])
+                        if candidates:
+                            selected_ids = [str(candidates[0])]
+                    stored_args = {
+                        "resume": True,
+                        "workflow_id": str(preview["workflow_id"]),
+                        "confirm": True,
+                        "execution_token": token,
+                        "selected_finding_ids": selected_ids or None,
+                        "skip_ids": stored_args.get("skip_ids"),
+                        "select_all_fixable": select_all,
+                        "allow_unvalidated_write": stored_args.get("allow_unvalidated_write"),
+                        "validate": stored_args.get("validate"),
+                        "checkpoint_dir": stored_args.get("checkpoint_dir"),
+                    }
+            result = self._dispatch_tool_core(tool_name, stored_args)
+            ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+            if isinstance(result, dict):
+                result.pop("execution_token", None)
+                result["operation_id"] = operation_id
+                result["approval_status"] = "approved"
+            approvals.complete_operation(operation_id, ok=ok, result=result if isinstance(result, dict) else {})
+            return result
+        except approvals.ApprovalError as exc:
+            return {"ok": False, "error_code": exc.code, "error": exc.message, "operation_id": operation_id}
+        except Exception as exc:
+            redacted = redact_secrets(str(exc))
+            try:
+                approvals.fail_operation(operation_id, error_code="APPROVAL_EXECUTION_FAILED", error=redacted)
+            except approvals.ApprovalError:
+                pass
+            return {"ok": False, "error_code": "APPROVAL_EXECUTION_FAILED", "error": redacted, "operation_id": operation_id}
+
     def dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Validate arguments, route real writes through the approval queue, and dispatch."""
+        _validate_args_against_schema(name, arguments)
+        args = {k: v for k, v in arguments.items() if v is not None}
+        if approvals.is_write_tool(name):
+            try:
+                approvals._reject_forbidden_args(args)
+            except approvals.ApprovalError as exc:
+                return {"ok": False, "error_code": exc.code, "error": exc.message}
+            if self._requires_human_approval(name, args):
+                return {
+                    "ok": False,
+                    "error_code": "APPROVAL_REQUIRED",
+                    "approval_required": True,
+                    "error": (
+                        "模型不能直接执行写回。请先以 dry_run=true（或 staged=true）预演获取 operation_id，"
+                        "由人工在本地运行 `layout-polish approvals approve <operation_id>` 批准后，再调用 execute_approved_operation。"
+                    ),
+                }
+        result = self._dispatch_tool_core(name, arguments)
+        if approvals.is_write_tool(name) and isinstance(result, dict) and result.get("execution_token"):
+            try:
+                created = approvals.create_operation(name, copy.deepcopy(args), result, requested_by="mcp")
+                result["operation_id"] = created["operation_id"]
+                result["approval_status"] = "pending"
+                result["approval_required"] = True
+                result["approval_hint"] = (
+                    f"人工审批：layout-polish approvals approve {created['operation_id']}；"
+                    "之后调用 execute_approved_operation(operation_id)。"
+                )
+            except approvals.ApprovalError as exc:
+                result["approval_status"] = "queue_error"
+                result["approval_error"] = f"{exc.code}: {exc.message}"
+        return result
+
+    def _dispatch_tool_core(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Validate ``arguments`` and invoke the corresponding ``services`` function."""
         _validate_args_against_schema(name, arguments)
         args = {k: v for k, v in arguments.items() if v is not None}
@@ -719,6 +843,8 @@ class McpServer:
             return services.run_schematic_check(args.pop("project"), **args)
         if name == "bom_gate":
             return services.run_bom_gate(args.pop("project"), **args)
+        if name == "execute_approved_operation":
+            return self._execute_approved_operation(str(args.get("operation_id") or ""))
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:

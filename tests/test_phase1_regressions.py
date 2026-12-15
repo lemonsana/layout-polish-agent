@@ -346,7 +346,7 @@ class ResultStatusTests(_IsolatedEnv):
             "ok": True,
             "boards": [{"results": [{"finding_id": "f1", "status": "BLOCKED"}]}],
         }
-        with mock.patch("layout_polish.services.build_project_state_snapshot", fake_snapshot):
+        with mock.patch("layout_polish.write_transaction.build_project_state_snapshot", fake_snapshot):
             out = _attach_state_snapshot(
                 result, pcbs, entrypoint="test", audit_log=None, baseline_fp="",
             )

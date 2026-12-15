@@ -25,7 +25,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from layout_polish import cli, services  # noqa: E402
+from layout_polish import approvals, cli, services  # noqa: E402
 from layout_polish.audit_log import AuditLog  # noqa: E402
 from layout_polish.execution_state import ExecutionState, normalize_execution_state  # noqa: E402
 from layout_polish.execution_token import fingerprint_paths  # noqa: E402
@@ -56,6 +56,14 @@ def _mcp_call(tool_name: str, arguments: dict) -> dict:
     return json.loads(resp["result"]["content"][0]["text"])
 
 
+def _mcp_approved_write(tool_name: str, token: str, preview_arguments: dict) -> dict:
+    created = approvals.create_operation(
+        tool_name, preview_arguments, {"execution_token": token},
+    )
+    approvals.approve_operation(created["operation_id"], approver="test")
+    return _mcp_call("execute_approved_operation", {"operation_id": created["operation_id"]})
+
+
 def _is_ok(res: dict) -> bool:
     return res.get("ok") is not False and not res.get("error_code")
 
@@ -65,9 +73,13 @@ class MultiEntryConsistencyTests(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.td = Path(self._td.name)
         self.addCleanup(self._td.cleanup)
-        self._old_env = {k: os.environ.get(k) for k in ("LAYOUT_POLISH_LEASE_DIR", "LAYOUT_POLISH_AUDIT_DIR")}
+        self._old_env = {
+            k: os.environ.get(k)
+            for k in ("LAYOUT_POLISH_LEASE_DIR", "LAYOUT_POLISH_AUDIT_DIR", "LAYOUT_POLISH_APPROVAL_DIR")
+        }
         os.environ["LAYOUT_POLISH_LEASE_DIR"] = str(self.td / "leases")
         os.environ["LAYOUT_POLISH_AUDIT_DIR"] = str(self.td / "audit")
+        os.environ["LAYOUT_POLISH_APPROVAL_DIR"] = str(self.td / "approvals")
 
         def _cleanup() -> None:
             for k, v in self._old_env.items():
@@ -119,8 +131,8 @@ class MultiEntryConsistencyTests(unittest.TestCase):
         with mock.patch("layout_polish.studio.workspace.detect_open_eda_sessions", return_value=[]):
             rc_sel, cli_sel = _cli_json(["selective-fix", str(board), "--finding-ids", fid, "--execution-token", sel_tok, "--expected-fingerprint", base_fp, "--no-validate", "--allow-unvalidated-write"])
             rc_silk, cli_silk = _cli_json(["silkscreen", str(board), "--execution-token", silk_tok, "--expected-fingerprint", base_fp, "--no-validate"])
-            mcp_sel = _mcp_call("run_selective_fix", {"project": str(board), "finding_ids": [fid], "execution_token": sel_tok, "expected_fingerprint": base_fp, "dry_run": False, "validate": False, "allow_unvalidated_write": True})
-            mcp_ch = _mcp_call("chamfer_tracks", {"project": str(board), "execution_token": ch_tok, "expected_fingerprint": base_fp, "dry_run": False, "validate": False})
+            mcp_sel = _mcp_approved_write("run_selective_fix", sel_tok, {"project": str(board), "finding_ids": [fid], "expected_fingerprint": base_fp, "dry_run": True, "validate": False, "allow_unvalidated_write": True})
+            mcp_ch = _mcp_approved_write("chamfer_tracks", ch_tok, {"project": str(board), "expected_fingerprint": base_fp, "dry_run": True, "validate": False})
             st_apply = backend.studio_apply({"command": "selective-fix", "project": str(board), "execution_token": sel_tok, "options": {"finding_ids": [fid], "allow_unvalidated_write": True, "expected_fingerprint": base_fp}})
             st_restore = backend.studio_restore_snapshot({"project": str(board), "snapshot_id": bak.name, "expected_fingerprint": base_fp})
 
@@ -129,7 +141,7 @@ class MultiEntryConsistencyTests(unittest.TestCase):
             self.assertEqual((res.get("ok"), res.get("error_code")), (False, "PCB_CHANGED"), f"{label}: {res}")
         self.assertEqual(pcb_file.read_bytes(), mutated)
         tools_resp = McpServer().handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}})
-        self.assertEqual(len(tools_resp["result"]["tools"]), 20)
+        self.assertEqual(len(tools_resp["result"]["tools"]), 21)
 
     def test_02_cross_process_write_lease_blocks_concurrent_entries(self) -> None:
         board, pcb_file = self._copy_board()
@@ -243,7 +255,7 @@ class MultiEntryConsistencyTests(unittest.TestCase):
         b2 = self._make_backend("s2")
         rep_studio = b2.studio_apply({"command": "selective-fix", "project": str(board), "options": sel_opts, "execution_token": tok})
         rc_cli, rep_cli = _cli_json(["selective-fix", str(board), "--finding-ids", fid, "--execution-token", tok, "--no-validate", "--allow-unvalidated-write"])
-        rep_mcp = _mcp_call("run_selective_fix", {"project": str(board), "finding_ids": [fid], "execution_token": tok, "dry_run": False, "validate": False, "allow_unvalidated_write": True})
+        rep_mcp = _mcp_approved_write("run_selective_fix", tok, {"project": str(board), "finding_ids": [fid], "dry_run": True, "validate": False, "allow_unvalidated_write": True})
         self.assertNotEqual(rc_cli, 0)
         for label, res in (("studio", rep_studio), ("cli", rep_cli), ("mcp", rep_mcp)):
             self.assertEqual((res.get("ok"), res.get("error_code")), (False, "AUTHORIZATION_TOKEN_REPLAYED"), f"{label}: {res}")

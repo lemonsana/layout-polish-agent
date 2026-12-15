@@ -98,10 +98,11 @@ class P05PerBoardDirectTests(unittest.TestCase):
             seen.append((pcb.title, sch)); return fake_rep
         def capture_gnd(pcb, schematic=None, **kw):
             seen.append((pcb.title, schematic)); return fake_rep
-        with mock.patch.object(services, "_resolve_project_models",
+        from layout_polish import service_writes
+        with mock.patch.object(service_writes, "_resolve_project_models",
                                return_value=("proj", proj, [a, b], merged)), \
-             mock.patch.object(services, "generate_pin_labels", side_effect=capture_pin), \
-             mock.patch.object(services, "place_gnd_vias", side_effect=capture_gnd):
+             mock.patch.object(service_writes, "generate_pin_labels", side_effect=capture_pin), \
+             mock.patch.object(service_writes, "place_gnd_vias", side_effect=capture_gnd):
             out1 = services.run_pin_labels("x", dry_run=True)
             out2 = services.run_gnd_vias("x", dry_run=True)
         self.assertEqual(seen, [("A", sch_a), ("B", sch_b), ("A", sch_a), ("B", sch_b)])
@@ -113,11 +114,12 @@ class P05PerBoardDirectTests(unittest.TestCase):
         proj, a, b, sch_a, sch_b, merged, mock = self._fake_project(paired=False)
         fake_rep = mock.Mock()
         fake_rep.to_dict.return_value = {"ok": True}
-        with mock.patch.object(services, "_resolve_project_models",
+        from layout_polish import service_writes
+        with mock.patch.object(service_writes, "_resolve_project_models",
                                return_value=("proj", proj, [a, b], merged)), \
-             mock.patch.object(services, "generate_pin_labels",
+             mock.patch.object(service_writes, "generate_pin_labels",
                                return_value=fake_rep) as gen, \
-             mock.patch.object(services, "place_gnd_vias",
+             mock.patch.object(service_writes, "place_gnd_vias",
                                return_value=fake_rep) as gnd:
             out = services.run_pin_labels("x", dry_run=False)
             out_g = services.run_gnd_vias("x", dry_run=False)

@@ -46,7 +46,7 @@ description: >-
 
 ---
 
-## 3. MCP 20 工具清单与安全门禁（对齐 `mcp_server.py` 的 `TOOL_DEFINITIONS`）
+## 3. MCP 21 工具清单与安全门禁（对齐 `mcp_server.py` 的 `TOOL_DEFINITIONS`）
 
 ### 只读工具（`readOnlyHint=true`）
 

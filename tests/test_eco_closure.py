@@ -156,7 +156,7 @@ class TestFailureRecovery(EcoClosureBase):
         by_id = {f.finding_id: f for f in self.fc.findings}
         via = [f for f in by_id.values() if f.fix_command == "gnd-vias"][0]
         before_hash = _sha(self.pcb_path)
-        with patch("layout_polish.services.place_gnd_vias",
+        with patch("layout_polish.service_selective.place_gnd_vias",
                    side_effect=RuntimeError("injected mid-apply failure")):
             res = services.run_selective_fix(
                 self.board, validate=False, allow_unvalidated_write=True,

@@ -1,5 +1,7 @@
 # 目标验收表（LayoutPolish Agent）
 
+> **第三阶段工程化（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1125 项通过（skipped=77、expected failures=5）。新增 `tests/test_phase3_approvals_and_contracts.py`（8 项）与 `tests/test_phase3_hardening.py`（10 项），覆盖：服务端审批队列生命周期/防重放/过期/拒绝终态/禁止嵌套 yolo 与任意参数、强类型契约、解析器随机 malformed 流 fuzz、几何对称/无重叠/板框包含属性、并发租约与操作 claim 单赢家、执行器异常故障注入。`services.py` 已拆分出 `service_contracts.py`/`write_transaction.py`/`service_audit.py`/`service_report.py`/`service_writes.py`/`service_selective.py`/`service_tools.py`/`service_workflow.py`；MCP 写操作统一走 `approvals.py`，模型只能引用 `operation_id`；`scripts/check_docs.py` 校验文档计数；CI 增加 Python 3.10 矩阵与 `lceda-pro` 集成 job（无 CLI 跳过）。未进行真机 GUI/EDA 复测。
+
 > **第二阶段审查修复（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1107 项通过（skipped=77、expected failures=5）。新增 `tests/test_phase2_path_and_parser.py` 12 项、`tests/test_phase2_optimizer_fixes.py` 14 项、`tests/test_phase2_checker_fixes.py` 14 项，覆盖：解包路径策略（zip-slip/符号链接/加密/重复名/大小与压缩比）、解析统一 degradation 与板框未闭合写操作拒绝、M1 回溯复检、gnd-vias 扇出边界、候选半径配置、R 几何与面积对称、180°/270° 重写、M5 主地与铜禁布区降级、M4 跨层回退移除与无证据降级、bootstrap pin_map 歧义处理。未进行真机 GUI/EDA 复测。
 
 > **第一阶段审查修复（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1066 项通过（skipped=76、expected failures=5），前端构建与 `check_frontend_freshness.py` 通过。新增 `tests/test_phase1_regressions.py` 24 项，覆盖：HTTP 精确 Origin/同端口握手/HTML 不再注入令牌/yolo 通道移除；HMAC 执行令牌、严格绑定与一次性原子消费；审计 HMAC 链与尾锚点 fail-closed、租约 CAS 对账与并发 claim；全 BLOCKED/SKIPPED 与零写盘不再显示成功、退出码汇总；BOM 缺列与空明细判定、KiCad 反向 `gr_rect` 归一化、严格 UTF-8 读取。未进行真机 GUI/EDA 复测。

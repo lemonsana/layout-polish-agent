@@ -19,7 +19,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from layout_polish import __version__, services  # noqa: E402
+from layout_polish import __version__, approvals, services  # noqa: E402
 from layout_polish.agent.intent import (  # noqa: E402
     parse_slash_command,
     plan_workflow,
@@ -124,9 +124,10 @@ class TestMcpProtocolAndFraming(unittest.TestCase):
         self.assertEqual(r_list["id"], 3)
         tools = r_list["result"]["tools"]
         tool_by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 20)
+        self.assertEqual(len(tools), 21)
         self.assertTrue(REQUIRED_MCP_TOOLS.issubset(tool_by_name.keys()))
         self.assertIn("run_workflow_pipeline", tool_by_name)
+        self.assertIn("execute_approved_operation", tool_by_name)
         for write_tool in (
             "optimize_silkscreen",
             "generate_pin_labels",
@@ -692,78 +693,86 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
     def test_mcp_run_workflow_pipeline_requires_execution_token(self) -> None:
         server = McpServer()
         with tempfile.TemporaryDirectory() as td:
+            approvals_dir = Path(td) / "approvals"
             board_copy = Path(td) / "usb_hub_board"
             shutil.copytree(SAMPLES_DIR / "usb_hub_board", board_copy)
             pcb_file = board_copy / "pcb" / "PCB1.epcb2"
             sha_orig = hashlib.sha256(pcb_file.read_bytes()).hexdigest()
 
-            def _call(arguments: dict) -> dict:
+            def _call(arguments: dict, name: str = "run_workflow_pipeline") -> dict:
                 resp = server.handle_message(
                     {
                         "jsonrpc": "2.0",
                         "id": 201,
                         "method": "tools/call",
-                        "params": {"name": "run_workflow_pipeline", "arguments": arguments},
+                        "params": {"name": name, "arguments": arguments},
                     }
                 )
                 assert resp is not None and not resp["result"]["isError"], resp
                 return json.loads(resp["result"]["content"][0]["text"])
 
-            # 1. Top-level dry_run=False without token -> refused, zero writes
-            refused = _call({
-                "project": str(board_copy),
-                "steps": ["chamfer"],
-                "dry_run": False,
-                "validate": False,
-            })
-            self.assertFalse(refused["ok"])
-            self.assertEqual(refused["error_code"], "AUTHORIZATION_TOKEN_MISSING")
-            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+            with mock.patch.dict(os.environ, {"LAYOUT_POLISH_APPROVAL_DIR": str(approvals_dir)}):
+                # 1. Direct real write is rejected before any token check.
+                refused = _call({
+                    "project": str(board_copy),
+                    "steps": ["chamfer"],
+                    "dry_run": False,
+                    "validate": False,
+                })
+                self.assertFalse(refused["ok"])
+                self.assertEqual(refused["error_code"], "APPROVAL_REQUIRED")
+                self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
 
-            # 2. Step-level {"dry_run": False} bypass under dry_run=True -> ALSO refused
-            bypass = _call({
-                "project": str(board_copy),
-                "steps": [{"command": "chamfer", "dry_run": False}],
-                "dry_run": True,
-                "validate": False,
-            })
-            self.assertFalse(bypass["ok"])
-            self.assertEqual(bypass["error_code"], "AUTHORIZATION_TOKEN_MISSING")
-            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+                # 2. Step-level {"dry_run": False} bypass under dry_run=True is also rejected.
+                bypass = _call({
+                    "project": str(board_copy),
+                    "steps": [{"command": "chamfer", "dry_run": False}],
+                    "dry_run": True,
+                    "validate": False,
+                })
+                self.assertFalse(bypass["ok"])
+                self.assertEqual(bypass["error_code"], "APPROVAL_REQUIRED")
+                self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
 
-            # 3. Dry-run preview issues execution_token
-            preview = _call({
-                "project": str(board_copy),
-                "steps": ["chamfer"],
-                "dry_run": True,
-            })
-            self.assertTrue(preview["ok"])
-            token = preview.get("execution_token")
-            self.assertTrue(token)
-            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+                # 3. Dry-run preview issues execution_token and queues an operation.
+                preview = _call({
+                    "project": str(board_copy),
+                    "steps": ["chamfer"],
+                    "dry_run": True,
+                })
+                self.assertTrue(preview["ok"])
+                token = preview.get("execution_token")
+                self.assertTrue(token)
+                op_id = preview.get("operation_id")
+                self.assertTrue(op_id)
+                self.assertEqual(preview["approval_status"], "pending")
+                self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
 
-            # 4. Mismatched steps with preview token -> AUTHORIZATION_STALE, zero writes
-            stale = _call({
-                "project": str(board_copy),
-                "steps": ["silkscreen"],
-                "dry_run": False,
-                "validate": False,
-                "execution_token": token,
-            })
-            self.assertFalse(stale["ok"])
-            self.assertEqual(stale["error_code"], "AUTHORIZATION_STALE")
-            self.assertEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+                # 4. Model cannot substitute a different path/steps; queue uses stored args.
+                bad = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute_approved_operation",
+                            "arguments": {"operation_id": op_id, "steps": ["silkscreen"]},
+                        },
+                    }
+                )
+                assert bad is not None
+                self.assertTrue(bad["result"]["isError"])
+                approvals.approve_operation(op_id, approver="tester")
+                applied = _call({"operation_id": op_id}, "execute_approved_operation")
+                self.assertTrue(applied["ok"], applied)
+                self.assertEqual(applied["approval_status"], "approved")
+                self.assertNotIn("execution_token", applied)
+                self.assertNotEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
 
-            # 5. Matching steps + valid token -> succeeds and writes disk
-            applied = _call({
-                "project": str(board_copy),
-                "steps": ["chamfer"],
-                "dry_run": False,
-                "validate": False,
-                "execution_token": token,
-            })
-            self.assertTrue(applied["ok"], applied)
-            self.assertNotEqual(hashlib.sha256(pcb_file.read_bytes()).hexdigest(), sha_orig)
+                # 5. Replaying the same operation_id is refused.
+                replay = _call({"operation_id": op_id}, "execute_approved_operation")
+                self.assertFalse(replay["ok"])
+                self.assertEqual(replay["error_code"], "APPROVAL_STATE_CONFLICT")
 
     def test_mcp_list_findings_accepts_vendor_and_enforces_egress(self) -> None:
         server = McpServer()

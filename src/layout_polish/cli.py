@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from layout_polish import services
+from layout_polish import approvals, services
 from layout_polish.audit_log import AuditLog
 from layout_polish.checkers.constraint_conflict import (
     UserConstraint,
@@ -1009,6 +1009,45 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0 if payload.get("ok") else 1
 
 
+def cmd_approvals(args: argparse.Namespace) -> int:
+    """List, inspect, approve, or reject pending model write operations."""
+    try:
+        action = args.approval_action
+        if action == "list":
+            items = approvals.list_operations(status=args.status)
+            payload = {"ok": True, "count": len(items), "operations": items}
+        elif action in ("show", "approve", "reject"):
+            op_id = args.operation_id
+            if not op_id:
+                raise ValueError(f"approvals {action} requires operation_id")
+            if action == "show":
+                payload = {"ok": True, "operation": approvals.get_operation(op_id)}
+            elif action == "approve":
+                payload = {
+                    "ok": True,
+                    "operation": approvals.approve_operation(
+                        op_id, approver=args.approver, note=args.note,
+                    ),
+                }
+            else:
+                payload = {
+                    "ok": True,
+                    "operation": approvals.reject_operation(
+                        op_id, approver=args.approver, note=args.note,
+                    ),
+                }
+        else:
+            raise ValueError(f"unknown approvals action: {action}")
+    except (approvals.ApprovalError, ValueError) as exc:
+        payload = {
+            "ok": False,
+            "error_code": getattr(exc, "code", "APPROVAL_INVALID"),
+            "error": str(exc),
+        }
+    _emit(payload, getattr(args, "out", None))
+    return 0 if payload.get("ok") else 1
+
+
 def cmd_workflow(args: argparse.Namespace) -> int:
     """Execute 9-stage resumable workflow (pause at Stage 6 or resume Stages 7-9)."""
     finding_ids = _parse_modules_arg(getattr(args, "finding_ids", None))
@@ -1597,6 +1636,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--validate-format", action="store_true", help="可选：对账时同时执行 lceda-pro format validate")
     p_rec.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
     p_rec.set_defaults(func=cmd_reconcile)
+
+    p_ap = sub.add_parser("approvals", help="查看并人工审批 MCP/LLM 写操作队列（list / show / approve / reject）")
+    p_ap.add_argument("approval_action", choices=["list", "show", "approve", "reject"], help="审批队列操作")
+    p_ap.add_argument("operation_id", nargs="?", default=None, help="操作 ID（show / approve / reject 必需）")
+    p_ap.add_argument("--status", default=None, help="list 过滤状态：pending / approved / rejected / running / consumed / failed")
+    p_ap.add_argument("--approver", default="local-cli", help="审批人标识（默认 local-cli）")
+    p_ap.add_argument("--note", default="", help="审批备注")
+    p_ap.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
+    p_ap.set_defaults(func=cmd_approvals)
 
     p_wf = sub.add_parser("workflow", help="执行 9 阶段可恢复工程工作流（Stage 6 用户确认断点暂停，--resume 校验指纹后从 Stage 7-9 恢复）")
     p_wf.add_argument("project", nargs="?", default=None, help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径（--resume 模式可省略）")

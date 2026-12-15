@@ -308,7 +308,8 @@ class TestPartialSuccess(BatchCTestBase):
         target = self.fixable_m2(board)
         pcb_file = load_eprj3_project(board).pcbs[0].pcb_path
         before = hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest()
-        orig = services._run_selective_board
+        from layout_polish import service_selective
+        orig = service_selective._run_selective_board
 
         def fake(pcb, schematic, **kwargs):
             # Simulate: first batch wrote, second batch failed.
@@ -325,14 +326,14 @@ class TestPartialSuccess(BatchCTestBase):
                 "batches": [], "applied_actions": [],
             }
 
-        services._run_selective_board = fake
+        service_selective._run_selective_board = fake
         try:
             res = services.run_selective_fix(
                 board, validate=False, allow_unvalidated_write=True,
                 finding_ids=[target], request_id="txn-1",
                 keep_partial_success=keep)
         finally:
-            services._run_selective_board = orig
+            service_selective._run_selective_board = orig
         after = hashlib.sha256(Path(pcb_file).read_bytes()).hexdigest()
         return res, before, after, target
 
