@@ -190,14 +190,15 @@ def _schematic_model_maps(
 ) -> tuple[dict[str, str] | None, dict[str, str] | None]:
     """Build (component_models, schematic_values) from a schematic.
 
-    Returns (None, None) when no constraint store is passed, so the
-    datasheet check stays fully off.  Models come from the schematic
+    Returns (None, None) only when no schematic is available.  Values/models
+    are board evidence (M3 combinations use them); the datasheet check
+    itself stays gated by constraint_sheets downstream.  Models come from the schematic
     (``display_model``: part_number -> device_title -> symbol_title ->
     value); PCB components carry no model attrs.  Values are the schematic
     ``value`` strings ("10uF", "22uH") feeding the cap/inductor value
     checks.
     """
-    if constraint_sheets is None or schematic is None:
+    if schematic is None:
         return None, None
     comp_models = {
         des: sc.display_model for des, sc in schematic.components.items()
