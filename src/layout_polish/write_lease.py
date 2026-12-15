@@ -67,7 +67,14 @@ class _FileMutex:
         while True:
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+            except (FileExistsError, PermissionError) as exc:
+                # On Windows, a concurrent release can delete the lock file
+                # between O_EXCL's existence check and creation, surfacing a
+                # transient PermissionError (sharing/delete-pending) instead of
+                # FileExistsError. Treat it as contention and retry; if the
+                # path is genuinely inaccessible on POSIX, surface the error.
+                if isinstance(exc, PermissionError) and os.name != "nt" and not self.path.exists():
+                    raise
                 try:
                     if time.time() - self.path.stat().st_mtime > _LOCK_STALE_SECONDS:
                         stale = self.path.with_name(
@@ -84,8 +91,6 @@ class _FileMutex:
                     raise LeaseBusy({"holder": "lease-lock-timeout", "path": str(self.path)})
                 time.sleep(0.01)
                 continue
-            except OSError:
-                raise
             try:
                 os.write(fd, f"{self.owner} {os.getpid()} {time.time()}\n".encode())
                 os.fsync(fd)

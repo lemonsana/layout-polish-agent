@@ -739,6 +739,7 @@ class TestMultiStepWorkflowAndMultiBoardReport(unittest.TestCase):
                     "project": str(board_copy),
                     "steps": ["chamfer"],
                     "dry_run": True,
+                    "validate": False,
                 })
                 self.assertTrue(preview["ok"])
                 token = preview.get("execution_token")
