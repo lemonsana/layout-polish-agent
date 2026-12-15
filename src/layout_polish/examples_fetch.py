@@ -34,6 +34,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from layout_polish.path_policy import (
+    PathPolicyError,
+    child_path,
+    validate_relative_parts,
+)
+
 MANIFEST_PATH = Path(__file__).with_name("examples_manifest.json")
 STATE_FILENAME = ".layoutpolish-example.json"
 CONFIG_DIR_VAR = "LAYOUT_POLISH_CONFIG_DIR"  # same trusted dir as llm_client
@@ -41,6 +47,7 @@ USER_AGENT = "LayoutPolish/examples-fetch (project: lemonsana/layout-polish-agen
 HTTP_TIMEOUT_S = 120
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
 MAX_EXTRACTED_FILES = 10000
+MAX_COMPRESSION_RATIO = 200.0
 PERMISSIVE_LICENSES = frozenset(
     {"MIT", "Apache-2.0", "Apache-2.0 OR 0BSD", "Apache-2.0 OR MIT",
      "MIT (modified, logo-preservation condition)", "0BSD",
@@ -361,7 +368,10 @@ def _safe_rel(name: str) -> str | None:
         return None
     if len(parts) < 2:  # top-level root entry itself
         return None
-    return "/".join(parts[1:])
+    try:
+        return "/".join(validate_relative_parts("/".join(parts[1:])))
+    except PathPolicyError:
+        return None
 
 
 def _extract(
@@ -373,35 +383,55 @@ def _extract(
     kept_bytes = 0
     skipped = 0
     with zipfile.ZipFile(archive_path) as zf:
+        seen: set[str] = set()
         for info in zf.infolist():
             if info.is_dir():
+                try:
+                    validate_relative_parts(info.filename.rstrip("/\\"))
+                except PathPolicyError as exc:
+                    raise ExampleFetchError(
+                        "unsafe_archive",
+                        f"归档含不安全目录路径：{info.filename}") from exc
                 continue
+            if info.flag_bits & 0x1:
+                raise ExampleFetchError(
+                    "unsafe_archive", f"归档禁止加密条目：{info.filename}")
             rel = _safe_rel(info.filename)
             if rel is None:
                 raise ExampleFetchError(
                     "unsafe_archive", f"归档含不安全路径：{info.filename}")
+            key = rel.lower()
+            if key in seen:
+                raise ExampleFetchError(
+                    "unsafe_archive", f"归档含重复路径：{info.filename}")
+            seen.add(key)
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ExampleFetchError(
+                    "unsafe_archive", f"归档含符号链接：{info.filename}")
             if include and not _matches(rel, include):
                 skipped += 1
                 continue
             if _matches(rel, exclude):
                 skipped += 1
                 continue
-            # Reject symlinks (unix file type 0o120000 in external_attr).
-            # Checked only for kept files: excluded subtrees (e.g.
-            # Glasgow docs/) may legitimately contain symlinks and are
-            # never extracted.
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ExampleFetchError(
-                    "unsafe_archive", f"归档含符号链接：{info.filename}")
             kept += 1
             kept_bytes += info.file_size
             if kept > MAX_EXTRACTED_FILES or kept_bytes > MAX_EXTRACTED_BYTES:
                 raise ExampleFetchError(
                     "archive_too_large", "解压规模超出安全上限，已中止")
-            target = staging / rel
-            if not str(target.resolve()).startswith(str(staging.resolve())):
+            ratio = (
+                info.file_size / info.compress_size
+                if info.compress_size > 0
+                else (float("inf") if info.file_size else 0.0)
+            )
+            if ratio > MAX_COMPRESSION_RATIO:
                 raise ExampleFetchError(
-                    "unsafe_archive", f"解压路径逃逸：{info.filename}")
+                    "archive_too_large", "归档压缩比超出安全上限，已中止")
+            try:
+                target = child_path(staging, rel)
+            except PathPolicyError as exc:
+                raise ExampleFetchError(
+                    "unsafe_archive", f"解压路径逃逸：{info.filename}") from exc
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, target.open("wb") as dst:
                 shutil.copyfileobj(src, dst)

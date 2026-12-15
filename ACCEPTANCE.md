@@ -1,5 +1,7 @@
 # 目标验收表（LayoutPolish Agent）
 
+> **第二阶段审查修复（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1107 项通过（skipped=77、expected failures=5）。新增 `tests/test_phase2_path_and_parser.py` 12 项、`tests/test_phase2_optimizer_fixes.py` 14 项、`tests/test_phase2_checker_fixes.py` 14 项，覆盖：解包路径策略（zip-slip/符号链接/加密/重复名/大小与压缩比）、解析统一 degradation 与板框未闭合写操作拒绝、M1 回溯复检、gnd-vias 扇出边界、候选半径配置、R 几何与面积对称、180°/270° 重写、M5 主地与铜禁布区降级、M4 跨层回退移除与无证据降级、bootstrap pin_map 歧义处理。未进行真机 GUI/EDA 复测。
+
 > **第一阶段审查修复（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1066 项通过（skipped=76、expected failures=5），前端构建与 `check_frontend_freshness.py` 通过。新增 `tests/test_phase1_regressions.py` 24 项，覆盖：HTTP 精确 Origin/同端口握手/HTML 不再注入令牌/yolo 通道移除；HMAC 执行令牌、严格绑定与一次性原子消费；审计 HMAC 链与尾锚点 fail-closed、租约 CAS 对账与并发 claim；全 BLOCKED/SKIPPED 与零写盘不再显示成功、退出码汇总；BOM 缺列与空明细判定、KiCad 反向 `gr_rect` 归一化、严格 UTF-8 读取。未进行真机 GUI/EDA 复测。
 
 > **T1/T2 · 限定位号整改（本地开发版）**：`python -m unittest tests.test_chat_scope -v` 共 9 项通过。USB HUB 临时副本只写回 R1、C1 丝印，快照与原文件相同，重载后其余位号丝印、走线和过孔保持不变，嘉立创格式校验通过。Studio 浏览器界面验证了两条差异与错误位号使旧预演失效。此项不代表电气 DRC、云端模型理解率或插件联动测试。

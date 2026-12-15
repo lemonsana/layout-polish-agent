@@ -21,7 +21,13 @@ from layout_polish.execution_state import ExecutionState, build_project_state_sn
 from layout_polish.execution_token import fingerprint_paths
 from layout_polish.parser.epcb2_writer import Epcb2Writer, default_backup_dir
 from layout_polish.parser.eprj3_loader import invalidate_parse_cache, load_eprj3_project, load_pcb_file
-from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_with_manifest
+from layout_polish.parser.epro2_unpacker import unpack_epro2_with_manifest
+from layout_polish.path_policy import (
+    ArchiveLimits,
+    PathPolicyError,
+    inspect_archive,
+    safe_filename,
+)
 from layout_polish.write_lease import LeaseBusy, LeaseExpiredUnknown, acquire_lease
 
 DEFAULT_STUDIO_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
@@ -108,7 +114,7 @@ class StudioWorkspaceManager:
             raise ValueError(f".epro2 文件过大（{len(archive_bytes)} > {max_bytes} 字节）")
 
         stem = Path(filename or "board.epro2").stem or "board"
-        safe_name = _safe_filename(project_name or stem, "ImportedBoard")
+        safe_name = safe_filename(project_name or stem, "ImportedBoard")
 
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -124,18 +130,17 @@ class StudioWorkspaceManager:
             if not zipfile.is_zipfile(tmp_epro2):
                 raise ValueError("上传文件不是有效的 .epro2 ZIP 归档")
             with zipfile.ZipFile(tmp_epro2, "r") as zf:
-                total_uncompressed = 0
-                epru_count = 0
-                for info in zf.infolist():
-                    norm = info.filename.replace("\\", "/")
-                    if norm.startswith("/") or ".." in Path(norm).parts:
-                        raise ValueError(f"检测到非法归档路径：{info.filename}")
-                    total_uncompressed += max(0, int(info.file_size))
-                    if total_uncompressed > max_uncompressed_bytes:
-                        raise ValueError("归档解压体积超过安全上限，疑似 ZIP 炸弹")
-                    if norm.lower().endswith(".epru"):
-                        epru_count += 1
-                if epru_count == 0:
+                try:
+                    members = inspect_archive(
+                        zf,
+                        ArchiveLimits(
+                            max_single_bytes=max_uncompressed_bytes,
+                            max_total_bytes=max_uncompressed_bytes,
+                        ),
+                    )
+                except PathPolicyError as exc:
+                    raise ValueError(f"归档校验失败：{exc}") from exc
+                if not any(m.name.lower().endswith(".epru") for m in members):
                     raise ValueError("归档中未包含 .epru 工程日志文档")
 
             manifest_path, san_manifest = unpack_epro2_with_manifest(

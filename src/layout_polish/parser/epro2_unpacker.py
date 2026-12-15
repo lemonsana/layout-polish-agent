@@ -15,6 +15,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from layout_polish.path_policy import (
+    ArchiveLimits,
+    PathPolicyError,
+    child_path,
+    inspect_archive,
+    safe_filename,
+)
+from layout_polish.parser.degradation import DegradationReport
+
 SCH_FAMILY_DOCS = {"SCH", "SCH_PAGE", "SIM_SCH", "SIMULATION", "SYMBOL"}
 
 # ---- P1-13 sanitization policy (single source for every entry point) ----
@@ -236,8 +245,7 @@ class DocBlock:
 
 
 def _safe_filename(name: str, fallback: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", (name or "").strip())
-    return cleaned or fallback
+    return safe_filename(name, fallback)
 
 
 def _transform_block_lines(
@@ -408,6 +416,7 @@ def unpack_epro2_with_manifest(
     project_name: str | None = None,
     sanitize: bool = True,
     sanitize_tier: str = "local",
+    archive_limits: ArchiveLimits | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Unpack + sanitization manifest (counts/categories, no originals)."""
     if sanitize_tier not in SANITIZE_TIERS:
@@ -423,28 +432,44 @@ def unpack_epro2_with_manifest(
         sanitizer.collect(src.stem)
 
     with zipfile.ZipFile(src, "r") as zf:
-        epru_names = [n for n in zf.namelist() if n.endswith(".epru")]
+        members = inspect_archive(zf, archive_limits)
+        epru_names = [m.name for m in members if m.name.endswith(".epru")]
         if not epru_names:
             raise ValueError(f"{src} 中未找到 .epru 工程日志文档")
-        raw = zf.read(epru_names[0]).decode("utf-8", errors="replace")
+        try:
+            raw = zf.read(epru_names[0]).decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f".epru 工程日志不是有效 UTF-8: {epru_names[0]}（字节偏移 {exc.start}）"
+            ) from exc
 
     blocks: list[DocBlock] = []
     cur_lines: list[str] = []
     cur_head: dict[str, Any] = {}
     cur_meta: dict[str, Any] = {}
+    malformed_lines = 0
 
     for line in raw.splitlines():
         if not line.strip():
             continue
         if "||" not in line:
+            malformed_lines += 1
             continue
         outer_s, inner_s = line.split("||", 1)
-        outer = json.loads(outer_s)
+        try:
+            outer = json.loads(outer_s)
+            inner_clean = inner_s[:-1] if inner_s.endswith("|") else inner_s
+            inner = json.loads(inner_clean) if inner_clean and inner_clean != '""' else {}
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f".epru 工程日志包含无效 JSON 记录: {line[:120]!r}") from exc
+        if not isinstance(outer, dict):
+            raise ValueError(f".epru 工程日志记录头不是 JSON 对象: {line[:120]!r}")
         rec_type = outer.get("type")
-        inner_clean = inner_s[:-1] if inner_s.endswith("|") else inner_s
-        inner = json.loads(inner_clean) if inner_clean and inner_clean != '""' else {}
 
         if rec_type == "DOCHEAD":
+            if cur_lines and not cur_head:
+                malformed_lines += len(cur_lines)
+                cur_lines = []
             if cur_lines:
                 blocks.append(
                     DocBlock(
@@ -459,6 +484,9 @@ def unpack_epro2_with_manifest(
             cur_head = inner if isinstance(inner, dict) else {}
             cur_meta = {}
         else:
+            if not cur_head:
+                malformed_lines += 1
+                continue
             cur_lines.append(line)
             if rec_type == "META" and isinstance(inner, dict):
                 cur_meta = inner
@@ -561,11 +589,12 @@ def unpack_epro2_with_manifest(
     profile_schematics: dict[str, Any] = {}
     for b in sch_blocks:
         sch_title = _title(b, "Schematic1")
-        sdir = out_root / "sch" / sch_title
+        sdir = child_path(out_root, f"sch/{sch_title}")
         sdir.mkdir(parents=True, exist_ok=True)
         sch_dir_map[b.uuid] = sdir
         ecfg_lines = _transform_block_lines(b, flip_y=True, sanitize=sanitize, project_title=proj_name, sanitizer=sanitizer, generic_title=generic_titles.get(id(b)))
-        (sdir / f"{sch_title}.ecfg").write_text("\n".join(ecfg_lines) + "\n", encoding="utf-8", newline="\n")
+        child_path(out_root, f"sch/{sch_title}/{sch_title}.ecfg").write_text(
+            "\n".join(ecfg_lines) + "\n", encoding="utf-8", newline="\n")
         profile_schematics[_uuid(b.uuid)] = {
             "uuid": _uuid(b.uuid),
             "name": sch_title,
@@ -578,14 +607,16 @@ def unpack_epro2_with_manifest(
     profile_sheets: dict[str, Any] = {}
     for idx, b in enumerate(sch_page_blocks, start=1):
         sch_uuid = b.meta.get("schematic", "")
-        sdir = sch_dir_map.get(sch_uuid) or (out_root / "sch" / "Schematic1")
+        sdir = sch_dir_map.get(sch_uuid) or child_path(out_root, "sch/Schematic1")
         sdir.mkdir(parents=True, exist_ok=True)
         page_title = _title(b, f"P{idx}")
         page_lines = list(lib_lines_for_sch) + _transform_block_lines(
             b, flip_y=True, sanitize=sanitize, project_title=proj_name, sanitizer=sanitizer,
             generic_title=generic_titles.get(id(b))
         )
-        (sdir / f"{page_title}.esch2").write_text("\n".join(page_lines) + "\n", encoding="utf-8", newline="\n")
+        rel_sch = sdir.relative_to(out_root.resolve())
+        child_path(out_root, f"{rel_sch.as_posix()}/{page_title}.esch2").write_text(
+            "\n".join(page_lines) + "\n", encoding="utf-8", newline="\n")
         profile_sheets[_uuid(b.uuid)] = {
             "uuid": _uuid(b.uuid),
             "title": page_title,
@@ -598,7 +629,7 @@ def unpack_epro2_with_manifest(
 
     profile_pcbs: dict[str, Any] = {}
     if pcb_blocks:
-        pcb_dir = out_root / "pcb"
+        pcb_dir = child_path(out_root, "pcb")
         pcb_dir.mkdir(parents=True, exist_ok=True)
         for idx, b in enumerate(pcb_blocks, start=1):
             pcb_title = _title(b, f"PCB{idx}")
@@ -606,7 +637,8 @@ def unpack_epro2_with_manifest(
                 b, flip_y=False, sanitize=sanitize, project_title=proj_name, sanitizer=sanitizer,
             generic_title=generic_titles.get(id(b))
             )
-            (pcb_dir / f"{pcb_title}.epcb2").write_text("\n".join(pcb_lines) + "\n", encoding="utf-8", newline="\n")
+            child_path(out_root, f"pcb/{pcb_title}.epcb2").write_text(
+                "\n".join(pcb_lines) + "\n", encoding="utf-8", newline="\n")
             profile_pcbs[_uuid(b.uuid)] = {
                 "uuid": _uuid(b.uuid),
                 "title": pcb_title,
@@ -619,12 +651,13 @@ def unpack_epro2_with_manifest(
 
     profile_panels: dict[str, Any] = {}
     if panel_blocks:
-        panel_dir = out_root / "panel"
+        panel_dir = child_path(out_root, "panel")
         panel_dir.mkdir(parents=True, exist_ok=True)
         for idx, b in enumerate(panel_blocks, start=1):
             panel_title = _title(b, f"Panel{idx}")
             panel_lines = _transform_block_lines(b, flip_y=False, sanitize=sanitize, project_title=proj_name, sanitizer=sanitizer, generic_title=generic_titles.get(id(b)))
-            (panel_dir / f"{panel_title}.epan2").write_text("\n".join(panel_lines) + "\n", encoding="utf-8", newline="\n")
+            child_path(out_root, f"panel/{panel_title}.epan2").write_text(
+                "\n".join(panel_lines) + "\n", encoding="utf-8", newline="\n")
             profile_panels[_uuid(b.uuid)] = {
                 "uuid": _uuid(b.uuid),
                 "title": panel_title,
@@ -672,8 +705,18 @@ def unpack_epro2_with_manifest(
         },
     }
 
-    manifest_path = out_root / f"{proj_name}.eprj3"
+    manifest_path = child_path(out_root, f"{proj_name}.eprj3")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     san_manifest = (sanitizer.manifest(retain_original=False) if sanitizer
                     else _Sanitizer("local").manifest(retain_original=True))
+    unpack_report = DegradationReport()
+    if malformed_lines:
+        unpack_report.add(
+            "UNPARSED_LINES",
+            f"{malformed_lines} 行无法归属文档或缺少 '||' 结构，已跳过",
+            severity="warning",
+            source=str(src),
+            count=malformed_lines,
+        )
+    san_manifest["degradation"] = unpack_report.to_dict()
     return manifest_path, san_manifest

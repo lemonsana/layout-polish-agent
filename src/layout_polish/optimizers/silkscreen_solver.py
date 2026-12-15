@@ -285,6 +285,84 @@ def _run_local_polish(
     return (state, conf_pairs)
 
 
+def _is_candidate_active(item: SilkscreenItem, cand: SilkCandidate | None) -> bool:
+    """Return True when a candidate actually changes the item's pose or typography."""
+    if cand is None:
+        return False
+    moved = math.hypot(cand.x - item.x, cand.y - item.y) > 0.05
+    angle_changed = (round(item.angle) % 360) != (round(cand.angle) % 360) or (
+        moved and abs(item.angle - cand.angle) > 1e-6
+    )
+    typo_changed = (
+        abs(cand.font_size - item.font_size) > 1e-4
+        or abs(cand.stroke_width - item.stroke_width) > 1e-4
+    )
+    return moved or angle_changed or typo_changed
+
+
+def _finalize_layer_placements(
+    entries: list[tuple[SilkscreenItem, ComponentItem, list[SilkCandidate], bool]],
+    chosen: list[SilkCandidate],
+    fixed_boxes: list[BBox] | None,
+    margin: float,
+) -> tuple[list[SilkCandidate | None], set[int], int]:
+    """Re-validate every placement and undo changed candidates that cause an overlap.
+
+    A candidate's box only replaces the item's original footprint while that candidate
+    really changes the item; an item left in place (original candidate, or one reverted
+    by this finalizer) still occupies its original footprint.  Because reverting an item
+    can invalidate an already-clean neighbour that was only checked against the moving
+    item's candidate box, resolve residual overlaps with a deterministic cascade: every
+    changed item involved in an overlap (with another placed item or a fixed box) is
+    reverted to its original pose, then all remaining pairs are re-checked until stable.
+    Returns ``(placements, reverted_indices, residual_conflicts)``; ``None`` marks a
+    reverted item, and residual overlaps only remain between items that stay at (or
+    return to) their original poses.
+    """
+    m = len(chosen)
+    placements: list[SilkCandidate | None] = list(chosen)
+    reverted: set[int] = set()
+    fixed = fixed_boxes or []
+
+    def _effective_boxes() -> list[BBox]:
+        boxes: list[BBox] = []
+        for i in range(m):
+            item = entries[i][0]
+            cand = placements[i]
+            boxes.append(cand.box if _is_candidate_active(item, cand) else item.approx_bbox())
+        return boxes
+
+    while True:
+        boxes = _effective_boxes()
+        conflicting: set[int] = set()
+        for i in range(m):
+            for j in range(i + 1, m):
+                if aabb_intersects_aabb(boxes[i], boxes[j], margin):
+                    conflicting.add(i)
+                    conflicting.add(j)
+            if any(aabb_intersects_aabb(boxes[i], fb, margin) for fb in fixed):
+                conflicting.add(i)
+        to_revert = sorted(
+            i
+            for i in conflicting
+            if i not in reverted and _is_candidate_active(entries[i][0], placements[i])
+        )
+        if not to_revert:
+            break
+        for i in to_revert:
+            placements[i] = None
+            reverted.add(i)
+
+    boxes = _effective_boxes()
+    residual = sum(
+        1
+        for i in range(m)
+        for j in range(i + 1, m)
+        if aabb_intersects_aabb(boxes[i], boxes[j], margin)
+    )
+    return (placements, reverted, residual)
+
+
 def _solve_layer_group(
     entries: list[tuple[SilkscreenItem, ComponentItem, list[SilkCandidate], bool]],
     obs_map: SilkscreenObstacleMap,
@@ -292,11 +370,16 @@ def _solve_layer_group(
     fixed_boxes: list[BBox] | None = None,
     *,
     preferred_angle: float = 0.0,
-) -> tuple[list[SilkCandidate], int, int]:
-    """Solve one silkscreen layer via MRV greedy + SA + 1-opt/2-opt polish + live expansion."""
+) -> tuple[list[SilkCandidate | None], int, set[int], int]:
+    """Solve one silkscreen layer via MRV greedy + SA + 1-opt/2-opt polish + live expansion.
+
+    The returned placements are finalized by `_finalize_layer_placements`: conflicting
+    changed candidates are undone, and every survivor is re-validated against all placed
+    items, fixed boxes and reverted (original-pose) items.
+    """
     m = len(entries)
     if m == 0:
-        return ([], 0, 0)
+        return ([], 0, set(), 0)
 
     cands_list = [e[2] for e in entries]
     orig_clean_list = [e[3] for e in entries]
@@ -367,13 +450,10 @@ def _solve_layer_group(
             if extra is not None:
                 chosen[i] = extra
 
-    final_conflicts = sum(
-        1
-        for i in range(m)
-        for j in range(i + 1, m)
-        if aabb_intersects_aabb(chosen[i].box, chosen[j].box, margin)
+    placements, reverted, final_conflicts = _finalize_layer_placements(
+        entries, chosen, fixed_boxes, margin
     )
-    return (chosen, final_conflicts, sa_steps)
+    return (placements, final_conflicts, reverted, sa_steps)
 
 
 def solve_silkscreen_layout(
@@ -440,21 +520,14 @@ def solve_silkscreen_layout(
                 break
             fixed_boxes.extend(newly_fixed)
 
-        chosen_list, res_conf, sa_steps = _solve_layer_group(
+        chosen_list, res_conf, reverted_indices, sa_steps = _solve_layer_group(
             group, obs_map, cfg, fixed_boxes=fixed_boxes, preferred_angle=pref_angle
         )
         total_sa_steps += sa_steps
 
-        still_conflicting: set[int] = set()
-        for i in range(len(chosen_list)):
-            for j in range(i + 1, len(chosen_list)):
-                if aabb_intersects_aabb(chosen_list[i].box, chosen_list[j].box, cfg.silk_margin_mil):
-                    still_conflicting.add(i)
-                    still_conflicting.add(j)
-
         total_residual += res_conf
         for idx, ((item, comp, cands, _orig_clean), cand) in enumerate(zip(group, chosen_list)):
-            if idx in still_conflicting and not cand.is_original:
+            if cand is None or idx in reverted_indices:
                 outcomes_by_attr[item.attr_id] = SolverItemOutcome(
                     item=item,
                     comp=comp,
@@ -462,7 +535,7 @@ def solve_silkscreen_layout(
                     moved=False,
                     changed=False,
                     skip_reason_code="UNRESOLVABLE_SILK_CONFLICT",
-                    skip_detail="高密度丝印互叠区未找到完全无冲突候选位，保持原位以避免引入新冲突",
+                    skip_detail="候选位与已放置丝印冲突（或会因回退引发新冲突），已撤回并保持原位",
                     candidate_count=len(cands),
                 )
                 continue

@@ -175,8 +175,9 @@ def rule_diff_pair_cross_layer_return(
             any(fval(e, "reference_plane_change") in ("yes", "unknown") for e in all_ev)
             or any(fval(e, "from_role") == "UNKNOWN" or fval(e, "to_role") == "UNKNOWN" for e in all_ev) or cond2
         )
-        if not (cond1 or cond2 or cond3):
-            continue
+        # Absence of layer-change / stitching / split evidence must not be
+        # read as symmetry: emit an explicit insufficient-data relation below.
+        no_evidence = not (cond1 or cond2 or cond3)
 
         via_ids = sorted(
             f_vias | {str(fval(e, "via_id", "")) for e in all_ev if fval(e, "via_id")}
@@ -206,7 +207,9 @@ def rule_diff_pair_cross_layer_return(
         )
         only_c = bool(all_st) and all(fval(st, "verdict") == "C" for st in all_st) and not cond2
         concrete = any(fval(st, "verdict") == "B" for st in all_st) or f_has_b_stitch or cond2
-        if unk or only_c:
+        if no_evidence:
+            conf, vstat = "UNVERIFIED", "INSUFFICIENT_DATA"
+        elif unk or only_c:
             conf, vstat = "UNVERIFIED", "INSUFFICIENT_DATA"
         elif concrete and (via_ids or all_sc or f_tracks):
             conf, vstat = "CONFIRMED", ("DETERMINISTIC_TOPOLOGY" if (all_ev or all_st) else "DETERMINISTIC_GEOMETRY")
@@ -217,10 +220,10 @@ def rule_diff_pair_cross_layer_return(
             | {f"track:{fval(sc, 'line_id')}" for sc in all_sc if fval(sc, "line_id")}
             | {f"track:{t}" for t in f_tracks} | {f"layer:{l}" for l in (*sig_layers, *ref_layers)}
         )
-        primary = "SAME_LAYER_CHANGE_EVENT" if (all_ev or all_st) else "SAME_REFERENCE_PLANE"
+        primary = "SAME_LAYER_CHANGE_EVENT" if (all_ev or all_st) else ("SAME_NET" if no_evidence else "SAME_REFERENCE_PLANE")
         sec = tuple(t for t in ("SAME_NET", "SAME_REFERENCE_PLANE", "SAME_LAYER_CHANGE_EVENT") if t != primary)
-        reasons = [r for ok, r in ((cond1, "换层参考面切换且缝合缺失/不可判"), (cond2, f"命中 {len(all_sc) or 1} 处参考层分割"), (cond3, f"正负线换层不对称({len(p_ev)} vs {len(n_ev)})")) if ok]
-        lims = (DIFF_2D_BOUNDARY_LIMITATION,) + (("存在 UNKNOWN 层角色或不可判缝合事件，需人工核对叠层",) if conf == "UNVERIFIED" else ())
+        reasons = [r for ok, r in ((cond1, "换层参考面切换且缝合缺失/不可判"), (cond2, f"命中 {len(all_sc) or 1} 处参考层分割"), (cond3, f"正负线换层不对称({len(p_ev)} vs {len(n_ev)})"), (no_evidence, "缺少换层/参考层/缝合/跨分割证据，无法判定回流对称性与连续性（不做对称假设）")) if ok]
+        lims = (DIFF_2D_BOUNDARY_LIMITATION,) + (("缺少换层/参考层/缝合/跨分割证据，无法判定回流对称性与连续性（不做对称假设）",) if no_evidence else ()) + (("存在 UNKNOWN 层角色或不可判缝合事件，需人工核对叠层",) if (unk or only_c) else ())
         specs.append({
             "relation_type": primary, "secondary_relation_types": sec, "kind": "DIFF_PAIR_CROSS_LAYER_RETURN",
             "source_modules": tuple(sorted(mods)), "finding_ids": tuple(sorted(matched_fids)), "evidence_ids": tuple(ev_ids),
@@ -228,7 +231,7 @@ def rule_diff_pair_cross_layer_return(
             "via_ids": tuple(via_ids), "confidence_level": conf, "confidence_basis": "；".join(reasons),
             "verification_status": vstat, "limitations": lims, "requires_human_review": True,
             "detail": f"差分对 {pn}/{nn}({proto})：{'；'.join(reasons)}；过孔 {via_ids or ['无']}、参考层 {ref_layers or ['未知']}。",
-            "metadata": {"protocol": proto, "pos_events": len(p_ev), "neg_events": len(n_ev), "split_crossings": len(all_sc), "asymmetric_layer_change": cond3},
+            "metadata": {"protocol": proto, "pos_events": len(p_ev), "neg_events": len(n_ev), "split_crossings": len(all_sc), "asymmetric_layer_change": cond3, "evidence_available": not no_evidence},
         })
         loops.append({
             "kind": "DIFF_PAIR_CROSS_LAYER_RETURN", "pair": [pn, nn], "protocol": proto, "via_ids": via_ids,

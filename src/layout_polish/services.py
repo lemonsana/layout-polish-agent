@@ -650,7 +650,7 @@ def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") ->
                 and (
                     str(p.get("status", "")).upper() in ("WARN", "UNROUTED")
                     or str((p.get("coupling") or {}).get("coupling_status", "")).upper()
-                    in ("WARN", "UNROUTED")
+                    in ("WARN", "UNROUTED", "UNKNOWN")
                 )
             )
         else:
@@ -1057,6 +1057,8 @@ def _build_modular_board_summary(
         },
         "parse_loss": pcb.parse_loss or None,
         "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
+        "board_outline_status": pcb.board_outline_status,
+        "degradation": pcb.degradation.to_dict() if pcb.degradation.degraded else None,
     }
     topo = stitch = None
     if mod_res.is_enabled("M6") and board_role_table is not None and board_dispatch is not None:
@@ -1394,6 +1396,9 @@ def build_audit_report_for_project(
         report["boards"].append(board_summary)
     if req_mods is not None:
         report["module_statuses"] = aggregate_board_module_statuses(board_statuses_all)
+    report["degradation"] = (
+        proj.degradation.to_dict() if proj.degradation.degraded else None
+    )
     return report
 
 
@@ -1815,6 +1820,36 @@ def _handle_write_exception(gate: dict[str, Any], pcbs: list, exc: Exception) ->
             claim.abandon("RELEASED" if cur_fp == gate.get("baseline_fp") else "STATE_UNKNOWN")
 
 
+def _open_outline_refusal(
+    project: str,
+    pcbs: list[PcbModel],
+    *,
+    dry_run: bool,
+) -> dict[str, Any] | None:
+    """Return a fail-closed refusal when any target board has an open outline."""
+    bad = [p for p in pcbs if getattr(p, "board_outline_status", "") == "open"]
+    if not bad:
+        return None
+    boards = [
+        {
+            "pcb_title": p.title,
+            "status": "BLOCKED",
+            "error_code": "BOARD_OUTLINE_OPEN",
+            "error": "板框存在未闭合线段；该操作依赖板边/板框，拒绝写入",
+        }
+        for p in bad
+    ]
+    return {
+        "project": project,
+        "dry_run": dry_run,
+        "ok": False,
+        "status": "BLOCKED",
+        "error_code": "BOARD_OUTLINE_OPEN",
+        "error": "板框存在未闭合线段；该操作依赖板边/板框，拒绝写入",
+        "boards": boards,
+    }
+
+
 def run_pin_labels(
     target: str | Path,
     *,
@@ -1858,6 +1893,9 @@ def run_pin_labels(
         expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _outline_refusal = _open_outline_refusal(name, pcbs, dry_run=dry_run)
+    if _outline_refusal is not None:
+        return _outline_refusal
     _claim_params = {"command": "pin-labels", "vendor": effective_vendor, "designators": designators, "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
     _gate, _replay, _gref = _enter_disk_write_gate(
         command="pin-labels", pcbs=pcbs, audit=_audit, binding=_binding,
@@ -1955,6 +1993,9 @@ def run_silkscreen(
         expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _outline_refusal = _open_outline_refusal(name, pcbs, dry_run=dry_run)
+    if _outline_refusal is not None:
+        return _outline_refusal
     _claim_params = {"command": "silkscreen", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
     _gate, _replay, _gref = _enter_disk_write_gate(
         command="silkscreen", pcbs=pcbs, audit=_audit, binding=_binding,
@@ -2028,6 +2069,9 @@ def run_chamfer(
         expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _outline_refusal = _open_outline_refusal(name, pcbs, dry_run=dry_run)
+    if _outline_refusal is not None:
+        return _outline_refusal
     _claim_params = {"command": "chamfer", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
     _gate, _replay, _gref = _enter_disk_write_gate(
         command="chamfer", pcbs=pcbs, audit=_audit, binding=_binding,
@@ -2101,6 +2145,9 @@ def run_gnd_vias(
         expected_fingerprint=expected_fingerprint)
     if _refusal is not None:
         return {"project": name, "dry_run": dry_run, **_refusal}
+    _outline_refusal = _open_outline_refusal(name, pcbs, dry_run=dry_run)
+    if _outline_refusal is not None:
+        return _outline_refusal
     _claim_params = {"command": "gnd-vias", "pcb_index": pcb_index, "pcb_title": pcb_title, "opts": dict(opts)}
     _gate, _replay, _gref = _enter_disk_write_gate(
         command="gnd-vias", pcbs=pcbs, audit=_audit, binding=_binding,
@@ -2664,6 +2711,20 @@ def _run_selective_board(
         board["ok"] = False
         board["error_code"] = "PCB_CHANGED"
         board["error"] = "PCB 文件已变化，与检查时不一致，整批阻止执行"
+        return board
+    if getattr(pcb, "board_outline_status", "") == "open":
+        for fid in sorted(selection.selected):
+            if fid in results:
+                continue
+            _record(
+                fid,
+                "BLOCKED",
+                "板框存在未闭合线段；依赖板边/板框的修复已拒绝",
+            )
+        board["results"] = [results[fid] for fid in sorted(results)]
+        board["ok"] = False
+        board["error_code"] = "BOARD_OUTLINE_OPEN"
+        board["error"] = "板框存在未闭合线段；依赖板边/板框的修复已拒绝"
         return board
 
     executable = sorted(precheck.ok_ids)

@@ -28,6 +28,7 @@ from layout_polish.optimizers.geometry2d import (
     point_in_polygon,
     point_to_segment_distance,
     polygon_bbox,
+    segment_inside_polygon,
     segment_to_pad_distance,
     segment_to_polygon_distance,
     segment_to_segment_distance,
@@ -216,22 +217,55 @@ class _ViaObstacleIndex:
         lhash.insert(box, tr, key=tr.line_id)
 
     def _inside_board(self, x: float, y: float, margin: float) -> bool:
-        if self.outer_outlines:
-            in_any = False
-            for poly in self.outer_outlines:
-                if point_in_polygon(x, y, poly, margin=0.0):
-                    if segment_to_polygon_distance(x, y, x, y, poly, closed=False) >= margin:
-                        # Check closing edge too
-                        d_close = point_to_segment_distance(
-                            x, y, poly[-1][0], poly[-1][1], poly[0][0], poly[0][1]
-                        )
-                        if d_close >= margin:
-                            in_any = True
-                            break
-            if not in_any:
-                return False
+        # Missing / unusable outline: never assume a point is safely inside the board.
+        if not self.outer_outlines:
+            return False
+        in_any = False
+        for poly in self.outer_outlines:
+            if point_in_polygon(x, y, poly, margin=0.0):
+                if segment_to_polygon_distance(x, y, x, y, poly, closed=False) >= margin:
+                    # Check closing edge too
+                    d_close = point_to_segment_distance(
+                        x, y, poly[-1][0], poly[-1][1], poly[0][0], poly[0][1]
+                    )
+                    if d_close >= margin:
+                        in_any = True
+                        break
+        if not in_any:
+            return False
         for cut in self.cutouts:
             if point_in_polygon(x, y, cut, margin=margin):
+                return False
+        return True
+
+    def _segment_inside_board(
+        self, ax: float, ay: float, bx: float, by: float, margin: float
+    ) -> bool:
+        """Return True when segment a->b stays strictly inside the board and outside cutouts.
+
+        A point-only check is insufficient: the fanout trace can leave a concave
+        outline or cross a cutout between its two endpoints.
+        """
+        if not self.outer_outlines:
+            return False
+        in_any = False
+        for poly in self.outer_outlines:
+            if segment_inside_polygon(ax, ay, bx, by, poly, margin=margin):
+                in_any = True
+                break
+        if not in_any:
+            return False
+        eps = 1e-6
+        for cut in self.cutouts:
+            if point_in_polygon(ax, ay, cut, margin=margin) or point_in_polygon(
+                bx, by, cut, margin=margin
+            ):
+                return False
+            d_cut = segment_to_polygon_distance(ax, ay, bx, by, cut, closed=True)
+            if margin > 0.0:
+                if d_cut < margin - eps:
+                    return False
+            elif d_cut <= eps:
                 return False
         return True
 
@@ -251,6 +285,11 @@ class _ViaObstacleIndex:
         fanout_half = fanout_width * 0.5
 
         if not self._inside_board(vx, vy, via_radius + board_margin):
+            return False
+        # The fanout copper (pad -> via) must stay inside the board outline and
+        # clear every cutout too; endpoints alone do not prove a straight segment is safe.
+        fanout_board_margin = fanout_half + board_margin
+        if not self._segment_inside_board(pad.x, pad.y, vx, vy, fanout_board_margin):
             return False
 
         # Keepouts: via pierces all layers; fanout stays on pad.layer_id

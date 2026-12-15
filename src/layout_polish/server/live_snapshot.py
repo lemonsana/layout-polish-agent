@@ -34,7 +34,13 @@ from layout_polish.parser.eprj3_loader import (
     load_eprj3_project,
     parse_log_documents,
 )
-from layout_polish.parser.epro2_unpacker import _safe_filename, unpack_epro2_to_eprj3
+from layout_polish.parser.epro2_unpacker import unpack_epro2_to_eprj3
+from layout_polish.path_policy import (
+    ArchiveLimits,
+    PathPolicyError,
+    inspect_archive,
+    safe_filename,
+)
 
 LIVE_PROJECT_PREFIX = "live:"
 
@@ -991,7 +997,22 @@ class LiveSnapshotManager:
             # Validate zip integrity & guard against zip bombs before unpacking
             try:
                 with zipfile.ZipFile(epro2_tmp, "r") as zf:
-                    epru_infos = [info for info in zf.infolist() if info.filename.endswith(".epru")]
+                    try:
+                        members = inspect_archive(
+                            zf,
+                            ArchiveLimits(
+                                max_single_bytes=self.max_epru_bytes,
+                                max_total_bytes=max(
+                                    self.max_epru_bytes, self.max_decoded_bytes
+                                ),
+                            ),
+                        )
+                    except PathPolicyError as exc:
+                        raise ValueError(f"上传的 .epro2 归档校验失败：{exc}") from exc
+                    epru_infos = [
+                        info for info in zf.infolist()
+                        if info.filename.endswith(".epru")
+                    ]
                     if not epru_infos:
                         raise ValueError("上传的 .epro2 压缩包中未包含 .epru 工程日志文档")
                     if epru_infos[0].file_size > self.max_epru_bytes:
@@ -1001,7 +1022,7 @@ class LiveSnapshotManager:
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"上传的 .epro2 不是合法 ZIP 归档：{exc}") from exc
 
-            safe_proj = _safe_filename(project_name, "LiveProject")
+            safe_proj = safe_filename(project_name, "LiveProject")
             # P1-13 boundary: a live snapshot is a local, temporary,
             # identity-bearing working copy (PCB uuid/title matching
             # against the open EDA canvas requires originals).  It is
@@ -1116,8 +1137,8 @@ class LiveSnapshotManager:
         pcb_dir = eprj3_dir / "pcb"
         pcb_dir.mkdir(parents=True, exist_ok=True)
         try:
-            safe_proj = _safe_filename(project_name, "LiveProject")
-            safe_pcb = _safe_filename(pcb_name, "PCB1")
+            safe_proj = safe_filename(project_name, "LiveProject")
+            safe_pcb = safe_filename(pcb_name, "PCB1")
             epcb2_path = pcb_dir / f"{safe_pcb}.epcb2"
             epcb2_path.write_text("\n".join(all_lines) + "\n", encoding="utf-8", newline="\n")
 

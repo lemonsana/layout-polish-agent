@@ -87,6 +87,7 @@ from layout_polish.parser.eprj3_loader import (
     TrackSegment,
     ViaItem,
 )
+from layout_polish.parser.degradation import DegradationReport
 from layout_polish.parser.stackup import Stackup, StackupLayer
 
 MM_TO_MIL = 1.0 / 0.0254
@@ -224,6 +225,27 @@ class KicadParseReport:
             "warnings": list(self.warnings),
             "loss_report": self.loss_report(),
         }
+
+    def degradation_report(self) -> DegradationReport:
+        """Convert parse-loss entries and warnings to the unified parser report."""
+        report = DegradationReport()
+        for entry in self.loss_report()["entries"]:
+            severity = "warning" if entry["critical"] else "info"
+            report.add(
+                f"KICAD_{str(entry['kind']).upper()}",
+                f"KiCad 解析跳过/未转换对象: {entry['kind']}",
+                severity=severity,
+                source="kicad",
+                count=int(entry["count"]),
+            )
+        for warning in self.warnings:
+            report.add(
+                "KICAD_PARSE_WARNING",
+                str(warning),
+                severity="warning",
+                source="kicad",
+            )
+        return report
 
 
 def _as_float(value: Any) -> float | None:
@@ -1091,6 +1113,7 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
         active_copper_layers=ordered_copper,
         stackup=stackup,
         parse_loss=report.loss_report(),
+        degradation=report.degradation_report(),
     )
     return model, report
 

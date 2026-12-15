@@ -148,8 +148,11 @@ class DiffPairCouplingMetrics:
     coupled_ratio_pct: float = 100.0
     uncoupled_length_mm: float = 0.0
     max_uncoupled_run_mm: float = 0.0
+    unmeasured_length_mm: float = 0.0
+    unmeasured_ratio_pct: float = 0.0
+    limitations: tuple[str, ...] = ()
     decoupled_segments: list[DecoupledSegment] = field(default_factory=list)
-    coupling_status: str = "OK"  # "OK" | "WARN" | "UNROUTED"
+    coupling_status: str = "OK"  # "OK" | "WARN" | "UNROUTED" | "UNKNOWN"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +166,9 @@ class DiffPairCouplingMetrics:
             "coupled_ratio_pct": round(self.coupled_ratio_pct, 1),
             "uncoupled_length_mm": round(self.uncoupled_length_mm, 3),
             "max_uncoupled_run_mm": round(self.max_uncoupled_run_mm, 3),
+            "unmeasured_length_mm": round(self.unmeasured_length_mm, 2),
+            "unmeasured_ratio_pct": round(self.unmeasured_ratio_pct, 1),
+            "limitations": list(self.limitations),
             "decoupled_segment_count": len(self.decoupled_segments),
             "decoupled_segments": [s.to_dict() for s in self.decoupled_segments],
             "coupling_status": self.coupling_status,
@@ -252,7 +258,10 @@ class DiffPairAuditResult:
             "implicit_pair_count": sum(1 for p in self.pairs if p.source != "rules"),
             "warn_count": sum(1 for p in self.pairs if p.status == "WARN"),
             "coupling_warn_count": sum(
-                1 for p in self.pairs if p.coupling is not None and p.coupling.coupling_status == "WARN"
+                1
+                for p in self.pairs
+                if p.coupling is not None
+                and p.coupling.coupling_status in ("WARN", "UNKNOWN")
             ),
             "excluded_analog_count": len(self.excluded_analog_pairs),
             "pairs": [p.to_dict() for p in self.pairs],
@@ -769,6 +778,22 @@ def _evaluate_parallel_coupling(
     for ns in neg_segs:
         neg_by_layer[ns.layer_id].append(ns)
 
+    # Only same-layer copper is comparable: never fall back to the negative
+    # path on another layer (that would silently assume cross-layer symmetry).
+    pos_len_by_layer: dict[int, float] = defaultdict(float)
+    for seg in pos_segs:
+        pos_len_by_layer[seg.layer_id] += seg.length
+    total_pos_len_mm = sum(pos_len_by_layer.values()) * MIL_TO_MM
+    unmeasured_len_mm = sum(
+        length for layer, length in pos_len_by_layer.items() if not neg_by_layer.get(layer)
+    ) * MIL_TO_MM
+    unmeasured_pct = 100.0 * unmeasured_len_mm / max(total_pos_len_mm, 1e-9)
+    limitations: list[str] = []
+    if unmeasured_len_mm > 0.0:
+        limitations.append(
+            f"正端有 {unmeasured_pct:.1f}% 长度所在层无同层负端走线，未参与耦合度测量（不做跨层假设）"
+        )
+
     # Samples: (px, py, layer_id, spacing_mm, gap_mm, step_mm)
     samples: list[tuple[float, float, int, float, float, float]] = []
     step_mil = max(2.0, float(sample_step_mil))
@@ -777,7 +802,9 @@ def _evaluate_parallel_coupling(
         geom_len = math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1)
         if geom_len <= 1e-6:
             continue
-        target_neg = neg_by_layer.get(seg.layer_id) or neg_segs
+        target_neg = neg_by_layer.get(seg.layer_id, [])
+        if not target_neg:
+            continue
         n_steps = max(1, int(math.ceil(geom_len / step_mil)))
         sub_mm = (seg.length / n_steps) * MIL_TO_MM
         for k in range(n_steps):
@@ -797,7 +824,12 @@ def _evaluate_parallel_coupling(
         return DiffPairCouplingMetrics(
             coupling_threshold_mm=threshold_mm,
             coupled_ratio_pct=0.0,
-            coupling_status="UNROUTED",
+            coupling_status="UNKNOWN" if unmeasured_len_mm > 0.0 else "UNROUTED",
+            unmeasured_length_mm=unmeasured_len_mm,
+            unmeasured_ratio_pct=unmeasured_pct,
+            limitations=tuple(limitations) or (
+                "正端与负端无同层走线可比对；M4 不做跨层对称/连续性假设，耦合度不可判定",
+            ),
         )
 
     total_len_mm = sum(s[5] for s in samples)
@@ -854,6 +886,10 @@ def _evaluate_parallel_coupling(
         if (uncoupled_len >= 3.0 or (coupled_pct < 75.0 and uncoupled_len >= min_decoupled_run_mm))
         else "OK"
     )
+    if unmeasured_len_mm > 0.0 and coupling_status == "OK":
+        # Part of the positive path had no same-layer negative copper; the
+        # measured part is coupled, but the pair as a whole cannot be called OK.
+        coupling_status = "UNKNOWN"
     return DiffPairCouplingMetrics(
         sample_count=len(samples),
         avg_spacing_mm=avg_spacing,
@@ -865,6 +901,9 @@ def _evaluate_parallel_coupling(
         coupled_ratio_pct=coupled_pct,
         uncoupled_length_mm=uncoupled_len,
         max_uncoupled_run_mm=max_run,
+        unmeasured_length_mm=unmeasured_len_mm,
+        unmeasured_ratio_pct=unmeasured_pct,
+        limitations=tuple(limitations),
         decoupled_segments=decoupled,
         coupling_status=coupling_status,
     )

@@ -28,6 +28,7 @@ from .constraint_checks import (
     _measurement,
     _needs_note,
     _pin_net,
+    _select_role_pin_map,
     _tab_pad,
     _thermal_pad,
     resolve_sheet_for_component,
@@ -153,7 +154,9 @@ def check_power_module_constraints(
         ))
 
     for constraint in sheet.checks_of_kind("bootstrap_cap_present"):
-        f, m = _check_bootstrap(pcb, mod, comp, sheet, constraint, values_by_des)
+        f, m = _check_bootstrap(
+            pcb, mod, comp, sheet, constraint, values_by_des, gnd_names
+        )
         findings.extend(f)
         measurements.append(m)
 
@@ -278,6 +281,7 @@ def _check_bootstrap(
     sheet: ConstraintSheet,
     constraint: dict,
     values_by_des: dict[str, str] | None,
+    gnd_names: set[str] | None = None,
 ) -> tuple[list[ConstraintFinding], dict[str, Any]]:
     needs = _needs(
         "bootstrap_cap_present", constraint, sheet, comp.designator,
@@ -285,27 +289,37 @@ def _check_bootstrap(
     )
     if needs is not None:
         return [], needs
-    bst_net = None
-    for pin_map in sheet.pin_maps:
-        bst_net = _pin_net(comp, pin_map, "bootstrap")
-        if bst_net is not None:
-            break
-    if bst_net is None or not mod.sw_net:
+    # Do not silently take the first package variant that happens to expose a
+    # bootstrap pin: select it from pinout evidence and degrade when variants
+    # disagree, so a wrong variant cannot fabricate or hide a missing cap.
+    pin_map, bst_net, note = _select_role_pin_map(
+        comp, sheet, gnd_names, "bootstrap",
+        expected={
+            "switch_node": mod.sw_net,
+            "power_input": mod.vin_net,
+            "feedback": mod.fb_net,
+        },
+        distinct_from="switch_node",
+    )
+    sw_net = None
+    if pin_map is not None:
+        sw_net = mod.sw_net or _pin_net(comp, pin_map, "switch_node")
+    if pin_map is None or bst_net is None or not sw_net:
         return [], _measurement(
             "bootstrap_cap_present", constraint, sheet, comp.designator,
             "CANNOT_JUDGE", {"sw_net": mod.sw_net},
-            "无法从芯片引脚识别 BST 或 SW 网络。",
+            note or "无法从芯片引脚识别 BST 或 SW 网络。",
         )
     for cand in pcb.components.values():
         if not _is_cap(cand):
             continue
         nets = {p.net_name for p in cand.pads}
-        if bst_net in nets and mod.sw_net in nets:
+        if bst_net in nets and sw_net in nets:
             value = parse_capacitance_uF((values_by_des or {}).get(cand.designator))
             return [], _measurement(
                 "bootstrap_cap_present", constraint, sheet, comp.designator,
                 "MEASURED",
-                {"cap": cand.designator, "value_uF": value, "bst_net": bst_net, "sw_net": mod.sw_net},
+                {"cap": cand.designator, "value_uF": value, "bst_net": bst_net, "sw_net": sw_net},
                 f"自举电容 {cand.designator} 已接在 BST 与 SW 之间。",
             )
     return [
@@ -314,8 +328,8 @@ def _check_bootstrap(
             severity="ERROR",
             title=f"{comp.designator} BST 与 SW 之间缺少自举电容",
             detail=(
-                f"没有任何电容连接 BST 网络 '{bst_net}' 与 SW 网络 '{mod.sw_net}'。"
-                "数据手册要求在 BST（引脚 8）与 SW（引脚 1）之间接旁路电容；"
+                f"没有任何电容连接 BST 网络 '{bst_net}' 与 SW 网络 '{sw_net}'。"
+                "数据手册要求在 BST 与 SW 引脚之间接旁路电容；"
                 "缺少它，内部高端驱动就没有浮动电源。"
             ),
             recommendation="在 BST 与 SW 之间靠近芯片处增加自举电容（典型值 100nF）。",
@@ -330,7 +344,7 @@ def _check_bootstrap(
         )
     ], _measurement(
         "bootstrap_cap_present", constraint, sheet, comp.designator,
-        "MEASURED", {"bst_net": bst_net, "sw_net": mod.sw_net},
+        "MEASURED", {"bst_net": bst_net, "sw_net": sw_net},
         "BST 与 SW 之间未找到电容——见对应告警。",
     )
 

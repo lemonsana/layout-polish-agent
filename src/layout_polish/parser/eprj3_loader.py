@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.parser.stackup import Stackup, build_stackup
+from layout_polish.parser.degradation import DegradationReport
 
 if TYPE_CHECKING:
     from layout_polish.parser.esch2_loader import SchematicModel
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 _PARSE_CACHE_MAX_ENTRIES = 64
 _PARSE_CACHE_LOCK = threading.Lock()
 _PARSE_CACHE: dict[tuple[str, int, int, str], list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]] = {}
+_PARSE_LOSS_CACHE: dict[tuple[str, int, int, str], DegradationReport] = {}
 
 
 def _parse_cache_key(file_path: str | Path) -> tuple[str, int, int, str]:
@@ -49,6 +51,7 @@ def invalidate_parse_cache(file_path: str | Path | None = None) -> int:
         if file_path is None:
             removed = len(_PARSE_CACHE)
             _PARSE_CACHE.clear()
+            _PARSE_LOSS_CACHE.clear()
             return removed
         try:
             target = str(Path(file_path).resolve())
@@ -57,6 +60,7 @@ def invalidate_parse_cache(file_path: str | Path | None = None) -> int:
         stale_keys = [k for k in _PARSE_CACHE if k[0] == target]
         for k in stale_keys:
             _PARSE_CACHE.pop(k, None)
+            _PARSE_LOSS_CACHE.pop(k, None)
         return len(stale_keys)
 
 
@@ -463,6 +467,11 @@ class PcbModel:
     # Structured parse-loss report (P2-4, KiCad adapter); {} = no loss
     # information / native format.
     parse_loss: dict[str, Any] = field(default_factory=dict)
+    # Board outline usability: "closed" | "open" | "missing".
+    board_outline_status: str = "missing"
+    board_outline_open_chains: list[list[tuple[float, float]]] = field(default_factory=list)
+    # Unified parser degradation report (lossy/skipped/unresolved details).
+    degradation: DegradationReport = field(default_factory=DegradationReport)
 
 
 @dataclass
@@ -476,9 +485,13 @@ class Eprj3Project:
     pcbs: list[PcbModel] = field(default_factory=list)
     schematics: list[SchematicModel] = field(default_factory=list)
     schematic: SchematicModel | None = None
+    degradation: DegradationReport = field(default_factory=DegradationReport)
 
 
-def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
+def parse_log_documents(
+    file_path: str | Path,
+    report: DegradationReport | None = None,
+) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
     """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id).
 
     Results are memoised per (resolved path, size, mtime_ns, sha256); the returned
@@ -489,6 +502,8 @@ def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tupl
     with _PARSE_CACHE_LOCK:
         cached = _PARSE_CACHE.get(cache_key)
     if cached is not None:
+        if report is not None:
+            report.extend(_PARSE_LOSS_CACHE.get(cache_key))
         return cached
     try:
         raw = file_path.read_text(encoding="utf-8-sig")
@@ -500,17 +515,70 @@ def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tupl
     cur_type = ""
     cur_uuid = ""
     cur_recs: list[tuple[str, str, int, Any]] = []
+    loss = DegradationReport()
+    source = str(file_path)
 
     for line in raw.splitlines():
-        if not line.strip() or "||" not in line:
+        if not line.strip():
+            continue
+        if "||" not in line:
+            loss.add(
+                "NON_STANDARD_LOG_LINE",
+                "日志行缺少 `||` 结构，已跳过",
+                severity="warning",
+                source=source,
+            )
             continue
         outer_s, inner_s = line.split("||", 1)
-        outer = json.loads(outer_s)
+        try:
+            outer = json.loads(outer_s)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            loss.add(
+                "MALFORMED_LOG_RECORD",
+                "日志行外层 JSON 无法解析，已跳过",
+                severity="warning",
+                source=source,
+            )
+            continue
+        if not isinstance(outer, dict):
+            loss.add(
+                "MALFORMED_LOG_RECORD",
+                "日志行外层结构不是对象，已跳过",
+                severity="warning",
+                source=source,
+            )
+            continue
         rec_type = str(outer.get("type", ""))
         rec_id = str(outer.get("id", ""))
-        ticket = int(outer.get("ticket", 0) or 0)
+        try:
+            ticket = int(outer.get("ticket", 0) or 0)
+        except (TypeError, ValueError):
+            ticket = 0
+            loss.add(
+                "MALFORMED_LOG_RECORD",
+                "日志行 ticket 不是整数，按 0 处理",
+                severity="warning",
+                source=source,
+            )
         inner_clean = inner_s[:-1] if inner_s.endswith("|") else inner_s
-        inner = None if (not inner_clean or inner_clean == '""') else json.loads(inner_clean)
+        try:
+            inner = None if (not inner_clean or inner_clean == '""') else json.loads(inner_clean)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            loss.add(
+                "MALFORMED_LOG_RECORD",
+                "日志行内层 JSON 无法解析，已跳过",
+                severity="warning",
+                source=source,
+            )
+            continue
+        if inner is not None and not isinstance(inner, dict):
+            loss.add(
+                "NON_OBJECT_LOG_RECORD",
+                "日志行内层不是对象，已跳过",
+                severity="warning",
+                source=source,
+            )
+            continue
 
         if rec_type == "DOCHEAD":
             if cur_type:
@@ -518,6 +586,13 @@ def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tupl
             cur_type = str((inner or {}).get("docType", ""))
             cur_uuid = str((inner or {}).get("uuid", ""))
             cur_recs = []
+        elif not cur_type:
+            loss.add(
+                "RECORD_BEFORE_DOCHEAD",
+                "记录出现在首个 DOCHEAD 之前，无法归属到文档，已跳过",
+                severity="warning",
+                source=source,
+            )
         else:
             cur_recs.append((rec_type, rec_id, ticket, inner))
 
@@ -543,8 +618,13 @@ def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tupl
         resolved_docs.append((dtype, duuid, active))
     with _PARSE_CACHE_LOCK:
         if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX_ENTRIES:
-            _PARSE_CACHE.pop(next(iter(_PARSE_CACHE)))
+            evicted = next(iter(_PARSE_CACHE))
+            _PARSE_CACHE.pop(evicted, None)
+            _PARSE_LOSS_CACHE.pop(evicted, None)
         _PARSE_CACHE[cache_key] = resolved_docs
+        _PARSE_LOSS_CACHE[cache_key] = loss
+    if report is not None:
+        report.extend(loss)
     return resolved_docs
 
 
@@ -627,6 +707,7 @@ class _PcbLoadState:
     poured_by_id: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     layer_phys: dict[int, dict[str, Any]] = field(default_factory=dict)
     preference: dict[str, Any] | None = None
+    unknown_record_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _on_pcb_meta(model: PcbModel, state: _PcbLoadState, rec_id: str, data: dict[str, Any]) -> None:
@@ -973,6 +1054,10 @@ def _apply_pcb_record(
         _on_pcb_string(model, state, rec_id, data)
     elif rec_type == "RULE":
         _on_pcb_rule(model, state, rec_id, data)
+    else:
+        state.unknown_record_counts[rec_type or "<empty>"] = (
+            state.unknown_record_counts.get(rec_type or "<empty>", 0) + 1
+        )
 
 
 def _finalize_board_outlines(model: PcbModel, state: _PcbLoadState) -> None:
@@ -982,11 +1067,33 @@ def _finalize_board_outlines(model: PcbModel, state: _PcbLoadState) -> None:
         model.board_outline.extend(state.board_record_outlines)
     if state.board_record_cutouts:
         model.board_cutouts.extend(state.board_record_cutouts)
+    open_chains: list[list[tuple[float, float]]] = []
     if state.layer11_segments:
         from layout_polish.optimizers.geometry2d import stitch_segments_to_polygons
 
-        for loop in stitch_segments_to_polygons(state.layer11_segments):
+        for loop in stitch_segments_to_polygons(
+            state.layer11_segments, open_out=open_chains
+        ):
             model.board_outline.append(loop)
+    model.board_outline_open_chains = open_chains
+    if open_chains:
+        model.board_outline_status = "open"
+        model.degradation.add(
+            "BOARD_OUTLINE_OPEN",
+            f"板框线存在 {len(open_chains)} 段无法闭合的开放链，依赖板边/板框的写入已降级",
+            severity="error",
+            source=str(model.pcb_path),
+        )
+    elif model.board_outline:
+        model.board_outline_status = "closed"
+    else:
+        model.board_outline_status = "missing"
+        model.degradation.add(
+            "BOARD_OUTLINE_MISSING",
+            "未解析到闭合板框，依赖板边的检查/写入按缺失降级",
+            severity="warning",
+            source=str(model.pcb_path),
+        )
 
 
 def _hydrate_component_attrs(
@@ -1193,13 +1300,23 @@ def _resolve_active_copper_layers(model: PcbModel) -> None:
 
 
 def load_pcb_file(epcb2_path: Path) -> PcbModel:
-    docs = parse_log_documents(epcb2_path)
+    parse_loss = DegradationReport()
+    docs = parse_log_documents(epcb2_path, report=parse_loss)
     footprints, footprint_graphics, device_footprints, pcb_records = _partition_pcb_documents(docs)
     model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
+    model.degradation.extend(parse_loss)
     state = _PcbLoadState(title_fallback=epcb2_path.stem)
     for rec_type, rec_id, data in pcb_records:
         _apply_pcb_record(model, state, rec_type, rec_id, data)
     _finalize_board_outlines(model, state)
+    for rec_type, count in sorted(state.unknown_record_counts.items()):
+        model.degradation.add(
+            "UNHANDLED_RECORD",
+            f"未处理图元记录类型 {rec_type}（{count} 条）",
+            severity="warning",
+            source=str(epcb2_path),
+            count=count,
+        )
     _hydrate_components(model, footprints, footprint_graphics, device_footprints, state)
     _decode_poured_fills(model, state.poured_by_id)
     _resolve_active_copper_layers(model)
@@ -1233,6 +1350,11 @@ def load_eprj3_project(project_path: str | Path) -> Eprj3Project:
     proj_name = str(manifest.get("name") or manifest_path.stem)
     schematics = [load_schematic_file(sf) for sf in sch_files]
     merged_sch = merge_schematics(schematics, project_name=proj_name)
+    project_report = DegradationReport()
+    for pcb in pcbs:
+        project_report.extend(pcb.degradation)
+    for sch in schematics:
+        project_report.extend(getattr(sch, "degradation", None))
     return Eprj3Project(
         root_dir=root_dir,
         manifest_path=manifest_path,
@@ -1243,4 +1365,5 @@ def load_eprj3_project(project_path: str | Path) -> Eprj3Project:
         pcbs=pcbs,
         schematics=schematics,
         schematic=merged_sch,
+        degradation=project_report,
     )

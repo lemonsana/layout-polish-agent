@@ -61,6 +61,11 @@ def box_center(box: BBox) -> tuple[float, float]:
     return ((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5)
 
 
+def _same_readability_axis(angle: float, reference: float) -> bool:
+    """Treat angles differing by 180 degrees as the same readable orientation."""
+    return (round(angle) - round(reference)) % 180 == 0
+
+
 def target_typography(item: SilkscreenItem, cfg: SilkscreenSolverConfig) -> tuple[float, float]:
     """Compute target `(font_size, stroke_width)` respecting JLC readable DFM minimums."""
     if cfg.target_font_size_mil is not None:
@@ -155,7 +160,7 @@ def score_candidate(
         cost += 60.0 + 500.0 * other_ov
 
     # Unified orientation preference: penalize deviating from board's unified target orientation
-    if angle != preferred_angle:
+    if not _same_readability_axis(angle, preferred_angle):
         cost += cfg.angle_mismatch_penalty
 
     # Gentle clearance tie-breaker (never overpowers component proximity)
@@ -164,12 +169,12 @@ def score_candidate(
     # Stability preference: preserve already-clean, unified-orientation, close spots
     disp_from_orig = math.hypot(cx - orig_center[0], cy - orig_center[1])
     if is_original and orig_clean_static and not cfg.repack_all:
-        if angle == preferred_angle and dist_to_comp <= 20.0 and other_ov <= 0.10 and own_ov <= 0.25:
+        if _same_readability_axis(angle, preferred_angle) and dist_to_comp <= 20.0 and other_ov <= 0.10 and own_ov <= 0.25:
             cost -= cfg.preserve_clean_bonus
-        elif angle == preferred_angle and other_ov <= 0.10:
+        elif _same_readability_axis(angle, preferred_angle) and other_ov <= 0.10:
             cost -= 35.0
     elif not cfg.repack_all:
-        if disp_from_orig <= 1.5 and angle == preferred_angle and dist_to_comp <= 60.0 and other_ov <= 0.10:
+        if disp_from_orig <= 1.5 and _same_readability_axis(angle, preferred_angle) and dist_to_comp <= 60.0 and other_ov <= 0.10:
             cost -= 45.0
         else:
             cost += 0.04 * disp_from_orig
@@ -292,7 +297,7 @@ def _sample_candidates_for_font(
     bw, bh = bx2 - bx1, by2 - by1
 
     orig_norm_ang = round(item.angle) % 360
-    orig_is_std = orig_norm_ang in (0, 90)
+    orig_is_std = orig_norm_ang in (0, 90, 180, 270)
     orig_box = item.approx_bbox()
     orig_center = box_center(orig_box)
     same_typo = abs(font_size - item.font_size) <= 1e-6 and abs(stroke_width - item.stroke_width) <= 1e-6
@@ -402,7 +407,7 @@ def _sample_candidates_for_font(
         _fine_grid_scan(
             bcx,
             bcy,
-            max(cfg.max_search_radius_mil, 600.0),
+            float(cfg.max_search_radius_mil),
             32.0,
             obs_map.board_bbox,
             _add_center,
@@ -463,7 +468,12 @@ def expand_conflict_free_candidate(
 
     best: SilkCandidate | None = None
     for fs in font_trials:
-        for span, step in ((120.0, 8.0), (260.0, 14.0), (520.0, 24.0)):
+        spans: list[tuple[float, float]] = []
+        for raw_span, step in ((120.0, 8.0), (260.0, 14.0), (520.0, 24.0)):
+            span = min(raw_span, float(cfg.max_search_radius_mil))
+            if span > 0.0 and all(abs(span - seen) > 1e-6 for seen, _ in spans):
+                spans.append((span, step))
+        for span, step in spans:
             x_lo, x_hi = bcx - span, bcx + span
             y_lo, y_hi = bcy - span, bcy + span
             if obs_map.board_bbox is not None:

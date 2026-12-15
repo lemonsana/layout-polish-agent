@@ -376,6 +376,17 @@ class ExitStatusAndBomTests(unittest.TestCase):
         self.assertEqual(out["by_module"]["M4"]["warn"], 1)
         self.assertEqual(out["exit_code"], 1)
 
+    def test_m4_coupling_unknown_counts_as_warn(self) -> None:
+        report = {"boards": [{
+            "M4_diff_pair_audit": {"pairs": [
+                {"status": "OK", "coupling": {"coupling_status": "UNKNOWN"}},
+            ]},
+        }]}
+        out = evaluate_audit_exit_status(report, "warn")
+        self.assertEqual(out["by_module"]["M4"]["error"], 0)
+        self.assertEqual(out["by_module"]["M4"]["warn"], 1)
+        self.assertEqual(out["exit_code"], 1)
+
     def test_bom_fail_without_detail_is_kept(self) -> None:
         tape = {"status": STATUS_FAIL, "source": "external_file"}
         out = _gate_bom_consistency(tape, {"DNP1"})

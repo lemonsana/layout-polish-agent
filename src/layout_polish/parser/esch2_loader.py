@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from layout_polish.parser.eprj3_loader import parse_log_documents
+from layout_polish.parser.degradation import DegradationReport
 
 # EasyEDA Pro SYMBOL META.docType classifications verified against real `.esch2` exports:
 # 2 = Regular component symbol, 17/19 = Net port / off-sheet port, 18 = Net flag (GND/Power),
@@ -243,6 +244,7 @@ class SchematicModel:
     power_ports: list[dict[str, Any]] = field(default_factory=list)
     block_annotations: list[SchTextBlock] = field(default_factory=list)
     wire_count: int = 0
+    degradation: DegradationReport = field(default_factory=DegradationReport)
 
     def get_pin_net(self, designator: str, pin_number: str) -> str:
         return self.pin_net_map.get((designator, str(pin_number)), "")
@@ -337,7 +339,8 @@ def _find_block_title(x: float, y: float, blocks: list[SchTextBlock]) -> str:
 def load_schematic_file(esch2_path: str | Path) -> SchematicModel:
     """Parse a single `.esch2` schematic sheet into a unified `SchematicModel`."""
     path = Path(esch2_path)
-    docs = parse_log_documents(path)
+    parse_loss = DegradationReport()
+    docs = parse_log_documents(path, report=parse_loss)
 
     symbol_meta: dict[str, dict[str, Any]] = {}
     symbol_pins: dict[str, tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = {}
@@ -367,6 +370,7 @@ def load_schematic_file(esch2_path: str | Path) -> SchematicModel:
             sch_pages.append((duuid, records))
 
     model = SchematicModel(sch_path=path, title=path.stem)
+    model.degradation.extend(parse_loss)
     if not sch_pages:
         return model
 

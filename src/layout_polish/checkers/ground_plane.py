@@ -153,6 +153,64 @@ def _find_ground_components(all_gnd_names: set[str], edges: set[tuple[str, str]]
     return comps
 
 
+def _ground_cluster_domains(cluster: set[str], ground_nets: dict[str, list[str]]) -> set[str]:
+    return {cls for cls, nets in ground_nets.items() if cluster & set(nets)}
+
+
+def _ground_connectivity_counts(pcb: PcbModel, cluster: set[str]) -> tuple[int, int]:
+    """Return (grounded pads, pour regions) that physically touch a cluster."""
+    pads = sum(
+        1
+        for comp in pcb.components.values()
+        for pad in comp.pads
+        if pad.net_name in cluster
+    )
+    regions = sum(
+        max(1, len(pour.filled_regions)) for pour in pcb.pours if pour.net_name in cluster
+    )
+    return pads, regions
+
+
+def _select_primary_ground_cluster(
+    pcb: PcbModel,
+    ground_nets: dict[str, list[str]],
+    clusters: list[set[str]],
+) -> tuple[set[str] | None, str, str]:
+    """Pick the main ground cluster from evidence, never from DFS order.
+
+    Returns ``(cluster, basis, gap)``. ``cluster`` is None when the evidence is
+    ambiguous so the caller can degrade instead of picking an arbitrary cluster.
+    """
+    generic = [c for c in clusters if "GND" in _ground_cluster_domains(c, ground_nets)]
+    if len(generic) > 1:
+        return None, "", f"多个地簇都包含通用 GND 网络：{[sorted(c) for c in generic]}"
+    if len(generic) == 1:
+        return generic[0], "通用 GND 网络", ""
+    candidates = [
+        c for c in clusters
+        if not (_ground_cluster_domains(c, ground_nets) <= {"PE", "ISO"})
+    ] or clusters
+    if len(candidates) == 1:
+        return candidates[0], "唯一非 PE/隔离类地簇", ""
+    scored = [(c, _ground_connectivity_counts(pcb, c)) for c in candidates]
+    top = max(score for _, score in scored)
+    leaders = [c for c, score in scored if score == top]
+    if len(leaders) == 1:
+        pads, regions = top
+        return leaders[0], f"接地焊盘 {pads} 个、铺铜区域 {regions} 处", ""
+    return None, "", f"候选主地簇的接地证据相同：{[sorted(c) for c in leaders]}"
+
+
+def _copper_keepouts(pcb: PcbModel) -> list:
+    """Keepouts that can remove copper (empty type list = all layers)."""
+    result = []
+    for keepout in getattr(pcb, "keepout_regions", None) or ():
+        types = {str(t).lower() for t in (getattr(keepout, "prohibit_types", None) or ())}
+        if not types or "copper" in types:
+            result.append(keepout)
+    return result
+
+
 _ISOLATION_KEYWORDS = (
     "optocoupler", "opto-isolator", "isolated", "isolation", "galvanic",
     "光耦", "隔离", "变压器", "transformer",
@@ -249,9 +307,36 @@ def check_ground_system(
 
     if len(all_gnd_names) > 1:
         gnd_clusters = _find_ground_components(all_gnd_names, connected_pairs)
-        disconnected = set(all_gnd_names) if not connected_pairs else (
-            set().union(*[c for c in gnd_clusters[1:]]) if len(gnd_clusters) > 1 else set()
-        )
+        main_cluster: set[str] | None = None
+        main_basis = ""
+        disconnected: set[str] = set()
+        if not connected_pairs:
+            disconnected = set(all_gnd_names)
+        elif len(gnd_clusters) > 1:
+            # The DFS cluster order is arbitrary (sorted nets), so never treat
+            # gnd_clusters[0] as "the" main ground silently: select it from
+            # evidence and degrade to cannot-judge when the evidence ties.
+            main_cluster, main_basis, main_gap = _select_primary_ground_cluster(
+                pcb, ground_nets, gnd_clusters
+            )
+            if main_cluster is None:
+                msg = (
+                    f"多地网络 {sorted(all_gnd_names)} 虽已通过桥接器件连通，但无法确定唯一主地"
+                    f"（{main_gap}）；不能据此判定孤立地岛或单点汇接是否合理。"
+                )
+                warnings.append(msg)
+                issues.append(GroundIssue(
+                    code="GROUND_ISOLATION_INTENT_UNKNOWN",
+                    severity="WARN",
+                    category="MULTI_GROUND",
+                    title="多地系统主地不唯一：孤立地岛无法判定",
+                    detail=msg,
+                    recommendation="请硬件工程师确认系统主地网络及各地之间的单点汇接关系；确认前不要补桥接。",
+                    alert_class="D",
+                    requires_human_review=True,
+                ))
+            else:
+                disconnected = set(all_gnd_names) - main_cluster
         if disconnected:
             # P0-7: never order a conductive bridge across a possible
             # isolation boundary. PE/ISO grounds, isolation devices or a
@@ -286,8 +371,12 @@ def check_ground_system(
                     recommendation=f"在 {sorted(all_gnd_names)} 分界处就近放置 0Ω 电阻、磁珠或 Net-Tie 实现单点接地。",
                 ))
             else:
-                isolated = [sorted(c) for c in gnd_clusters]
-                msg = f"多地系统存在未连通的孤立地岛 {isolated}，缺少单点汇接器件。"
+                isolated = [sorted(c) for c in gnd_clusters if c is not main_cluster]
+                main_label = sorted(main_cluster) if main_cluster else []
+                msg = (
+                    f"多地系统存在未连通的孤立地岛 {isolated}（主地 {main_label}，"
+                    f"依据：{main_basis}），缺少单点汇接器件。"
+                )
                 warnings.append(msg)
                 issues.append(GroundIssue(
                     code="MISSING_SINGLE_POINT_BRIDGE",
@@ -296,6 +385,7 @@ def check_ground_system(
                     title="部分地网络未与主地单点汇接",
                     detail=msg,
                     recommendation="补充 0Ω 电阻或磁珠将孤立地网单点连接至系统主地。",
+                    net_name=isolated[0][0] if isolated else "",
                 ))
         for pair, comps in bridge_objs_by_pair.items():
             if len(comps) >= 2:
@@ -321,6 +411,31 @@ def check_ground_system(
                             designator=comps[0].designator,
                         )
                     )
+
+    keepouts = _copper_keepouts(pcb)
+    if keepouts and all_gnd_names and not any(
+        i.code == "GROUND_ISOLATION_INTENT_UNKNOWN" for i in issues
+    ):
+        # A copper keepout can split a ground pour or act as an isolation
+        # barrier; filled-region geometry alone cannot prove continuity across
+        # it, so degrade to cannot-judge instead of a silent clean PASS.
+        anchor_net = (ground_nets.get("GND") or [sorted(all_gnd_names)[0]])[0]
+        msg = (
+            f"板上有 {len(keepouts)} 处铜皮禁布区；禁布区可能割裂地平面或构成隔离带，"
+            "现有铺铜/禁布数据无法确认地平面连续性与隔离意图，M5 结论不能视为通过。"
+        )
+        warnings.append(msg)
+        issues.append(GroundIssue(
+            code="GROUND_ISOLATION_INTENT_UNKNOWN",
+            severity="WARN",
+            category="MULTI_GROUND",
+            title="禁布区使地平面连续性/隔离意图不可判定",
+            detail=msg,
+            recommendation="请人工确认禁布区是否割裂地平面或构成隔离边界；确认前不要判定地平面无问题，也不要跨禁布区补桥接。",
+            net_name=anchor_net,
+            alert_class="D",
+            requires_human_review=True,
+        ))
 
     if not ground_pours_by_layer:
         msg = "未检测到任何地网络铺铜（POUR），建议在参考层铺设完整 GND 回流平面。"

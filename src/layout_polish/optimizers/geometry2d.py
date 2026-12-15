@@ -422,8 +422,13 @@ def decode_outline_polygons(outline_paths: list[Any]) -> list[list[tuple[float, 
 def stitch_segments_to_polygons(
     polylines: list[list[tuple[float, float]]],
     tol: float = 1.5,
+    open_out: list[list[tuple[float, float]]] | None = None,
 ) -> list[list[tuple[float, float]]]:
-    """Stitch unordered open 2D line/arc polylines (e.g. Layer 11 BoardOutLine) into closed polygons."""
+    """Stitch unordered open 2D line/arc polylines (e.g. Layer 11 BoardOutLine) into closed polygons.
+
+    When ``open_out`` is provided, any chains that do not close are appended to
+    it so callers can degrade explicitly instead of silently losing geometry.
+    """
     remaining = [list(pl) for pl in polylines if len(pl) >= 2]
     loops: list[list[tuple[float, float]]] = []
     tol_sq = tol * tol
@@ -461,6 +466,8 @@ def stitch_segments_to_polygons(
             cleaned = chain[:-1] if _close(chain[0], chain[-1]) else chain
             if len(cleaned) >= 3:
                 loops.append(cleaned)
+        elif open_out is not None:
+            open_out.append(chain)
     return loops
 
 
@@ -584,11 +591,18 @@ def aabb_overlap_area(
     b: tuple[float, float, float, float],
     margin: float = 0.0,
 ) -> float:
-    """Return overlap area (in mil^2) between AABB `a` (expanded by `margin`) and AABB `b`."""
-    ox = min(a[2] + margin, b[2]) - max(a[0] - margin, b[0])
+    """Return the symmetric overlap area (mil^2) after expanding both AABBs by ``margin / 2``.
+
+    The previous implementation expanded only ``a``, so the result depended on
+    argument order.  The expansion is now split symmetrically, and a gap smaller
+    than ``margin`` yields a positive overlap area, matching
+    :func:`aabb_intersects_aabb`.
+    """
+    half = max(0.0, margin) * 0.5
+    ox = min(a[2] + half, b[2] + half) - max(a[0] - half, b[0] - half)
     if ox <= 0.0:
         return 0.0
-    oy = min(a[3] + margin, b[3]) - max(a[1] - margin, b[1])
+    oy = min(a[3] + half, b[3] + half) - max(a[1] - half, b[1] - half)
     if oy <= 0.0:
         return 0.0
     return ox * oy
@@ -702,10 +716,24 @@ def box_inside_polygon(
 
 
 def point_in_pour(px: float, py: float, pour_path: Any, margin: float = 1.0) -> bool:
-    """Return True if point `(px, py)` falls inside an EasyEDA `POUR.path` (rect or polygon)."""
-    for poly in _iter_pour_polygons(pour_path):
-        if point_in_polygon(px, py, poly, margin=margin):
-            return True
+    """Return True if point `(px, py)` falls inside an EasyEDA `POUR.path` (rect or polygon).
+
+    A `POUR.path` may contain an outer ring followed by hole rings.  Multi-ring
+    paths follow the even-odd rule: a point enclosed by an odd number of rings is
+    inside, while a point inside a hole is outside.  Points within `margin` of
+    any ring edge also count as inside (same edge tolerance as before).
+    """
+    rings = _iter_pour_polygons(pour_path)
+    if sum(1 for poly in rings if point_in_polygon(px, py, poly, margin=0.0)) % 2 == 1:
+        return True
+    if margin > 0.0:
+        for poly in rings:
+            n = len(poly)
+            for i in range(n):
+                x1, y1 = poly[i]
+                x2, y2 = poly[(i + 1) % n]
+                if point_to_segment_distance(px, py, x1, y1, x2, y2) <= margin:
+                    return True
     return False
 
 
@@ -723,19 +751,26 @@ def pour_path_bbox(pour_path: Any) -> tuple[float, float, float, float] | None:
 
 
 def pour_path_area(pour_path: Any) -> float:
-    """Compute approximate total area (in mil^2) of an EasyEDA `POUR.path` via shoelace formula."""
-    total = 0.0
+    """Compute the net area (in mil^2) of an EasyEDA `POUR.path` via the shoelace formula.
+
+    Sub-paths are treated as outer rings plus holes using the even-odd nesting
+    rule: a ring nested inside an odd number of larger rings is a hole and
+    subtracts its area instead of adding to it.
+    """
+    rings: list[tuple[float, list[tuple[float, float]]]] = []
     for poly in _iter_pour_polygons(pour_path):
-        n = len(poly)
-        if n < 3:
-            continue
-        acc = 0.0
-        for i in range(n):
-            x1, y1 = poly[i]
-            x2, y2 = poly[(i + 1) % n]
-            acc += x1 * y2 - x2 * y1
-        total += abs(acc) * 0.5
-    return total
+        if len(poly) >= 3:
+            rings.append((polygon_area(poly), poly))
+    total = 0.0
+    for area, poly in rings:
+        px, py = poly[0]
+        depth = sum(
+            1
+            for other_area, other in rings
+            if other_area > area + 1e-9 and point_in_polygon(px, py, other, margin=0.0)
+        )
+        total += area if depth % 2 == 0 else -area
+    return max(0.0, total)
 
 
 def polygon_bbox(polygon: list[tuple[float, float]]) -> tuple[float, float, float, float]:

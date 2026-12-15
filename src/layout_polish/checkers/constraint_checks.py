@@ -198,6 +198,71 @@ def _pin_net(comp: ComponentItem, pin_map: dict, role: str) -> str | None:
     return None
 
 
+def _pinout_violations(
+    comp: ComponentItem, pin_map: dict, gnd_names: set[str] | None
+) -> int:
+    """Count pins whose net contradicts their documented power/ground class."""
+    pads = _pads_by_num(comp)
+    bad = 0
+    for pin in pin_map.get("pins", []):
+        pad = pads.get(str(pin.get("num", "")).strip().upper())
+        if pad is None:
+            continue
+        on_gnd = _is_gnd(pad.net_name, gnd_names)
+        if (pin.get("role") == "power_ground") != on_gnd:
+            bad += 1
+    return bad
+
+
+def _select_role_pin_map(
+    comp: ComponentItem,
+    sheet: ConstraintSheet,
+    gnd_names: set[str] | None,
+    role: str,
+    *,
+    expected: dict[str, str | None] | None = None,
+    distinct_from: str | None = None,
+) -> tuple[dict | None, str | None, str]:
+    """Select the package variant that documents ``role`` for this component.
+
+    Returns ``(pin_map, role_net, note)``.  A single-map sheet is used as-is.
+    With several variants, only those whose pinout does not contradict the
+    board (power_ground pins on GND, all other pins off GND), whose expected
+    nets agree, and whose role net differs from ``distinct_from`` are ranked
+    first.  Tied variants that disagree on the role net are ambiguous: return
+    None with an explicit note instead of silently taking the first map.
+    """
+    if not sheet.pin_maps:
+        return None, None, "数据手册未提供引脚映射。"
+    if len(sheet.pin_maps) == 1:
+        pin_map = sheet.pin_maps[0]
+        return pin_map, _pin_net(comp, pin_map, role), ""
+
+    declaring: list[tuple[dict, str, bool, int]] = []
+    for pin_map in sheet.pin_maps:
+        role_net = _pin_net(comp, pin_map, role)
+        if role_net is None:
+            continue
+        consistent = True
+        for exp_role, exp_net in (expected or {}).items():
+            got = _pin_net(comp, pin_map, exp_role)
+            if exp_net and got is not None and got != exp_net:
+                consistent = False
+        if distinct_from:
+            other = _pin_net(comp, pin_map, distinct_from)
+            consistent = consistent and (other is None or other != role_net)
+        violations = _pinout_violations(comp, pin_map, gnd_names)
+        declaring.append((pin_map, role_net, consistent, violations))
+    if not declaring:
+        return None, None, f"数据手册的封装变体均未声明可识别的 {role} 引脚，无法判定。"
+    best_key = min((not consistent, violations) for _, _, consistent, violations in declaring)
+    pool = [item for item in declaring if (not item[2], item[3]) == best_key]
+    nets = sorted({item[1] for item in pool})
+    if len(nets) == 1:
+        return pool[0][0], pool[0][1], ""
+    return None, None, f"封装变体对 {role} 引脚的网络定义不一致（{nets}），无法唯一确定封装变体，未做判定。"
+
+
 def _caps_on_net(pcb: PcbModel, net: str) -> list[ComponentItem]:
     out: list[ComponentItem] = []
     for comp in pcb.components.values():
@@ -949,5 +1014,4 @@ def resolve_sheet_for_component(
     if ctx is None:
         return sheet, []
     return ctx.resolve_sheet(sheet, designator)
-
 
