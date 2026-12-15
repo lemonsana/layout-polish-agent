@@ -249,7 +249,7 @@ def _open_standalone_browser_window(
         if profile is not None:
             cmd.append(f"--user-data-dir={profile}")
         # Never log the full URL: in dev mode it carries the session token.
-        diag(f"fallback: 启动独立浏览器 {exe} --app={url.split('?')[0]}")
+        diag(f"fallback: 启动独立浏览器 {exe} --app={url.split('?')[0].split('#')[0]}")
         try:
             proc = subprocess.Popen(cmd)
         except OSError:
@@ -307,11 +307,16 @@ def _build_studio_url(
 ) -> str:
     backend_url = f"http://{host}:{port}"
     if dev_url:
-        params: dict[str, str] = {"backend": backend_url, "token": token}
+        params: dict[str, str] = {"backend": backend_url}
         if project:
             params["project"] = project
         sep = "&" if "?" in dev_url else "?"
-        return f"{dev_url}{sep}{urlencode(params)}"
+        # Keep the session token out of the query string (and therefore out
+        # of server logs and Referer headers).  The dev client reads it from
+        # the URL fragment, which is never sent to a server.
+        fragment = urlencode({"token": token})
+        base = dev_url.split("#", 1)[0]
+        return f"{base}{sep}{urlencode(params)}#{fragment}"
     if project:
         return f"{backend_url}/studio?{urlencode({'project': project})}"
     return f"{backend_url}/studio"
@@ -416,7 +421,11 @@ def _open_studio_window(
     (``"pywebview"`` or ``"browser"``). The caller owns the server /
     bridge lifecycle; this helper never shuts anything down."""
     # Never log the full URL: in dev mode it carries the session token.
-    diag(f"open_studio_window: use_browser={use_browser} auto_open={auto_open} url={url.split('?')[0]}")
+    diag(
+        "open_studio_window: "
+        f"use_browser={use_browser} auto_open={auto_open} "
+        f"url={url.split('?')[0].split('#')[0]}"
+    )
     mode = "browser"
     launched_pywebview = False
     if not use_browser:

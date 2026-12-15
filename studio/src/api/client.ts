@@ -53,8 +53,9 @@ class StudioApiClient {
 
   constructor() {
     const params = new URLSearchParams(window.location.search);
+    const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
     const paramBackend = params.get("backend");
-    const paramToken = params.get("token");
+    const paramToken = fragment.get("token") || params.get("token");
     if (paramBackend) {
       this.baseUrl = paramBackend.replace(/\/+$/, "");
     }

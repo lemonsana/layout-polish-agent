@@ -197,7 +197,13 @@ class Epcb2Writer:
         self._added_count = 0
         self._deleted_count = 0
         self._mutated_types: set[str] = set()
-        self._parse(self._original_bytes.decode("utf-8", errors="replace"))
+        try:
+            original_text = self._original_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f".epcb2 不是有效的 UTF-8 文件，拒绝解析/写回: {self.pcb_path}（字节偏移 {exc.start}）"
+            ) from exc
+        self._parse(original_text)
 
     def _parse(self, raw_text: str) -> None:
         blocks: list[_RawDocBlock] = []

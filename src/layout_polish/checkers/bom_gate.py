@@ -243,7 +243,7 @@ def _gate_bom_consistency(
         sorted(set(tape_bom.get("missing_in_bom", [])) & dnp_des)
         + sorted(set(tape_bom.get("extra_in_bom", [])) & dnp_des)
     )
-    if not missing and not extra and not dups and not qty:
+    if not missing and not extra and not dups and not qty and exempted:
         out = dict(tape_bom)
         out.update(
             status=STATUS_PASS,
@@ -254,6 +254,10 @@ def _gate_bom_consistency(
         )
         out.pop("reason", None)
         return out
+    if not missing and not extra and not dups and not qty:
+        # FAIL with no attributed designator/quantity difference cannot be
+        # explained away by DNP exemptions: keep the original failure.
+        return dict(tape_bom)
     out = dict(tape_bom)
     out.update(
         missing_in_bom=missing,
@@ -538,9 +542,10 @@ def _check_bom_footprint(
     return {"status": STATUS_PASS, "compared": compared, "mismatches": []}
 
 
-def _lcsc_warnings(rows: list[_BomRow], cols: dict[str, str | None]) -> list[str]:
+def _lcsc_warnings(rows: list[_BomRow], cols: dict[str, str | None] | None) -> list[str]:
     """Informational only: same MPN carrying several LCSC numbers."""
-    if cols["lcsc"] is None or cols["mpn"] is None:
+    cols = cols or {}
+    if cols.get("lcsc") is None or cols.get("mpn") is None:
         return []
     by_mpn: dict[str, set[str]] = {}
     for row in rows:

@@ -102,7 +102,6 @@
       theme: "dark",
       model: "rules",
       neverAutoSwitchCloud: true,
-      yolo: false,
       project: null,
       params: { ...DEFAULT_PARAMS },
       tabs: [{ id: 1, title: "对话 1", messages: [] }],
@@ -186,9 +185,6 @@
     modelLabel: $("model-label"),
     paramsLabel: $("params-label"),
     btnFolder: $("btn-folder"),
-    toggleYolo: $("toggle-yolo"),
-    yoloWrap: $("yolo-wrap"),
-    yoloLabel: $("yolo-label"),
     btnSend: $("btn-send"),
     btnPushStudio: $("btn-push-studio"),
     toasts: $("toasts"),
@@ -2625,7 +2621,7 @@
       const ops = item && item.canvas_ops ? item.canvas_ops : item;
       return acc + Number((ops && ops.total_ops) || 0);
     }, 0);
-    if (!state.yolo && typeof window.confirm === "function") {
+    if (typeof window.confirm === "function") {
       const summary = "Studio 请求按序分批应用到当前画布：" + (req.command || "selective-fix") +
         "，共 " + batches.length + " 批 / " + totalOpsSum + " 项操作，遇错即止。确认执行？";
       if (!window.confirm(summary)) {
@@ -2830,9 +2826,9 @@
             });
             continue;
           }
-          // P0-6: mailbox apply needs local human confirmation (unless
-          // YOLO standing authorization); token alone never writes canvas.
-          if (!state.yolo && typeof window.confirm === "function") {
+          // P0-6: mailbox apply always needs local human confirmation;
+          // a token alone never writes the canvas.
+          if (typeof window.confirm === "function") {
             const ops = req.canvas_ops;
             const summary = "Studio 请求应用到当前画布：" + (req.command || ops.command || "apply") +
               "，共 " + (ops.total_ops || 0) + " 项操作，ops hash " +
@@ -3618,13 +3614,6 @@
 
     const m = modelsCache.find((x) => x.id === state.model);
     dom.modelLabel.textContent = m ? m.label : state.model;
-    dom.toggleYolo.checked = Boolean(state.yolo);
-    if (dom.yoloLabel) dom.yoloLabel.textContent = live ? "直接应用画布" : "直接写回";
-    if (dom.yoloWrap) {
-      dom.yoloWrap.title = live
-        ? "关闭：先预览再确认应用到当前画布；开启：直接实时应用到画布（支持 Ctrl+Z 一键撤销）"
-        : "关闭：写回前先预览并确认；开启：直接安全写回（仍会自动备份与格式校验）";
-    }
 
     if (dom.btnPushStudio) {
       dom.btnPushStudio.classList.toggle("hidden", !live);
@@ -3868,7 +3857,7 @@
     if (!targetBoard || !targetBoard.canvas_ops || !targetBoard.canvas_ops.total_ops) {
       throw new Error("当前结果中没有可应用到画布的变更指令");
     }
-    // LC-14: give yolo/auto-apply paths a cancellation controller too.
+    // LC-14: give live apply a cancellation controller too.
     if (!liveApplyAbortController && typeof AbortController !== "undefined") {
       liveApplyAbortController = new AbortController();
     }
@@ -4149,7 +4138,6 @@
         message: trimmed,
         project: projectArg,
         model: state.model,
-        yolo: Boolean(state.yolo),
       });
       syncResolvedProject(res.project);
       Object.assign(placeholder, {
@@ -4168,10 +4156,6 @@
         elapsed_ms: res.elapsed_ms,
         notices: res.notices || [],
       });
-      if (res.live_mode && res.pending_live_apply && state.yolo) {
-        await applyLiveOpsToMessage(placeholder, firstBoardWithCanvasOps(res.result), {});
-        toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
-      }
     } catch (err) {
       Object.assign(placeholder, { pending: false, error: err.message || String(err) });
     } finally {
@@ -4186,12 +4170,14 @@
     if (busy) return;
     closePopover();
     const tab = activeTab();
-    const dryRun = forceDryRun === true ? true : !state.yolo;
+    // Every explicit command now previews first; the human confirms the
+    // preview through the execution-token flow before anything is written.
+    const dryRun = true;
     const title = commandTitle(cmd);
     const needsProj = !["doctor", "projects", "help", "eval-models"].includes(cmd);
     const writes = ["silkscreen", "pin-labels", "chamfer"].includes(cmd);
     const usingLive = needsProj && isLiveProject(state.project);
-    const actionPrefix = forceDryRun === true && writes ? "预览" : "执行";
+    const actionPrefix = writes ? "预览" : "执行";
     const projDisplay = usingLive
       ? ("当前画布" + (state.project.activePcbName ? " · " + state.project.activePcbName : ""))
       : (state.project ? state.project.name : "");
@@ -4219,7 +4205,6 @@
         renderMessages();
       }
       const mergedOpts = Object.assign({}, paramsForCommand(cmd), customOptions || {});
-      if (!dryRun && state.yolo) mergedOpts.yolo_authorized = true;
       const res = await apiRequestWithEgress("/api/run", {
         command: cmd,
         project: projectArg,
@@ -4244,10 +4229,6 @@
         elapsed_ms: res.elapsed_ms,
         notices: res.notices || [],
       });
-      if (res.live_mode && res.pending_live_apply && forceDryRun !== true && state.yolo) {
-        await applyLiveOpsToMessage(placeholder, firstBoardWithCanvasOps(res.result), {});
-        toast("已实时应用到当前画布（支持 Ctrl+Z 撤销）", "ok");
-      }
     } catch (err) {
       Object.assign(placeholder, { pending: false, error: err.message || String(err) });
     } finally {
@@ -5059,18 +5040,6 @@
       pushCurrentCanvasToStudio();
     });
   }
-
-  dom.toggleYolo.addEventListener("change", () => {
-    state.yolo = dom.toggleYolo.checked;
-    saveState();
-    const live = isLiveProject(state.project);
-    toast(
-      live
-        ? (state.yolo ? "已开启直接应用画布（支持 Ctrl+Z 撤销）" : "已关闭直接应用，修改画布前先预览确认")
-        : (state.yolo ? "已开启直接写回（仍自动备份 + 格式校验）" : "已关闭直接写回，写回前先预览确认"),
-      state.yolo ? "warn" : ""
-    );
-  });
 
   $("btn-new-tab").addEventListener("click", () => {
     const id = state.nextTabId++;

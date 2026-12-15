@@ -161,6 +161,8 @@ def consume_token_nonce(
         json.dump(record, fh, ensure_ascii=False)
         fh.flush()
         os.fsync(fh.fileno())
+    from layout_polish.execution_token import mark_operation_consumed
+    mark_operation_consumed(nonce, consumed_at=cur)
     return True, ""
 
 
@@ -311,6 +313,7 @@ def reconcile_disk_state(
     if not confirmer:
         return _fail("RECONCILE_REJECTED", "对账需要非空确认人（confirmed_by）")
 
+    reconcile_started_at = time.time()
     lease_key = "|".join(sorted(str(p) for p in pcb_paths))
     if inspect_lease(lease_key)["lease_state"] == "ACTIVE":
         return _fail("WRITE_LEASE_BUSY", "写租约仍在有效期内（另一进程可能正在写入），禁止对账清理",
@@ -377,7 +380,8 @@ def reconcile_disk_state(
         _revert_restored()
         return _fail("AUDIT_LOG_UNAVAILABLE", f"审计日志不可写，拒绝清理过期租约：{exc}")
 
-    cleared = clear_reconciled_lease_and_claims(lease_key)
+    cleared = clear_reconciled_lease_and_claims(
+        lease_key, started_at=reconcile_started_at)
     snap = build_project_state_snapshot(
         pcb_paths=pcb_paths, board_title=board_title, entrypoint=entrypoint, baseline_fingerprint=after_fp,
         last_snapshot_path=str(safety_path or backup_used) if (safety_path or backup_used) else None,

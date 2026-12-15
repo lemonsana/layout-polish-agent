@@ -1,17 +1,20 @@
 """Persistent append-only modification audit log (P1-7).
 
 One JSONL file per project fingerprint under the per-user data directory.
-Events form a SHA-256 hash chain (``prev_hash`` -> ``event_hash``) so later
-tampering or truncation is detectable. The log records authorization,
-execution, verification, rollback and reconcile facts -- never execution
-tokens, secrets, cloud payloads or full project content.
+Events form an HMAC-authenticated hash chain (``prev_hash`` -> ``event_hash``)
+and every shard has a tail anchor recording the event count and last hash,
+so later tampering, truncation or read errors are detected. The log records
+authorization, execution, verification, rollback and reconcile facts -- never
+execution tokens, secrets, cloud payloads or full project content.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -20,7 +23,7 @@ from typing import Any, Iterable
 
 from layout_polish.execution_token import canonical_hash
 
-AUDIT_LOG_VERSION = 1
+AUDIT_LOG_VERSION = 2
 RETENTION_DAYS = 180
 _ENV_DIR = "LAYOUT_POLISH_AUDIT_DIR"
 _SENSITIVE_KEYS = {
@@ -50,7 +53,7 @@ def default_audit_dir() -> Path:
 
 def _sanitize(value: Any, key: str = "") -> Any:
     lk = key.lower()
-    if lk in _SENSITIVE_KEYS or lk.endswith("_token") and lk != "token_hash":
+    if lk in _SENSITIVE_KEYS or (lk.endswith("_token") and lk != "token_hash"):
         return "<redacted>"
     if lk in _CONTENT_KEYS:
         return {"content_hash": canonical_hash(value), "omitted": True}
@@ -87,21 +90,29 @@ class _FileLock:
         self.path = path
         self.timeout = timeout
         self.fd: int | None = None
+        self.owner = f"{os.getpid()}:{time.time_ns()}:{uuid.uuid4().hex}"
 
     def __enter__(self) -> "_FileLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.time() + self.timeout
         while True:
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(self.fd, f"{os.getpid()} {time.time()}\n".encode())
+                os.write(self.fd, f"{self.owner}\n".encode())
+                os.fsync(self.fd)
                 return self
             except FileExistsError:
-                # A crashed holder must not wedge the audit log forever:
-                # locks older than the wait budget are stale by definition
-                # here because appends are sub-second.
+                # A crashed holder must not wedge the audit log forever, but
+                # a live holder must never lose its lock to a waiter.
                 try:
                     if time.time() - self.path.stat().st_mtime > 30:
-                        self.path.unlink()
+                        stale = self.path.with_name(
+                            f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.stale")
+                        os.replace(self.path, stale)
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         continue
                 except OSError:
                     pass
@@ -113,12 +124,19 @@ class _FileLock:
 
     def __exit__(self, *exc: Any) -> None:
         if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            try:
+                os.close(self.fd)
+            finally:
+                self.fd = None
         try:
-            self.path.unlink()
+            raw = self.path.read_text(encoding="utf-8")
         except OSError:
-            pass
+            return
+        if raw.strip() == self.owner:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
 
 
 class AuditLog:
@@ -128,6 +146,89 @@ class AuditLog:
                  *, retention_days: int = RETENTION_DAYS) -> None:
         self.base_dir = Path(base_dir).expanduser() if base_dir is not None else default_audit_dir()
         self.retention_days = int(retention_days)
+        self._key_cache: bytes | None = None
+
+    # -- key / anchors ---------------------------------------------------
+    def _key_path(self) -> Path:
+        return self.base_dir / ".audit_hmac.key"
+
+    def _hmac_key(self, *, create: bool) -> bytes:
+        if self._key_cache is not None:
+            return self._key_cache
+        path = self._key_path()
+        if create:
+            try:
+                self.base_dir.mkdir(parents=True, exist_ok=True)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise AuditLogError(f"审计日志目录不可写：{self.base_dir}（{exc}）") from exc
+            else:
+                key = secrets.token_bytes(32)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(key)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except OSError as exc:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise AuditLogError(f"审计密钥不可写：{path}（{exc}）") from exc
+                self._key_cache = key
+                return key
+        try:
+            key = path.read_bytes()
+        except OSError as exc:
+            if create:
+                raise AuditLogError(f"审计密钥不可读：{path}（{exc}）") from exc
+            raise AuditLogError("audit_key_missing") from exc
+        if len(key) < 32:
+            raise AuditLogError("审计密钥损坏")
+        self._key_cache = key
+        return key
+
+    def _anchor_dir(self) -> Path:
+        return self.base_dir / ".anchors"
+
+    def _anchor_path(self, project_fingerprint: str) -> Path:
+        digest = hashlib.sha256(str(project_fingerprint).encode("utf-8")).hexdigest()
+        return self._anchor_dir() / f"{digest}.json"
+
+    def _read_anchor(self, project_fingerprint: str) -> tuple[dict[str, Any] | None, str]:
+        path = self._anchor_path(project_fingerprint)
+        if not path.exists():
+            return None, ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, "anchor_corrupt"
+        if not isinstance(data, dict):
+            return None, "anchor_corrupt"
+        return data, ""
+
+    def _write_anchor(self, project_fingerprint: str, *, count: int,
+                      last_hash: str) -> None:
+        directory = self._anchor_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = self._anchor_path(project_fingerprint)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"event_count": int(count), "last_hash": str(last_hash),
+                           "updated_at": time.time()}, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise AuditLogError(f"审计锚点不可写：{path}（{exc}）") from exc
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- paths -----------------------------------------------------------
     def path_for(self, project_fingerprint: str) -> Path:
@@ -151,6 +252,7 @@ class AuditLog:
             self.base_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise AuditLogError(f"审计日志目录不可写：{self.base_dir}（{exc}）") from exc
+        self._hmac_key(create=True)
         if stream:
             safe_stream = re.sub(r"[^A-Za-z0-9_.-]+", "_", stream)[:128]
             stream_lock_path = self.base_dir / f".stream_{safe_stream}.lock"
@@ -159,16 +261,20 @@ class AuditLog:
                     prev_seq, prev_stream_hash = self._last_stream_state(stream)
                     record["stream_seq"] = prev_seq + 1
                     record["prev_stream_event_hash"] = prev_stream_hash
-                    return self._append_to_shard(path, record)
-        return self._append_to_shard(path, record)
+                    return self._append_to_shard(path, fp, record)
+        return self._append_to_shard(path, fp, record)
 
-    def _append_to_shard(self, path: Path, record: dict[str, Any]) -> dict[str, Any]:
+    def _append_to_shard(self, path: Path, fp: str,
+                         record: dict[str, Any]) -> dict[str, Any]:
         with _lock_for(path):
             with _FileLock(path.with_suffix(".jsonl.lock")):
-                prev_hash = self._last_hash(path)
+                _exists, events, error = self._read_checked(path)
+                if error:
+                    raise AuditLogError(f"审计日志损坏/不可读，拒绝追加：{path}（{error}）")
+                prev_hash = str(events[-1].get("event_hash") or "") if events else ""
                 record["prev_hash"] = prev_hash
-                record["event_hash"] = canonical_hash(
-                    {k: v for k, v in record.items() if k != "event_hash"})
+                body = {k: v for k, v in record.items() if k != "event_hash"}
+                record["event_hash"] = self._sign(body)
                 line = json.dumps(record, ensure_ascii=False, sort_keys=True,
                                   separators=(",", ":")) + "\n"
                 try:
@@ -178,7 +284,13 @@ class AuditLog:
                         os.fsync(fh.fileno())
                 except OSError as exc:
                     raise AuditLogError(f"审计日志写入失败：{path}（{exc}）") from exc
+                self._write_anchor(fp, count=len(events) + 1,
+                                   last_hash=record["event_hash"])
         return record
+
+    def _sign(self, body: dict[str, Any]) -> str:
+        raw = canonical_hash(body).encode("utf-8")
+        return hmac.new(self._hmac_key(create=True), raw, hashlib.sha256).hexdigest()
 
     def _iter_log_files(self) -> list[Path]:
         try:
@@ -188,29 +300,43 @@ class AuditLog:
 
     @staticmethod
     def _read_path(path: Path) -> list[dict[str, Any]]:
+        _exists, events, _error = AuditLog._read_checked(path)
+        return events
+
+    @staticmethod
+    def _read_checked(path: Path) -> tuple[bool, list[dict[str, Any]], str]:
         events: list[dict[str, Any]] = []
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            exists = path.exists()
         except OSError:
-            return events
-        for line in lines:
+            return False, events, "stat_error"
+        if not exists:
+            return False, events, ""
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return True, events, "read_error"
+        for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 item = json.loads(line)
             except ValueError:
-                events.append({"corrupt_line": True})
-                continue
-            if isinstance(item, dict):
-                events.append(item)
-        return events
+                return True, events, "corrupt_line"
+            if not isinstance(item, dict):
+                return True, events, "corrupt_line"
+            events.append(item)
+        return True, events, ""
 
     def _last_stream_state(self, project_stream: str) -> tuple[int, str]:
         best_key: tuple[int, float] = (0, -1.0)
         best_hash = ""
         for p in self._iter_log_files():
-            for ev in self._read_path(p):
+            _exists, events, error = self._read_checked(p)
+            if error:
+                raise AuditLogError(f"审计日志不可读，拒绝追加：{p}（{error}）")
+            for ev in events:
                 if ev.get("project_stream") != project_stream:
                     continue
                 seq = int(ev.get("stream_seq") or 0)
@@ -220,35 +346,55 @@ class AuditLog:
                     best_hash = str(ev.get("event_hash") or "")
         return best_key[0], best_hash
 
-    @staticmethod
-    def _last_hash(path: Path) -> str:
-        try:
-            with path.open("rb") as fh:
-                fh.seek(0, os.SEEK_END)
-                size = fh.tell()
-                if size == 0:
-                    return ""
-                fh.seek(max(0, size - 65536))
-                tail = fh.read().decode("utf-8", errors="replace")
-            for line in reversed(tail.strip().splitlines()):
-                try:
-                    return str(json.loads(line).get("event_hash") or "")
-                except ValueError:
-                    continue
-        except OSError:
-            return ""
-        return ""
-
     # -- reading ---------------------------------------------------------
     def read_events(self, project_fingerprint: str) -> list[dict[str, Any]]:
         return self._read_path(self.path_for(project_fingerprint))
 
     def verify_chain(self, project_fingerprint: str) -> dict[str, Any]:
-        """Recompute the hash chain; report the first broken link."""
-        return self._verify_events(self.read_events(project_fingerprint))
+        """Recompute the authenticated chain + tail anchor for one shard."""
+        path = self.path_for(project_fingerprint)
+        exists, events, error = self._read_checked(path)
+        if error:
+            return {"ok": False, "events": len(events), "broken_at": 0,
+                    "reason": error}
+        anchor, anchor_error = self._read_anchor(project_fingerprint)
+        if anchor_error:
+            return {"ok": False, "events": len(events), "broken_at": None,
+                    "reason": anchor_error}
+        if not exists:
+            if anchor and int(anchor.get("event_count") or 0) > 0:
+                return {"ok": False, "events": 0, "broken_at": None,
+                        "reason": "missing_log_file"}
+            return {"ok": True, "events": 0, "broken_at": None, "reason": ""}
+        if events and anchor is None:
+            return {"ok": False, "events": len(events), "broken_at": None,
+                    "reason": "anchor_missing"}
+        verdict = self._verify_events(events)
+        if not verdict["ok"]:
+            return verdict
+        if anchor is not None:
+            last_hash = str(events[-1].get("event_hash") or "") if events else ""
+            if (int(anchor.get("event_count") or 0) != len(events)
+                    or str(anchor.get("last_hash") or "") != last_hash):
+                return {"ok": False, "events": len(events), "broken_at": None,
+                        "reason": "tail_anchor_mismatch"}
+        return {"ok": True, "events": len(events), "broken_at": None, "reason": ""}
 
-    @staticmethod
-    def _verify_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    def _verify_digest(self, event: dict[str, Any]) -> tuple[bool, str]:
+        expect = str(event.get("event_hash") or "")
+        body = {k: v for k, v in event.items() if k != "event_hash"}
+        version = int(event.get("audit_version") or 1)
+        if version >= AUDIT_LOG_VERSION:
+            try:
+                sig = self._sign(body)
+            except AuditLogError as exc:
+                return False, str(exc)
+            return hmac.compare_digest(sig, expect), "event_hash_mismatch"
+        if canonical_hash(body) != expect:
+            return False, "event_hash_mismatch"
+        return True, ""
+
+    def _verify_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
         prev = ""
         for idx, event in enumerate(events):
             if event.get("corrupt_line"):
@@ -257,11 +403,10 @@ class AuditLog:
             if str(event.get("prev_hash") or "") != prev:
                 return {"ok": False, "events": len(events), "broken_at": idx,
                         "reason": "prev_hash_mismatch"}
-            expect = canonical_hash(
-                {k: v for k, v in event.items() if k != "event_hash"})
-            if expect != event.get("event_hash"):
+            ok, reason = self._verify_digest(event)
+            if not ok:
                 return {"ok": False, "events": len(events), "broken_at": idx,
-                        "reason": "event_hash_mismatch"}
+                        "reason": reason}
             prev = str(event.get("event_hash") or "")
         return {"ok": True, "events": len(events), "broken_at": None, "reason": ""}
 
@@ -341,16 +486,15 @@ class AuditLog:
                     "broken_at": idx,
                     "reason": "stream_prev_hash_mismatch",
                 }
-            expect = canonical_hash(
-                {k: v for k, v in event.items() if k != "event_hash"})
-            if expect != event.get("event_hash"):
+            ok, reason = self._verify_digest(event)
+            if not ok:
                 return {
                     "ok": False,
                     "project_stream": project_stream,
                     "events": len(events),
                     "shards": len(shards),
                     "broken_at": idx,
-                    "reason": "event_hash_mismatch",
+                    "reason": reason,
                 }
             prev_stream_hash = str(event.get("event_hash") or "")
         return {

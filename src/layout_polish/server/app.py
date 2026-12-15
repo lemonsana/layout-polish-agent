@@ -124,8 +124,21 @@ from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_d
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
-EDA_ORIGIN_SUFFIXES = ("lceda.cn", "easyeda.com", "jlceda.cn", "jlc.com")
-LOCAL_ORIGIN_SCHEMES = ("app", "eda", "lceda")
+# Exact trusted origins only: never trust arbitrary subdomains of an EDA vendor
+# or arbitrary custom schemes.  Third-party origins must be passed explicitly
+# through --allow-origin.
+TRUSTED_EDA_ORIGINS = frozenset(
+    {
+        "https://pro.lceda.cn",
+        "https://lceda.cn",
+        "https://www.lceda.cn",
+        "https://easyeda.com",
+        "https://www.easyeda.com",
+        "https://pro.easyeda.com",
+        "app://lceda",
+        "eda://pro",
+    }
+)
 CLIENT_HEADER = "X-LayoutPolish-Client"
 ALLOWED_HANDSHAKE_CLIENTS = frozenset(
     {"jlceda-eext", "layout-polish-ui", "layout-polish-cli", "layout-polish-studio"}
@@ -1316,12 +1329,14 @@ class BridgeBackend:
             )
         bin_ = self.lceda_bin
         opts = dict(kwargs)
-        _yolo = bool(opts.pop("yolo_authorized", False))
+        # Security (P0-1): the legacy yolo fast-path is removed; every write
+        # must come from a preview-confirmed execution token.
+        opts.pop("yolo_authorized", None)
         if command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix"):
             opts.setdefault("audit_log", self.audit_log)
             opts.setdefault("audit_entrypoint", "bridge")
             opts.setdefault("audit_authorization", {
-                "mode": "standing_yolo" if _yolo else "execution_token",
+                "mode": "execution_token",
                 "entrypoint": "bridge",
             })
         extra_notices = notices if notices is not None else []
@@ -1453,8 +1468,7 @@ class BridgeBackend:
         # Live Canvas mode NEVER mutates temporary snapshot files on disk; edits apply in JLCEDA Pro via `canvas_ops`.
         effective_disk_dry = True if live_snap is not None else dry_run
         if (not effective_disk_dry and live_snap is None
-                and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix")
-                and not _yolo):
+                and command in ("silkscreen", "pin-labels", "chamfer", "gnd-vias", "selective-fix")):
             opts["require_execution_token"] = True
 
         if command == "findings":
@@ -1896,8 +1910,9 @@ class BridgeBackend:
         if not message:
             raise ValueError("消息为空")
         model_id = str(payload.get("model") or RULES_MODEL_ID)
-        dry_run = not bool(payload.get("yolo", False))
-        _yolo_chat = bool(payload.get("yolo", False))
+        # Yolo is removed: chat is always a preview; writes require the
+        # preview-confirmed execution token path.
+        dry_run = True
         notices: list[str] = []
         confirm_ids = self._egress_ids(payload.get("egress_confirmation_ids"))
 
@@ -2000,8 +2015,6 @@ class BridgeBackend:
             return {"ok": True, "reply": reply, "command": None, "intent": intent.to_dict(), "notices": notices}
         pcb_idx_raw = payload.get("pcb_index")
         pcb_idx = int(pcb_idx_raw) if pcb_idx_raw is not None else None
-        if _yolo_chat and not dry_run:
-            intent.options["yolo_authorized"] = True
         return self._respond(
             intent,
             payload.get("project"),
@@ -2536,12 +2549,8 @@ class BridgeBackend:
                     "command": command, "project": resolved}
         from layout_polish.execution_token import ops_hash as _ops_hash
         from layout_polish.execution_token import token_nonce as _nonce
+        from layout_polish.execution_token import token_binding as _token_binding
         from layout_polish.execution_token import verify_token as _verify_token
-        ok_sig, sig_code = _verify_token(str(token), {})
-        if not ok_sig:
-            return {"ok": False, "error_code": sig_code,
-                    "error": f"未改盘：执行令牌校验失败（{sig_code}），请重新预演。",
-                    "command": command, "project": resolved}
         if _nonce(str(token)) in self._used_token_nonces or is_token_nonce_consumed(str(token)):
             snap_env = self.state_snapshot({"project": resolved, "pcb_index": pcb_index}).get("state_snapshot")
             return {"ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
@@ -2566,7 +2575,14 @@ class BridgeBackend:
             return {**preview_res, "project": resolved, "result": preview_res}
         if command == "silkscreen" and "only_designators" in raw_opts:
             silk_scope_preview(preview_res, raw_opts["only_designators"])
-        ok_tok, code_tok = _verify_token(str(token), {"kind": command, "ops_hash": _ops_hash(preview_res)})
+        preview_token = preview_res.get("execution_token") if isinstance(preview_res, dict) else None
+        rebuilt_binding = _token_binding(preview_token)
+        if rebuilt_binding is None:
+            return {"ok": False, "error_code": "AUTHORIZATION_STALE",
+                    "error": "未改盘：无法重建当前预演的授权绑定，请重新预演确认。",
+                    "command": command, "project": resolved}
+        ok_tok, code_tok = _verify_token(
+            str(token), {**rebuilt_binding, "ops_hash": _ops_hash(preview_res)})
         if not ok_tok:
             return {"ok": False, "error_code": code_tok,
                     "error": f"未改盘：批准的预演与当前重算不一致（{code_tok}），请重新预演。",
@@ -3217,7 +3233,65 @@ def _find_endpoint(model_id: str) -> ModelEndpoint | None:
     return resolve_endpoint(model_id)
 
 
-def origin_allowed(origin: str | None, extra: list[str]) -> bool:
+def _is_loopback_host(host: str) -> bool:
+    return (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1", "[::1]")
+
+
+def _normalize_origin(origin: str) -> tuple[str, str | None, int | None] | None:
+    """Return (canonical_origin, hostname, effective_port) or None when malformed."""
+    raw = origin.strip()
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if scheme in ("http", "https"):
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        default = 443 if scheme == "https" else 80
+        effective = port if port is not None else default
+        netloc = f"[{host}]" if ":" in host else host
+        if port is not None and port != default:
+            netloc += f":{port}"
+        return f"{scheme}://{netloc}", host, effective
+    if scheme in ("app", "eda", "lceda"):
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return None
+        return f"{scheme}://{host}", host, None
+    return None
+
+
+def _normalize_allow_origins(extra: list[str]) -> frozenset[str]:
+    normalized: set[str] = set()
+    for item in extra:
+        clean = str(item or "").strip()
+        if not clean:
+            continue
+        if clean == "*":
+            raise ValueError("allow_origins 不接受通配符 '*'，请显式列出允许的 Origin")
+        parsed = _normalize_origin(clean)
+        if parsed is None:
+            raise ValueError(f"非法 Origin：{clean!r}（需为 scheme://host[:port]）")
+        normalized.add(parsed[0])
+    return frozenset(normalized)
+
+
+def origin_allowed(origin: str | None, extra: list[str], *, port: int | None = None) -> bool:
+    """Origin policy: trusted exact origins, exact same-port loopback, or explicit extras.
+
+    ``None``/empty means the request carried no Origin header (same-origin GET,
+    CLI, or the native JLCEDA bridge).  The token handshake applies its own
+    stricter Origin rule and refuses browser requests that lack one.
+    """
     if origin is None:
         return True
     clean = origin.strip()
@@ -3225,16 +3299,22 @@ def origin_allowed(origin: str | None, extra: list[str]) -> bool:
         return True
     if clean.lower() == "null":
         return False
-    if "*" in extra or clean in extra:
-        return True
-    parsed = urlparse(clean)
-    scheme = parsed.scheme.lower()
-    if scheme in LOCAL_ORIGIN_SCHEMES:
-        return True
-    if scheme not in ("http", "https"):
+    parsed = _normalize_origin(clean)
+    if parsed is None:
         return False
-    host = (parsed.hostname or "").lower()
-    return host in LOCAL_HOSTS or any(host == s or host.endswith("." + s) for s in EDA_ORIGIN_SUFFIXES)
+    canonical, host, effective_port = parsed
+    for item in extra:
+        item_clean = str(item or "").strip()
+        if not item_clean or item_clean == "*":
+            continue
+        item_parsed = _normalize_origin(item_clean)
+        if item_parsed is not None and item_parsed[0] == canonical:
+            return True
+    if canonical in TRUSTED_EDA_ORIGINS:
+        return True
+    if host in ("127.0.0.1", "localhost", "::1") and port is not None and effective_port == port:
+        return True
+    return False
 
 
 class _BridgeRequestHandler(BaseHTTPRequestHandler):
@@ -3255,18 +3335,33 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             super().log_message(fmt, *safe_args)
 
     # ---- helpers ----
+    def _server_port(self) -> int:
+        try:
+            return int(self.server.server_address[1])
+        except Exception:
+            return 0
+
     def _host_ok(self) -> bool:
         raw = (self.headers.get("Host") or "").strip().lower()
-        if raw.startswith("["):
-            end = raw.find("]")
-            host = raw[: end + 1] if end != -1 else raw
-        else:
-            host = raw.rsplit(":", 1)[0]
+        if not raw:
+            return False
+        try:
+            parsed = urlparse("//" + raw)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.username is not None or parsed.password is not None or not host:
+            return False
+        actual_port = self._server_port()
+        effective_port = port if port is not None else 80
+        if actual_port and effective_port != actual_port:
+            return False
         return host in LOCAL_HOSTS or host == self._bound_host.lower()
 
     def _cors(self) -> None:
         origin = self.headers.get("Origin")
-        if origin and origin_allowed(origin, self._allow_origins):
+        if origin and origin_allowed(origin, self._allow_origins, port=self._server_port()):
             self.send_header("Access-Control-Allow-Origin", origin.strip())
             self.send_header("Vary", "Origin")
             self.send_header(
@@ -3293,7 +3388,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "非法 Host 头"})
             return False
         origin = self.headers.get("Origin")
-        if not origin_allowed(origin, self._allow_origins):
+        if not origin_allowed(origin, self._allow_origins, port=self._server_port()):
             if self.command == "POST":
                 self._drain_small_body()
             self.log_message("rejected origin %s (use --allow-origin to permit)", origin)
@@ -3327,10 +3422,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         html = target.read_text(encoding="utf-8")
-        inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(self._session_token)};</script>\n    "
-        anchor = '<script src="/static/renderers.js"></script>'
-        if anchor in html:
-            html = html.replace(anchor, inject + anchor, 1)
         body = html.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -3341,7 +3432,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle_handshake(self) -> None:
-        if not self._allow_handshake:
+        if not self._allow_handshake or not _is_loopback_host(self._bound_host):
             self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "桥接已禁用自动握手，请通过本地状态文件传递令牌"})
             return
         client_id = (self.headers.get(CLIENT_HEADER) or "").strip().lower()
@@ -3350,6 +3441,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "error": f"握手拒绝：缺少有效的 {CLIENT_HEADER} 客户端标识"},
             )
+            return
+        origin = self.headers.get("Origin")
+        if origin:
+            if not origin_allowed(origin, self._allow_origins, port=self._server_port()):
+                self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"握手拒绝：Origin 未授权：{origin}"})
+                return
+        elif client_id != "jlceda-eext":
+            # Browser fetches always carry Origin for POST.  Only the native
+            # JLCEDA extension bridge, which can issue a request without one,
+            # is allowed to handshake without it.  (A malicious local program
+            # can forge any header anyway and is outside the browser threat model.)
+            self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "握手拒绝：缺少 Origin"})
             return
         fetch_mode = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
         fetch_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
@@ -3408,11 +3511,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
         if target.name == "index.html":
             html = target.read_text(encoding="utf-8")
-            inject = f"<script>window.__LP_SESSION_TOKEN__ = {json.dumps(self._session_token)};</script>\n    "
-            if "</head>" in html:
-                html = html.replace("</head>", inject + "</head>", 1)
-            elif "<head>" in html:
-                html = html.replace("<head>", "<head>\n    " + inject, 1)
             body = html.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -3820,15 +3918,16 @@ def make_handler(
     allow_handshake: bool = True,
 ) -> type[BaseHTTPRequestHandler]:
     """Build a per-session request handler class bound to one backend and token."""
+    normalized_origins = _normalize_allow_origins(list(allow_origins))
     return type(
         "_BoundBridgeHandler",
         (_BridgeRequestHandler,),
         {
             "_backend": backend,
-            "_allow_origins": list(allow_origins),
+            "_allow_origins": list(normalized_origins),
             "_bound_host": bound_host,
             "_session_token": session_token,
-            "_allow_handshake": allow_handshake,
+            "_allow_handshake": bool(allow_handshake and _is_loopback_host(bound_host)),
         },
     )
 
@@ -3874,6 +3973,7 @@ def create_server(
     allow_handshake: bool = True,
 ) -> BridgeHTTPServer:
     backend = backend or BridgeBackend(lceda_bin=lceda_bin)
+    normalized_origins = _normalize_allow_origins(list(allow_origins or []))
     token = (
         (session_token or "").strip()
         or os.environ.get(TOKEN_ENV_VAR, "").strip()
@@ -3883,10 +3983,10 @@ def create_server(
         (host, port),
         make_handler(
             backend,
-            list(allow_origins or []),
+            list(normalized_origins),
             host,
             session_token=token,
-            allow_handshake=allow_handshake,
+            allow_handshake=bool(allow_handshake and _is_loopback_host(host)),
         ),
     )
     httpd.daemon_threads = True

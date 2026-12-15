@@ -982,8 +982,10 @@ def parse_kicad_pcb_text(text: str, *, source_name: str = "<text>") -> tuple[Pcb
             start = _xy_atoms(sx.first_child(node, "start"))
             end = _xy_atoms(sx.first_child(node, "end"))
             if layer == "Edge.Cuts" and start is not None and end is not None:
-                outline.append([["R", start[0] * MM_TO_MIL, start[1] * MM_TO_MIL,
-                      (end[0] - start[0]) * MM_TO_MIL, (end[1] - start[1]) * MM_TO_MIL, 0, 0]])
+                x0, x1 = sorted((start[0], end[0]))
+                y0, y1 = sorted((start[1], end[1]))
+                outline.append([["R", x0 * MM_TO_MIL, y1 * MM_TO_MIL,
+                      (x1 - x0) * MM_TO_MIL, (y1 - y0) * MM_TO_MIL, 0, 0]])
                 _bump(report.converted, "outline_rects")
             else:
                 _bump(report.skipped, "gr_rect_not_edge_cuts_or_bad_geometry")

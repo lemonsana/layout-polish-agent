@@ -146,13 +146,6 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
                 "error": "未改盘：执行令牌校验失败（AUTHORIZATION_TOKEN_MISSING）——请先预演确认。",
                 "board_count": 0, "boards": [],
             }
-        ok_sig, sig_code = verify_token(execution_token, {})
-        if not ok_sig:
-            return binding, {
-                "ok": False, "error_code": sig_code,
-                "error": f"未改盘：执行令牌校验失败（{sig_code}）——请重新预演确认。",
-                "board_count": 0, "boards": [],
-            }
         if is_token_nonce_consumed(execution_token):
             return binding, {
                 "ok": False, "error_code": "AUTHORIZATION_TOKEN_REPLAYED",
@@ -174,8 +167,9 @@ def _token_gate(command, pcbs, binding_opts, *, dry_run, execution_token,
 
 
 def _attach_execution_token(result, binding):
-    result["execution_token"] = issue_token({**binding, "ops_hash": ops_hash(result)})
-    result["ops_hash"] = ops_hash(result)
+    result_ops_hash = ops_hash(result)
+    result["execution_token"] = issue_token(binding, ops_hash=result_ops_hash)
+    result["ops_hash"] = result_ops_hash
     if isinstance(binding, dict) and binding.get("fingerprint"):
         result.setdefault("baseline_fingerprint", binding["fingerprint"])
     return result
@@ -395,21 +389,39 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
     statuses = [r.get("status") for s in summaries for r in s["results"]]
     txn_state = str((result.get("transaction") or {}).get("state") or "")
     has_unverified = any(s in ("APPLIED_UNVERIFIED", "APPLIED_UNVERIFIED_FORMAT") for s in statuses)
-    final_status = (
-        "STATE_UNKNOWN" if ("STATE_UNKNOWN" in statuses
-                            or result.get("transaction_status") == "STATE_UNKNOWN"
-                            or result.get("error_code") in ("STATE_UNKNOWN", "DRC_ROLLBACK_FAILED")
-                            or txn_state == "ROLLBACK_FAILED_STATE_UNKNOWN")
-        else "ROLLED_BACK" if (txn_state == "ROLLED_BACK"
-                               or result.get("error_code") == "PARTIAL_FAILURE_ROLLED_BACK"
-                               or bool((result.get("drc_gate") or {}).get("rolled_back")))
-        else "PARTIAL" if result.get("transaction_status") == "PARTIAL"
-        else "APPLIED_UNVERIFIED_FORMAT" if (result.get("ok", True) and not result.get("error_code") and has_unverified)
-        else "APPLIED_VERIFIED" if statuses and all(
-            s in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for s in statuses)
-        else "COMPLETED" if result.get("ok", True) and not result.get("error_code")
-        else "FAILED"
-    )
+    has_applied = any(str(s or "").startswith("APPLIED") for s in statuses)
+    has_changed = any(
+        s.get("changed") is True
+        or (s.get("sha256_before") and s.get("sha256_after")
+            and s.get("sha256_before") != s.get("sha256_after"))
+        for s in summaries
+    ) or bool((result.get("transaction") or {}).get("applied"))
+    ok_claim = bool(result.get("ok", True)) and not result.get("error_code")
+    if ("STATE_UNKNOWN" in statuses
+            or result.get("transaction_status") == "STATE_UNKNOWN"
+            or result.get("error_code") in ("STATE_UNKNOWN", "DRC_ROLLBACK_FAILED")
+            or txn_state == "ROLLBACK_FAILED_STATE_UNKNOWN"):
+        final_status = "STATE_UNKNOWN"
+    elif (txn_state == "ROLLED_BACK"
+          or result.get("error_code") == "PARTIAL_FAILURE_ROLLED_BACK"
+          or bool((result.get("drc_gate") or {}).get("rolled_back"))):
+        final_status = "ROLLED_BACK"
+    elif (result.get("transaction_status") == "PARTIAL"
+          or txn_state in ("PARTIAL_SUCCESS", "PARTIAL_SUCCESS_KEPT")):
+        final_status = "PARTIAL"
+    elif not ok_claim:
+        final_status = "FAILED"
+    elif has_unverified and has_changed:
+        final_status = "APPLIED_UNVERIFIED_FORMAT"
+    elif (statuses and has_applied and has_changed
+          and all(s in ("APPLIED_VERIFIED", "SKIPPED", "BLOCKED") for s in statuses)):
+        final_status = "APPLIED_VERIFIED"
+    elif statuses:
+        final_status = "FAILED"
+    elif has_changed:
+        final_status = "APPLIED_VERIFIED"
+    else:
+        final_status = "COMPLETED"
     unchanged = [s["pcb_title"] for s in summaries
                  if s["sha256_before"] and s["sha256_before"] == s["sha256_after"]]
     event = {
@@ -441,9 +453,10 @@ def _audit_finish(ctx: dict[str, Any] | None, result: dict[str, Any]) -> dict[st
             if isinstance(result.get("drc_gate"), dict) else None),
         "reconcile_required": final_status == "STATE_UNKNOWN",
         "status": final_status,
-        "ok": bool(result.get("ok", True)) and not result.get("error_code"),
+        "ok": ok_claim and final_status not in ("FAILED", "STATE_UNKNOWN", "ROLLED_BACK"),
         "error_code": result.get("error_code"),
     }
+    result["ok"] = bool(event["ok"])
     try:
         stored = ctx["log"].append(event)
     except AuditLogError as exc:
@@ -575,7 +588,29 @@ def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") ->
         "M3": {"error": 0, "warn": 0},
         "M4": {"error": 0, "warn": 0},
         "M5": {"error": 0, "warn": 0},
+        "M6": {"error": 0, "warn": 0},
+        "SCH": {"error": 0, "warn": 0},
+        "BOM": {"error": 0, "warn": 0},
+        "CORR": {"error": 0, "warn": 0},
+        "DS": {"error": 0, "warn": 0},
+        "MODULE": {"error": 0, "warn": 0},
+        "PARSER": {"error": 0, "warn": 0},
     }
+
+    def _findings_severity(findings: Any) -> tuple[int, int]:
+        errors = warns = 0
+        for finding in findings or []:
+            if not isinstance(finding, dict):
+                continue
+            severity = str(finding.get("severity", "")).upper()
+            cls = str(finding.get("alert_class", "")).upper()
+            if severity == "ERROR" or cls == "A":
+                errors += 1
+            else:
+                warns += 1
+        return errors, warns
+
+    top_statuses = report.get("module_statuses")
     for board in report.get("boards", []) or []:
         if not isinstance(board, dict):
             continue
@@ -593,7 +628,7 @@ def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") ->
 
         m3 = board.get("M3_decoupling_audit") or {}
         counts_by_type = m3.get("counts_by_type") or {}
-        err_types = {"REVERSED_ORDER", "NO_CAP", "NO_CAP_FOUND", "MISSING_CAP"}
+        err_types = {"REVERSED_ORDER", "NO_CAP", "NO_CAP_FOUND", "MISSING_CAP", "UNROUTED"}
         for s in m3.get("samples") or []:
             if isinstance(s, dict) and str(s.get("severity", "")).upper() == "ERROR" and s.get("issue"):
                 err_types.add(str(s["issue"]))
@@ -612,7 +647,11 @@ def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") ->
                 1
                 for p in pairs
                 if isinstance(p, dict)
-                and (str(p.get("status", "")).upper() == "WARN" or str(p.get("coupling_status", "")).upper() == "WARN")
+                and (
+                    str(p.get("status", "")).upper() in ("WARN", "UNROUTED")
+                    or str((p.get("coupling") or {}).get("coupling_status", "")).upper()
+                    in ("WARN", "UNROUTED")
+                )
             )
         else:
             totals["M4"]["warn"] += int(m4.get("warn_count", 0)) + int(m4.get("coupling_warn_count", 0))
@@ -625,6 +664,64 @@ def evaluate_audit_exit_status(report: dict[str, Any], fail_on: str = "none") ->
             m5_warn += len(m5.get("warnings") or [])
         totals["M5"]["error"] += m5_err
         totals["M5"]["warn"] += m5_warn
+
+        m6 = board.get("M6_multilayer") or {}
+        m6_err, m6_warn = _findings_severity(m6.get("findings"))
+        totals["M6"]["error"] += m6_err
+        totals["M6"]["warn"] += m6_warn
+
+        sch = board.get("SCH_schematic_audit") or {}
+        totals["SCH"]["error"] += int(sch.get("error_count", 0))
+        totals["SCH"]["warn"] += int(sch.get("warn_count", 0))
+
+        bom = board.get("BOM_gate") or {}
+        bom_err, bom_warn = _findings_severity(bom.get("findings"))
+        totals["BOM"]["error"] += bom_err
+        totals["BOM"]["warn"] += bom_warn
+
+        corr = board.get("cross_module") or {}
+        totals["CORR"]["warn"] += len(corr.get("conflicts") or [])
+
+        ds_err = ds_warn = 0
+        for finding in board.get("findings") or []:
+            if not isinstance(finding, dict) or str(finding.get("module", "")).upper() != "DS":
+                continue
+            severity = str(finding.get("severity", "")).upper()
+            cls = str(finding.get("alert_class", "")).upper()
+            if severity == "ERROR" or cls == "A":
+                ds_err += 1
+            else:
+                ds_warn += 1
+        totals["DS"]["error"] += ds_err
+        totals["DS"]["warn"] += ds_warn
+
+        statuses = board.get("module_statuses")
+        if isinstance(statuses, dict) and not isinstance(top_statuses, dict):
+            for mid, entry in statuses.items():
+                status = str((entry or {}).get("status", "")).upper() if isinstance(entry, dict) else str(entry or "").upper()
+                if status in ("FAILED", "TIMED_OUT", "MISSING_DEPENDENCY"):
+                    totals["MODULE"]["error"] += 1
+
+        parse_loss = board.get("parse_loss")
+        if isinstance(parse_loss, dict) and parse_loss:
+            critical = int(parse_loss.get("critical_loss_count") or 0)
+            totals["PARSER"]["error"] += critical
+            entries = parse_loss.get("entries") or []
+            noncritical = sum(
+                int(e.get("count") or 0)
+                for e in entries
+                if isinstance(e, dict) and not e.get("critical")
+            )
+            if noncritical:
+                totals["PARSER"]["warn"] += noncritical
+            elif not entries and parse_loss.get("warnings"):
+                totals["PARSER"]["warn"] += len(parse_loss.get("warnings") or [])
+
+    if isinstance(top_statuses, dict):
+        for mid, entry in top_statuses.items():
+            status = str((entry or {}).get("status", "")).upper() if isinstance(entry, dict) else str(entry or "").upper()
+            if status in ("FAILED", "TIMED_OUT", "MISSING_DEPENDENCY"):
+                totals["MODULE"]["error"] += 1
 
     total_errors = sum(v["error"] for v in totals.values())
     total_warns = sum(v["warn"] for v in totals.values())
@@ -1408,6 +1505,9 @@ def _selective_transaction_finish(
     elif critical:
         state = "FAILED_NO_CHANGES" if not applied else "PARTIAL_SUCCESS_KEPT"
         result["ok"] = False
+    elif not applied:
+        state = "FAILED_NO_CHANGES"
+        result["ok"] = False
     elif blocked and applied:
         state = "PARTIAL_SUCCESS"
     result["transaction"] = {
@@ -1517,6 +1617,20 @@ def _attach_state_snapshot(
         else:
             boards = [b for b in (result.get("boards") or []) if isinstance(b, dict)]
             item_statuses = [str(r.get("status") or "") for b in boards for r in (b.get("results") or []) if isinstance(r, dict)]
+            applied_items = [s for s in item_statuses if s.startswith("APPLIED")]
+            txn_applied = bool((result.get("transaction") or {}).get("applied"))
+            writeback_changed = any(
+                (isinstance(b.get("writeback"), dict) and b["writeback"].get("changed") is True)
+                or (
+                    isinstance(b.get("writeback"), dict)
+                    and b["writeback"].get("file_sha256_before")
+                    and b["writeback"].get("file_sha256_after")
+                    and b["writeback"].get("file_sha256_before") != b["writeback"].get("file_sha256_after")
+                )
+                for b in boards
+            )
+            file_changed = bool(baseline_fp) and fingerprint_paths(pcb_paths) != baseline_fp
+            disk_changed = bool(txn_applied or writeback_changed or file_changed)
             unverified_item = any(s in ("APPLIED_UNVERIFIED", "APPLIED_UNVERIFIED_FORMAT") for s in item_statuses)
             unverified_bulk = (
                 result.get("format_validation") == "unvalidated-explicit-opt-in"
@@ -1525,8 +1639,16 @@ def _attach_state_snapshot(
                     for b in boards
                 )
             )
-            raw_state = "APPLIED_UNVERIFIED_FORMAT" if (unverified_item or unverified_bulk) else "APPLIED_VERIFIED"
-            ok_flag = True
+            if item_statuses and not (applied_items and disk_changed):
+                raw_state, ok_flag = "FAILED", False
+                result["error_code"] = str(result.get("error_code") or "NO_WRITE")
+            elif not item_statuses and not disk_changed:
+                raw_state = "APPLIED_UNVERIFIED"
+                ok_flag = bool(result.get("ok", True))
+            elif unverified_item or unverified_bulk:
+                raw_state, ok_flag = "APPLIED_UNVERIFIED_FORMAT", True
+            else:
+                raw_state, ok_flag = "APPLIED_VERIFIED", True
     snap = build_project_state_snapshot(
         pcb_paths=pcb_paths,
         board_title=pcbs[0].title if pcbs else "",
@@ -1536,6 +1658,8 @@ def _attach_state_snapshot(
         ok=ok_flag,
         audit_log=audit_log,
     )
+    if not dry_run:
+        result["ok"] = bool(ok_flag)
     result["state_snapshot"] = snap.to_dict()
     result["canonical_state"] = snap.canonical_state
     return result
@@ -2538,6 +2662,7 @@ def _run_selective_board(
     if precheck.pcb_changed:
         board["results"] = [results[fid] for fid in sorted(results)]
         board["ok"] = False
+        board["error_code"] = "PCB_CHANGED"
         board["error"] = "PCB 文件已变化，与检查时不一致，整批阻止执行"
         return board
 
@@ -2553,6 +2678,7 @@ def _run_selective_board(
     pour_unverified_ids: set[str] = set()
     applied_action_by_finding: dict[str, tuple[str, dict[str, Any]]] = {}
     canvas_ops_batches: list[dict[str, Any]] = []
+    disk_changed = False
 
     for command in _SELECTIVE_BATCH_ORDER:
         batch_ids = [fid for fid in executable if by_id[fid].fix_command == command]
@@ -2593,7 +2719,7 @@ def _run_selective_board(
             batches_done += 1
             continue
         batch_info["report_summary"] = report.get("summary") or {}
-        if command == "chamfer" and report.get("pour_rebuild_status") not in (
+        if command in ("chamfer", "gnd-vias") and report.get("pour_rebuild_status") not in (
                 None, "NOT_REQUIRED"):
             batch_info["pour_rebuild_status"] = report["pour_rebuild_status"]
             pour_unverified_ids.update(batch_ids)
@@ -2605,6 +2731,10 @@ def _run_selective_board(
         } if _wb else None
         if _wb.get("snapshot_path"):
             board.setdefault("snapshot_paths", []).append(_wb["snapshot_path"])
+        if (_wb.get("changed") is True
+                or (_wb.get("file_sha256_before") and _wb.get("file_sha256_after")
+                    and _wb.get("file_sha256_before") != _wb.get("file_sha256_after"))):
+            disk_changed = True
         if live:
             ops = report.get("canvas_ops") or {}
             if isinstance(ops, dict) and int(ops.get("total_ops", 0) or 0) > 0:
@@ -2784,11 +2914,36 @@ def _run_selective_board(
          "action": applied_action_by_finding[fid][1]}
         for fid in sorted(applied_action_by_finding)]
     board["results"] = [results[fid] for fid in sorted(results)]
-    board["ok"] = not board["authorization_violation"] and all(
-        r["status"] in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT", "SKIPPED", "BLOCKED")
-        for r in board["results"]
-        if r["finding_id"] in selection.selected
-    )
+    selected_results = [
+        r for r in board["results"] if r["finding_id"] in selection.selected
+    ]
+    applied_results = [
+        r for r in selected_results if str(r.get("status") or "").startswith("APPLIED")
+    ]
+    failed_results = [r for r in selected_results if r.get("status") == "FAILED"]
+    if board.get("authorization_violation"):
+        board["error_code"] = "AUTHORIZATION_VIOLATION"
+        board["ok"] = False
+        board.setdefault("error", "优化器产出了未授权改动，整批结果不可信")
+    elif failed_results:
+        board["error_code"] = "ITEM_FAILED"
+        board["ok"] = False
+        board.setdefault("error", "存在修复失败的选中项")
+    elif not applied_results or not disk_changed:
+        for r in applied_results:
+            r["status"] = "FAILED"
+            r["detail"] = (str(r.get("detail") or "")
+                           + "；未检测到实际写盘或提交证据，不计入成功")
+        board["error_code"] = "NO_WRITE"
+        board["ok"] = False
+        board.setdefault("error", "修复流程结束但没有任何实际写盘或提交证据")
+    else:
+        board["ok"] = all(
+            r["status"] in ("APPLIED_VERIFIED", "APPLIED_UNVERIFIED_FORMAT", "SKIPPED", "BLOCKED")
+            for r in selected_results
+        )
+        if not board["ok"]:
+            board.setdefault("error", "存在未通过验证的选中项")
     if registry_key:
         with _SELECTIVE_REGISTRY_LOCK:
             _SELECTIVE_RESULT_REGISTRY[registry_key] = {
@@ -3025,6 +3180,13 @@ def run_selective_fix(
         "boards": boards,
         "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
+    result["ok"] = all(bool(b.get("ok", True)) for b in boards)
+    first_error_code = next(
+        (str(b.get("error_code")) for b in boards if isinstance(b, dict) and b.get("error_code")),
+        None,
+    )
+    if first_error_code:
+        result["error_code"] = first_error_code
     if dry_run or live:
         if _lease is not None:
             _lease.release()

@@ -328,13 +328,19 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         # Unit-test tightened origin_allowed rules
         self.assertTrue(origin_allowed(None, []))
         self.assertTrue(origin_allowed("", []))
-        self.assertTrue(origin_allowed("http://127.0.0.1:8765", []))
-        self.assertTrue(origin_allowed("http://localhost:5173", []))
-        self.assertTrue(origin_allowed("http://[::1]:8765", []))
+        self.assertTrue(origin_allowed("http://127.0.0.1:8765", [], port=8765))
+        self.assertTrue(origin_allowed("http://localhost:8765", [], port=8765))
+        self.assertTrue(origin_allowed("http://[::1]:8765", [], port=8765))
+        self.assertFalse(origin_allowed("http://127.0.0.1:8765", []))
+        self.assertFalse(origin_allowed("http://localhost:5173", [], port=8765))
+        self.assertFalse(origin_allowed("http://127.0.0.1:9999", [], port=8765))
         self.assertTrue(origin_allowed("https://pro.lceda.cn", []))
         self.assertTrue(origin_allowed("https://easyeda.com", []))
         self.assertTrue(origin_allowed("app://lceda", []))
         self.assertTrue(origin_allowed("eda://pro", []))
+        self.assertTrue(origin_allowed("https://dev.example.test", ["https://dev.example.test"], port=8765))
+        self.assertFalse(origin_allowed("https://sub.pro.lceda.cn", []))
+        self.assertFalse(origin_allowed("https://evil.pro.lceda.cn", []))
 
         self.assertFalse(origin_allowed("null", []))
         self.assertFalse(origin_allowed("NULL", []))
@@ -344,13 +350,16 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         self.assertFalse(origin_allowed("https://evil.example.com", []))
         self.assertFalse(origin_allowed("https://lceda.cn.evil.com", []))
         self.assertFalse(origin_allowed("javascript://lceda.cn", []))
+        self.assertFalse(origin_allowed("https://dev.example.test", ["*"]))
+        with self.assertRaises(ValueError):
+            create_server("127.0.0.1", 0, backend=self.backend, allow_origins=["*"], write_state=False)
 
-        # Same-origin HTML injects session token with no CORS headers and X-Frame-Options: SAMEORIGIN
+        # Same-origin HTML no longer embeds the session token; X-Frame-Options: SAMEORIGIN remains
         code_idx, hdrs_idx, body_idx = _http_request(self.base_url, "/")
         self.assertEqual(code_idx, 200)
         idx_text = body_idx.decode("utf-8")
-        self.assertIn("window.__LP_SESSION_TOKEN__", idx_text)
-        self.assertIn(self.token, idx_text)
+        self.assertNotIn("window.__LP_SESSION_TOKEN__", idx_text)
+        self.assertNotIn(self.token, idx_text)
         lower_idx = {k.lower(): v for k, v in hdrs_idx.items()}
         self.assertNotIn("access-control-allow-origin", lower_idx)
         self.assertEqual(lower_idx.get("x-frame-options"), "SAMEORIGIN")
@@ -374,6 +383,22 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
             headers={CLIENT_HEADER: "jlceda-eext", "Sec-Fetch-Mode": "navigate"},
         )
         self.assertEqual(c_hs_nav, 403)
+        c_hs_no_origin, _, _ = _http_request(
+            self.base_url,
+            "/api/auth/handshake",
+            method="POST",
+            payload={},
+            headers={CLIENT_HEADER: "layout-polish-ui"},
+        )
+        self.assertEqual(c_hs_no_origin, 403)
+        c_hs_wrong_port, _, _ = _http_request(
+            self.base_url,
+            "/api/auth/handshake",
+            method="POST",
+            payload={},
+            headers={"Origin": "http://127.0.0.1:1", CLIENT_HEADER: "layout-polish-ui"},
+        )
+        self.assertEqual(c_hs_wrong_port, 403)
         c_hs_ok, _, raw_hs = _http_request(
             self.base_url,
             "/api/auth/handshake",
@@ -383,6 +408,15 @@ class TestBridgeServerAndV08Capabilities(unittest.TestCase):
         )
         self.assertEqual(c_hs_ok, 200)
         self.assertEqual(json.loads(raw_hs)["token"], self.token)
+        c_hs_same_origin, _, raw_hs_same = _http_request(
+            self.base_url,
+            "/api/auth/handshake",
+            method="POST",
+            payload={},
+            headers={"Origin": f"http://127.0.0.1:{self.port}", CLIENT_HEADER: "layout-polish-ui"},
+        )
+        self.assertEqual(c_hs_same_origin, 200)
+        self.assertEqual(json.loads(raw_hs_same)["token"], self.token)
 
         # All protected GET/POST endpoints reject missing or wrong X-LayoutPolish-Token with 401
         for path in (

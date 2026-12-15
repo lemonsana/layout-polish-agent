@@ -296,12 +296,14 @@ class TestStudioHttpAndLauncher(unittest.TestCase):
                 health = json.loads(body.decode("utf-8"))
                 self.assertTrue(health["studio_supported"])
 
-                # 2. If built dist exists, /studio injects session token
+                # 2. If built dist exists, /studio serves the SPA without
+                #    embedding the session token in the HTML.
                 if find_studio_dist_dir() is not None:
                     st, _h, html_bytes = _http_request(base, "/studio")
                     self.assertEqual(st, 200)
                     html_text = html_bytes.decode("utf-8")
-                    self.assertIn("studio-test-token", html_text)
+                    self.assertNotIn("studio-test-token", html_text)
+                    self.assertNotIn("__LP_SESSION_TOKEN__", html_text)
 
                 # 3. Unauthenticated studio API returns 401
                 st, _h, _ = _http_request(base, f"/api/studio/geometry?project={board_copy}")

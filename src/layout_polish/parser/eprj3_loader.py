@@ -490,7 +490,12 @@ def parse_log_documents(file_path: str | Path) -> list[tuple[str, str, list[tupl
         cached = _PARSE_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        raw = file_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"工程日志不是有效的 UTF-8 文件，拒绝解析: {file_path}（字节偏移 {exc.start}）"
+        ) from exc
     docs_raw: list[tuple[str, str, list[tuple[str, str, int, Any]]]] = []
     cur_type = ""
     cur_uuid = ""

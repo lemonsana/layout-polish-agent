@@ -1,5 +1,7 @@
 # 目标验收表（LayoutPolish Agent）
 
+> **第一阶段审查修复（2026-12-15，本地开发版）**：`python -m unittest discover -s tests -v` 全量离线 1066 项通过（skipped=76、expected failures=5），前端构建与 `check_frontend_freshness.py` 通过。新增 `tests/test_phase1_regressions.py` 24 项，覆盖：HTTP 精确 Origin/同端口握手/HTML 不再注入令牌/yolo 通道移除；HMAC 执行令牌、严格绑定与一次性原子消费；审计 HMAC 链与尾锚点 fail-closed、租约 CAS 对账与并发 claim；全 BLOCKED/SKIPPED 与零写盘不再显示成功、退出码汇总；BOM 缺列与空明细判定、KiCad 反向 `gr_rect` 归一化、严格 UTF-8 读取。未进行真机 GUI/EDA 复测。
+
 > **T1/T2 · 限定位号整改（本地开发版）**：`python -m unittest tests.test_chat_scope -v` 共 9 项通过。USB HUB 临时副本只写回 R1、C1 丝印，快照与原文件相同，重载后其余位号丝印、走线和过孔保持不变，嘉立创格式校验通过。Studio 浏览器界面验证了两条差异与错误位号使旧预演失效。此项不代表电气 DRC、云端模型理解率或插件联动测试。
 
 > **整改队列（2026-12-12，本地开发版）**：USB HUB 的 70 个跨缝位置全部保留；Studio 支持同网络、走线层、参考层与地网的跨缝分组及逐点定位。差分等长与耦合告警分开处理。`python -m unittest tests.test_review_queue tests.test_real_boards` 通过 8 项，前端构建通过，GUI 点选与新版安装包待复验。

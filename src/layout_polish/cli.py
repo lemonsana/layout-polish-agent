@@ -1506,7 +1506,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-origin",
         action="append",
         default=[],
-        help="额外允许跨源调用的 Origin（可重复；传 * 放开全部，仅建议调试时使用）",
+        help="额外允许跨源调用的精确 Origin，如 https://example.com（可重复；不支持 * 通配符）",
     )
     p_srv.add_argument("--open", action="store_true", help="启动后在默认浏览器打开工作台预览")
     p_srv.add_argument("--background", action="store_true", help="按需在后台轻量启动并立即返回 JSON 状态（不安装开机自启）")
