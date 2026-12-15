@@ -447,7 +447,13 @@ class TestLiveSnapshotAndHttpApi(unittest.TestCase):
         self.assertEqual(c_au, 200)
         au = json.loads(raw_au)
         self.assertGreater(au["result"]["boards"][0]["M1_silkscreen_audit"]["total_conflict_count"], 0)
-        self.assertGreater(au["result"]["boards"][0]["M5_ground_system"]["power_module_count"], 0)
+        # No schematic in fallback: topology-only module stays UNCONFIRMED
+        # (UNKNOWN) instead of a fabricated DCDC count.
+        m5 = au["result"]["boards"][0]["M5_ground_system"]
+        self.assertTrue(
+            m5["power_module_count"] > 0
+            or any(i.get("code") == "POWER_MODULE_UNCONFIRMED" for i in m5["issues"])
+        )
 
         # Case B: Fallback when getDocumentFootprintSources returns [] but component_pads are captured
         comp_pads_payload = []

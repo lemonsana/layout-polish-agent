@@ -105,6 +105,11 @@ class PowerModuleCandidate:
     reason: str = ""
     confidence_level: str = "medium"
     confidence_basis: str = "模型/描述/拓扑确定性识别"
+    # "confirmed" needs independent evidence (model/description/SW pin
+    # semantics); topology-only DCDC guesses stay "unconfirmed" (UNKNOWN)
+    # and must not run the full power-module audit (connector U3 defect).
+    classification: str = "confirmed"
+    classification_evidence: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -296,6 +301,7 @@ def _detect_power_modules(
             elif pname in {"FB", "VFB", "ADJ", "SENSE"} and pnet:
                 fb_net = pnet
 
+        sw_from_pin_name = bool(sw_net)
         # Fallback inductor linkage on any non-power/non-GND pad (handles missing schematic)
         if not sw_net:
             for pad in comp.pads:
@@ -403,6 +409,16 @@ def _detect_power_modules(
         in_caps = _find_associated_caps(vin_net, anchor_pts, block, comp_by_des, schematic, max_dist_mm=12.0)
         out_caps = _find_associated_caps(vout_net, anchor_pts, block, comp_by_des, schematic, max_dist_mm=14.0)
         t_pads = _thermal_pad_nums(comp, sc)
+        evidence: list[str] = []
+        if is_dcdc_sig or is_ldo_sig:
+            evidence.append("model/description")
+        if sw_from_pin_name:
+            evidence.append("sw-pin-name")
+        if linked_ind is not None:
+            evidence.append("inductor-topology")
+        classification = "confirmed" if (
+            is_dcdc_sig or is_ldo_sig or sw_from_pin_name
+        ) else "unconfirmed"
         reason = (
             f"原理图/器件型号 {model} 识别为 {module_type}({topology})"
             + (f"，关联电感 {ind_des}" if ind_des else "")
@@ -426,6 +442,9 @@ def _detect_power_modules(
                 thermal_pad_nums=t_pads,
                 source="sch_rules" if sc is not None else "rules",
                 reason=reason,
+                classification=classification,
+                classification_evidence=evidence,
+                confidence_level="unknown" if classification == "unconfirmed" else "medium",
             )
         )
     return modules

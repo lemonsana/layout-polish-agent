@@ -21,6 +21,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from layout_polish.checkers.constraint_checks_m3 import check_ic_constraints
+from layout_polish.checkers.decoupling_constraints import (
+    DecouplingConstraint,
+    combination_summary,
+    evaluate_user_constraints,
+    gnd_pad_directly_on_pour,
+)
 from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
 from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import (
@@ -64,6 +70,11 @@ class DecouplingIssue:
     # Schema v2 (DS_* only; "" otherwise -- see constraint_sheet.py).
     constraint_type: str = ""
     fix_permission: str = ""
+    # M3 deepening evidence: routed (copper-path) distance vs geometric,
+    # and the threshold + its parameter source for distance rules.
+    routed_distance_mm: float | None = None
+    threshold_mm: float | None = None
+    threshold_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -100,6 +111,11 @@ class DecouplingIssue:
             out["constraint_type"] = self.constraint_type
         if self.fix_permission:
             out["fix_permission"] = self.fix_permission
+        if self.routed_distance_mm is not None:
+            out["routed_distance_mm"] = round(self.routed_distance_mm, 2)
+        if self.threshold_mm is not None:
+            out["threshold_mm"] = self.threshold_mm
+            out["threshold_source"] = self.threshold_source
         return out
 
 
@@ -117,6 +133,10 @@ class DecouplingAuditSummary:
     # Multilayer dispatch note (Phase 4 hook; empty on the legacy 2-layer
     # route, so 2-layer output is byte-identical).
     dispatch_notes: list[str] = field(default_factory=list)
+    # Per-power-net capacitor combination evidence + user-constraint verdicts
+    # (empty verdicts when the user supplied no constraints: report only).
+    combinations_by_net: dict[str, dict[str, Any]] = field(default_factory=dict)
+    user_constraint_verdicts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -136,6 +156,10 @@ class DecouplingAuditSummary:
         # Only present off the legacy 2-layer route (see field comment).
         if self.dispatch_notes:
             out["dispatch_notes"] = list(self.dispatch_notes)
+        if self.combinations_by_net:
+            out["combinations_by_net"] = dict(self.combinations_by_net)
+        if self.user_constraint_verdicts:
+            out["user_constraint_verdicts"] = list(self.user_constraint_verdicts)
         return out
 
 
@@ -522,6 +546,15 @@ def _audit_pin_presence_and_distance(
             best_mm = d_mm
             best_cap_des = c_comp.designator
 
+    # Routed (copper-path) distance from IC pin to the nearest cap: the
+    # graph already knows it; geometric distance alone hides detours.
+    routed_mm: float | None = None
+    if ic_nid and best_cap_des:
+        dist_from_ic, _prev_ic = shortest_paths_from_roots(ctx.graph, [ic_nid])
+        for cnid, (c_comp, _c_ppad) in ctx.cap_nodes.items():
+            if c_comp.designator == best_cap_des and cnid in dist_from_ic:
+                routed_mm = dist_from_ic[cnid]
+                break
     if best_mm > ctx.max_dist_mm:
         issues.append(
             DecouplingIssue(
@@ -530,12 +563,46 @@ def _audit_pin_presence_and_distance(
                 power_net=ctx.net,
                 nearest_cap=best_cap_des,
                 distance_mm=best_mm,
+                routed_distance_mm=routed_mm,
+                threshold_mm=ctx.max_dist_mm,
+                threshold_source="experience",
                 issue_type="TOO_FAR",
                 severity="WARN",
                 layer_id=pad.layer_id,
                 x_mil=pad.x,
                 y_mil=pad.y,
                 detail=f"最近去耦电容 {best_cap_des} 距 {comp.designator}.{pad.pad_num} 为 {best_mm:.2f}mm（超过 {ctx.max_dist_mm:.1f}mm）。",
+            )
+        )
+
+    # 3b2. Geometric pass but routed detour: REVIEW-level risk only --
+    # loop inductance follows the copper path, not the straight line.
+    if (
+        best_mm <= ctx.max_dist_mm
+        and routed_mm is not None
+        and routed_mm > ctx.max_dist_mm
+        and routed_mm > max(3.0 * best_mm, best_mm + 10.0)
+    ):
+        issues.append(
+            DecouplingIssue(
+                ic_designator=comp.designator,
+                ic_pad_num=pad.pad_num,
+                power_net=ctx.net,
+                nearest_cap=best_cap_des,
+                distance_mm=best_mm,
+                routed_distance_mm=routed_mm,
+                threshold_mm=ctx.max_dist_mm,
+                threshold_source="experience",
+                issue_type="ROUTED_PATH_DETOUR",
+                severity="WARN",
+                layer_id=pad.layer_id,
+                x_mil=pad.x,
+                y_mil=pad.y,
+                detail=(
+                    f"去耦电容 {best_cap_des} 几何距 {comp.designator}.{pad.pad_num} "
+                    f"{best_mm:.2f}mm，但铜路径长 {routed_mm:.2f}mm，存在明显绕行；"
+                    "回路电感取决于实际路径，请人工复核（非高频性能结论）。"
+                ),
             )
         )
 
@@ -703,6 +770,11 @@ def _audit_cap_gnd_vias(
             continue
 
         same_gnd_vias = vias_by_net.get(gnd_pad.net_name, [])
+        if not same_gnd_vias and gnd_pad_directly_on_pour(pcb, gnd_pad):
+            # Pad already sits on same-net filled pour: connected to the
+            # reference plane; a via is not missing.
+            cap_gnd_via_distances_mm[c_comp.designator] = 0.0
+            continue
         if not same_gnd_vias:
             cap_gnd_via_distances_mm[c_comp.designator] = None
             issues.append(
@@ -748,6 +820,8 @@ def _audit_cap_gnd_vias(
                     y_mil=gnd_pad.y,
                     gnd_net=gnd_pad.net_name,
                     gnd_via_distance_mm=best_via_mm,
+                    threshold_mm=max_gnd_via_dist_mm,
+                    threshold_source="experience",
                     nearest_gnd_via_id=best_via.via_id if best_via else None,
                     detail=(
                         f"去耦电容 {c_comp.designator} 的 {gnd_pad.net_name} 焊盘到最近同网络地过孔距离为 "
@@ -769,6 +843,7 @@ def audit_decoupling(
     multilayer_config: Any | None = None,
     role_table: Any | None = None,
     role_overrides: Any | None = None,
+    user_constraints: list[DecouplingConstraint] | None = None,
 ) -> DecouplingAuditSummary:
     """Run full M3 decoupling audit (spatial distance, BFS topology order, daisy-chain, GND via).
 
@@ -856,6 +931,28 @@ def audit_decoupling(
         )
         issues.extend(ds_issues)
         counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
+    combinations = {
+        net: combination_summary(caps_by_net.get(net, []))
+        for net in sorted(relevant_pwr_nets)
+    }
+    nearest_by_net: dict[str, float | None] = {}
+    for net in sorted(relevant_pwr_nets):
+        dists = [
+            math.hypot(pad.x - c_ppad.x, pad.y - c_ppad.y) * MIL_TO_MM
+            for _c, pad, _n in load_ic_pins_by_net.get(net, [])
+            for _cc, c_ppad, _cg in caps_by_net.get(net, [])
+        ]
+        nearest_by_net[net] = min(dists) if dists else None
+    verdicts = evaluate_user_constraints(user_constraints, combinations, nearest_by_net)
+    for rec in verdicts:
+        if rec["verdict"] == "REVIEW":
+            issues.append(DecouplingIssue(
+                ic_designator=rec["ic_designator"], ic_pad_num="",
+                power_net=rec["power_net"], nearest_cap=None, distance_mm=None,
+                issue_type="CAP_COMBINATION", severity="WARN",
+                detail="用户去耦约束不满足：" + "; ".join(rec.get("problems", [])),
+            ))
+    counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
     return DecouplingAuditSummary(
         issues=issues,
         checked_ic_pins=checked_ic_pins,
@@ -866,6 +963,8 @@ def audit_decoupling(
         datasheet_measurements=ds_measurements,
         datasheet_checked_chips=ds_chips,
         dispatch_notes=[_dnote] if _dnote is not None else [],
+        combinations_by_net=combinations,
+        user_constraint_verdicts=verdicts,
     )
 
 

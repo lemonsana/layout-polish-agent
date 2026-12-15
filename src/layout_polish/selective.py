@@ -36,6 +36,7 @@ from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.multilayer_config import resolve_multilayer_context
 from layout_polish.checkers.right_angle import check_right_angles
 from layout_polish.optimizers.silkscreen import audit_silkscreen
+from layout_polish.checkers.rule_registry import verdict_counts, verdict_for_alert
 from layout_polish.finding_contract import alert_counts, semantic_fields
 from layout_polish.parser.eprj3_loader import PcbModel
 
@@ -94,6 +95,10 @@ class Finding:
     # Pre-Batch-E id (coordinate-bearing / board-less), kept as a
     # compatibility alias: selections may use it, audit records both.
     legacy_finding_id: str = ""
+    # Four-state verdict derived from alert_class in __post_init__:
+    # FAIL (A) / REVIEW (B,C) / UNKNOWN (D). PASS never appears on a
+    # Finding. REVIEW/UNKNOWN never count as confirmed problems.
+    verdict: str = ""
 
     def __post_init__(self) -> None:
         evidence = dict(self.evidence)
@@ -128,6 +133,7 @@ class Finding:
         object.__setattr__(self, "limitations", sem["limitations"])
         object.__setattr__(self, "requires_human_review", sem["requires_human_review"])
         object.__setattr__(self, "severity", sem["severity"])
+        object.__setattr__(self, "verdict", verdict_for_alert(self.alert_class))
         if self.alert_class == "D" and self.fixable:
             object.__setattr__(self, "fixable", False)
             object.__setattr__(self, "fix_command", None)
@@ -149,6 +155,7 @@ class Finding:
             "before_state": dict(self.before_state),
             "pcb_title": self.pcb_title,
             "alert_class": self.alert_class,
+            "verdict": self.verdict,
             "confidence": dict(self.confidence),
             "evidence": dict(self.evidence),
             "location": dict(self.location),
@@ -208,6 +215,7 @@ class FindingCollection:
             "total": len(self.findings),
             "fixable_total": sum(1 for f in self.findings if f.fixable),
             "alert_counts": alert_counts(self.findings),
+            "verdict_counts": verdict_counts(self.findings),
             "findings": [f.to_dict() for f in self.findings],
         }
         if self.module_statuses is not None:
@@ -335,7 +343,9 @@ def _schematic_model_maps(
     :func:`layout_polish.services._schematic_model_maps` (kept local to
     avoid a services import cycle); keep the two in sync.
     """
-    if constraint_sheets is None or schematic is None:
+    # Values/models are board evidence (M3 combinations use them); the
+    # datasheet check itself stays gated by constraint_sheets downstream.
+    if schematic is None:
         return None, None
     comp_models = {
         des: sc.display_model for des, sc in schematic.components.items()
@@ -633,6 +643,12 @@ def collect_findings(
                 constraint_type=issue.constraint_type,
                 fix_permission=issue.fix_permission,
                 evidence={"power_net": issue.power_net, "distance_mm": issue.distance_mm,
+                          "routed_distance_mm": issue.routed_distance_mm,
+                          "threshold_mm": issue.threshold_mm,
+                          "threshold_source": issue.threshold_source,
+                          "gnd_net": issue.gnd_net,
+                          "daisy_chain_caps": list(issue.daisy_chain_caps),
+                          "nearest_gnd_via_id": issue.nearest_gnd_via_id,
                           "gnd_via_distance_mm": issue.gnd_via_distance_mm,
                           "routing_path": list(issue.routing_path), "source": "rules"},
                 location={"pcb_title": pcb.title, "layer_id": issue.layer_id,
@@ -658,6 +674,41 @@ def collect_findings(
         else:
             dnets = {n for p in da.pairs for n in (p.pos_net, p.neg_net)}
         for pair in da.pairs:
+            # Conclusions must not be lost when skew itself is OK: coupling,
+            # end-to-end and topology asymmetry are separate REVIEW rules.
+            extra_rules = []
+            if pair.coupling is not None and pair.coupling.coupling_status == "WARN":
+                extra_rules.append(("DECOUPLED_SPLIT", "差分对耦合分离段过长"))
+            if pair.series_components and pair.end_to_end_status == "WARN" and pair.status == "OK":
+                extra_rules.append(("END_TO_END_SKEW", "差分对端到端长度差超阈值"))
+            if (pair.topology or {}).get("verdict") == "REVIEW":
+                extra_rules.append(("TOPOLOGY_ASYMMETRY", "差分对拓扑不对称"))
+            for rule_code, rule_title in extra_rules:
+                _add(Finding(
+                    finding_id=f"M4:{rule_code}:{pair.protocol}:{pair.pos_net}:{pair.neg_net}",
+                    module="M4", rule=rule_code,
+                    target_ids=(pair.pos_net, pair.neg_net),
+                    title=rule_title,
+                    detail=f"{pair.pos_net}/{pair.neg_net} {rule_title}（几何证据，电气影响需复核）",
+                    severity="WARN", fixable=False,
+                    unfixable_reason="差分对问题无自动修复器，仅建议",
+                    before_state={"pos_length_mm": pair.pos_length_mm,
+                                  "neg_length_mm": pair.neg_length_mm,
+                                  "skew_mm": pair.skew_mm},
+                    pcb_title=pcb.title,
+                    evidence={"protocol": pair.protocol, "pos_net": pair.pos_net,
+                              "neg_net": pair.neg_net,
+                              "identification_basis": pair.identification_basis,
+                              "topology": pair.topology,
+                              "coupling": pair.coupling.to_dict() if pair.coupling else None,
+                              "end_to_end_skew_mm": pair.end_to_end_skew_mm,
+                              "source": pair.source},
+                    location={"pcb_title": pcb.title, "net_name": pair.pos_net,
+                              "paired_net_name": pair.neg_net},
+                    confidence={"level": pair.semantic_confidence_level,
+                                "basis": pair.semantic_confidence_basis,
+                                "source": pair.source},
+                ))
             if pair.status == "OK":
                 continue
             _add(Finding(
@@ -679,12 +730,31 @@ def collect_findings(
                           "threshold_mm": pair.skew_threshold_mm,
                           "threshold_source": pair.skew_threshold_source,
                           "semantic_source": pair.source,
+                          "identification_basis": pair.identification_basis,
+                          "topology": pair.topology,
                           "source": pair.source},
                 location={"pcb_title": pcb.title, "net_name": pair.pos_net,
                           "paired_net_name": pair.neg_net},
                 confidence={"level": pair.semantic_confidence_level,
                             "basis": pair.semantic_confidence_basis,
                             "source": pair.source},
+            ))
+        for orphan in getattr(da, "orphan_diff_nets", []) or []:
+            _add(Finding(
+                finding_id=f"M4:ORPHAN_DIFF_NET:{orphan.get('net','')}",
+                module="M4", rule="ORPHAN_DIFF_NET",
+                target_ids=(str(orphan.get("net") or ""),),
+                title="疑似差分网无伙伴",
+                detail=str(orphan.get("reason") or "仅名称证据，需人工确认"),
+                severity="WARN", fixable=False,
+                unfixable_reason="D 类信息不足，不可自动修复",
+                before_state={"net": orphan.get("net", "")},
+                pcb_title=pcb.title,
+                evidence={"source": "rules", "identification_basis": "name-only-orphan"},
+                location={"pcb_title": pcb.title, "net_name": orphan.get("net", "")},
+                confidence={"level": "unknown", "basis": "仅名称证据",
+                            "source": "rules"},
+                requires_human_review=True,
             ))
         for adj in da.semantic_adjudications:
             if adj.get("decision") == "accepted":
@@ -751,9 +821,15 @@ def collect_findings(
                 pcb_title=pcb.title,
                 constraint_type=issue.constraint_type,
                 fix_permission=issue.fix_permission,
-                alert_class=issue.alert_class,
+                # Unknown stackup: legacy geometry conclusions downgrade
+                # FAIL -> REVIEW; never present as deterministic violation.
+                alert_class=("B" if getattr(gnd, "stackup_route", "") == "unknown"
+                             and issue.severity == "ERROR"
+                             and not issue.code.startswith("DS_")
+                             else issue.alert_class),
                 requires_human_review=issue.requires_human_review,
                 evidence={"category": issue.category, "recommendation": issue.recommendation,
+                          "stackup_route": getattr(gnd, "stackup_route", ""),
                           "constraint_id": issue.constraint_id,
                           "datasheet_ref": issue.datasheet_ref, "source": "rules",
                           "half": issue.half, "related_caps": list(issue.related_caps),

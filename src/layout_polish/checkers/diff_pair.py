@@ -16,6 +16,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.common import is_power_or_gnd_net as _is_power_or_gnd_net, pt_key as _pt_key_2d, seg_param as _seg_param_coords
+from layout_polish.checkers.diff_profiles import (
+    DiffProtocolProfile,
+    find_orphan_diff_nets,
+    identification_basis,
+    net_topology_metrics,
+    resolve_profile,
+    topology_asymmetry,
+)
 from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.optimizers.geometry2d import (
     point_to_segment_distance,
@@ -148,11 +156,8 @@ class DiffPairCouplingMetrics:
     coupled_ratio_pct: float = 100.0
     uncoupled_length_mm: float = 0.0
     max_uncoupled_run_mm: float = 0.0
-    unmeasured_length_mm: float = 0.0
-    unmeasured_ratio_pct: float = 0.0
-    limitations: tuple[str, ...] = ()
     decoupled_segments: list[DecoupledSegment] = field(default_factory=list)
-    coupling_status: str = "OK"  # "OK" | "WARN" | "UNROUTED" | "UNKNOWN"
+    coupling_status: str = "OK"  # "OK" | "WARN" | "UNROUTED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -166,9 +171,6 @@ class DiffPairCouplingMetrics:
             "coupled_ratio_pct": round(self.coupled_ratio_pct, 1),
             "uncoupled_length_mm": round(self.uncoupled_length_mm, 3),
             "max_uncoupled_run_mm": round(self.max_uncoupled_run_mm, 3),
-            "unmeasured_length_mm": round(self.unmeasured_length_mm, 2),
-            "unmeasured_ratio_pct": round(self.unmeasured_ratio_pct, 1),
-            "limitations": list(self.limitations),
             "decoupled_segment_count": len(self.decoupled_segments),
             "decoupled_segments": [s.to_dict() for s in self.decoupled_segments],
             "coupling_status": self.coupling_status,
@@ -204,6 +206,8 @@ class DiffPairReport:
     coupling: DiffPairCouplingMetrics | None = None
     semantic_confidence_level: str = "high"
     semantic_confidence_basis: str = "确定性命名/器件引脚规则"
+    identification_basis: str = ""
+    topology: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -239,6 +243,10 @@ class DiffPairReport:
             out["coupling"] = self.coupling.to_dict()
         if self.reason:
             out["reason"] = self.reason
+        if self.identification_basis:
+            out["identification_basis"] = self.identification_basis
+        if self.topology:
+            out["topology"] = self.topology
         return out
 
 
@@ -250,6 +258,7 @@ class DiffPairAuditResult:
     notices: list[str] = field(default_factory=list)
     end_to_end_chains: list[dict[str, Any]] = field(default_factory=list)
     semantic_adjudications: list[dict[str, Any]] = field(default_factory=list)
+    orphan_diff_nets: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,10 +267,7 @@ class DiffPairAuditResult:
             "implicit_pair_count": sum(1 for p in self.pairs if p.source != "rules"),
             "warn_count": sum(1 for p in self.pairs if p.status == "WARN"),
             "coupling_warn_count": sum(
-                1
-                for p in self.pairs
-                if p.coupling is not None
-                and p.coupling.coupling_status in ("WARN", "UNKNOWN")
+                1 for p in self.pairs if p.coupling is not None and p.coupling.coupling_status == "WARN"
             ),
             "excluded_analog_count": len(self.excluded_analog_pairs),
             "pairs": [p.to_dict() for p in self.pairs],
@@ -269,6 +275,7 @@ class DiffPairAuditResult:
             "excluded_analog_pairs": [e.to_dict() for e in self.excluded_analog_pairs],
             "semantic_adjudications": list(self.semantic_adjudications),
             "notices": self.notices,
+            "orphan_diff_nets": list(self.orphan_diff_nets),
         }
 
 
@@ -778,22 +785,6 @@ def _evaluate_parallel_coupling(
     for ns in neg_segs:
         neg_by_layer[ns.layer_id].append(ns)
 
-    # Only same-layer copper is comparable: never fall back to the negative
-    # path on another layer (that would silently assume cross-layer symmetry).
-    pos_len_by_layer: dict[int, float] = defaultdict(float)
-    for seg in pos_segs:
-        pos_len_by_layer[seg.layer_id] += seg.length
-    total_pos_len_mm = sum(pos_len_by_layer.values()) * MIL_TO_MM
-    unmeasured_len_mm = sum(
-        length for layer, length in pos_len_by_layer.items() if not neg_by_layer.get(layer)
-    ) * MIL_TO_MM
-    unmeasured_pct = 100.0 * unmeasured_len_mm / max(total_pos_len_mm, 1e-9)
-    limitations: list[str] = []
-    if unmeasured_len_mm > 0.0:
-        limitations.append(
-            f"正端有 {unmeasured_pct:.1f}% 长度所在层无同层负端走线，未参与耦合度测量（不做跨层假设）"
-        )
-
     # Samples: (px, py, layer_id, spacing_mm, gap_mm, step_mm)
     samples: list[tuple[float, float, int, float, float, float]] = []
     step_mil = max(2.0, float(sample_step_mil))
@@ -802,9 +793,7 @@ def _evaluate_parallel_coupling(
         geom_len = math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1)
         if geom_len <= 1e-6:
             continue
-        target_neg = neg_by_layer.get(seg.layer_id, [])
-        if not target_neg:
-            continue
+        target_neg = neg_by_layer.get(seg.layer_id) or neg_segs
         n_steps = max(1, int(math.ceil(geom_len / step_mil)))
         sub_mm = (seg.length / n_steps) * MIL_TO_MM
         for k in range(n_steps):
@@ -824,12 +813,7 @@ def _evaluate_parallel_coupling(
         return DiffPairCouplingMetrics(
             coupling_threshold_mm=threshold_mm,
             coupled_ratio_pct=0.0,
-            coupling_status="UNKNOWN" if unmeasured_len_mm > 0.0 else "UNROUTED",
-            unmeasured_length_mm=unmeasured_len_mm,
-            unmeasured_ratio_pct=unmeasured_pct,
-            limitations=tuple(limitations) or (
-                "正端与负端无同层走线可比对；M4 不做跨层对称/连续性假设，耦合度不可判定",
-            ),
+            coupling_status="UNROUTED",
         )
 
     total_len_mm = sum(s[5] for s in samples)
@@ -886,10 +870,6 @@ def _evaluate_parallel_coupling(
         if (uncoupled_len >= 3.0 or (coupled_pct < 75.0 and uncoupled_len >= min_decoupled_run_mm))
         else "OK"
     )
-    if unmeasured_len_mm > 0.0 and coupling_status == "OK":
-        # Part of the positive path had no same-layer negative copper; the
-        # measured part is coupled, but the pair as a whole cannot be called OK.
-        coupling_status = "UNKNOWN"
     return DiffPairCouplingMetrics(
         sample_count=len(samples),
         avg_spacing_mm=avg_spacing,
@@ -901,9 +881,6 @@ def _evaluate_parallel_coupling(
         coupled_ratio_pct=coupled_pct,
         uncoupled_length_mm=uncoupled_len,
         max_uncoupled_run_mm=max_run,
-        unmeasured_length_mm=unmeasured_len_mm,
-        unmeasured_ratio_pct=unmeasured_pct,
-        limitations=tuple(limitations),
         decoupled_segments=decoupled,
         coupling_status=coupling_status,
     )
@@ -924,6 +901,7 @@ def audit_diff_pairs(
     multilayer_config: Any | None = None,
     role_table: Any | None = None,
     role_overrides: Any | None = None,
+    user_profiles: dict[str, DiffProtocolProfile] | None = None,
 ) -> DiffPairAuditResult:
     """Audit differential pairs for copper-graph main-path length skew & parallel coupling.
 
@@ -969,10 +947,14 @@ def audit_diff_pairs(
             final_entries.append((sp.protocol, sp.pos_net, sp.neg_net, sp.source, sp.reason, sp.confidence_level, sp.confidence_basis))
 
     for proto, p, n in (extra_pairs or []):
+        if not p or not n or p == n:
+            continue  # invalid user pair: never fabricate a verdict
         key = frozenset((p, n))
-        if key not in seen_keys:
-            seen_keys.add(key)
-            final_entries.append((proto, p, n, "manual", "用户显式指定差分对", "high", "人工指定"))
+        # User specification wins over naming: replace any rule entry for
+        # the same nets so protocol/threshold follow the user's intent.
+        final_entries = [e for e in final_entries if frozenset((e[1], e[2])) != key]
+        seen_keys.add(key)
+        final_entries.append((proto, p, n, "manual", "用户显式指定差分对", "high", "人工指定"))
 
     path_cache: dict[str, _NetPathSummary] = {}
 
@@ -988,7 +970,11 @@ def audit_diff_pairs(
     emitted_chain_keys: set[frozenset[str]] = set()
 
     for proto, pos_net, neg_net, source, reason, sem_level, sem_basis in final_entries:
-        threshold_mm = resolve_skew_threshold_mm(proto, warn_skew_mm, protocol_thresholds_mm)
+        profile = resolve_profile(proto, user_profiles)
+        if warn_skew_mm is None and not protocol_thresholds_mm and user_profiles:
+            threshold_mm = profile.max_skew_mm
+        else:
+            threshold_mm = resolve_skew_threshold_mm(proto, warn_skew_mm, protocol_thresholds_mm)
         p_chain, n_chain, series_comps = _trace_series_chain(pos_net, neg_net, res_hops)
         chain_sig = frozenset(p_chain + n_chain)
 
@@ -1094,8 +1080,15 @@ def audit_diff_pairs(
                 end_to_end_skew_mm=e2e_skew_mm if series_comps else skew,
                 end_to_end_status=e2e_status if series_comps else status,
                 coupling=coupling,
-                semantic_confidence_level=sem_level,
+                semantic_confidence_level=identification_basis(proto, source)[1]
+                if source == "rules" else sem_level,
                 semantic_confidence_basis=sem_basis,
+                identification_basis=identification_basis(proto, source)[0],
+                topology=topology_asymmetry(
+                    net_topology_metrics(pcb, pos_net),
+                    net_topology_metrics(pcb, neg_net),
+                    profile, stub_p, stub_n,
+                ),
             )
         )
 
@@ -1106,6 +1099,9 @@ def audit_diff_pairs(
         notices=(list(sem.notices) if sem else []) + ([_dnote] if _dnote is not None else []),
         end_to_end_chains=end_to_end_chains,
         semantic_adjudications=list(sem.adjudications) if sem else [],
+        orphan_diff_nets=find_orphan_diff_nets(
+            list(pcb.nets), {n for r in reports for n in (r.pos_net, r.neg_net)}
+        ),
     )
 
 

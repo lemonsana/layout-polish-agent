@@ -149,8 +149,13 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         self.assertEqual(_m5_low_ref(power), [])
         unres = {f["finding_id"].split(":")[2]: f for f in power["findings"]
                  if f["rule"] == "REFERENCE_UNRESOLVED"}
-        self.assertEqual(set(unres), {"L1", "L2", "U1", "U2", "U3", "U4", "U5"})
-        for des in ("U1", "U4"):
+        # Phase 4 M5: U3 (connector) and U4 are topology-only candidates
+        # -> POWER_MODULE_UNCONFIRMED (UNKNOWN), not audited as DCDC.
+        self.assertEqual(set(unres), {"L1", "L2", "U1", "U2", "U5"})
+        unconf = {f["finding_id"].split(":")[2] for f in power["findings"]
+                  if f["rule"] == "POWER_MODULE_UNCONFIRMED"}
+        self.assertEqual(unconf, {"U3", "U4"})
+        for des in ("U1",):
             self.assertEqual(unres[des]["severity"], "WARN")
             self.assertEqual(unres[des]["alert_class"], "D")
             self.assertIn(f"{des}（GND）", unres[des]["detail"])
@@ -171,9 +176,8 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         )
         mods = {m.designator: m for m in snap.ground.power_modules}
         self.assertEqual(mods["U1"].module_type, "DCDC")
-        self.assertEqual(mods["U4"].module_type, "DCDC")
+        self.assertNotIn("U4", mods)  # topology-only: unconfirmed, not audited
         self.assertIsNone(mods["U1"].ic_gnd_coverage_pct)
-        self.assertIsNone(mods["U4"].ic_gnd_coverage_pct)
 
     def test_list_findings_with_sheets_no_spurious_ds(self) -> None:
         """With all four sheets, the phantom models no longer trigger DS
@@ -219,7 +223,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         self.assertEqual(power_lows, [])
         power_unres = {f.finding_id.split(":")[2]: f for f in merged_power.findings
                        if f.rule == "REFERENCE_UNRESOLVED"}
-        self.assertEqual(set(power_unres), {"L1", "L2", "U1", "U2", "U3", "U4", "U5"})
+        self.assertEqual(set(power_unres), {"L1", "L2", "U1", "U4", "U5"})
         self.assertEqual(power_unres["U4"].severity, "WARN")
         self.assertEqual(power_unres["U4"].alert_class, "D")
         self.assertIn("U4（GND）", power_unres["U4"].detail)
@@ -296,7 +300,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         self.assertFalse(any("LDO 芯片 U4" in d for d in power_details))
         power_mods = {m["designator"]: m for m in power_m5.get("power_modules", [])}
         self.assertEqual(power_mods["U1"]["module_type"], "DCDC")
-        self.assertEqual(power_mods["U4"]["module_type"], "DCDC")
+        self.assertNotIn("U4", power_mods)  # topology-only unconfirmed
         self.assertIsNone(power_mods["U1"]["ic_gnd_coverage_pct"])
         self.assertEqual(power_mods["U1"]["status"], "WARN")
 
@@ -408,8 +412,10 @@ class TestRunReportPairingLinhai(unittest.TestCase):
             )
         by_title = {b["board_title"]: b for b in payload["boards"]}
         power = by_title[POWER_TITLE]
-        self.assertEqual(power["before_metrics"]["m5_power_modules"], 5)
-        self.assertEqual(power["before_metrics"]["m5_issues"], 8)  # 5 -> 8: 6f76dd4/ADR-018, 7 REFERENCE_UNRESOLVED D (U1-U5 + L1/L2 slot, coverage unmeasured) + 1 domain-mixing
+        # Phase 4 M5: 3 confirmed modules (U1/U2/U5); U3 connector + U4
+        # topology-only are POWER_MODULE_UNCONFIRMED instead of audited.
+        self.assertEqual(power["before_metrics"]["m5_power_modules"], 3)
+        self.assertEqual(power["before_metrics"]["m5_issues"], 8)
 
 
 if __name__ == "__main__":

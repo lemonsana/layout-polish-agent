@@ -344,7 +344,11 @@ class TestM4TaxonomySynthetic(_TaxonomyCase):
         return _board(tracks=tracks, nets=[pos, neg])
 
     def test_m4_tn_equal_length_no_finding(self):
-        self.assertEqual(_findings(self._pair_board(), "M4"), [])
+        # Equal length: no skew finding. (Coupling REVIEW is a separate
+        # rule since Phase 3 stopped dropping coupling conclusions.)
+        hits = [f for f in _findings(self._pair_board(), "M4")
+                if f.rule == "SKEW_OR_COUPLING"]
+        self.assertEqual(hits, [])
 
     def test_m4_tp_large_skew_is_b_class(self):
         hits = [f for f in _findings(self._pair_board(neg_mm=10.0), "M4")
@@ -362,7 +366,8 @@ class TestM4TaxonomySynthetic(_TaxonomyCase):
 
     def test_m4_boundary_skew_at_threshold_ok_just_outside_warns(self):
         # ETH/HIGH_SPEED threshold 2.0mm; skew == threshold is OK.
-        self.assertEqual(_findings(self._pair_board(neg_mm=18.0), "M4"), [])
+        self.assertEqual([f for f in _findings(self._pair_board(neg_mm=18.0), "M4")
+                          if f.rule == "SKEW_OR_COUPLING"], [])
         hits = _findings(self._pair_board(neg_mm=17.99), "M4")
         self.assertTrue(any(f.rule == "SKEW_OR_COUPLING" for f in hits))
 
@@ -370,12 +375,12 @@ class TestM4TaxonomySynthetic(_TaxonomyCase):
         # 5mm skew would fail ETH but is legal for CAN (10mm threshold):
         # protocol-aware threshold must not produce a B-class finding.
         pcb = self._pair_board(neg_mm=15.0, pos="CAN_H", neg="CAN_L")
-        self.assertEqual(_findings(pcb, "M4"), [])
+        self.assertEqual([f for f in _findings(pcb, "M4")
+                          if f.rule == "SKEW_OR_COUPLING"], [])
 
-    @unittest.expectedFailure
     def test_m4_missing_lone_diff_named_net_surfaces_d_DEF_TAX_03(self):
-        """DEF-TAX-03: a lone differential-named net with no partner is
-        silently ignored; missing partner data must surface as D-class."""
+        """DEF-TAX-03 fixed Phase 3: lone diff-named net surfaces D-class
+        ORPHAN_DIFF_NET (UNKNOWN), never a confirmed pair."""
         pcb = _board(tracks=[TrackSegment("p", "ETH_TX_P", 1, 0, 0, 20 * MM, 0, 8.0)],
                      nets=["ETH_TX_P"])
         self.assertDClassPresent(pcb)
