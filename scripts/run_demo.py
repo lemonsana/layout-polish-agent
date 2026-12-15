@@ -614,6 +614,9 @@ def _run_contrast_suite(
             m4_implicit = int(m4["implicit_pair_count"])
             m4_warns = int(m4["warn_count"])
             m5_issues = int(m5["issue_count"])
+            m5_actionable_count = sum(
+                1 for issue in (m5.get("issues") or []) if issue.get("alert_class") != "D"
+            )
             m5_splits = int(m5["split_crossing_count"])
             hs_crossings = [
                 c
@@ -621,7 +624,17 @@ def _run_contrast_suite(
                 if c.get("signal_class") == "HIGH_SPEED" and c.get("kind") == "REF_PLANE_SLOT_CROSSING"
             ]
 
-            passed = (m1_conflicts == 0) and (m3_issues == 0) and (m4_warns == 0) and (m5_issues == 0) and (m5_splits == 0)
+            # D-class M5 findings are "cannot determine / needs human review" (for
+            # example an unclassified copper keepout), not proven defects.  They
+            # must stay visible in the report, but they must not turn the fixed
+            # control board into a contrast failure.
+            passed = (
+                (m1_conflicts == 0)
+                and (m3_issues == 0)
+                and (m4_warns == 0)
+                and (m5_actionable_count == 0)
+                and (m5_splits == 0)
+            )
 
             role_failures: list[dict[str, str]] = []
             if role == "faulty":
@@ -641,7 +654,7 @@ def _run_contrast_suite(
                         {
                             "board": "faulty-vs-fixed/fixed",
                             "module": "verdict",
-                            "reason": f"fixed 板预期 passed=true，实际 passed=false (M1={m1_conflicts}, M3={m3_issues}, M4_warn={m4_warns}, M5={m5_issues}/{m5_splits})",
+                            "reason": f"fixed 板预期 passed=true，实际 passed=false (M1={m1_conflicts}, M3={m3_issues}, M4_warn={m4_warns}, M5={m5_issues}, M5_actionable={m5_actionable_count}/{m5_splits})",
                         }
                     )
                 if m4_implicit < 1:
@@ -698,6 +711,7 @@ def _run_contrast_suite(
                         for p in (m4.get("pairs") or [])
                     ],
                     "M5_issues": m5_issues,
+                    "M5_actionable_issues": m5_actionable_count,
                     "M5_split_crossings": m5_splits,
                     "M5_high_speed_crossings": len(hs_crossings),
                     "tapeout": tapeout_info,

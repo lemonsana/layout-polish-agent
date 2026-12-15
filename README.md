@@ -206,8 +206,8 @@ python scripts/run_demo.py
 
 | 对照板 | validate | `passed` | M1 冲突/压焊盘 | M3 去耦/反序 | M4 隐式差分超差 | M5 告警/高速跨缝 | `tapeout-check` | 结论 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `examples/faulty-vs-fixed/faulty` | `PASS` | `false` | `1 / 1` | `1 / 1 (REVERSED_ORDER)` | `1`（`PA12/PA11` `3.935mm`） | `2 / 2`（`PA11/PA12` 跨 `3.05mm` 缝） | `N/A` | 4 类埋入故障全部检出 |
-| `examples/faulty-vs-fixed/fixed` | `PASS` | `true` | `0 / 0` | `0 / 0` | `0`（`PA12/PA11` `0.556mm`） | `0 / 0` | `UNMEASURED(no-CPL)` | 整改后全量通过 |
+| `examples/faulty-vs-fixed/faulty` | `PASS` | `false` | `1 / 1` | `1 / 1 (REVERSED_ORDER)` | `1`（`PA12/PA11` `3.935mm`） | `3 / 2`（含 1 条 D 类禁布区复核项；`PA11/PA12` 跨 `3.05mm` 缝） | `N/A` | 4 类埋入故障全部检出 |
+| `examples/faulty-vs-fixed/fixed` | `PASS` | `true` | `0 / 0` | `0 / 0` | `0`（`PA12/PA11` `0.556mm`） | `1 / 0`（1 条 D 类 `GROUND_ISOLATION_INTENT_UNKNOWN` 待人工确认；不计为故障，不宣称 clean） | `UNMEASURED(no-CPL)` | 4 类埋入故障归零（保留 1 条人工复核项） |
 
 ### 真机验证（Live Canvas + 多层板 + Studio 联动，嘉立创 EDA V4.1.128）
 
@@ -450,7 +450,7 @@ python -m unittest discover -s tests -v
 | **案例 1** | `samples/stm32f405_board` | STM32F405 主控开发板（62 器件 / 979 导线 / 139 过孔） | `format validate` 0 错误；`.esch2` 命名网表与 PCB 焊盘网络逐项一致（该样本内比对口径，见 CLAIMS）；M1 丝印冲突 `13 → 0`且 `40/40` 排针无碰撞标脚；M2 检出 `5` 处拐点；M3 检出 `16` 处去耦问题；M4 检出 `2` 对差分（`0` 超差）；M5 检出 `17` 条地平面告警与 `50` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **案例 2** | `samples/current_0_20ma_board` | 0-20mA 模拟/数字混合板（78 器件 / 710 导线 / 162 过孔） | `format validate` 仅保留原云端自带 1 条存量 `REF_DANGLING`（0 新增错误）；M1 丝印冲突 `19 → 0` 且 `14/14` 接口引脚标脚；M2 检出 `2` 处拐点；M3 检出 `15` 处去耦问题；M4 检出 `1` 对差分（`0` 超差）并排除运放误报；M5 检出 `29` 条告警与 `54` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
 | **案例 3** | `samples/usb_hub_board` | 多口 USB 集线器检测板（66 器件 / 1026 导线 / 150 过孔） | `format validate` 0 错误；M1 丝印冲突 `29 → 0`且 `8/8` 排针无碰撞标脚；M2 检出 `4` 处拐点（`1` 处可安全自动倒 45° 角）；M3 检出 `22` 处去耦问题；M4 检出 `5` 组 USB 差分对（其中 `2` 组超差）；M5 检出 `17` 条告警与 `70` 处跨缝；`tapeout-check` 判 `UNMEASURED(no-CPL)` |
-| **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，四项归零（`0/0/0/0`），`format validate` 均为 `0` 错误 |
+| **对照板（Faulty vs Fixed）** | `examples/faulty-vs-fixed/{faulty,fixed}` | 基于 `stm32f405_board` 派生的 4 故障对照板 vs 整改通过板 | `faulty`：`passed=false`，精准检出 M1 压焊盘（`1`）、M3 去耦反序 `REVERSED_ORDER`（`1`）、M4 隐式 `PA12/PA11` 超差（`3.935mm`）、M5 高速跨 `3.05mm` 参考缝（`2` 处）；`fixed`：`passed=true`，4 项注入故障归零，`format validate` 均为 `0` 错误；两侧均保留 M5 `GROUND_ISOLATION_INTENT_UNKNOWN` D 类禁布区人工复核项（不误报为可自动修复故障） |
 | **案例 4（异常边界）** | 不存在的工程路径 / 极限小板 / 锁定图元 | 异常路径、无解空间、缺 `lceda-pro` 与断网/无 Key 边界 | 缺 `lceda-pro` 时 `doctor`/`validate`/Studio 写回自动回滚并返回结构化 JSON + 安装提示；无 API Key 时确定性引擎与 `rules` 模式独立可用 |
 
 ---
