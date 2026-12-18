@@ -3320,6 +3320,10 @@ def origin_allowed(origin: str | None, extra: list[str], *, port: int | None = N
     return False
 
 
+class _BadQuery(Exception):
+    """Query-string validation already answered with a 400."""
+
+
 class _BridgeRequestHandler(BaseHTTPRequestHandler):
     server_version = f"LayoutPolish/{__version__}"
     # Bound per session by make_handler(); defaults keep the class importable on its own.
@@ -3557,13 +3561,28 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     # ---- verbs ----
+    def _qs_pcb_index(self, qs: dict) -> int | None:
+        """Parse ?pcb_index= ; on a non-integer value send 400 and raise
+        _BadQuery so the handler stops instead of dropping the socket."""
+        raw = (qs.get("pcb_index") or [None])[0]
+        if raw in (None, ""):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            self._json(HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": f"pcb_index 不是整数：{raw!r}"})
+            raise _BadQuery from None
+
     def _handle_studio_geometry(self) -> None:
         if not self._token_ok():
             return
         qs = parse_qs(urlparse(self.path).query)
         proj_arg = (qs.get("project") or [""])[0] or None
-        pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
-        pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
+        try:
+            pcb_idx = self._qs_pcb_index(qs)
+        except _BadQuery:
+            return
         cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
         vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
         egress_ids = (qs.get("egress_confirmation_ids") or [""])[0]
@@ -3582,8 +3601,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             return
         qs = parse_qs(urlparse(self.path).query)
         proj_arg = (qs.get("project") or [""])[0] or None
-        pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
-        pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
+        try:
+            pcb_idx = self._qs_pcb_index(qs)
+        except _BadQuery:
+            return
         cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
         vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
         egress_ids = (qs.get("egress_confirmation_ids") or [""])[0]
@@ -3597,7 +3618,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             )
             payload = encode_geometry_bundle_bin(bundle)
         except Exception as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
             return
         self.send_response(HTTPStatus.OK)
         self._cors()
@@ -3614,11 +3635,11 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             while True:
                 res = self._backend.live_link_get_result(request_id)
                 if res.get("status") in ("done", "void") or res.get("result") is not None:
-                    self._send_json(HTTPStatus.OK, res)
+                    self._json(HTTPStatus.OK, res)
                     return
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    self._send_json(HTTPStatus.OK, res)
+                    self._json(HTTPStatus.OK, res)
                     return
                 ver = self._backend.live_link.wait_for_change(ver, timeout_s=rem)
         self._dispatch(lambda: self._backend.live_link_get_result(request_id))

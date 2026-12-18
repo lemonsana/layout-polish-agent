@@ -128,5 +128,65 @@ class SplitCrossingOrderTests(unittest.TestCase):
         self.assertEqual(expected, ["e3", "e1", "e0", "e2"])
 
 
+
+class HttpBoundaryTests(unittest.TestCase):
+    """f72aeaf handlers called a non-existent _send_json (the method is
+    _json), so the LPGB error path and the long-poll reply dropped the
+    connection; a non-integer pcb_index did the same. Pin 400/200 JSON
+    answers instead of socket drops."""
+
+    def setUp(self) -> None:
+        from layout_polish.server.app import BridgeBackend, create_server
+        from layout_polish.server.lifecycle import TOKEN_HEADER
+        self._td = tempfile.TemporaryDirectory()
+        td = Path(self._td.name)
+        backend = BridgeBackend(samples_dirs=[ROOT / "samples"],
+                                env_path=td / ".env", report_dir=td / "rep",
+                                live_snapshot_dir=td / "snap")
+        self.httpd = create_server("127.0.0.1", 0, backend=backend,
+                                   state_dir=td / "state")
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.auth = {TOKEN_HEADER: self.httpd.session_token}
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        self._td.cleanup()
+
+    def _get(self, path, headers=None):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from tests.test_live_canvas import _http_request
+        return _http_request(self.base, path, headers=headers)
+
+    def test_bad_pcb_index_is_400_not_socket_drop(self) -> None:
+        for path in ("/api/studio/geometry?project=usb_hub_board&pcb_index=abc",
+                     "/api/studio/geometry.bin?project=usb_hub_board&pcb_index=1.5"):
+            code, _, raw = self._get(path, headers=self.auth)
+            self.assertEqual(code, 400, raw[:200])
+
+    def test_geometry_bin_error_path_is_400_json(self) -> None:
+        code, _, raw = self._get(
+            "/api/studio/geometry.bin?project=no_such_board_xyz",
+            headers=self.auth)
+        self.assertEqual(code, 400, raw[:200])
+
+    def test_long_poll_wait_reply_is_200_json(self) -> None:
+        code, _, raw = self._get(
+            "/api/live/link/result?request_id=unknown&wait_ms=300",
+            headers=self.auth)
+        self.assertEqual(code, 200, raw[:200])
+
+    def test_token_required_on_bin_and_sse(self) -> None:
+        for path in ("/api/studio/geometry.bin?project=usb_hub_board",
+                     "/api/live/link/events"):
+            code, _, _ = self._get(path)
+            self.assertEqual(code, 401, path)
+
+
 if __name__ == "__main__":
     unittest.main()
