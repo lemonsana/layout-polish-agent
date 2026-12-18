@@ -145,7 +145,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         LOW_REF_GND_COVERAGE values."""
         payload = services.list_findings(self.manifest)
         power = _board(payload, POWER_TITLE)
-        self.assertEqual(power["total"], 14)  # 11 +3 net: 6f76dd4/ADR-018 replaces measured-coverage M5 findings with 7 REFERENCE_UNRESOLVED D (U1-U5 + L1/L2 slot)
+        self.assertEqual(power["total"], 15)  # 14 +1 M345 GROUND_ISOLATION_INTENT_UNKNOWN D (keepout isolation intent unjudged); 11 +3 net: 6f76dd4/ADR-018 replaces measured-coverage M5 findings with 7 REFERENCE_UNRESOLVED D (U1-U5 + L1/L2 slot)
         self.assertEqual(_m5_low_ref(power), [])
         unres = {f["finding_id"].split(":")[2]: f for f in power["findings"]
                  if f["rule"] == "REFERENCE_UNRESOLVED"}
@@ -415,7 +415,7 @@ class TestRunReportPairingLinhai(unittest.TestCase):
         # Phase 4 M5: 3 confirmed modules (U1/U2/U5); U3 connector + U4
         # topology-only are POWER_MODULE_UNCONFIRMED instead of audited.
         self.assertEqual(power["before_metrics"]["m5_power_modules"], 3)
-        self.assertEqual(power["before_metrics"]["m5_issues"], 8)
+        self.assertEqual(power["before_metrics"]["m5_issues"], 9)  # 8 +1 M345 GROUND_ISOLATION_INTENT_UNKNOWN D
 
 
 if __name__ == "__main__":

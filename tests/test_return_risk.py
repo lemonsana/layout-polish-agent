@@ -292,7 +292,7 @@ class TestReturnRiskBSD(unittest.TestCase):
         self.assertIn("split reference plane", rr["output_half"]["reason"])
 
     def test_pcb1_1_m5_issue_count_post_fix(self) -> None:
-        """11 WARNs, 0 ERRORs: the 6 from the BSD report plus
+        """12 WARNs, 0 ERRORs: the 6 from the BSD report plus
         LONG_GND_RETURN_LOOP U4, plus 3 from Batch E P2-2 splitting the
         aggregate FAR_CAP_GND_VIA into one issue per far capacitor
         (5 caps instead of 2 module aggregates), plus 1
@@ -302,7 +302,10 @@ class TestReturnRiskBSD(unittest.TestCase):
         m5 = self.by_title["PCB1_1"]["M5_ground_system"]
         self.assertEqual(m5["error_count"], 0)
         codes = [i["code"] for i in m5["issues"]]
-        self.assertEqual(len(codes), 11)  # 10 +1 REFERENCE_UNRESOLVED D (6f76dd4/ADR-018)
+        self.assertEqual(len(codes), 12)  # 11 +1 GROUND_ISOLATION_INTENT_UNKNOWN D (M345 keepout isolation intent unjudged); 10 +1 REFERENCE_UNRESOLVED D (6f76dd4/ADR-018)
+        iso = [i for i in m5["issues"] if i["code"] == "GROUND_ISOLATION_INTENT_UNKNOWN"]
+        self.assertEqual(len(iso), 1)
+        self.assertEqual(iso[0]["alert_class"], "D")
         self.assertTrue(all(i["severity"] == "WARN" for i in m5["issues"]))
         unres = [i for i in m5["issues"] if i["code"] == "REFERENCE_UNRESOLVED"]
         self.assertEqual(len(unres), 1)
