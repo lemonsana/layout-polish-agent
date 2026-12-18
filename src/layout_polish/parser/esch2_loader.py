@@ -597,16 +597,39 @@ def load_schematic_file(esch2_path: str | Path) -> SchematicModel:
                 comp_obj.pins[pnum] = spin
                 all_pin_instances.append((spin, pk))
 
-        # 3. Resolve wire T-junctions & pin-on-wire contacts for this sheet
+        # 3. Resolve wire T-junctions & pin-on-wire contacts via 2D spatial grid
         seg_endpoints: list[tuple[float, float, Any]] = []
-        for x1, y1, x2, y2, _ in wire_segments:
+        wire_grid: dict[tuple[int, int], list[tuple[float, float, float, float, Any]]] = defaultdict(list)
+        cell_size = 20.0  # schematic units (10 mil); typical wire lengths are 5-100 units
+        inv_cell = 1.0 / cell_size
+        tol = 0.6
+        for x1, y1, x2, y2, sp in wire_segments:
             seg_endpoints.append((x1, y1, (f"P{page_idx}", *_pt_key(x1, y1))))
             seg_endpoints.append((x2, y2, (f"P{page_idx}", *_pt_key(x2, y2))))
+            entry = (x1, y1, x2, y2, sp)
+            gx1 = math.floor((min(x1, x2) - tol) * inv_cell)
+            gx2 = math.floor((max(x1, x2) + tol) * inv_cell)
+            gy1 = math.floor((min(y1, y2) - tol) * inv_cell)
+            gy2 = math.floor((max(y1, y2) + tol) * inv_cell)
+            # Guard huge diagonal/bus wires from spamming thousands of cells
+            if (gx2 - gx1 + 1) * (gy2 - gy1 + 1) > 64:
+                wire_grid[(-10**9, -10**9)].append(entry)
+            else:
+                for gx in range(gx1, gx2 + 1):
+                    for gy in range(gy1, gy2 + 1):
+                        wire_grid[(gx, gy)].append(entry)
 
+        long_wires = wire_grid.get((-10**9, -10**9), ())
         for px, py, pk in page_pin_points + seg_endpoints:
-            for x1, y1, x2, y2, sp in wire_segments:
-                if _point_on_segment(px, py, x1, y1, x2, y2):
-                    uf.union(pk, sp)
+            bucket = wire_grid.get((math.floor(px * inv_cell), math.floor(py * inv_cell)), ())
+            if bucket:
+                for x1, y1, x2, y2, sp in bucket:
+                    if _point_on_segment(px, py, x1, y1, x2, y2, tol):
+                        uf.union(pk, sp)
+            if long_wires:
+                for x1, y1, x2, y2, sp in long_wires:
+                    if _point_on_segment(px, py, x1, y1, x2, y2, tol):
+                        uf.union(pk, sp)
 
     # 4. Build final net table & pin-to-net mapping
     root_names: dict[Any, set[str]] = defaultdict(set)

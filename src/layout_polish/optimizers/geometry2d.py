@@ -96,9 +96,30 @@ def segment_to_segment_distance(
 def to_local_rect(px: float, py: float, cx: float, cy: float, angle_deg: float) -> tuple[float, float]:
     """Transform world point `(px, py)` into local frame of rectangle centered at `(cx, cy)`."""
     dx, dy = px - cx, py - cy
+    a = angle_deg % 360.0
+    if a <= 1e-9 or a >= 360.0 - 1e-9:
+        return dx, dy
+    if abs(a - 90.0) <= 1e-9:
+        return dy, -dx
+    if abs(a - 180.0) <= 1e-9:
+        return -dx, -dy
+    if abs(a - 270.0) <= 1e-9:
+        return -dy, dx
     rad = math.radians(-angle_deg)
     ca, sa = math.cos(rad), math.sin(rad)
     return dx * ca - dy * sa, dx * sa + dy * ca
+
+
+def point_to_pad_distance(px: float, py: float, pad: PadWorld) -> float:
+    """Exact analytical Euclidean distance from point `(px, py)` to oriented rectangle of `pad`."""
+    lx, ly = to_local_rect(px, py, pad.x, pad.y, pad.angle)
+    dx = abs(lx) - pad.width * 0.5
+    dy = abs(ly) - pad.height * 0.5
+    if dx <= 0.0:
+        return 0.0 if dy <= 0.0 else dy
+    if dy <= 0.0:
+        return dx
+    return math.hypot(dx, dy)
 
 
 def point_inside_pad(px: float, py: float, pad: PadWorld, margin: float = 1.0) -> bool:
@@ -615,12 +636,138 @@ def aabb_distance(a: tuple[float, float, float, float], b: tuple[float, float, f
     return math.hypot(dx, dy)
 
 
+class PolygonSlabIndex:
+    """Horizontal scanline slab index for exact, fast even-odd point-in-polygon tests.
+
+    Partitions a polygon ring's Y extent into uniform horizontal slabs containing only
+    non-horizontal edges that straddle each slab, preserving the exact ray-casting
+    parity of :func:`point_in_polygon` (including the ``1e-18`` denominator guard)
+    while reducing queries on 10k-25k vertex PCB pours from linear scans to ~10-50 edges.
+    """
+
+    __slots__ = ("bbox", "_y0", "_inv_h", "_n_slabs", "_slabs", "_is_aa_rect")
+
+    def __init__(self, polygon: list[tuple[float, float]], max_slabs: int = 128) -> None:
+        n = len(polygon)
+        if n < 3:
+            self.bbox = (0.0, 0.0, -1.0, -1.0)
+            self._y0 = 0.0
+            self._inv_h = 0.0
+            self._n_slabs = 0
+            self._slabs: list[list[tuple[float, float, float, float, float, float, float]]] = []
+            self._is_aa_rect = False
+            return
+        min_x = max_x = polygon[0][0]
+        min_y = max_y = polygon[0][1]
+        for px, py in polygon[1:]:
+            if px < min_x:
+                min_x = px
+            elif px > max_x:
+                max_x = px
+            if py < min_y:
+                min_y = py
+            elif py > max_y:
+                max_y = py
+        self.bbox = (min_x, min_y, max_x, max_y)
+        self._is_aa_rect = (
+            n == 4
+            and all(
+                (abs(p[0] - min_x) <= 1e-9 or abs(p[0] - max_x) <= 1e-9)
+                and (abs(p[1] - min_y) <= 1e-9 or abs(p[1] - max_y) <= 1e-9)
+                for p in polygon
+            )
+        )
+        span_y = max_y - min_y
+        if self._is_aa_rect or span_y <= 1e-9 or n < 24:
+            # Small polygons or AA rectangles don't need slab binning overhead
+            self._y0 = min_y
+            self._inv_h = 0.0
+            self._n_slabs = 1
+            edges: list[tuple[float, float, float, float, float, float, float]] = []
+            xj, yj = polygon[n - 1]
+            for xi, yi in polygon:
+                if yi != yj:
+                    ymin, ymax = (yi, yj) if yi < yj else (yj, yi)
+                    xmin, xmax = (xi, xj) if xi < xj else (xj, xi)
+                    edges.append((ymin, ymax, xmin, xmax, xi, yi, (xj - xi) / (yj - yi + 1e-18)))
+                xj, yj = xi, yi
+            self._slabs = [edges]
+            return
+        # Target ~16 edges per slab, bounded to [16, max_slabs]
+        n_slabs = max(16, min(max_slabs, n // 16))
+        slab_h = span_y / n_slabs
+        inv_h = 1.0 / slab_h
+        slabs: list[list[tuple[float, float, float, float, float, float, float]]] = [[] for _ in range(n_slabs)]
+        last_idx = n_slabs - 1
+        xj, yj = polygon[n - 1]
+        for xi, yi in polygon:
+            if yi != yj:
+                ymin, ymax = (yi, yj) if yi < yj else (yj, yi)
+                xmin, xmax = (xi, xj) if xi < xj else (xj, xi)
+                edge = (ymin, ymax, xmin, xmax, xi, yi, (xj - xi) / (yj - yi + 1e-18))
+                s0 = int((ymin - min_y) * inv_h)
+                s1 = int((ymax - min_y) * inv_h)
+                if s0 < 0:
+                    s0 = 0
+                if s1 > last_idx:
+                    s1 = last_idx
+                for s in range(s0, s1 + 1):
+                    slabs[s].append(edge)
+            xj, yj = xi, yi
+        self._y0 = min_y
+        self._inv_h = inv_h
+        self._n_slabs = n_slabs
+        self._slabs = slabs
+
+    def contains(self, px: float, py: float) -> bool:
+        bx1, by1, bx2, by2 = self.bbox
+        if px < bx1 or px > bx2 or py < by1 or py > by2:
+            return False
+        if self._is_aa_rect:
+            return px < bx2 and py < by2
+        if self._n_slabs == 1:
+            bucket = self._slabs[0]
+        else:
+            s = int((py - self._y0) * self._inv_h)
+            if s < 0 or s >= self._n_slabs:
+                return False
+            bucket = self._slabs[s]
+        inside = False
+        for ymin, ymax, xmin, xmax, xi, yi, inv_slope in bucket:
+            # Strict (yi > py) != (yj > py) matches ymin <= py < ymax
+            if ymin <= py < ymax and px < xmax:
+                if px < xmin or px < (py - yi) * inv_slope + xi:
+                    inside = not inside
+        return inside
+
+
+def is_axis_aligned_rect(polygon: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    """Return ``(min_x, min_y, max_x, max_y)`` if `polygon` is an axis-aligned rectangle, else None."""
+    if len(polygon) != 4:
+        return None
+    xs = {round(p[0], 6) for p in polygon}
+    ys = {round(p[1], 6) for p in polygon}
+    if len(xs) != 2 or len(ys) != 2:
+        return None
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    # Reject degenerate bow-tie / duplicate corners by requiring 4 distinct corners
+    if len({(round(p[0], 6), round(p[1], 6)) for p in polygon}) != 4:
+        return None
+    return (min_x, min_y, max_x, max_y)
+
+
 def pad_world_aabb(pad: PadWorld, margin: float = 0.0) -> tuple[float, float, float, float]:
     """Return exact world-space AABB of rotated `pad` expanded by `margin` in local axes."""
-    rad = math.radians(pad.angle)
-    ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+    a = pad.angle % 360.0
     phw = pad.width * 0.5 + margin
     phh = pad.height * 0.5 + margin
+    if a <= 1e-9 or a >= 360.0 - 1e-9 or abs(a - 180.0) <= 1e-9:
+        return (pad.x - phw, pad.y - phh, pad.x + phw, pad.y + phh)
+    if abs(a - 90.0) <= 1e-9 or abs(a - 270.0) <= 1e-9:
+        return (pad.x - phh, pad.y - phw, pad.x + phh, pad.y + phw)
+    rad = math.radians(pad.angle)
+    ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
     hw = phw * ca + phh * sa
     hh = phw * sa + phh * ca
     return (pad.x - hw, pad.y - hh, pad.x + hw, pad.y + hh)
@@ -632,25 +779,41 @@ def aabb_intersects_oriented_pad(
     margin: float = 0.0,
 ) -> bool:
     """Exact SAT intersection between axis-aligned `box` and rotated rectangular `pad` + `margin`."""
-    pbox = pad_world_aabb(pad, margin)
-    if box[2] <= pbox[0] or pbox[2] <= box[0] or box[3] <= pbox[1] or pbox[3] <= box[1]:
-        return False
+    a = pad.angle % 360.0
+    phw = pad.width * 0.5 + margin
+    phh = pad.height * 0.5 + margin
+    if a <= 1e-9 or a >= 360.0 - 1e-9 or abs(a - 180.0) <= 1e-9:
+        return not (
+            box[2] <= pad.x - phw
+            or pad.x + phw <= box[0]
+            or box[3] <= pad.y - phh
+            or pad.y + phh <= box[1]
+        )
+    if abs(a - 90.0) <= 1e-9 or abs(a - 270.0) <= 1e-9:
+        return not (
+            box[2] <= pad.x - phh
+            or pad.x + phh <= box[0]
+            or box[3] <= pad.y - phw
+            or pad.y + phw <= box[1]
+        )
     rad = math.radians(pad.angle)
     ca, sa = math.cos(rad), math.sin(rad)
-    # Fast path for axis-aligned pads (0/90/180/270 deg)
-    if abs(ca * sa) <= 1e-9:
+    aca, asa = abs(ca), abs(sa)
+    hw = phw * aca + phh * asa
+    hh = phw * asa + phh * aca
+    if box[2] <= pad.x - hw or pad.x + hw <= box[0] or box[3] <= pad.y - hh or pad.y + hh <= box[1]:
+        return False
+    if aca * asa <= 1e-9:
         return True
     bx = (box[0] + box[2]) * 0.5
     by = (box[1] + box[3]) * 0.5
     bhw = (box[2] - box[0]) * 0.5
     bhh = (box[3] - box[1]) * 0.5
     dx, dy = bx - pad.x, by - pad.y
-    phw = pad.width * 0.5 + margin
-    phh = pad.height * 0.5 + margin
     # Test pad local X axis (ca, sa) and local Y axis (-sa, ca)
-    if abs(dx * ca + dy * sa) >= phw + bhw * abs(ca) + bhh * abs(sa):
+    if abs(dx * ca + dy * sa) >= phw + bhw * aca + bhh * asa:
         return False
-    if abs(-dx * sa + dy * ca) >= phh + bhw * abs(sa) + bhh * abs(ca):
+    if abs(-dx * sa + dy * ca) >= phh + bhw * asa + bhh * aca:
         return False
     return True
 
@@ -1010,23 +1173,46 @@ class SpatialHash2D:
         return self.insert(box, obj, key=key)
 
     def query(self, box: tuple[float, float, float, float], margin: float = 0.0) -> list[Any]:
-        qbox = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
-        cx1, cy1, cx2, cy2 = self._cell_range(qbox)
+        qx1 = box[0] - margin
+        qy1 = box[1] - margin
+        qx2 = box[2] + margin
+        qy2 = box[3] + margin
+        inv = 1.0 / self.cell_size
+        floor = math.floor
+        cx1 = floor(qx1 * inv)
+        cy1 = floor(qy1 * inv)
+        cx2 = floor(qx2 * inv)
+        cy2 = floor(qy2 * inv)
+        cells = self._cells
+        items = self._items
+        if cx1 == cx2 and cy1 == cy2:
+            bucket = cells.get((cx1, cy1))
+            if not bucket:
+                return []
+            out: list[Any] = []
+            for idx in bucket:
+                entry = items[idx]
+                if entry is None:
+                    continue
+                ib, obj = entry
+                if ib[2] > qx1 and qx2 > ib[0] and ib[3] > qy1 and qy2 > ib[1]:
+                    out.append(obj)
+            return out
         seen: set[int] = set()
-        out: list[Any] = []
+        out = []
         for gx in range(cx1, cx2 + 1):
             for gy in range(cy1, cy2 + 1):
-                bucket = self._cells.get((gx, gy))
+                bucket = cells.get((gx, gy))
                 if not bucket:
                     continue
                 for idx in bucket:
                     if idx in seen:
                         continue
                     seen.add(idx)
-                    entry = self._items[idx]
+                    entry = items[idx]
                     if entry is None:
                         continue
-                    item_box, obj = entry
-                    if aabb_intersects_aabb(item_box, qbox, margin=0.0):
+                    ib, obj = entry
+                    if ib[2] > qx1 and qx2 > ib[0] and ib[3] > qy1 and qy2 > ib[1]:
                         out.append(obj)
         return out

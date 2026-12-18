@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from layout_polish.agent.domain_semantics import DomainSemanticsResult, infer_domain_semantics
+from layout_polish.board_context import get_copper_index
 from layout_polish.checkers.copper_index import CopperLayerIndex, resolve_active_copper_layers
 from layout_polish.checkers.ground_system import (
     GROUND_CLASS_PATTERNS as _UNIFIED_GND_PATTERNS,
@@ -487,7 +488,7 @@ def check_ground_system(
     else:
         gnd_indices_by_layer = {}
         for lid in sorted(ground_pours_by_layer):
-            idx = CopperLayerIndex(pcb, lid, allowed_nets=all_gnd_names)
+            idx = get_copper_index(pcb, lid, allowed_nets=all_gnd_names)
             if idx.regions:
                 gnd_indices_by_layer[lid] = idx
 

@@ -1699,7 +1699,6 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
 
 const LIVE_PROJECT_PREFIX = "live:";
 const LIVE_PUSH_POLL_MS = 5000;
-const LIVE_LINK_POLL_MS = 2000;
 const LIVE_LINK_TIMEOUT_MS = 90_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -1804,15 +1803,29 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
   useEffect(() => {
     if (!expanded) return;
     let cancelled = false;
-    const load = async () => {
-      if (cancelled) return;
+    const ac = new AbortController();
+    const loop = async () => {
+      let ver = 0;
       await refreshPushes();
+      while (!cancelled) {
+        try {
+          const next = await studioApi.waitLiveLinkEvent(ver, ac.signal);
+          if (cancelled) return;
+          if (next > ver) {
+            ver = next;
+            await refreshPushes();
+          }
+        } catch {
+          if (cancelled) return;
+          await sleep(LIVE_PUSH_POLL_MS);
+          await refreshPushes();
+        }
+      }
     };
-    void load();
-    const timer = window.setInterval(() => void load(), LIVE_PUSH_POLL_MS);
+    void loop();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      ac.abort();
     };
   }, [expanded, refreshPushes]);
 
@@ -1991,16 +2004,16 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
     }
   };
 
-  /** 每 2s 轮询回执，最长 90s；超时不宣称成功。调用方负责清 linkBusy。 */
+  /** 长轮询（`wait_ms=10000`）即时接收回执，最长 90s；超时不宣称成功。调用方负责清 linkBusy。 */
   const pollLinkResult = async (requestId: string, kind: "apply" | "locate" | "reconcile") => {
     const seq = ++pollSeqRef.current;
     const deadline = Date.now() + LIVE_LINK_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      await sleep(LIVE_LINK_POLL_MS);
       if (!aliveRef.current || pollSeqRef.current !== seq) return;
       let res;
       try {
-        res = await studioApi.getLiveLinkResult(requestId);
+        const rem = Math.max(500, Math.min(10000, deadline - Date.now()));
+        res = await studioApi.getLiveLinkResult(requestId, rem);
       } catch (err) {
         if (!aliveRef.current || pollSeqRef.current !== seq) return;
         setLinkTone("error");
@@ -2020,7 +2033,15 @@ const LiveCanvasLinkSection: React.FC<LiveCanvasLinkSectionProps> = ({
         setLinkBusy(null);
         return;
       }
-      // queued / delivered：继续等。
+      if ((res.status as string) === "void") {
+        if (!aliveRef.current || pollSeqRef.current !== seq) return;
+        setLinkTone("warn");
+        setLinkMessage("请求已失效（快照可能已被删除或超时）");
+        setLinkBusy(null);
+        return;
+      }
+      // queued / delivered：短退避后继续长轮询。
+      await sleep(100);
     }
     if (!aliveRef.current || pollSeqRef.current !== seq) return;
     setLinkTone("warn");

@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from layout_polish import __version__, services
+from layout_polish.board_context import board_context
 from layout_polish.agent.chat_scope import parse_chat_scope, resolve_silk_targets, silk_scope_preview
 from layout_polish.agent.focus_diagnosis import diagnose, parse_focus_query
 from layout_polish.audit_log import AuditLog, AuditLogError, token_hash as _audit_token_hash
@@ -120,6 +121,7 @@ from layout_polish.server.live_sync import LiveSyncManager
 from layout_polish.server.live_state import LiveStateStore, build_reconcile_evidence
 from layout_polish.verification import verification_scope as _verification_scope
 from layout_polish.studio.geometry import apply_canvas_ops_to_geometry, serialize_pcb_geometry
+from layout_polish.studio.geometry_bin import encode_geometry_bundle_bin
 from layout_polish.studio.workspace import StudioWorkspaceManager, find_studio_dist_dir
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
@@ -2175,32 +2177,33 @@ class BridgeBackend:
         # main-board connector U4 as an ME6210 LDO). Falls back to merged
         # when the board does not pair; single-board projects unchanged.
         board_sch = services._board_schematic(proj, pcb)
-        snap = services._audit_single_snapshot(pcb, board_sch, endpoint=endpoint)
-        ctx_out: dict[str, Any] = {}
-        finding_col = collect_findings(
-            pcb,
-            board_sch,
-            endpoint=endpoint,
-            include_m6=True,
-            silk_audit=snap.silk,
-            angles=snap.angles,
-            decouple_audit=snap.decouple,
-            diff_audit=snap.diff_audit,
-            ground_audit=snap.ground,
-            _audit_context_out=ctx_out,
-        )
-        findings_dict, agg_dict, m6_summary = self._build_studio_cross_module(
-            pcb, snap, board_sch, finding_col, ctx_out,
-        )
-        geom = serialize_pcb_geometry(
-            pcb,
-            silk_audit=snap.silk,
-            angles=snap.angles,
-            decouple_audit=snap.decouple,
-            diff_audit=snap.diff_audit,
-            ground_audit=snap.ground,
-            findings=finding_col,
-        )
+        with board_context(pcb):
+            snap = services._audit_single_snapshot(pcb, board_sch, endpoint=endpoint)
+            ctx_out: dict[str, Any] = {}
+            finding_col = collect_findings(
+                pcb,
+                board_sch,
+                endpoint=endpoint,
+                include_m6=True,
+                silk_audit=snap.silk,
+                angles=snap.angles,
+                decouple_audit=snap.decouple,
+                diff_audit=snap.diff_audit,
+                ground_audit=snap.ground,
+                _audit_context_out=ctx_out,
+            )
+            findings_dict, agg_dict, m6_summary = self._build_studio_cross_module(
+                pcb, snap, board_sch, finding_col, ctx_out,
+            )
+            geom = serialize_pcb_geometry(
+                pcb,
+                silk_audit=snap.silk,
+                angles=snap.angles,
+                decouple_audit=snap.decouple,
+                diff_audit=snap.diff_audit,
+                ground_audit=snap.ground,
+                findings=finding_col,
+            )
         audit_dict = self._studio_board_audit_dict(snap, m6_summary=m6_summary)
 
         compare_geom: dict[str, Any] | None = None
@@ -3574,6 +3577,84 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             )
         )
 
+    def _handle_studio_geometry_bin(self) -> None:
+        if not self._token_ok():
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        proj_arg = (qs.get("project") or [""])[0] or None
+        pcb_idx_raw = (qs.get("pcb_index") or [None])[0]
+        pcb_idx = int(pcb_idx_raw) if pcb_idx_raw not in (None, "") else None
+        cmp_snap = (qs.get("compare_snapshot") or [""])[0] or None
+        vendor_arg = (qs.get("vendor") or [RULES_MODEL_ID])[0] or RULES_MODEL_ID
+        egress_ids = (qs.get("egress_confirmation_ids") or [""])[0]
+        try:
+            bundle = self._backend.studio_geometry(
+                proj_arg,
+                pcb_index=pcb_idx,
+                compare_snapshot=cmp_snap,
+                vendor=vendor_arg,
+                egress_confirmation_ids=egress_ids,
+            )
+            payload = encode_geometry_bundle_bin(bundle)
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+            return
+        self.send_response(HTTPStatus.OK)
+        self._cors()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _handle_live_link_result(self, request_id: str, wait_ms: int = 0) -> None:
+        if wait_ms > 0:
+            deadline = time.monotonic() + min(wait_ms, 15000) / 1000.0
+            ver = self._backend.live_link.version()
+            while True:
+                res = self._backend.live_link_get_result(request_id)
+                if res.get("status") in ("done", "void") or res.get("result") is not None:
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                ver = self._backend.live_link.wait_for_change(ver, timeout_s=rem)
+        self._dispatch(lambda: self._backend.live_link_get_result(request_id))
+
+    def _handle_live_link_events(self) -> None:
+        if not self._token_ok():
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        try:
+            last_ver = int((qs.get("since") or ["0"])[0] or 0)
+        except ValueError:
+            last_ver = 0
+        self.send_response(HTTPStatus.OK)
+        self._cors()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            cur = self._backend.live_link.version()
+            if cur >= last_ver:
+                msg = f"data: {json.dumps({'version': cur, 'type': 'sync'})}\n\n".encode("utf-8")
+                self.wfile.write(msg)
+                self.wfile.flush()
+                last_ver = cur
+            # Wait up to 15s per SSE connection tick so servers shut down cleanly
+            nxt = self._backend.live_link.wait_for_change(last_ver, timeout_s=15.0)
+            if nxt > last_ver:
+                msg = f"data: {json.dumps({'version': nxt, 'type': 'change'})}\n\n".encode("utf-8")
+                self.wfile.write(msg)
+            else:
+                self.wfile.write(b": heartbeat\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _handle_studio_snapshots(self) -> None:
         if not self._token_ok():
             return
@@ -3644,12 +3725,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             pcb_uuid = (qs.get("pcb_uuid") or [""])[0]
             self._dispatch(lambda: self._backend.live_link_poll_requests(pcb_uuid))
+        elif path == "/api/live/link/events":
+            self._handle_live_link_events()
         elif path == "/api/live/link/result":
             if not self._token_ok():
                 return
             qs = parse_qs(urlparse(self.path).query)
             request_id = (qs.get("request_id") or [""])[0]
-            self._dispatch(lambda: self._backend.live_link_get_result(request_id))
+            wait_raw = (qs.get("wait_ms") or ["0"])[0]
+            try:
+                wait_ms = max(0, int(wait_raw or 0))
+            except ValueError:
+                wait_ms = 0
+            self._handle_live_link_result(request_id, wait_ms=wait_ms)
+        elif path == "/api/studio/geometry.bin":
+            self._handle_studio_geometry_bin()
         elif path == "/api/studio/geometry":
             self._handle_studio_geometry()
         elif path == "/api/studio/snapshots":

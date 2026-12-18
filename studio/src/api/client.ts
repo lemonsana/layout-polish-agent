@@ -1,3 +1,4 @@
+import { decodeGeometryBundleBin } from "../viewport/geometryDecode";
 import type {
   ApplyResponse,
   AuditLogResponse,
@@ -222,8 +223,18 @@ class StudioApiClient {
     if (opts?.vendor) {
       qs.set("vendor", opts.vendor);
     }
-    const bundle = await this.request<GeometryBundleResponse>(
-      `/api/studio/geometry?${qs.toString()}`);
+    const tok = await this.ensureToken();
+    const binResp = await fetch(this.url(`/api/studio/geometry.bin?${qs.toString()}`), {
+      headers: { [TOKEN_HEADER]: tok },
+    }).catch(() => null);
+    let bundle: GeometryBundleResponse;
+    if (binResp && binResp.ok && (binResp.headers.get("Content-Type") || "").includes("octet-stream")) {
+      const buf = await binResp.arrayBuffer();
+      bundle = decodeGeometryBundleBin(buf);
+    } else {
+      bundle = await this.request<GeometryBundleResponse>(
+        `/api/studio/geometry?${qs.toString()}`);
+    }
     if (bundle.egress_confirmation_required && bundle.egress_manifest) {
       // Rules geometry already loaded; confirm to reload with cloud
       // semantics, reject keeps the offline bundle untouched.
@@ -549,9 +560,48 @@ class StudioApiClient {
     return this.request(`/api/live/sync/command?${qs.toString()}`);
   }
 
-  async getLiveLinkResult(requestId: string): Promise<LiveLinkResult> {
+  async getLiveLinkResult(requestId: string, waitMs = 0): Promise<LiveLinkResult> {
     const qs = new URLSearchParams({ request_id: requestId });
+    if (waitMs > 0) qs.set("wait_ms", String(waitMs));
     return this.request(`/api/live/link/result?${qs.toString()}`);
+  }
+
+  async waitLiveLinkEvent(sinceVersion: number, signal?: AbortSignal): Promise<number> {
+    const tok = await this.ensureToken();
+    const resp = await fetch(
+      this.url(`/api/live/link/events?since=${encodeURIComponent(String(sinceVersion))}`),
+      {
+        headers: { [TOKEN_HEADER]: tok, Accept: "text/event-stream" },
+        signal,
+      }
+    );
+    if (!resp.ok || !resp.body) return sinceVersion;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let latest = sinceVersion;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        for (const line of buf.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            const evt = JSON.parse(line.slice(5).trim()) as { version?: number; type?: string };
+            if (typeof evt.version === "number" && evt.version > latest) {
+              latest = evt.version;
+              if (evt.type === "change") return latest;
+            }
+          } catch {
+            // ignore malformed event chunk
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return latest;
   }
 }
 

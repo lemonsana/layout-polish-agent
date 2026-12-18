@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+from layout_polish.board_context import get_board_context
 from layout_polish.checkers.copper_index import (
     CopperLayerIndex,
     find_reference_layer,
@@ -11,6 +12,7 @@ from layout_polish.checkers.copper_index import (
 )
 from layout_polish.checkers.power_graph import MIL_TO_MM, POWER_NET_RE
 from layout_polish.checkers.power_plane_models import SplitPlaneCrossing
+from layout_polish.optimizers.geometry2d import SpatialHash2D
 from layout_polish.parser.eprj3_loader import PcbModel
 
 
@@ -21,6 +23,9 @@ def _is_via_antipad_void(
     start_pt: tuple[float, float],
     end_pt: tuple[float, float],
     gap_mm: float,
+    *,
+    via_grid: SpatialHash2D | None = None,
+    th_pad_grid: SpatialHash2D | None = None,
 ) -> bool:
     """True when a small same-net reference void is merely a via/TH antipad.
 
@@ -39,13 +44,19 @@ def _is_via_antipad_void(
     mx = 0.5 * (start_pt[0] + end_pt[0])
     my = 0.5 * (start_pt[1] + end_pt[1])
     search_r = gap_mil * 0.65 + 22.0
-    has_hole = any(math.hypot(v.x - mx, v.y - my) <= search_r for v in pcb.vias)
-    if not has_hole:
-        has_hole = any(
-            pad.layer_id == 12 and math.hypot(pad.x - mx, pad.y - my) <= search_r
-            for comp in pcb.components.values()
-            for pad in comp.pads
-        )
+    if via_grid is not None:
+        qbox = (mx - search_r, my - search_r, mx + search_r, my + search_r)
+        has_hole = any(math.hypot(v.x - mx, v.y - my) <= search_r for v in via_grid.query(qbox))
+        if not has_hole and th_pad_grid is not None:
+            has_hole = any(math.hypot(p.x - mx, p.y - my) <= search_r for p in th_pad_grid.query(qbox))
+    else:
+        has_hole = any(math.hypot(v.x - mx, v.y - my) <= search_r for v in pcb.vias)
+        if not has_hole:
+            has_hole = any(
+                pad.layer_id == 12 and math.hypot(pad.x - mx, pad.y - my) <= search_r
+                for comp in pcb.components.values()
+                for pad in comp.pads
+            )
     if not has_hole:
         return False
     nx = -dy / gap_mil
@@ -93,6 +104,22 @@ def audit_split_plane_crossings(
     gnd_layers = set(gnd_indices_by_layer.keys())
     if not gnd_layers:
         return []
+
+    ctx = get_board_context(pcb)
+    if ctx is not None:
+        via_grid = ctx.get_via_grid()
+        th_pad_grid = ctx.get_th_pad_grid()
+    else:
+        via_grid = SpatialHash2D(120.0)
+        for v in pcb.vias:
+            r = v.diameter * 0.5
+            via_grid.insert((v.x - r, v.y - r, v.x + r, v.y + r), v)
+        th_pad_grid = SpatialHash2D(120.0)
+        for comp in pcb.components.values():
+            for p in comp.pads:
+                if p.layer_id == 12:
+                    r = max(p.width, p.height) * 0.5
+                    th_pad_grid.insert((p.x - r, p.y - r, p.x + r, p.y + r), p)
 
     raw_crossings: list[SplitPlaneCrossing] = []
     track_layers = sorted({tr.layer_id for tr in pcb.tracks if tr.net_name and tr.net_name not in all_gnd_names})
@@ -185,6 +212,7 @@ def audit_split_plane_crossings(
                         if _is_via_antipad_void(
                             pcb, ref_idx, cur.net_name,
                             void_run.start_pt, void_run.end_pt, gap_mm,
+                            via_grid=via_grid, th_pad_grid=th_pad_grid,
                         ):
                             i += 2
                             continue

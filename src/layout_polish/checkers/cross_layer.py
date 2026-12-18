@@ -146,6 +146,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from layout_polish.board_context import get_copper_index
 from layout_polish.checkers.copper_index import CopperLayerIndex
 from layout_polish.checkers.layer_roles import LayerRoleTable, identify_layer_roles
 from layout_polish.checkers.multilayer_config import MultilayerConfig
@@ -369,7 +370,7 @@ class _PourContactLookup:
                 self._indices[layer_id] = None
                 self._geometry_kind[layer_id] = "no pour data"
             else:
-                index = CopperLayerIndex(self._pcb, layer_id)
+                index = get_copper_index(self._pcb, layer_id)
                 if not index.regions:
                     # Pour records exist but decode to no usable geometry.
                     self._indices[layer_id] = None

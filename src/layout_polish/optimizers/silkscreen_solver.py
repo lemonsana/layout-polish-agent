@@ -10,7 +10,7 @@ import math
 import random
 from dataclasses import dataclass, field
 
-from layout_polish.optimizers.geometry2d import aabb_intersects_aabb, aabb_overlap_area
+from layout_polish.optimizers.geometry2d import SpatialHash2D, aabb_intersects_aabb, aabb_overlap_area
 from layout_polish.optimizers.silkscreen_candidates import (
     SilkCandidate,
     SilkscreenSolverConfig,
@@ -111,9 +111,11 @@ def _run_simulated_annealing(
             if len(cands_list[nb]) > 1:
                 focus_set.add(nb)
     focus_pool = sorted(focus_set) if focus_set else movable_indices
+    movable_set = set(movable_indices)
+    conf_set: set[int] = {i for i in movable_indices if item_conf[i] > 0}
 
     for _ in range(n_iters):
-        conf_items = [i for i in movable_indices if item_conf[i] > 0]
+        conf_items = list(conf_set)
         use_pair_move = rng.random() < 0.22
         pair_nbs: list[int] = []
 
@@ -122,12 +124,12 @@ def _run_simulated_annealing(
                 i = rng.choice(conf_items)
                 pair_nbs = [
                     nb for nb in neighbors[i]
-                    if len(cands_list[nb]) > 1
+                    if nb in movable_set
                     and aabb_intersects_aabb(cands_list[i][state[i]].box, cands_list[nb][state[nb]].box, margin)
                 ]
             else:
                 i = rng.choice(focus_pool)
-                pair_nbs = [nb for nb in neighbors[i] if len(cands_list[nb]) > 1]
+                pair_nbs = [nb for nb in neighbors[i] if nb in movable_set]
             if not pair_nbs:
                 use_pair_move = False
 
@@ -141,23 +143,59 @@ def _run_simulated_annealing(
                 continue
             old_bi, new_bi = cands_list[i][old_i].box, cands_list[i][new_i].box
             old_bj, new_bj = cands_list[j][old_j].box, cands_list[j][new_j].box
+            op_ij = _pair_penalty(old_bi, old_bj, margin)
+            np_ij = _pair_penalty(new_bi, new_bj, margin)
             d_energy = (
                 (cands_list[i][new_i].unary_cost - cands_list[i][old_i].unary_cost)
                 + (cands_list[j][new_j].unary_cost - cands_list[j][old_j].unary_cost)
-                + (_pair_penalty(new_bi, new_bj, margin) - _pair_penalty(old_bi, old_bj, margin))
+                + (np_ij - op_ij)
             )
+            dc_ij = (1 if np_ij > 0.0 else 0) - (1 if op_ij > 0.0 else 0)
+            d_conf = dc_ij
+            di_conf = dc_ij
+            dj_conf = dc_ij
+            delta_nb_conf: list[tuple[int, int]] = []
             for nb in neighbors[i]:
                 if nb != j:
                     nb_box = cands_list[nb][state[nb]].box
-                    d_energy += _pair_penalty(new_bi, nb_box, margin) - _pair_penalty(old_bi, nb_box, margin)
+                    op = _pair_penalty(old_bi, nb_box, margin)
+                    np_ = _pair_penalty(new_bi, nb_box, margin)
+                    d_energy += np_ - op
+                    dc = (1 if np_ > 0.0 else 0) - (1 if op > 0.0 else 0)
+                    if dc != 0:
+                        d_conf += dc
+                        di_conf += dc
+                        delta_nb_conf.append((nb, dc))
             for nb in neighbors[j]:
                 if nb != i:
                     nb_box = cands_list[nb][state[nb]].box
-                    d_energy += _pair_penalty(new_bj, nb_box, margin) - _pair_penalty(old_bj, nb_box, margin)
+                    op = _pair_penalty(old_bj, nb_box, margin)
+                    np_ = _pair_penalty(new_bj, nb_box, margin)
+                    d_energy += np_ - op
+                    dc = (1 if np_ > 0.0 else 0) - (1 if op > 0.0 else 0)
+                    if dc != 0:
+                        d_conf += dc
+                        dj_conf += dc
+                        delta_nb_conf.append((nb, dc))
 
             if d_energy <= 0.0 or rng.random() < math.exp(-min(d_energy / max(temp, 1e-6), 60.0)):
                 state[i], state[j] = new_i, new_j
-                conf_pairs, total_energy, item_conf = _compute_metrics(state, cands_list, neighbors, margin)
+                total_energy += d_energy
+                conf_pairs += d_conf
+                item_conf[i] += di_conf
+                item_conf[j] += dj_conf
+                for touched in (i, j):
+                    if item_conf[touched] > 0:
+                        conf_set.add(touched)
+                    else:
+                        conf_set.discard(touched)
+                for nb, dc in delta_nb_conf:
+                    item_conf[nb] += dc
+                    if nb in movable_set:
+                        if item_conf[nb] > 0:
+                            conf_set.add(nb)
+                        else:
+                            conf_set.discard(nb)
                 if (conf_pairs, total_energy) < best_key:
                     best_key = (conf_pairs, total_energy)
                     best_state = list(state)
@@ -174,7 +212,7 @@ def _run_simulated_annealing(
             old_cand, new_cand = cands_list[i][old_c], cands_list[i][new_c]
             d_energy = new_cand.unary_cost - old_cand.unary_cost
             d_conf = 0
-            delta_nb_conf: list[tuple[int, int]] = []
+            delta_nb_conf = []
             for nb in neighbors[i]:
                 nb_box = cands_list[nb][state[nb]].box
                 op = _pair_penalty(old_cand.box, nb_box, margin)
@@ -190,8 +228,17 @@ def _run_simulated_annealing(
                 total_energy += d_energy
                 conf_pairs += d_conf
                 item_conf[i] += d_conf
+                if item_conf[i] > 0:
+                    conf_set.add(i)
+                else:
+                    conf_set.discard(i)
                 for nb, dc in delta_nb_conf:
                     item_conf[nb] += dc
+                    if nb in movable_set:
+                        if item_conf[nb] > 0:
+                            conf_set.add(nb)
+                        else:
+                            conf_set.discard(nb)
                 if (conf_pairs, total_energy) < best_key:
                     best_key = (conf_pairs, total_energy)
                     best_state = list(state)
@@ -332,15 +379,23 @@ def _finalize_layer_placements(
             boxes.append(cand.box if _is_candidate_active(item, cand) else item.approx_bbox())
         return boxes
 
+    fixed_grid = SpatialHash2D(100.0)
+    for fb in fixed:
+        fixed_grid.insert(fb, fb)
+
     while True:
         boxes = _effective_boxes()
+        box_grid = SpatialHash2D(100.0)
+        for i in range(m):
+            box_grid.insert(boxes[i], i)
         conflicting: set[int] = set()
         for i in range(m):
-            for j in range(i + 1, m):
-                if aabb_intersects_aabb(boxes[i], boxes[j], margin):
+            bi = boxes[i]
+            for j in box_grid.query(bi, margin=margin):
+                if j > i and aabb_intersects_aabb(bi, boxes[j], margin):
                     conflicting.add(i)
                     conflicting.add(j)
-            if any(aabb_intersects_aabb(boxes[i], fb, margin) for fb in fixed):
+            if fixed and any(aabb_intersects_aabb(bi, fb, margin) for fb in fixed_grid.query(bi, margin=margin)):
                 conflicting.add(i)
         to_revert = sorted(
             i
@@ -354,12 +409,15 @@ def _finalize_layer_placements(
             reverted.add(i)
 
     boxes = _effective_boxes()
-    residual = sum(
-        1
-        for i in range(m)
-        for j in range(i + 1, m)
-        if aabb_intersects_aabb(boxes[i], boxes[j], margin)
-    )
+    box_grid = SpatialHash2D(100.0)
+    for i in range(m):
+        box_grid.insert(boxes[i], i)
+    residual = 0
+    for i in range(m):
+        bi = boxes[i]
+        for j in box_grid.query(bi, margin=margin):
+            if j > i and aabb_intersects_aabb(bi, boxes[j], margin):
+                residual += 1
     return (placements, reverted, residual)
 
 
@@ -394,12 +452,18 @@ def _solve_layer_group(
         )
         for cl in cands_list
     ]
+    env_grid = SpatialHash2D(150.0)
+    for i in range(m):
+        env_grid.insert(envelopes[i], i)
     neighbors: list[list[int]] = [[] for _ in range(m)]
     for i in range(m):
-        for j in range(i + 1, m):
-            if aabb_intersects_aabb(envelopes[i], envelopes[j], margin):
+        ei = envelopes[i]
+        for j in env_grid.query(ei, margin=margin):
+            if j > i and aabb_intersects_aabb(ei, envelopes[j], margin):
                 neighbors[i].append(j)
                 neighbors[j].append(i)
+    for nb_list in neighbors:
+        nb_list.sort()
 
     # Phase A: Prioritized greedy init (ultra-constrained first, then clean unified items, then MRV)
     pref_int = int(preferred_angle)

@@ -42,6 +42,7 @@ from layout_polish.agent.module_registry import (
     resolve_requested_modules,
 )
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
+from layout_polish.board_context import board_context
 from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 from layout_polish.checkers.aggregator import (
@@ -223,36 +224,37 @@ def _audit_single_snapshot(
     multilayer_config: MultilayerConfig | str | Path | None = None,
 ) -> BoardAuditSnapshot:
     mcfg = _resolve_multilayer_config_arg(multilayer_config)
-    silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
-    angles = check_right_angles(pcb)
-    comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
-    decouple = audit_decoupling(
-        pcb,
-        max_dist_mm=max_decouple_mm,
-        max_gnd_via_dist_mm=max_gnd_via_mm,
-        constraint_sheets=constraint_sheets,
-        component_models=comp_models,
-        schematic_values=sch_values,
-        multilayer_config=mcfg,
-    )
-    diff_audit = audit_diff_pairs(
-        pcb,
-        schematic=schematic,
-        warn_skew_mm=max_skew_mm,
-        endpoint=endpoint,
-        timeout=timeout,
-        multilayer_config=mcfg,
-    )
-    diff_nets = _m5_diff_nets(pcb, schematic, diff_audit)
-    gnd = check_ground_system(
-        pcb,
-        schematic,
-        diff_pair_nets=diff_nets,
-        endpoint=endpoint,
-        timeout=timeout,
-        constraint_sheets=constraint_sheets,
-        multilayer_config=mcfg,
-    )
+    with board_context(pcb):
+        silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
+        angles = check_right_angles(pcb)
+        comp_models, sch_values = _schematic_model_maps(schematic, constraint_sheets)
+        decouple = audit_decoupling(
+            pcb,
+            max_dist_mm=max_decouple_mm,
+            max_gnd_via_dist_mm=max_gnd_via_mm,
+            constraint_sheets=constraint_sheets,
+            component_models=comp_models,
+            schematic_values=sch_values,
+            multilayer_config=mcfg,
+        )
+        diff_audit = audit_diff_pairs(
+            pcb,
+            schematic=schematic,
+            warn_skew_mm=max_skew_mm,
+            endpoint=endpoint,
+            timeout=timeout,
+            multilayer_config=mcfg,
+        )
+        diff_nets = _m5_diff_nets(pcb, schematic, diff_audit)
+        gnd = check_ground_system(
+            pcb,
+            schematic,
+            diff_pair_nets=diff_nets,
+            endpoint=endpoint,
+            timeout=timeout,
+            constraint_sheets=constraint_sheets,
+            multilayer_config=mcfg,
+        )
     return BoardAuditSnapshot(
         pcb=pcb,
         silk=silk,

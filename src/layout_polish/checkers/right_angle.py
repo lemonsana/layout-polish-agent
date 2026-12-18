@@ -7,8 +7,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from layout_polish.board_context import get_board_context, get_copper_index
 from layout_polish.common import pt_key as _pt_key
-from layout_polish.optimizers.geometry2d import point_inside_pad
+from layout_polish.optimizers.geometry2d import SpatialHash2D, pad_world_aabb, point_inside_pad
 from layout_polish.parser.eprj3_loader import PadWorld, PcbModel, TrackSegment
 
 
@@ -99,18 +100,49 @@ def check_right_angles(
         vertex_map.setdefault(k1, []).append((seg, dx, dy, seg.x1, seg.y1))
         vertex_map.setdefault(k2, []).append((seg, -dx, -dy, seg.x2, seg.y2))
 
-    all_pads: list[PadWorld] = [p for c in pcb.components.values() for p in c.pads] if ignore_pad_via_hubs else []
+    ctx = get_board_context(pcb)
+    pad_grids: dict[int, SpatialHash2D] = {}
+    via_grid: SpatialHash2D | None = None
+    if ignore_pad_via_hubs:
+        if ctx is not None:
+            via_grid = ctx.get_via_grid()
+        else:
+            via_grid = SpatialHash2D(120.0)
+            for via in pcb.vias:
+                r = via.diameter * 0.5
+                via_grid.insert((via.x - r, via.y - r, via.x + r, via.y + r), via)
+            for comp in pcb.components.values():
+                for pad in comp.pads:
+                    pbox = pad_world_aabb(pad, 0.0)
+                    if pad.is_through_hole:
+                        pad_grids.setdefault(1, SpatialHash2D(120.0)).insert(pbox, pad)
+                        pad_grids.setdefault(2, SpatialHash2D(120.0)).insert(pbox, pad)
+                    else:
+                        pad_grids.setdefault(pad.layer_id, SpatialHash2D(120.0)).insert(pbox, pad)
+
+    def _get_pad_grid(lid: int) -> SpatialHash2D | None:
+        if not ignore_pad_via_hubs:
+            return None
+        if ctx is not None:
+            return ctx.get_pad_grid(lid)
+        if lid in pad_grids:
+            return pad_grids[lid]
+        return None
+
+    pour_nets_by_layer: dict[int, set[str]] = {}
+    for p in pcb.pours:
+        pour_nets_by_layer.setdefault(p.layer_id, set()).add(p.net_name)
+
     issues: list[CornerIssue] = []
     seen_pairs: set[tuple[str, str]] = set()
     seen_vertex_angle: set[tuple[int, str, tuple[int, int], str, int]] = set()
     pour_index_by_layer: dict[int, Any] = {}
 
     def _in_same_net_pour(layer_id: int, net_name: str, x: float, y: float) -> bool:
-        if not any(p.layer_id == layer_id and p.net_name == net_name for p in pcb.pours):
+        if net_name not in pour_nets_by_layer.get(layer_id, ()):
             return False
         if layer_id not in pour_index_by_layer:
-            from layout_polish.checkers.copper_index import CopperLayerIndex
-            pour_index_by_layer[layer_id] = CopperLayerIndex(pcb, layer_id)
+            pour_index_by_layer[layer_id] = get_copper_index(pcb, layer_id)
         return pour_index_by_layer[layer_id].net_at_point(x, y) == net_name
 
     for (layer_id, net_name, _vk), entries in vertex_map.items():
@@ -120,8 +152,19 @@ def check_right_angles(
         if n < 2:
             continue
         vx0, vy0 = entries[0][3], entries[0][4]
-        if ignore_pad_via_hubs and _is_on_pad_or_via(vx0, vy0, layer_id, all_pads, pcb.vias):
-            continue
+        if ignore_pad_via_hubs:
+            qbox = (vx0 - 1.0, vy0 - 1.0, vx0 + 1.0, vy0 + 1.0)
+            pgrid = _get_pad_grid(layer_id)
+            hit_pad = pgrid is not None and any(
+                point_inside_pad(vx0, vy0, pad, 1.0) for pad in pgrid.query(qbox)
+            )
+            if hit_pad:
+                continue
+            if via_grid is not None and any(
+                math.hypot(via.x - vx0, via.y - vy0) <= via.diameter * 0.5 + 1.0
+                for via in via_grid.query(qbox)
+            ):
+                continue
         if _in_same_net_pour(layer_id, net_name, vx0, vy0):
             continue  # corner enclosed in same-net pour copper is not a trace bend
         is_tee = n >= 3

@@ -407,8 +407,19 @@ def resolve_multilayer_context(
                 f"role_overrides must be a RoleOverrideFile, a path or None, got {type(role_overrides).__name__}"
             )
     if role_table is None:
+        from layout_polish.board_context import get_board_context
         from layout_polish.checkers.layer_roles import identify_layer_roles
 
+        bctx = get_board_context(pcb)
+        if bctx is not None and config is None and ov_file is None:
+            cached_ml = bctx._multilayer_ctx.get(("default",))
+            if cached_ml is not None:
+                return cached_ml
+            role_table = identify_layer_roles(pcb, config=cfg, role_overrides=None)
+            dispatch = dispatch_for_board(pcb, config=cfg, role_table=role_table)
+            dispatch.config_status = status
+            bctx._multilayer_ctx[("default",)] = (cfg, role_table, dispatch)
+            return cfg, role_table, dispatch
         role_table = identify_layer_roles(pcb, config=cfg, role_overrides=ov_file)
     dispatch = dispatch_for_board(pcb, config=cfg, role_table=role_table)
     # dispatch_for_board recomputes the config status from the config

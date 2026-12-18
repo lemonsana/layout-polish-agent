@@ -66,7 +66,28 @@ class LiveLinkStore:
         # its active_pcb_uuid matches the push's pcb_uuid.
         self._snapshot_getter = snapshot_getter
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._version = 0
         self._state = self._load()
+
+    def _bump_locked(self) -> None:
+        self._version += 1
+        self._cv.notify_all()
+
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def wait_for_change(self, after_version: int, timeout_s: float = 15.0) -> int:
+        """Block until the mailbox version advances past `after_version` or timeout."""
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        with self._cv:
+            while self._version <= after_version:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._cv.wait(timeout=remaining)
+            return self._version
 
     # ---- persistence ---------------------------------------------------
     def _load(self) -> dict[str, Any]:
@@ -175,6 +196,7 @@ class LiveLinkStore:
                 victim = self._state["push_order"].pop(0)
                 self._state["pushes"].pop(victim, None)
             self._save_locked()
+            self._bump_locked()
             return copy.deepcopy(rec)
 
     def list_pushes(self) -> list[dict[str, Any]]:
@@ -200,6 +222,7 @@ class LiveLinkStore:
             if sid in self._state["push_order"]:
                 self._state["push_order"].remove(sid)
             self._save_locked()
+            self._bump_locked()
             return True
 
     def void_requests_for_snapshot(self, snapshot_id: str) -> int:
@@ -222,6 +245,7 @@ class LiveLinkStore:
                     voided += 1
             if voided:
                 self._save_locked()
+                self._bump_locked()
         return voided
 
     # ---- requests --------------------------------------------------------
@@ -328,6 +352,7 @@ class LiveLinkStore:
             self._state["request_order"].append(rid)
             self._evict_locked()
             self._save_locked()
+            self._bump_locked()
             return copy.deepcopy(rec)
 
     def active_apply(self, pcb_uuid: str) -> dict[str, Any] | None:
@@ -351,6 +376,7 @@ class LiveLinkStore:
             rec["status"] = "void"
             rec["void_reason"] = str(reason or "voided")
             self._save_locked()
+            self._bump_locked()
             return True
 
     def count_non_done(self, pcb_uuid: str) -> int:
@@ -431,6 +457,7 @@ class LiveLinkStore:
             rec["result"] = copy.deepcopy(result) if result is not None else None
             rec["status"] = "done"
             self._save_locked()
+            self._bump_locked()
             return copy.deepcopy(rec.get("result"))
 
     def get_result(self, request_id: str) -> dict[str, Any] | None:

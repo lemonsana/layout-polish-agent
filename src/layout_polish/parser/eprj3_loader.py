@@ -6,6 +6,7 @@ models with world-space pad coordinates (in mil).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -36,6 +37,26 @@ _PARSE_CACHE_MAX_ENTRIES = 64
 _PARSE_CACHE_LOCK = threading.Lock()
 _PARSE_CACHE: dict[tuple[str, int, int, str], list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]] = {}
 _PARSE_LOSS_CACHE: dict[tuple[str, int, int, str], DegradationReport] = {}
+_POURED_DECODE_CACHE: dict[tuple[str, int, int, str, str], tuple[Any, Any]] = {}
+
+
+def _cardinal_cos_sin(angle: float) -> tuple[float, float]:
+    a = angle % 360.0
+    if a <= 1e-9 or a >= 360.0 - 1e-9:
+        return (1.0, 0.0)
+    if abs(a - 90.0) <= 1e-9:
+        return (0.0, 1.0)
+    if abs(a - 180.0) <= 1e-9:
+        return (-1.0, 0.0)
+    if abs(a - 270.0) <= 1e-9:
+        return (0.0, -1.0)
+    rad = math.radians(angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    if abs(ca) < 1e-12:
+        ca = 0.0
+    if abs(sa) < 1e-12:
+        sa = 0.0
+    return (ca, sa)
 
 
 def _parse_cache_key(file_path: str | Path) -> tuple[str, int, int, str]:
@@ -52,6 +73,7 @@ def invalidate_parse_cache(file_path: str | Path | None = None) -> int:
             removed = len(_PARSE_CACHE)
             _PARSE_CACHE.clear()
             _PARSE_LOSS_CACHE.clear()
+            _POURED_DECODE_CACHE.clear()
             return removed
         try:
             target = str(Path(file_path).resolve())
@@ -61,6 +83,9 @@ def invalidate_parse_cache(file_path: str | Path | None = None) -> int:
         for k in stale_keys:
             _PARSE_CACHE.pop(k, None)
             _PARSE_LOSS_CACHE.pop(k, None)
+        stale_pour_keys = [k for k in _POURED_DECODE_CACHE if k[0] == target]
+        for k in stale_pour_keys:
+            _POURED_DECODE_CACHE.pop(k, None)
         return len(stale_keys)
 
 
@@ -121,6 +146,7 @@ def _char_width_ratio(ch: str) -> float:
     return 0.60
 
 
+@functools.lru_cache(maxsize=4096)
 def estimate_text_size(text: str, font_size: float) -> tuple[float, float]:
     """Estimate rendered `(width, height)` in mil for EasyEDA PCB silkscreen text using proportional widths."""
     if not text:
@@ -156,6 +182,35 @@ def _local_text_extents(
     return (lx1, ly1, lx2, ly2)
 
 
+@functools.lru_cache(maxsize=4096)
+def _silkscreen_local_offsets(
+    text: str,
+    angle: float,
+    font_size: float,
+    origin: str = "LEFT_BOTTOM",
+    mirror: bool = False,
+    stroke_width: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Cached relative ink bbox `(dx1, dy1, dx2, dy2)` from EasyEDA anchor `(0, 0)`."""
+    text_w, text_h = estimate_text_size(text, font_size)
+    lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
+    pad = max(0.0, float(stroke_width)) * 0.5
+    lx1 -= pad
+    ly1 -= pad
+    lx2 += pad
+    ly2 += pad
+    ca, sa = _cardinal_cos_sin(angle)
+    x1 = lx1 * ca - ly1 * sa
+    y1 = lx1 * sa + ly1 * ca
+    x2 = lx2 * ca - ly1 * sa
+    y2 = lx2 * sa + ly1 * ca
+    x3 = lx2 * ca - ly2 * sa
+    y3 = lx2 * sa + ly2 * ca
+    x4 = lx1 * ca - ly2 * sa
+    y4 = lx1 * sa + ly2 * ca
+    return (min(x1, x2, x3, x4), min(y1, y2, y3, y4), max(x1, x2, x3, x4), max(y1, y2, y3, y4))
+
+
 def silkscreen_bbox_for_pose(
     text: str,
     x: float,
@@ -171,26 +226,25 @@ def silkscreen_bbox_for_pose(
     Expands glyph centerline extents by `stroke_width * 0.5` on all 4 sides so actual rendered
     silkscreen ink overhang is accurately accounted for near pads, vias, and board edges.
     """
+    dx1, dy1, dx2, dy2 = _silkscreen_local_offsets(
+        text, angle, font_size, origin, mirror, stroke_width
+    )
+    return (x + dx1, y + dy1, x + dx2, y + dy2)
+
+
+@functools.lru_cache(maxsize=4096)
+def _anchor_center_offset(
+    text: str,
+    angle: float,
+    font_size: float,
+    origin: str = "LEFT_BOTTOM",
+    mirror: bool = False,
+) -> tuple[float, float]:
     text_w, text_h = estimate_text_size(text, font_size)
     lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
-    pad = max(0.0, float(stroke_width)) * 0.5
-    lx1 -= pad
-    ly1 -= pad
-    lx2 += pad
-    ly2 += pad
-    rad = math.radians(angle)
-    ca, sa = math.cos(rad), math.sin(rad)
-    # Snap cardinal angles to avoid tiny floating-point trig noise
-    if abs(ca) < 1e-12:
-        ca = 0.0
-    if abs(sa) < 1e-12:
-        sa = 0.0
-    xs: list[float] = []
-    ys: list[float] = []
-    for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
-        xs.append(x + lx * ca - ly * sa)
-        ys.append(y + lx * sa + ly * ca)
-    return (min(xs), min(ys), max(xs), max(ys))
+    lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
+    ca, sa = _cardinal_cos_sin(angle)
+    return (lcx * ca - lcy * sa, lcx * sa + lcy * ca)
 
 
 def anchor_for_bbox_center(
@@ -203,16 +257,8 @@ def anchor_for_bbox_center(
     mirror: bool = False,
 ) -> tuple[float, float]:
     """Invert `silkscreen_bbox_for_pose`: return EasyEDA anchor `(x, y)` centering text at `(cx, cy)`."""
-    text_w, text_h = estimate_text_size(text, font_size)
-    lx1, ly1, lx2, ly2 = _local_text_extents(text_w, text_h, origin=origin, mirror=mirror)
-    lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
-    rad = math.radians(angle)
-    ca, sa = math.cos(rad), math.sin(rad)
-    if abs(ca) < 1e-12:
-        ca = 0.0
-    if abs(sa) < 1e-12:
-        sa = 0.0
-    return (cx - (lcx * ca - lcy * sa), cy - (lcx * sa + lcy * ca))
+    ox, oy = _anchor_center_offset(text, angle, font_size, origin, mirror)
+    return (cx - ox, cy - oy)
 
 
 @dataclass
@@ -491,6 +537,8 @@ class Eprj3Project:
 def parse_log_documents(
     file_path: str | Path,
     report: DegradationReport | None = None,
+    *,
+    _cache_key: tuple[str, int, int, str] | None = None,
 ) -> list[tuple[str, str, list[tuple[str, str, dict[str, Any]]]]]:
     """Parse multi-DOCHEAD V3 log text file resolving final state per (type, id).
 
@@ -498,7 +546,7 @@ def parse_log_documents(
     structure is shared read-only across callers and must not be mutated.
     """
     file_path = Path(file_path)
-    cache_key = _parse_cache_key(file_path)
+    cache_key = _cache_key if _cache_key is not None else _parse_cache_key(file_path)
     with _PARSE_CACHE_LOCK:
         cached = _PARSE_CACHE.get(cache_key)
     if cached is not None:
@@ -1260,14 +1308,36 @@ def _hydrate_components(
         _hydrate_component_graphics(comp, footprint_graphics, is_bottom)
 
 
-def _decode_poured_fills(model: PcbModel, poured_by_id: dict[str, list[dict[str, Any]]]) -> None:
+def _decode_poured_fills(
+    model: PcbModel,
+    poured_by_id: dict[str, list[dict[str, Any]]],
+    cache_key: tuple[str, int, int, str] | None = None,
+) -> None:
     """Decode POURED fill regions and thermal spokes into the model pours."""
     if poured_by_id:
         from layout_polish.optimizers.geometry2d import decode_poured_fill_regions, decode_poured_thermal_spokes
 
         for pour in model.pours:
             raw_fills = poured_by_id.get(pour.pour_id)
-            if raw_fills:
+            if not raw_fills:
+                continue
+            if cache_key is not None:
+                pk = (*cache_key, pour.pour_id)
+                with _PARSE_CACHE_LOCK:
+                    hit = _POURED_DECODE_CACHE.get(pk)
+                if hit is not None:
+                    pour.filled_regions = list(hit[0])
+                    pour.thermal_spokes = list(hit[1])
+                    continue
+                filled = decode_poured_fill_regions(raw_fills, scale=10.0)
+                spokes = decode_poured_thermal_spokes(raw_fills, scale=10.0)
+                with _PARSE_CACHE_LOCK:
+                    if len(_POURED_DECODE_CACHE) >= _PARSE_CACHE_MAX_ENTRIES * 16:
+                        _POURED_DECODE_CACHE.clear()
+                    _POURED_DECODE_CACHE[pk] = (filled, spokes)
+                pour.filled_regions = list(filled)
+                pour.thermal_spokes = list(spokes)
+            else:
                 pour.filled_regions = decode_poured_fill_regions(raw_fills, scale=10.0)
                 pour.thermal_spokes = decode_poured_thermal_spokes(raw_fills, scale=10.0)
 
@@ -1301,7 +1371,8 @@ def _resolve_active_copper_layers(model: PcbModel) -> None:
 
 def load_pcb_file(epcb2_path: Path) -> PcbModel:
     parse_loss = DegradationReport()
-    docs = parse_log_documents(epcb2_path, report=parse_loss)
+    cache_key = _parse_cache_key(epcb2_path)
+    docs = parse_log_documents(epcb2_path, report=parse_loss, _cache_key=cache_key)
     footprints, footprint_graphics, device_footprints, pcb_records = _partition_pcb_documents(docs)
     model = PcbModel(pcb_path=epcb2_path, title=epcb2_path.stem)
     model.degradation.extend(parse_loss)
@@ -1318,7 +1389,7 @@ def load_pcb_file(epcb2_path: Path) -> PcbModel:
             count=count,
         )
     _hydrate_components(model, footprints, footprint_graphics, device_footprints, state)
-    _decode_poured_fills(model, state.poured_by_id)
+    _decode_poured_fills(model, state.poured_by_id, cache_key=cache_key)
     _resolve_active_copper_layers(model)
     model.stackup = build_stackup(state.layer_phys, state.preference, model.layers)
     return model

@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..agent.domain_semantics import PowerModuleCandidate
+from ..board_context import get_copper_index
 from ..optimizers.geometry2d import aabb_distance, pad_world_aabb
 from ..parser.eprj3_loader import ComponentItem, PcbModel
 from .constraint_checks import (
@@ -577,7 +578,7 @@ def _measure_tab_copper(
         )
     box = pad_world_aabb(pad)
     try:
-        index = CopperLayerIndex(pcb, comp.layer_id, allowed_nets={pad.net_name})
+        index = get_copper_index(pcb, comp.layer_id, allowed_nets={pad.net_name})
         ratio = index.box_coverage_ratio(box)
     except Exception:  # noqa: BLE001 -- measurement is best-effort by design
         return _measurement(

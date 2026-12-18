@@ -16,7 +16,12 @@ from typing import Iterable
 
 from layout_polish.common import seg_param as _seg_param
 from layout_polish.optimizers.geometry2d import (
+    PolygonSlabIndex,
+    SpatialHash2D,
+    _iter_pour_polygons,
+    pad_world_aabb,
     point_in_pour,
+    point_to_pad_distance,
     point_to_segment_distance,
     pour_path_area,
     pour_path_bbox,
@@ -231,6 +236,16 @@ def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:
     net_tracks: list[TrackSegment] = [t for t in pcb.tracks if t.net_name == net_name]
     graph.track_count = len(net_tracks)
 
+    # Build lightweight spatial indices for this net so classify_point, track/pad/via
+    # splitting, T-junction checks, and via-in-pad checks stay near O(N log N).
+    pad_grid = SpatialHash2D(120.0)
+    for comp, pad, nid in net_pads:
+        pad_grid.insert(pad_world_aabb(pad, 0.0), (pad, nid))
+    via_grid = SpatialHash2D(120.0)
+    for via, nid in net_vias:
+        vr = via.diameter * 0.5
+        via_grid.insert((via.x - vr, via.y - vr, via.x + vr, via.y + vr), (via, nid))
+
     def ensure_vertex(layer_id: int, x: float, y: float) -> str:
         qx, qy = round(x), round(y)
         nid = f"V:{layer_id}:{qx}:{qy}"
@@ -249,10 +264,11 @@ def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:
         pad_tol = max(1.0, track_w * 0.5 + 0.5)
         best_pad: str | None = None
         best_pd = float("inf")
-        for _comp, pad, nid in net_pads:
+        pqbox = (x, y, x, y)
+        for pad, nid in pad_grid.query(pqbox, margin=pad_tol):
             if not pad.is_through_hole and pad.layer_id != layer_id:
                 continue
-            d = segment_to_pad_distance(x, y, x, y, pad)
+            d = point_to_pad_distance(x, y, pad)
             if d <= pad_tol and d < best_pd:
                 best_pd = d
                 best_pad = nid
@@ -261,9 +277,10 @@ def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:
 
         best_via: str | None = None
         best_vd = float("inf")
-        for via, nid in net_vias:
+        via_extra = max(1.0, track_w * 0.5)
+        for via, nid in via_grid.query(pqbox, margin=via_extra):
             d = math.hypot(x - via.x, y - via.y)
-            if d <= via.diameter * 0.5 + max(1.0, track_w * 0.5) and d < best_vd:
+            if d <= via.diameter * 0.5 + via_extra and d < best_vd:
                 best_vd = d
                 best_via = nid
         if best_via is not None:
@@ -273,44 +290,48 @@ def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:
 
     track_splits: list[list[tuple[float, str]]] = [[] for _ in net_tracks]
     track_bboxes: list[tuple[float, float, float, float]] = []
+    track_grids_by_layer: dict[int, SpatialHash2D] = {}
 
     for idx, seg in enumerate(net_tracks):
         pad_margin = max(1.0, seg.width * 0.5 + 0.5)
-        x_min, x_max = min(seg.x1, seg.x2), max(seg.x1, seg.x2)
-        y_min, y_max = min(seg.y1, seg.y2), max(seg.y1, seg.y2)
-        track_bboxes.append((x_min, y_min, x_max, y_max))
+        x_min, x_max = (seg.x1, seg.x2) if seg.x1 <= seg.x2 else (seg.x2, seg.x1)
+        y_min, y_max = (seg.y1, seg.y2) if seg.y1 <= seg.y2 else (seg.y2, seg.y1)
+        sbox = (x_min, y_min, x_max, y_max)
+        track_bboxes.append(sbox)
+        tg = track_grids_by_layer.get(seg.layer_id)
+        if tg is None:
+            tg = SpatialHash2D(150.0)
+            track_grids_by_layer[seg.layer_id] = tg
+        tg.insert((x_min - pad_margin, y_min - pad_margin, x_max + pad_margin, y_max + pad_margin), idx)
 
         splits = track_splits[idx]
         splits.append((0.0, classify_point(seg.layer_id, seg.x1, seg.y1, seg.width)))
         splits.append((1.0, classify_point(seg.layer_id, seg.x2, seg.y2, seg.width)))
 
-        for _comp, pad, nid in net_pads:
+        for pad, nid in pad_grid.query(sbox, margin=pad_margin):
             if not pad.is_through_hole and pad.layer_id != seg.layer_id:
-                continue
-            pr = max(pad.width, pad.height) * 0.5 + pad_margin
-            if pad.x < x_min - pr or pad.x > x_max + pr or pad.y < y_min - pr or pad.y > y_max + pr:
                 continue
             if segment_to_pad_distance(seg.x1, seg.y1, seg.x2, seg.y2, pad) <= pad_margin:
                 t = _seg_param(pad.x, pad.y, seg.x1, seg.y1, seg.x2, seg.y2)
                 splits.append((t, nid))
 
-        for via, nid in net_vias:
+        for via, nid in via_grid.query(sbox, margin=pad_margin):
             vr = via.diameter * 0.5 + pad_margin
-            if via.x < x_min - vr or via.x > x_max + vr or via.y < y_min - vr or via.y > y_max + vr:
-                continue
             if point_to_segment_distance(via.x, via.y, seg.x1, seg.y1, seg.x2, seg.y2) <= vr:
                 t = _seg_param(via.x, via.y, seg.x1, seg.y1, seg.x2, seg.y2)
                 splits.append((t, nid))
 
-    # Track-to-track T-junctions and proper crossings on the same layer
-    n_tracks = len(net_tracks)
-    for i in range(n_tracks):
-        s1 = net_tracks[i]
+    # Track-to-track T-junctions and proper crossings on the same layer (spatial-hashed)
+    for i, s1 in enumerate(net_tracks):
+        tg = track_grids_by_layer.get(s1.layer_id)
+        if tg is None:
+            continue
         b1 = track_bboxes[i]
-        for j in range(i + 1, n_tracks):
-            s2 = net_tracks[j]
-            if s1.layer_id != s2.layer_id:
+        m1 = max(1.0, s1.width * 0.5 + 0.5)
+        for j in tg.query(b1, margin=m1):
+            if j <= i:
                 continue
+            s2 = net_tracks[j]
             tol = max(1.0, (s1.width + s2.width) * 0.25 + 0.5)
             b2 = track_bboxes[j]
             if b1[2] + tol < b2[0] or b2[2] + tol < b1[0] or b1[3] + tol < b2[1] or b2[3] + tol < b1[1]:
@@ -345,35 +366,76 @@ def build_power_net_graph(pcb: PcbModel, net_name: str) -> PowerNetGraph:
                 continue
             graph.add_edge(u, v, seg_len_mm * abs(t2 - t1), width_mil=seg.width)
 
-    # Direct via-in-pad connections
+    # Direct via-in-pad connections (spatial-hashed + analytical point_to_pad_distance)
     for _comp, pad, pid in net_pads:
-        for via, vid in net_vias:
-            if segment_to_pad_distance(via.x, via.y, via.x, via.y, pad) <= via.diameter * 0.5 + 1.0:
+        pbox = pad_world_aabb(pad, 1.0)
+        for via, vid in via_grid.query(pbox, margin=0.0):
+            if point_to_pad_distance(via.x, via.y, pad) <= via.diameter * 0.5 + 1.0:
                 graph.add_edge(pid, vid, 0.0, width_mil=via.diameter)
 
-    # Same-component merged pads on same net (e.g. SOT-223 tab overlapping pin)
-    for i in range(len(net_pads)):
-        c1, p1, nid1 = net_pads[i]
-        for j in range(i + 1, len(net_pads)):
-            c2, p2, nid2 = net_pads[j]
+    # Same-component / overlapping merged pads on same net (spatial-hashed)
+    for i, (_c1, p1, nid1) in enumerate(net_pads):
+        for p2, nid2 in pad_grid.query(pad_world_aabb(p1, 0.5), margin=0.0):
+            if nid2 <= nid1:
+                continue
             if not p1.is_through_hole and not p2.is_through_hole and p1.layer_id != p2.layer_id:
                 continue
-            if segment_to_pad_distance(p1.x, p1.y, p1.x, p1.y, p2) <= 0.5:
+            if point_to_pad_distance(p1.x, p1.y, p2) <= 0.5:
                 graph.add_edge(nid1, nid2, 0.0)
 
-    # Pour connectivity: bridge every via, same-layer/TH pad, and same-layer vertex inside each pour
+    # Pour connectivity: decode each pour ONCE with slab indices (eliminating repeated
+    # `_iter_pour_polygons` decoding inside `point_in_pour`).
+    def _point_in_compiled_pour(
+        px: float,
+        py: float,
+        rings: list[tuple[list[tuple[float, float]], PolygonSlabIndex]],
+        margin: float,
+    ) -> bool:
+        if (sum(1 for _poly, slab in rings if slab.contains(px, py)) & 1) == 1:
+            return True
+        if margin > 0.0:
+            for poly, slab in rings:
+                bx1, by1, bx2, by2 = slab.bbox
+                if px < bx1 - margin or px > bx2 + margin or py < by1 - margin or py > by2 + margin:
+                    continue
+                n = len(poly)
+                xj, yj = poly[n - 1]
+                for xi, yi in poly:
+                    if point_to_segment_distance(px, py, xj, yj, xi, yi) <= margin:
+                        return True
+                    xj, yj = xi, yi
+        return False
+
+    vertices_by_layer: dict[int, list[tuple[str, float, float]]] = defaultdict(list)
+    for nid, node in graph.nodes.items():
+        if node.kind == "VERTEX":
+            vertices_by_layer[node.layer_id].append((nid, node.x, node.y))
+
     for pour, pour_nid in net_pours:
+        raw_polys = _iter_pour_polygons(pour.path)
+        if not raw_polys:
+            continue
+        compiled = [(poly, PolygonSlabIndex(poly)) for poly in raw_polys if len(poly) >= 3]
+        if not compiled:
+            continue
+        px1 = min(s.bbox[0] for _, s in compiled)
+        py1 = min(s.bbox[1] for _, s in compiled)
+        px2 = max(s.bbox[2] for _, s in compiled)
+        py2 = max(s.bbox[3] for _, s in compiled)
         for via, vid in net_vias:
-            if point_in_pour(via.x, via.y, pour.path, margin=via.diameter * 0.5 + 1.0):
-                graph.add_edge(pour_nid, vid, 0.0)
+            vm = via.diameter * 0.5 + 1.0
+            if px1 - vm <= via.x <= px2 + vm and py1 - vm <= via.y <= py2 + vm:
+                if _point_in_compiled_pour(via.x, via.y, compiled, margin=vm):
+                    graph.add_edge(pour_nid, vid, 0.0)
         for _comp, pad, pid in net_pads:
             if not pad.is_through_hole and pad.layer_id != pour.layer_id:
                 continue
-            if point_in_pour(pad.x, pad.y, pour.path, margin=1.5):
-                graph.add_edge(pour_nid, pid, 0.0)
-        for nid, node in list(graph.nodes.items()):
-            if node.kind == "VERTEX" and node.layer_id == pour.layer_id:
-                if point_in_pour(node.x, node.y, pour.path, margin=1.5):
+            if px1 - 1.5 <= pad.x <= px2 + 1.5 and py1 - 1.5 <= pad.y <= py2 + 1.5:
+                if _point_in_compiled_pour(pad.x, pad.y, compiled, margin=1.5):
+                    graph.add_edge(pour_nid, pid, 0.0)
+        for nid, vx, vy in vertices_by_layer.get(pour.layer_id, ()):
+            if px1 - 1.5 <= vx <= px2 + 1.5 and py1 - 1.5 <= vy <= py2 + 1.5:
+                if _point_in_compiled_pour(vx, vy, compiled, margin=1.5):
                     graph.add_edge(pour_nid, nid, 0.0)
 
     return graph

@@ -38,6 +38,7 @@ from layout_polish.agent.module_registry import (
     resolve_requested_modules,
 )
 from layout_polish.agent.recommender import build_board_recommendations, generate_focused_advice
+from layout_polish.board_context import board_context
 from layout_polish.bridge.drc_gate import capture_drc_snapshot, compare_drc_snapshots
 from layout_polish.bridge.lceda_cli import LcedaCli, compatibility_matrix
 from layout_polish.checkers.aggregator import (
@@ -1007,64 +1008,65 @@ def build_audit_report_for_project(
     if res_ctx is not None:
         report["constraint_resolutions"] = res_ctx.summary()
     for pcb in target_pcbs:
-        if req_mods is not None:
-            bs = _build_modular_board_summary(
-                proj, pcb, req_mods,
-                max_decouple_mm=max_decouple_mm, max_gnd_via_mm=max_gnd_via_mm,
-                max_skew_mm=max_skew_mm, board_margin_mil=board_margin_mil,
-                endpoint=endpoint, timeout=timeout,
-                constraint_sheets=constraint_sheets, eff_sheets=eff_sheets,
-                mcfg=mcfg, ov_arg=ov_arg, user_constraints=user_constraints,
-                resolution_log=resolution_log, aggregate=bool(aggregate),
+        with board_context(pcb):
+            if req_mods is not None:
+                bs = _build_modular_board_summary(
+                    proj, pcb, req_mods,
+                    max_decouple_mm=max_decouple_mm, max_gnd_via_mm=max_gnd_via_mm,
+                    max_skew_mm=max_skew_mm, board_margin_mil=board_margin_mil,
+                    endpoint=endpoint, timeout=timeout,
+                    constraint_sheets=constraint_sheets, eff_sheets=eff_sheets,
+                    mcfg=mcfg, ov_arg=ov_arg, user_constraints=user_constraints,
+                    resolution_log=resolution_log, aggregate=bool(aggregate),
+                )
+                board_statuses_all.append(bs["module_statuses"])
+                report["boards"].append(bs)
+                continue
+            board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
+                pcb, config=mcfg, role_overrides=ov_arg,
             )
-            board_statuses_all.append(bs["module_statuses"])
-            report["boards"].append(bs)
-            continue
-        board_mcfg, board_role_table, board_dispatch = resolve_multilayer_context(
-            pcb, config=mcfg, role_overrides=ov_arg,
-        )
-        silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
-        angles = check_right_angles(pcb)
-        # Per-board schematic (onsite pipeline pairing): multi-board
-        # projects repeat designators across boards (main-board U1 is
-        # AT7456E, top-board U1 is ME6210), and the merged schematic keeps
-        # only the first sheet's component -- so model resolution, and the
-        # M3/M5 datasheet checks built on it, would use the wrong chip.
-        # _board_schematic falls back to the merged schematic when the
-        # board does not pair, so single-board projects are byte-identical.
-        board_sch = _board_schematic(proj, pcb)
-        comp_models, sch_values = _schematic_model_maps(board_sch, eff_sheets)
-        decouple = audit_decoupling(
-            pcb,
-            max_dist_mm=max_decouple_mm,
-            max_gnd_via_dist_mm=max_gnd_via_mm,
-            constraint_sheets=eff_sheets,
-            component_models=comp_models,
-            schematic_values=sch_values,
-            multilayer_config=mcfg,
-            role_table=board_role_table,
-        )
-        diff_audit = audit_diff_pairs(
-            pcb,
-            schematic=board_sch,
-            warn_skew_mm=max_skew_mm,
-            endpoint=endpoint,
-            timeout=timeout,
-            multilayer_config=mcfg,
-            role_table=board_role_table,
-        )
-        diff_nets = _m5_diff_nets(pcb, board_sch, diff_audit)
-        gnd = check_ground_system(
-            pcb,
-            board_sch,
-            diff_pair_nets=diff_nets,
-            endpoint=endpoint,
-            timeout=timeout,
-            constraint_sheets=eff_sheets,
-            multilayer_config=board_mcfg,
-            role_table=board_role_table,
-            role_overrides=ov_arg,
-        )
+            silk = audit_silkscreen(pcb, board_margin_mil=board_margin_mil)
+            angles = check_right_angles(pcb)
+            # Per-board schematic (onsite pipeline pairing): multi-board
+            # projects repeat designators across boards (main-board U1 is
+            # AT7456E, top-board U1 is ME6210), and the merged schematic keeps
+            # only the first sheet's component -- so model resolution, and the
+            # M3/M5 datasheet checks built on it, would use the wrong chip.
+            # _board_schematic falls back to the merged schematic when the
+            # board does not pair, so single-board projects are byte-identical.
+            board_sch = _board_schematic(proj, pcb)
+            comp_models, sch_values = _schematic_model_maps(board_sch, eff_sheets)
+            decouple = audit_decoupling(
+                pcb,
+                max_dist_mm=max_decouple_mm,
+                max_gnd_via_dist_mm=max_gnd_via_mm,
+                constraint_sheets=eff_sheets,
+                component_models=comp_models,
+                schematic_values=sch_values,
+                multilayer_config=mcfg,
+                role_table=board_role_table,
+            )
+            diff_audit = audit_diff_pairs(
+                pcb,
+                schematic=board_sch,
+                warn_skew_mm=max_skew_mm,
+                endpoint=endpoint,
+                timeout=timeout,
+                multilayer_config=mcfg,
+                role_table=board_role_table,
+            )
+            diff_nets = _m5_diff_nets(pcb, board_sch, diff_audit)
+            gnd = check_ground_system(
+                pcb,
+                board_sch,
+                diff_pair_nets=diff_nets,
+                endpoint=endpoint,
+                timeout=timeout,
+                constraint_sheets=eff_sheets,
+                multilayer_config=board_mcfg,
+                role_table=board_role_table,
+                role_overrides=ov_arg,
+            )
         board_summary = {
             "pcb_title": pcb.title,
             "stats": {

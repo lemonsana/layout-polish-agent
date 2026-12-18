@@ -13,9 +13,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from layout_polish.optimizers.geometry2d import (
+    PolygonSlabIndex,
     _iter_pour_polygons,
     decode_outline_polygons,
     point_in_polygon,
+    point_to_segment_distance,
     polygon_bbox,
     segment_intersection_point,
 )
@@ -33,6 +35,8 @@ class CopperPolygonRegion:
     holes: list[list[tuple[float, float]]] = field(default_factory=list)
     bbox: BBox = (0.0, 0.0, 0.0, 0.0)
     hole_bboxes: list[BBox] = field(default_factory=list)
+    outer_slab: PolygonSlabIndex | None = field(default=None, repr=False, compare=False)
+    hole_slabs: list[PolygonSlabIndex] = field(default_factory=list, repr=False, compare=False)
 
 
 @dataclass
@@ -130,11 +134,19 @@ def deduplicate_layer_regions(
         for outer, holes in raw_list:
             if len(outer) < 3:
                 continue
+            bb = polygon_bbox(outer)
+            mid = outer[len(outer) >> 1]
             sig = (
                 pour.net_name,
                 len(outer),
                 round(outer[0][0], 1),
                 round(outer[0][1], 1),
+                round(mid[0], 1),
+                round(mid[1], 1),
+                round(bb[0], 1),
+                round(bb[1], 1),
+                round(bb[2], 1),
+                round(bb[3], 1),
                 len(holes),
             )
             if sig in seen_sigs:
@@ -145,7 +157,7 @@ def deduplicate_layer_regions(
                     net_name=pour.net_name,
                     outer=outer,
                     holes=holes,
-                    bbox=polygon_bbox(outer),
+                    bbox=bb,
                     hole_bboxes=[polygon_bbox(h) for h in holes if len(h) >= 3],
                 )
             )
@@ -207,6 +219,9 @@ class CopperLayerIndex:
         self.edge_cell_mil = edge_cell_mil
         self.region_cell_mil = region_cell_mil
         self.regions, self.exclusions = deduplicate_layer_regions(pcb, layer_id, allowed_nets)
+        self._exclusion_slabs: list[tuple[PolygonSlabIndex, BBox]] = [
+            (PolygonSlabIndex(poly), pb) for poly, pb in self.exclusions
+        ]
         self._edge_grid: dict[tuple[int, int], list[EdgeTuple]] = defaultdict(list)
         self._region_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
         self._build_grids()
@@ -232,6 +247,9 @@ class CopperLayerIndex:
     def _build_grids(self) -> None:
         rcs = self.region_cell_mil
         for idx, reg in enumerate(self.regions):
+            if reg.outer_slab is None:
+                reg.outer_slab = PolygonSlabIndex(reg.outer)
+                reg.hole_slabs = [PolygonSlabIndex(h) for h in reg.holes if len(h) >= 3]
             x1, y1, x2, y2 = reg.bbox
             for gx in range(math.floor(x1 / rcs), math.floor(x2 / rcs) + 1):
                 for gy in range(math.floor(y1 / rcs), math.floor(y2 / rcs) + 1):
@@ -245,26 +263,45 @@ class CopperLayerIndex:
 
     def net_at_point(self, px: float, py: float, margin: float = 0.0) -> str | None:
         """Return copper pour net name at `(px, py)` (or None if void/keepout)."""
-        for poly, (ex1, ey1, ex2, ey2) in self.exclusions:
-            if ex1 <= px <= ex2 and ey1 <= py <= ey2 and point_in_polygon(px, py, poly, margin=0.0):
-                return None
+        if self._exclusion_slabs:
+            for eslab, (ex1, ey1, ex2, ey2) in self._exclusion_slabs:
+                if ex1 <= px <= ex2 and ey1 <= py <= ey2 and eslab.contains(px, py):
+                    return None
 
         if margin > 0.0:
             candidate_indices = range(len(self.regions))
-        else:
-            key = (math.floor(px / self.region_cell_mil), math.floor(py / self.region_cell_mil))
-            candidate_indices = self._region_grid.get(key, ())
+            for idx in candidate_indices:
+                reg = self.regions[idx]
+                bx1, by1, bx2, by2 = reg.bbox
+                if px < bx1 - margin or px > bx2 + margin or py < by1 - margin or py > by2 + margin:
+                    continue
+                if not point_in_polygon(px, py, reg.outer, margin=margin):
+                    continue
+                in_hole = False
+                for hslab, (hx1, hy1, hx2, hy2) in zip(reg.hole_slabs, reg.hole_bboxes):
+                    if hx1 <= px <= hx2 and hy1 <= py <= hy2 and hslab.contains(px, py):
+                        in_hole = True
+                        break
+                if not in_hole:
+                    return reg.net_name
+            return None
 
+        key = (math.floor(px / self.region_cell_mil), math.floor(py / self.region_cell_mil))
+        candidate_indices = self._region_grid.get(key, ())
         for idx in candidate_indices:
             reg = self.regions[idx]
             bx1, by1, bx2, by2 = reg.bbox
-            if px < bx1 - margin or px > bx2 + margin or py < by1 - margin or py > by2 + margin:
+            if px < bx1 or px > bx2 or py < by1 or py > by2:
                 continue
-            if not point_in_polygon(px, py, reg.outer, margin=margin):
+            outer_slab = reg.outer_slab
+            if outer_slab is not None:
+                if not outer_slab.contains(px, py):
+                    continue
+            elif not point_in_polygon(px, py, reg.outer, margin=0.0):
                 continue
             in_hole = False
-            for hole, (hx1, hy1, hx2, hy2) in zip(reg.holes, reg.hole_bboxes):
-                if hx1 <= px <= hx2 and hy1 <= py <= hy2 and point_in_polygon(px, py, hole, margin=0.0):
+            for hslab, (hx1, hy1, hx2, hy2) in zip(reg.hole_slabs, reg.hole_bboxes):
+                if hx1 <= px <= hx2 and hy1 <= py <= hy2 and hslab.contains(px, py):
                     in_hole = True
                     break
             if not in_hole:
@@ -326,23 +363,40 @@ class CopperLayerIndex:
             return [CopperTransition(0.0, 1.0, net, (x1, y1), (x2, y2), 0.0)]
 
         t_values: list[float] = [0.0, 1.0]
-        # Uniform safety samples so thin voids/bridges are never missed
-        n_steps = max(2, min(200, int(math.ceil(seg_len / max(2.0, step_mil)))))
-        for k in range(1, n_steps):
-            t_values.append(k / n_steps)
 
-        # Exact polygon-edge crossing parameters
+        # Exact polygon-edge crossing parameters (all outer, hole, and exclusion
+        # edges are indexed in `_edge_grid`, so copper state can only change at
+        # these crossings — eliminating redundant uniform `step_mil` ray-casts).
         dx = x2 - x1
         dy = y2 - y1
-        sx_min, sx_max = min(x1, x2), max(x1, x2)
-        sy_min, sy_max = min(y1, y2), max(y1, y2)
+        inv_len_sq = 1.0 / (dx * dx + dy * dy)
+        sx_min, sx_max = (x1, x2) if x1 <= x2 else (x2, x1)
+        sy_min, sy_max = (y1, y2) if y1 <= y2 else (y2, y1)
         for ex1, ey1, ex2, ey2 in self._candidate_edges_for_segment(x1, y1, x2, y2):
-            if max(ex1, ex2) < sx_min or min(ex1, ex2) > sx_max or max(ey1, ey2) < sy_min or min(ey1, ey2) > sy_max:
+            if (ex1 if ex1 >= ex2 else ex2) < sx_min or (ex1 if ex1 <= ex2 else ex2) > sx_max:
                 continue
-            hit = segment_intersection_point(x1, y1, x2, y2, ex1, ey1, ex2, ey2)
-            if hit is not None:
-                t_hit = ((hit[0] - x1) * dx + (hit[1] - y1) * dy) / (dx * dx + dy * dy)
-                if 1e-4 < t_hit < 1.0 - 1e-4:
+            if (ey1 if ey1 >= ey2 else ey2) < sy_min or (ey1 if ey1 <= ey2 else ey2) > sy_max:
+                continue
+            r_x, r_y = dx, dy
+            s_x, s_y = ex2 - ex1, ey2 - ey1
+            denom = r_x * s_y - r_y * s_x
+            if -1e-9 <= denom <= 1e-9:
+                # Collinear boundary edge: clamp its endpoints onto [0, 1] in case
+                # the segment touches a thin bridge/void strictly at an endpoint.
+                if point_to_segment_distance(ex1, ey1, x1, y1, x2, y2) <= 1e-4:
+                    te = ((ex1 - x1) * dx + (ey1 - y1) * dy) * inv_len_sq
+                    if 1e-4 < te < 1.0 - 1e-4:
+                        t_values.append(te)
+                if point_to_segment_distance(ex2, ey2, x1, y1, x2, y2) <= 1e-4:
+                    te = ((ex2 - x1) * dx + (ey2 - y1) * dy) * inv_len_sq
+                    if 1e-4 < te < 1.0 - 1e-4:
+                        t_values.append(te)
+                continue
+            qp_x, qp_y = ex1 - x1, ey1 - y1
+            t_hit = (qp_x * s_y - qp_y * s_x) / denom
+            if -1e-9 <= t_hit <= 1.0 + 1e-9:
+                u_hit = (qp_x * r_y - qp_y * r_x) / denom
+                if -1e-9 <= u_hit <= 1.0 + 1e-9 and 1e-4 < t_hit < 1.0 - 1e-4:
                     t_values.append(t_hit)
 
         t_values.sort()

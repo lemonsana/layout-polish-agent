@@ -317,19 +317,50 @@ def list_leases_for_key(key: str) -> list[dict[str, Any]]:
     }]
 
 
+_CLAIM_STAT_CACHE: dict[str, tuple[int, int, str, str]] = {}
+
+
 def has_unknown_claim_for_key(key: str) -> bool:
     """Return True if any non-released claim for ``key`` is in STATE_UNKNOWN."""
     claims_dir = lease_dir() / "claims"
     if not claims_dir.is_dir():
         return False
-    for item in claims_dir.glob("*.json"):
-        try:
-            data = json.loads(item.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if data.get("lease_key") == key and data.get("state") == "STATE_UNKNOWN":
-            return True
-    return False
+    seen_paths: set[str] = set()
+    found = False
+    try:
+        with os.scandir(claims_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                path_str = entry.path
+                seen_paths.add(path_str)
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                cached = _CLAIM_STAT_CACHE.get(path_str)
+                if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                    lk, state = cached[2], cached[3]
+                else:
+                    try:
+                        with open(path_str, "r", encoding="utf-8") as fh:
+                            data = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    lk = str(data.get("lease_key") or "")
+                    state = str(data.get("state") or "")
+                    _CLAIM_STAT_CACHE[path_str] = (st.st_size, st.st_mtime_ns, lk, state)
+                if lk == key and state == "STATE_UNKNOWN":
+                    found = True
+    except OSError:
+        return False
+    # Prune deleted claims so memory stays bounded.
+    if len(_CLAIM_STAT_CACHE) > len(seen_paths) + 64:
+        for stale in list(_CLAIM_STAT_CACHE):
+            if stale not in seen_paths:
+                _CLAIM_STAT_CACHE.pop(stale, None)
+    return found
 
 
 def clear_reconciled_lease_and_claims(

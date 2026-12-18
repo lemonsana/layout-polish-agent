@@ -19,7 +19,7 @@ from typing import Any
 
 from layout_polish.bridge.lceda_cli import LcedaCli
 from layout_polish.optimizers.canvas_ops import build_silkscreen_canvas_ops
-from layout_polish.optimizers.geometry2d import aabb_distance, aabb_intersects_aabb
+from layout_polish.optimizers.geometry2d import SpatialHash2D, aabb_distance, aabb_intersects_aabb
 from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
 from layout_polish.optimizers.silkscreen_solver import (
     SilkscreenSolverConfig,
@@ -143,12 +143,19 @@ def audit_silkscreen(
                 }
             )
 
-    for i in range(len(item_boxes)):
-        it_a, box_a = item_boxes[i]
-        for j in range(i + 1, len(item_boxes)):
-            it_b, box_b = item_boxes[j]
-            if it_a.layer_id != it_b.layer_id:
+    # Spatial-hashed silkscreen-to-silkscreen overlap detection (O(m log m) vs O(m^2))
+    silk_grids: dict[int, SpatialHash2D] = {}
+    for idx_i, (it_i, box_i) in enumerate(item_boxes):
+        g = silk_grids.get(it_i.layer_id)
+        if g is None:
+            g = SpatialHash2D(120.0)
+            silk_grids[it_i.layer_id] = g
+        g.insert(box_i, idx_i)
+    for i, (it_a, box_a) in enumerate(item_boxes):
+        for j in sorted(silk_grids[it_a.layer_id].query(box_a, margin=silk_margin_mil)):
+            if j <= i:
                 continue
+            it_b, box_b = item_boxes[j]
             if aabb_intersects_aabb(box_a, box_b, margin=silk_margin_mil):
                 mx = round(((box_a[0] + box_a[2]) + (box_b[0] + box_b[2])) * 0.25, 2)
                 my = round(((box_a[1] + box_a[3]) + (box_b[1] + box_b[3])) * 0.25, 2)

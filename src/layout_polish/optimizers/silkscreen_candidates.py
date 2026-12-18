@@ -141,7 +141,12 @@ def score_candidate(
 
     dist_to_comp = aabb_distance(box, comp_body)
     center_dist = math.hypot(cx - bcx, cy - bcy)
-    own_ov, other_ov, nearest_other = obs_map.body_and_ambiguity_metrics(box, comp.comp_id, item.layer_id)
+    # Mathematically exact narrowing: `nearest_other` only affects the cost when
+    # `nearest_other < dist_to_comp - 2.0`, and `other_ov` only intersects `box`.
+    amb_radius = dist_to_comp - 2.0 if dist_to_comp > 2.0 else 0.0
+    own_ov, other_ov, nearest_other = obs_map.body_and_ambiguity_metrics(
+        box, comp.comp_id, item.layer_id, search_radius=amb_radius
+    )
     clr = obs_map.estimate_static_clearance(box, item.layer_id, cap_mil=8.0)
 
     # Snug proximity objective: sweet spot at 3.0 mil outside component body, steep penalty farther away
