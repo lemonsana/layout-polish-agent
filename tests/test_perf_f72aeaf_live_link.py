@@ -96,5 +96,37 @@ class WaitForChangeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2.0)
 
 
+
+
+class SplitCrossingOrderTests(unittest.TestCase):
+    def test_sort_key_is_total_order_under_shuffle(self) -> None:
+        # Equal-rank crossings (same kind/severity/class/gap/net) used to
+        # keep spatial-index iteration order, so findings lists swapped
+        # adjacent entries across versions. The key must totally order.
+        import random
+        from layout_polish.checkers.power_plane_models import SplitPlaneCrossing
+        from layout_polish.checkers.split_plane_audit import crossing_sort_key
+
+        def mk(x, y, line):
+            return SplitPlaneCrossing(
+                kind="REF_PLANE_SLOT_CROSSING", severity="WARN",
+                net_name="PA11", signal_class="GENERAL", layer_id=1,
+                ref_layer_id=15, x_mil=x, y_mil=y, entry_x_mil=x,
+                entry_y_mil=y, exit_x_mil=x, exit_y_mil=y, gap_mm=1.22,
+                from_ground="GND", to_ground="GND", line_id=line,
+                detail="")
+        items = [mk(100.0, 200.0, "e2"), mk(100.0, 150.0, "e1"),
+                 mk(90.0, 300.0, "e3"), mk(100.0, 200.0, "e0")]
+        expected = [c.line_id for c in sorted(items, key=crossing_sort_key)]
+        rng = random.Random(3)
+        for _ in range(20):
+            shuffled = items[:]
+            rng.shuffle(shuffled)
+            self.assertEqual(
+                [c.line_id for c in sorted(shuffled, key=crossing_sort_key)],
+                expected)
+        self.assertEqual(expected, ["e3", "e1", "e0", "e2"])
+
+
 if __name__ == "__main__":
     unittest.main()

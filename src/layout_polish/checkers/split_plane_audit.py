@@ -88,6 +88,27 @@ def _classify_signal(
     return "GENERAL"
 
 
+def crossing_sort_key(c: SplitPlaneCrossing) -> tuple:
+    """Total order for split crossings: ranking fields first, then
+    identity tiebreakers so equal-rank crossings never depend on
+    spatial-index iteration order (cross-version list stability)."""
+    cls_rank = {"SWITCHING": 0, "HIGH_SPEED": 1, "ANALOG": 2, "CLOCK": 3, "GENERAL": 4}
+    return (
+        0 if c.kind == "CROSS_GROUND_DOMAIN" else 1,
+        0 if c.severity == "ERROR" else 1,
+        cls_rank.get(c.signal_class, 9),
+        -c.gap_mm,
+        c.net_name,
+        c.layer_id,
+        c.ref_layer_id,
+        round(c.x_mil, 6),
+        round(c.y_mil, 6),
+        c.line_id,
+        c.from_ground,
+        c.to_ground or "",
+    )
+
+
 def audit_split_plane_crossings(
     pcb: PcbModel,
     gnd_indices_by_layer: dict[int, CopperLayerIndex],
@@ -258,7 +279,9 @@ def audit_split_plane_crossings(
 
     # Deduplicate nearby crossings of the same (net, layer, kind) within 1.0mm keeping widest gap
     deduped: list[SplitPlaneCrossing] = []
-    for item in sorted(raw_crossings, key=lambda c: -c.gap_mm):
+    for item in sorted(raw_crossings, key=lambda c: (-c.gap_mm, c.net_name,
+                                                     c.layer_id, round(c.x_mil, 6),
+                                                     round(c.y_mil, 6), c.line_id)):
         if any(
             d.net_name == item.net_name
             and d.layer_id == item.layer_id
@@ -269,14 +292,5 @@ def audit_split_plane_crossings(
             continue
         deduped.append(item)
 
-    cls_rank = {"SWITCHING": 0, "HIGH_SPEED": 1, "ANALOG": 2, "CLOCK": 3, "GENERAL": 4}
-    deduped.sort(
-        key=lambda c: (
-            0 if c.kind == "CROSS_GROUND_DOMAIN" else 1,
-            0 if c.severity == "ERROR" else 1,
-            cls_rank.get(c.signal_class, 9),
-            -c.gap_mm,
-            c.net_name,
-        )
-    )
+    deduped.sort(key=crossing_sort_key)
     return deduped
