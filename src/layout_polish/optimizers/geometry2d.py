@@ -669,12 +669,24 @@ class PolygonSlabIndex:
             elif py > max_y:
                 max_y = py
         self.bbox = (min_x, min_y, max_x, max_y)
+        # AA-rect fast path requires 4 distinct corners joined by
+        # axis-aligned edges; corner membership alone also matches
+        # bow-tie / duplicate-corner rings whose even-odd interior is
+        # not the bbox rectangle.
         self._is_aa_rect = (
             n == 4
+            and max_x > min_x
+            and max_y > min_y
+            and len({(round(px, 9), round(py, 9)) for px, py in polygon}) == 4
             and all(
                 (abs(p[0] - min_x) <= 1e-9 or abs(p[0] - max_x) <= 1e-9)
                 and (abs(p[1] - min_y) <= 1e-9 or abs(p[1] - max_y) <= 1e-9)
                 for p in polygon
+            )
+            and all(
+                abs(polygon[i][0] - polygon[(i + 1) % 4][0]) <= 1e-9
+                or abs(polygon[i][1] - polygon[(i + 1) % 4][1]) <= 1e-9
+                for i in range(4)
             )
         )
         span_y = max_y - min_y

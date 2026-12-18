@@ -214,6 +214,20 @@ class PolygonSlabIndexTests(unittest.TestCase):
                   (60.0, 45.0), (9.999, 45.0), (60.0, 19.999)]
         self.assert_parity(polygon, points)
 
+    def test_bowtie_and_duplicate_corner_not_aa_rect(self) -> None:
+        # Corner membership alone matches bow-tie / duplicate-corner
+        # rings; their even-odd interior is not the bbox rectangle, so
+        # the AA-rect fast path must not claim them.
+        grid = [(x * 1.37 - 2, y * 1.53 - 2)
+                for x in range(12) for y in range(12)]
+        self.assert_parity(
+            [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)], grid)
+        self.assert_parity(
+            [(0.0, 0.0), (0.0, 0.0), (10.0, 10.0), (10.0, 0.0)], grid)
+        # A genuine AA rect in either winding keeps parity too.
+        self.assert_parity(
+            [(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)], grid)
+
     def test_degenerate_polygons(self) -> None:
         for polygon in ([], [(0.0, 0.0)], [(0.0, 0.0), (10.0, 10.0)]):
             index = PolygonSlabIndex(polygon)
