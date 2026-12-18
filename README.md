@@ -130,6 +130,29 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 
 真机实测（隔离板，2026-12-10）：M1 预演 33 条丝印改动，应用 33/33 `APPLIED_VERIFIED`，350 ms，独立重读零偏差，重审冲突 29→0。联动的三项后续修复（桥接随 SSH 会话死亡、快照重启失效、预演板子 ID 为空）也已修好并在真机上复测通过。日常使用前置一步：在嘉立创扩展管理器里重新导入一次新版 `.eext`（`dist/layout-polish-agent_v0.9.0.eext`），插件里的轮询器才会在新版里，联动收件箱那一圈才算闭合。
 
+### 新增：WebGL2 视口、二进制几何流与纯 Python 引擎加速（2026-12-19，`f72aeaf`）
+
+保持 ADR-002 **零新增第三方强制依赖**、对外 API / 安全门禁 / 写回契约不变，从渲染、传输、联动和纯 Python 引擎四个层面提速：
+
+- **Studio WebGL2 GPU 视口**（`studio/src/viewport/{triangulate,webglRenderer,spatialPick,geometryDecode}.ts`、`PcbViewport.tsx`）：铺铜/板框/挖槽/禁布区预三角化 VBO 绘制（纯 TS Earcut，`WeakMap` 缓存），走线/弧线/封装外框走 Instanced Capsule 着色器，焊盘与过孔走 Instanced SDF 着色器，内置 Canvas 2D 自动兜底；`split` / `side-by-side` / `onion` 对比与 `bottomMirrored` 共用单 GPU 上下文的 `gl.scissor` + 投影矩阵；丝印文字、M1–M5 红线、模拟域框和洋葱皮箭头置于同步透明 2D Canvas 层（视口外裁剪、小字号跳过）。相机/分割线/拖拽状态移入 `useRef` + `requestAnimationFrame`，拖拽/缩放/悬停零 React 重渲染，前端均匀网格 O(1) 拾取，交互期临时关闭 `backdrop-blur`。
+- **`LPGB` v1 二进制几何流**：新增 `GET /api/studio/geometry.bin`（`src/layout_polish/studio/geometry_bin.py`，保留原 JSON 端点兼容）。4 块样本板（`stm32f405` / `current_0_20ma` / `usb_hub` / `ra6e2`）含全量 metadata 包体：`1147→992 KB`、`1102→926 KB`、`1427→1268 KB`、`575→503 KB`（缩小约 11%–16%，编码 `7.0–13.2 ms`）。
+- **纯 Python 确定性引擎重构**：新增 `BoardContext`（`src/layout_polish/board_context.py`，单板共享 `CopperLayerIndex` 与空间网格）；`PolygonSlabIndex` 水平扫描线索引 + 精确边界求交（移除 `copper_index.py` 原 6 mil 均匀采样）；`point_to_pad_distance` 解析解与全量 `SpatialHash2D`（覆盖 `power_graph`、`right_angle`、`split_plane_audit`、`esch2_loader` 等）；丝印优化内接安全框快路径、扁平缓存与增量模拟退火；`eprj3_loader` 解码/三角函数缓存（保留 `SHA-256` 缓存键校验）；`write_lease` 增加 `os.scandir` + `(size, mtime_ns)` claims 缓存。
+- **Live Link 事件驱动推送**：`LiveLinkStore` 新增 `threading.Condition` 与 `wait_for_change()`，新增 `GET /api/live/link/events`（SSE，15s 心跳）与 `GET /api/live/link/result?wait_ms=...` 长轮询；前端 `ContextDrawer` 优先事件驱动并保留轮询兜底。`LiveLinkStore.wait_for_change` 单测唤醒 `53.7 ms`（含测试中 `50 ms` 触发延迟，实际约 `3.7 ms`）。
+
+离线单板实测（Windows，Python 3.13.4；单位 ms，依次为 `stm32f405` / `current_0_20ma` / `usb_hub` / `ra6e2`，优化前本地基线 → `f72aeaf`）：
+
+| 环节 | 优化前 (ms) | 优化后 (ms) | 备注 |
+| :--- | :---: | :---: | :--- |
+| `M5 check_ground_system` | `691.97 / 361.52 / 361.53 / 162.92` | `33.5 / 48.5 / 30.3 / 28.8` | 共享 `CopperLayerIndex` + 空间哈希 |
+| `M3 audit_decoupling` | `148.33 / 64.30 / 114.58 / 239.48` | `13.1 / 11.9 / 13.5 / 18.6` | `point_to_pad_distance` + `PolygonSlabIndex` |
+| `M2 check_right_angles` | `61.77 / 44.72 / 60.77 / 51.23` | `12.9 / 15.2 / 12.9 / 10.7` | 空间网格加速邻近检查 |
+| `M1 optimize_silkscreen` | `690.96 / 886.12 / 758.13 / 3.03` | `271.1 / 332.6 / 293.5 / 4.0` | 冲突仍 `13→0 / 19→0 / 29→0` |
+| `build_audit_report` | `958.39 / 531.99 / 605.85 / 919.38` | `90.1 / 102.3 / 91.7 / 163.9` | 整板审计包裹 `board_context` |
+| `load_eprj3_project`（热读） | `49.31 / 52.03 / 61.36 / 44.67` | `20.2 / 21.5 / 20.3 / 35.4` | 解码缓存，保留 `SHA-256` 校验 |
+| `studio_geometry` 端到端 | `748.6 / 487.0 / 477.2 / 521.6` | `170.6 / 191.9 / 182.6 / 173.0` | 供 Studio 视口拉取 |
+
+> **诚实边界（待实机验证）**：以上前端仅完成 `tsc --noEmit && vite build`、`frontend-manifest.json` 新鲜度校验与自动化测试，**WebGL2 在 WebView2 图形窗口中拖拽/缩放 6/8 层大板的帧率与视觉效果、以及嘉立创实机下的 SSE / 长轮询双向联动均待实机验证**。插件端（`.eext`）三拷贝与 `cli.py` 顶层懒加载本次未修改；便携版 `LayoutPolishStudio.exe` 需重跑 `python scripts/build_studio_exe.py --skip-frontend-build --zip` 以纳入新构建的 `web_dist/`。
+
 ### 不止体检：还能做的事
 
 - **轻量投板签核 `tapeout-check`**：`.esch2` 与 `.epcb2` 位号一致性、外部 BOM 数量与位号一致性、CPL 贴片坐标与旋转角核对，三态退出码 `PASS=0 / FAIL=1 / UNMEASURED=2`，缺 CPL 判 `UNMEASURED` 而不是误判 `FAIL`。
@@ -195,6 +218,8 @@ python scripts/run_demo.py
 > \* `samples/current_0_20ma_board/pcb/PCB1.epcb2` 保留原始云端导出自带的 1 条存量悬空泪滴引用（`REF_DANGLING`），脚本核查其无新增 ERROR 且不修改 `samples/` 原始基线；`out/demo/` 下同步产出 `demo_summary.json` 及 3 份独立可双击打开的 HTML/SVG 诊断报告。
 
 > Linux 离线复测（历史，`36c49d36`，云端 VM、无 `lceda-pro`）：总耗时 `16.4s`，终端 verdict 同样为 `{"all_cases_verified": true, "contrast_verified": true, "tapeout_verified": true, "boards_verified": 3, "reports_generated": 3}`，M1 `13→0 / 19→0 / 29→0` 与标脚 `40/40、14/14、8/8` 与上表一致。
+
+> 2026-12-19 优化后复测（`f72aeaf`，Windows、Python 3.13.4，**跳过 `lceda-pro` validate**，与上方 `2026-12-12 --require-lceda` `16.173s` 口径不同，不覆盖历史记录）：`pre-push` 门禁中 `run_demo.py` 总耗时 `2.686 s`（`all_cases_verified: true, contrast_verified: true, tapeout_verified: true`），各步 `val/aud/silk/rep` 耗时 `stm32f405_board` `0.00/0.17/0.45/0.10 s`（M1 `13→0`、M5 `18条/42跨缝`）、`current_0_20ma_board` `0.00/0.23/0.38/0.12 s`（M1 `19→0`、M5 `30条/46跨缝`）、`usb_hub_board` `0.00/0.20/0.35/0.11 s`（M1 `29→0`、M5 `18条/51跨缝`）；因提交前已 rebase 上游 M3/M4/M5 深化提交（`3f5727f`、`f9d9e0d`），M5 计数与 2026-12-12 历史表口径不同。
 
 ![M1 丝印重排前后对比（samples/usb_hub_board，冲突 29→0，样本口径）](docs/images/m1_silkscreen_before_after.png)
 
