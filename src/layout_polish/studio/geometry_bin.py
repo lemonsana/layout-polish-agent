@@ -39,6 +39,9 @@ def _finite_float(value: Any, what: str = "coordinate") -> float:
         raise ValueError(f"LPGB geometry {what} is not numeric: {value!r}") from exc
     if not math.isfinite(out):
         raise ValueError(f"LPGB geometry {what} is not finite: {value!r}")
+    if abs(out) > 3.4028234663852886e38:  # float32 max; beyond packs as inf
+        raise ValueError(
+            f"LPGB geometry {what} overflows float32: {value!r}")
     return out
 
 

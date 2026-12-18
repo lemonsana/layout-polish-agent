@@ -175,6 +175,18 @@ class LpgbRoundTripTests(unittest.TestCase):
             encode_geometry_bundle_bin(bundle)
 
 
+    def test_float32_overflow_coordinate_raises(self) -> None:
+        # Finite float64 beyond float32 max used to pack silently as inf.
+        for bad in (1e300, 3.5e38, -3.5e38):
+            bundle = {"geometry": {"outlines": [[[bad, 0.0], [0.0, 0.0],
+                                                  [1.0, 1.0]]]}}
+            with self.assertRaises(ValueError):
+                encode_geometry_bundle_bin(bundle)
+        ok = {"geometry": {"outlines": [[[3.4e38, 0.0], [0.0, 0.0],
+                                          [1.0, 1.0]]]}}
+        self.assertTrue(encode_geometry_bundle_bin(ok).startswith(MAGIC))
+
+
 class PolygonSlabIndexTests(unittest.TestCase):
     def assert_parity(self, polygon, points) -> None:
         index = PolygonSlabIndex(polygon)
