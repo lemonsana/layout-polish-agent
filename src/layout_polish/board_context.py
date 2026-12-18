@@ -12,6 +12,7 @@ Mutating optimizers must never reuse a context across a mutation.
 from __future__ import annotations
 
 import contextvars
+import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -34,6 +35,7 @@ class BoardContext:
         "_via_grid",
         "_th_pad_grid",
         "_multilayer_ctx",
+        "_lock",
     )
 
     def __init__(self, pcb: PcbModel) -> None:
@@ -44,6 +46,7 @@ class BoardContext:
         self._via_grid: Any = None
         self._th_pad_grid: Any = None
         self._multilayer_ctx: dict[tuple[Any, ...], Any] = {}
+        self._lock = threading.Lock()
 
     def get_copper_index(
         self,
@@ -52,7 +55,12 @@ class BoardContext:
     ) -> Any:
         key = (layer_id, None if allowed_nets is None else frozenset(allowed_nets))
         idx = self._copper_indices.get(key)
-        if idx is None:
+        if idx is not None:
+            return idx
+        with self._lock:
+            idx = self._copper_indices.get(key)
+            if idx is not None:
+                return idx
             from layout_polish.checkers.copper_index import CopperLayerIndex
 
             # If an unrestricted full-layer index already exists for this layer,
@@ -64,11 +72,16 @@ class BoardContext:
                 allowed_nets=set(allowed_nets) if allowed_nets is not None else None,
             )
             self._copper_indices[key] = idx
-        return idx
+            return idx
 
     def get_pad_grid(self, layer_id: int, cell_size: float = 120.0) -> Any:
         grid = self._pad_grids.get(layer_id)
-        if grid is None:
+        if grid is not None:
+            return grid
+        with self._lock:
+            grid = self._pad_grids.get(layer_id)
+            if grid is not None:
+                return grid
             from layout_polish.optimizers.geometry2d import SpatialHash2D, pad_world_aabb
 
             grid = SpatialHash2D(cell_size)
@@ -77,10 +90,14 @@ class BoardContext:
                     if pad.is_through_hole or pad.layer_id == layer_id:
                         grid.insert(pad_world_aabb(pad, 0.0), pad)
             self._pad_grids[layer_id] = grid
-        return grid
+            return grid
 
     def get_via_grid(self, cell_size: float = 120.0) -> Any:
-        if self._via_grid is None:
+        if self._via_grid is not None:
+            return self._via_grid
+        with self._lock:
+            if self._via_grid is not None:
+                return self._via_grid
             from layout_polish.optimizers.geometry2d import SpatialHash2D
 
             grid = SpatialHash2D(cell_size)
@@ -88,11 +105,15 @@ class BoardContext:
                 r = via.diameter * 0.5
                 grid.insert((via.x - r, via.y - r, via.x + r, via.y + r), via)
             self._via_grid = grid
-        return self._via_grid
+            return self._via_grid
 
     def get_th_pad_grid(self, cell_size: float = 120.0) -> Any:
         """Spatial grid of layer-12 through-hole pads (used by antipad void checks)."""
-        if self._th_pad_grid is None:
+        if self._th_pad_grid is not None:
+            return self._th_pad_grid
+        with self._lock:
+            if self._th_pad_grid is not None:
+                return self._th_pad_grid
             from layout_polish.optimizers.geometry2d import SpatialHash2D
 
             grid = SpatialHash2D(cell_size)
@@ -102,7 +123,7 @@ class BoardContext:
                         r = max(pad.width, pad.height) * 0.5
                         grid.insert((pad.x - r, pad.y - r, pad.x + r, pad.y + r), pad)
             self._th_pad_grid = grid
-        return self._th_pad_grid
+            return self._th_pad_grid
 
     def get_silkscreen_map(
         self,
@@ -135,7 +156,12 @@ class BoardContext:
             bool(use_solder_mask_expansion),
         )
         obs = self._silk_maps.get(key)
-        if obs is None:
+        if obs is not None:
+            return obs
+        with self._lock:
+            obs = self._silk_maps.get(key)
+            if obs is not None:
+                return obs
             from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
 
             obs = SilkscreenObstacleMap(
@@ -147,7 +173,7 @@ class BoardContext:
                 use_solder_mask_expansion=use_solder_mask_expansion,
             )
             self._silk_maps[key] = obs
-        return obs
+            return obs
 
 
 def get_board_context(pcb: PcbModel) -> BoardContext | None:

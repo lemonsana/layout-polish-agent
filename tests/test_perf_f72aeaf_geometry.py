@@ -299,6 +299,25 @@ class BoardContextTests(unittest.TestCase):
         self.assertIs(ctx.get_th_pad_grid(), ctx.get_th_pad_grid())
 
 
+    def test_concurrent_getters_share_one_instance(self) -> None:
+        import threading
+        ctx = BoardContext(self.make_pcb())
+        barrier = threading.Barrier(8)
+        got: list = []
+        def worker() -> None:
+            barrier.wait()
+            got.append(ctx.get_copper_index(1))
+            got.append(ctx.get_via_grid())
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(len(got), 16)
+        self.assertEqual(len({id(g) for g in got[0::2]}), 1)
+        self.assertEqual(len({id(g) for g in got[1::2]}), 1)
+
+
 
 class StudioVerdictWiringTests(unittest.TestCase):
     def test_overlays_and_findings_carry_verdict(self) -> None:
