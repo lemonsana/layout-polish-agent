@@ -18,12 +18,28 @@ from __future__ import annotations
 
 import array
 import json
+import math
 import struct
 import sys
 from typing import Any
 
 MAGIC = b"LPGB"
 VERSION = 1
+
+def _finite_float(value: Any, what: str = "coordinate") -> float:
+    """Coerce to float, rejecting non-numeric / non-finite geometry values.
+
+    Raises a clear ValueError; the HTTP handler already converts encoder
+    exceptions into a JSON 400 response, so dirty geometry never produces
+    a bare 500 or silently packs NaN/Inf into the float32 stream.
+    """
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"LPGB geometry {what} is not numeric: {value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"LPGB geometry {what} is not finite: {value!r}")
+    return out
 
 
 def _pack_poly_list(
@@ -38,8 +54,8 @@ def _pack_poly_list(
         if count > 0:
             flat: list[float] = []
             for pt in poly:
-                flat.append(float(pt[0]))
-                flat.append(float(pt[1]))
+                flat.append(_finite_float(pt[0]))
+                flat.append(_finite_float(pt[1]))
             buf.extend(flat)
         desc.append([offset, count])
     return desc
@@ -79,8 +95,8 @@ def _extract_geom_binary(geom: dict[str, Any], buf: array.array) -> dict[str, An
             if outer_cnt > 0:
                 flat = []
                 for pt in outer_pts:
-                    flat.append(float(pt[0]))
-                    flat.append(float(pt[1]))
+                    flat.append(_finite_float(pt[0]))
+                    flat.append(_finite_float(pt[1]))
                 buf.extend(flat)
             holes_desc = _pack_poly_list(buf, pr.get("holes") or [])
             pours_meta.append({
@@ -102,10 +118,10 @@ def _extract_geom_binary(geom: dict[str, Any], buf: array.array) -> dict[str, An
             if cnt > 0:
                 flat = []
                 for pt in pts:
-                    flat.append(float(pt[0]))
-                    flat.append(float(pt[1]))
+                    flat.append(_finite_float(pt[0]))
+                    flat.append(_finite_float(pt[1]))
                 buf.extend(flat)
-            spokes_meta.append([sp.get("layer_id", 1), sp.get("net") or "", float(sp.get("w", 1.0)), off, cnt])
+            spokes_meta.append([sp.get("layer_id", 1), sp.get("net") or "", _finite_float(sp.get("w", 1.0)), off, cnt])
         bin_refs["pour_spokes"] = spokes_meta
         out["pour_spokes"] = []
 
@@ -129,12 +145,12 @@ def _extract_geom_binary(geom: dict[str, Any], buf: array.array) -> dict[str, An
                 | (4 if t.get("is_new") else 0)
             )
             flat.extend((
-                float(t.get("x1", 0.0)),
-                float(t.get("y1", 0.0)),
-                float(t.get("x2", 0.0)),
-                float(t.get("y2", 0.0)),
-                float(t.get("w", 0.0)),
-                float(t.get("layer_id", 1)),
+                _finite_float(t.get("x1", 0.0)),
+                _finite_float(t.get("y1", 0.0)),
+                _finite_float(t.get("x2", 0.0)),
+                _finite_float(t.get("y2", 0.0)),
+                _finite_float(t.get("w", 0.0)),
+                _finite_float(t.get("layer_id", 1)),
                 float(ni),
                 float(flags),
             ))
@@ -159,8 +175,8 @@ def _extract_geom_binary(geom: dict[str, Any], buf: array.array) -> dict[str, An
             if cnt > 0:
                 flat = []
                 for pt in pts:
-                    flat.append(float(pt[0]))
-                    flat.append(float(pt[1]))
+                    flat.append(_finite_float(pt[0]))
+                    flat.append(_finite_float(pt[1]))
                 buf.extend(flat)
             arcs_meta.append({
                 "id": a.get("id") or "",
@@ -188,14 +204,14 @@ def _extract_geom_binary(geom: dict[str, Any], buf: array.array) -> dict[str, An
             if cnt > 0:
                 flat = []
                 for pt in pts:
-                    flat.append(float(pt[0]))
-                    flat.append(float(pt[1]))
+                    flat.append(_finite_float(pt[0]))
+                    flat.append(_finite_float(pt[1]))
                 buf.extend(flat)
             fp_meta.append([
                 g.get("designator") or "",
                 g.get("layer_id", 3),
                 1 if g.get("closed") else 0,
-                float(g.get("w", 0.0)),
+                _finite_float(g.get("w", 0.0)),
                 off,
                 cnt,
             ])
@@ -217,7 +233,7 @@ def encode_geometry_bundle_bin(bundle: dict[str, Any]) -> bytes:
 
     if sys.byteorder != "little":
         buf.byteswap()
-    meta_bytes = json.dumps(header_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    meta_bytes = json.dumps(header_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     pad = (-len(meta_bytes)) & 3
     prefix = struct.pack("<4sII", MAGIC, VERSION, len(meta_bytes))
     if pad:

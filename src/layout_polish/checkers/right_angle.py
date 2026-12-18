@@ -111,12 +111,22 @@ def check_right_angles(
             for via in pcb.vias:
                 r = via.diameter * 0.5
                 via_grid.insert((via.x - r, via.y - r, via.x + r, via.y + r), via)
+            # Through-hole pads span every copper layer: insert them into the
+            # grid of each layer that can be queried (track layers + pad
+            # layers + outer layers), matching BoardContext.get_pad_grid
+            # semantics. Restricting TH pads to layers 1/2 made inner-layer
+            # (e.g. L15/L16) hub vertices miss the ignore check.
+            query_layers = {1, 2}
+            query_layers.update(seg.layer_id for seg in pcb.tracks)
+            for comp in pcb.components.values():
+                for pad in comp.pads:
+                    query_layers.add(pad.layer_id)
             for comp in pcb.components.values():
                 for pad in comp.pads:
                     pbox = pad_world_aabb(pad, 0.0)
                     if pad.is_through_hole:
-                        pad_grids.setdefault(1, SpatialHash2D(120.0)).insert(pbox, pad)
-                        pad_grids.setdefault(2, SpatialHash2D(120.0)).insert(pbox, pad)
+                        for lid in query_layers:
+                            pad_grids.setdefault(lid, SpatialHash2D(120.0)).insert(pbox, pad)
                     else:
                         pad_grids.setdefault(pad.layer_id, SpatialHash2D(120.0)).insert(pbox, pad)
 
