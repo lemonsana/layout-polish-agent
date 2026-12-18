@@ -318,6 +318,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   const [severityFilter, setSeverityFilter] = useState<"ALL" | "ERROR" | "WARN">("ALL");
   const [groupSplits, setGroupSplits] = useState(true);
   const [alertClassFilter, setAlertClassFilter] = useState<"ALL" | "A" | "B" | "C" | "D">("ALL");
+  const [verdictFilter, setVerdictFilter] = useState<"ALL" | "FAIL" | "REVIEW" | "UNKNOWN">("ALL");
 
   // Optimize parameters
   const [padMarginMil, setPadMarginMil] = useState(2.0);
@@ -355,9 +356,19 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
       if (activeModule !== "ALL" && o.module !== activeModule) return false;
       if (severityFilter !== "ALL" && o.severity !== severityFilter) return false;
       if (alertClassFilter !== "ALL" && o.alert_class !== alertClassFilter) return false;
+      if (verdictFilter !== "ALL" && o.verdict !== verdictFilter) return false;
       return true;
     });
-  }, [overlays, activeModule, severityFilter, alertClassFilter]);
+  }, [overlays, activeModule, severityFilter, alertClassFilter, verdictFilter]);
+  const verdictCounts = useMemo(() => {
+    const counts = { FAIL: 0, REVIEW: 0, UNKNOWN: 0 };
+    for (const o of overlays) {
+      if (o.verdict === "FAIL" || o.verdict === "REVIEW" || o.verdict === "UNKNOWN") {
+        counts[o.verdict] += 1;
+      }
+    }
+    return counts;
+  }, [overlays]);
   const reviewGroups = useMemo(() => groupSplits ? groupCrossings(filteredOverlays)
     : filteredOverlays.map((item) => [item]), [groupSplits, filteredOverlays]);
 
@@ -778,6 +789,21 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               )}
             </div>
 
+            <div className="mt-2 flex items-center justify-between">
+              <div className="flex gap-1">
+                {(["ALL", "FAIL", "REVIEW", "UNKNOWN"] as const).map((v) => (
+                  <button key={v} type="button" onClick={() => setVerdictFilter(v)}
+                    title={v === "FAIL" ? "已确认问题" : v === "REVIEW" ? "风险/建议，需人工判断" : v === "UNKNOWN" ? "信息不足，不可判定" : "全部判定"}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${verdictFilter === v ? "bg-black/[0.09] font-medium text-zinc-950 dark:bg-white/[0.13] dark:text-white" : "text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.07]"}`}>
+                    {v === "ALL" ? "全判定" : `${v} ${verdictCounts[v]}`}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                已确认 {verdictCounts.FAIL} · 待审 {verdictCounts.REVIEW} · 未知 {verdictCounts.UNKNOWN}
+              </span>
+            </div>
+
             <div className="mt-2.5 space-y-1.5 rounded-xl border border-black/[0.08] bg-black/[0.025] p-2 dark:border-white/[0.08] dark:bg-white/[0.03]">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-medium text-zinc-700 dark:text-zinc-200">
@@ -940,7 +966,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                                   : "bg-sky-500"
                             }`}
                           />
-                          {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
+                          {ov.module} · {ov.severity}{ov.alert_class ? ` · ${ov.alert_class}类` : ""}{ov.verdict ? ` · ${ov.verdict}` : ""}{ov.requires_human_review ? " · 人工复核" : ""}
                           {ov.fixable ? (
                             <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] text-emerald-700 dark:text-emerald-300">
                               可修复{ov.fix_command ? `·${ov.fix_command}` : ""}

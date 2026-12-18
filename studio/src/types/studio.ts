@@ -182,6 +182,7 @@ export interface OverlayItem {
   to_ground?: string | null;
   gap_mm?: number;
   alert_class?: "A" | "B" | "C" | "D";
+  verdict?: "FAIL" | "REVIEW" | "UNKNOWN";
   confidence?: { level: string; basis: string; source: string };
   evidence?: Record<string, unknown>;
   location?: Record<string, unknown>;
@@ -207,6 +208,7 @@ export interface FindingItem {
   unfixable_reason: string;
   fix_command: string | null;
   alert_class: "A" | "B" | "C" | "D";
+  verdict: "FAIL" | "REVIEW" | "UNKNOWN";
   confidence: { level: string; basis: string; source: string };
   evidence: Record<string, unknown>;
   location: Record<string, unknown>;
@@ -222,6 +224,7 @@ export interface FindingCollectionResponse {
   total: number;
   fixable_total: number;
   alert_counts: Record<string, number>;
+  verdict_counts: { FAIL: number; REVIEW: number; UNKNOWN: number; confirmed: number };
   findings: FindingItem[];
 }
 

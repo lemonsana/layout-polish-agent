@@ -299,5 +299,42 @@ class BoardContextTests(unittest.TestCase):
         self.assertIs(ctx.get_th_pad_grid(), ctx.get_th_pad_grid())
 
 
+
+class StudioVerdictWiringTests(unittest.TestCase):
+    def test_overlays_and_findings_carry_verdict(self) -> None:
+        # Backend half of the Studio four-state verdict display wiring:
+        # every overlay and finding must carry FAIL/REVIEW/UNKNOWN
+        # consistent with its alert_class, and the collection must
+        # expose verdict_counts. (GUI rendering is pending-live.)
+        import tempfile
+        from layout_polish.checkers.rule_registry import verdict_for_alert
+        from layout_polish.server.app import BridgeBackend
+
+        board = ROOT / "samples" / "usb_hub_board"
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = BridgeBackend(
+                report_dir=Path(tmp) / "rep",
+                studio_workspace_dir=Path(tmp) / "ws")
+            try:
+                geom = backend.studio_geometry(str(board))
+            finally:
+                backend.cleanup()
+        overlays = geom["geometry"]["overlays"]
+        self.assertTrue(overlays)
+        for ov in overlays:
+            self.assertEqual(ov["verdict"],
+                             verdict_for_alert(ov["alert_class"]))
+        findings = geom["findings"]
+        self.assertIn("verdict_counts", findings)
+        counts = findings["verdict_counts"]
+        self.assertEqual(counts["confirmed"], counts["FAIL"])
+        self.assertEqual(
+            counts["FAIL"] + counts["REVIEW"] + counts["UNKNOWN"],
+            findings["total"])
+        for f in findings["findings"]:
+            self.assertEqual(f["verdict"],
+                             verdict_for_alert(f["alert_class"]))
+
+
 if __name__ == "__main__":
     unittest.main()

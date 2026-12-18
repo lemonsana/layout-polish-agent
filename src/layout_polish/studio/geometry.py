@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
+from layout_polish.checkers.rule_registry import verdict_for_alert
 from layout_polish.finding_contract import semantic_fields
 from layout_polish.checkers.copper_index import (
     deduplicate_layer_regions,
@@ -580,6 +581,7 @@ def _build_overlays(
             ov.update({
                 "finding_id": str(_fval(matched, "finding_id")),
                 "alert_class": str(_fval(matched, "alert_class")),
+                "verdict": str(_fval(matched, "verdict") or verdict_for_alert(str(_fval(matched, "alert_class")))),
                 "confidence": dict(_fval(matched, "confidence") or {}),
                 "evidence": {**ev_merged, **m_ev},
                 "location": {**loc, **m_loc},
@@ -612,6 +614,7 @@ def _build_overlays(
             ov.update({
                 "finding_id": full_base,
                 "alert_class": sem["alert_class"],
+                "verdict": verdict_for_alert(sem["alert_class"]),
                 "confidence": sem["confidence"],
                 "evidence": sem["evidence"],
                 "location": sem["location"],
