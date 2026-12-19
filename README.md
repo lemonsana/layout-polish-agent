@@ -91,7 +91,7 @@
 「AI 对一块真实 PCB 提出工程判断时，凭什么相信它？」这一问有专门的登记体系，而不是口号：
 
 - **L0–L4 验证等级注册表**（[docs/VERIFICATION-LEVELS.md](./docs/VERIFICATION-LEVELS.md)，35 行）：L0 理论/接口、L1 单元测试、L2 离线样本、L3 真实工程文件、L4 真实 EDA 环境操作+独立复核。每个模块逐项登记当前等级、证据与「升一级需要什么」；等级是证据上限、不是准确率，同一模块对不同输入格式分行登记（如 M1 对嘉立创工程 L4、对 KiCad 输入 L0 不适用并明示）。
-- **误报/漏报分类测试**：M1–M5 各建正常、明确错误、边界、合法设计意图、数据缺失、无法可靠判断六类标注用例（共 43 例），检查合法设计不被误判、真问题不被判安全、信息不足时输出 UNKNOWN / NEEDS_REVIEW 而非强行结论。5 个已知缺陷以 `xfail` 钉住，修好会自动变红提醒，不藏不删。
+- **误报/漏报分类测试**：M1–M5 各建正常、明确错误、边界、合法设计意图、数据缺失、无法可靠判断六类标注用例（共 43 例），检查合法设计不被误判、真问题不被判安全、信息不足时输出 UNKNOWN / NEEDS_REVIEW 而非强行结论。4 个已知缺陷以 `xfail` 钉住，修好会自动变红提醒，不藏不删。
 - **没有真值集，就不报准确率**：目前无逐 finding 人工标注集，Precision/Recall 不可测，语料计数明确标注 ≠ 准确率；每条关键声称在 [docs/CLAIMS.md](./docs/CLAIMS.md) 对照证据等级。可靠性审计裁决为「有条件可信」——受控试点 + 人工复核，不是无人值守生产。
 - 当前套件：以 CI 与本地 `python -m unittest discover -s tests` 实跑为准；工具/模块/测试函数计数由 `scripts/check_docs.py` 自动校验（见文末自动计数区块），历史数字只代表当时提交。
 
@@ -106,7 +106,7 @@
 
 - **原生 DRC 门禁 `--verify-drc`**（chamfer / gnd-vias / silkscreen / pin-labels）：在隔离临时副本里跑嘉立创原生 `PCB_Drc.checkDetailed()`，写回前后比对违例、零新增才通过，失败走既有快照回滚 + SHA-256 校验；接入执行令牌与审计日志。它只升级 verification_scope 的 `drc` 一项，**连通性/电气功能仍为 not_verified，DRC 通过不等于电气验证**。当前为自动测试（mock）等级、**待实机验证**；选择性修复尚未接此门禁。
 - **Live Sync 只读队列**：同步通道只承载 navigate / capture_snapshot 等只读命令，写指令在 manager 与 HTTP 双层被拒绝；真正的写回只能委托既有 mailbox + 执行令牌 + 确认体系，无旁路。自动测试已证无写旁路，真机联动待验证。
-- **审计日志查看器**：Studio 侧边栏「审计日志」页只读展示当前工程的授权/执行/验证/回滚记录（跨指纹文件合并、哈希链逐文件校验、篡改明示）；日志不保存令牌与工程内容。GUI 点击流待实机验证。
+- **审计日志查看器**：Studio 侧边栏「审计日志」页只读展示当前工程的授权/执行/验证/回滚记录（跨指纹文件合并、哈希链逐文件校验、篡改明示）；日志不保存令牌与工程内容。面板已实机打开确认，完整点击流待走完。
 - **Studio T7 工具面板 + 镜像/洋葱皮视口**：SMT 基础库平替与装配图入口进 Studio，底面镜像查看与多层透视叠加；新功能先落引擎 + CLI/MCP，Studio 只做显示接线。
 
 ### 两种使用形态：独立软件 × 嘉立创内嵌插件
@@ -136,7 +136,8 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 
 - **Studio WebGL2 GPU 视口**（`studio/src/viewport/{triangulate,webglRenderer,spatialPick,geometryDecode}.ts`、`PcbViewport.tsx`）：铺铜/板框/挖槽/禁布区预三角化 VBO 绘制（纯 TS Earcut，`WeakMap` 缓存），走线/弧线/封装外框走 Instanced Capsule 着色器，焊盘与过孔走 Instanced SDF 着色器，内置 Canvas 2D 自动兜底；`split` / `side-by-side` / `onion` 对比与 `bottomMirrored` 共用单 GPU 上下文的 `gl.scissor` + 投影矩阵；丝印文字、M1–M5 红线、模拟域框和洋葱皮箭头置于同步透明 2D Canvas 层（视口外裁剪、小字号跳过）。相机/分割线/拖拽状态移入 `useRef` + `requestAnimationFrame`，拖拽/缩放/悬停零 React 重渲染，前端均匀网格 O(1) 拾取，交互期临时关闭 `backdrop-blur`。
 - **`LPGB` v1 二进制几何流**：新增 `GET /api/studio/geometry.bin`（`src/layout_polish/studio/geometry_bin.py`，保留原 JSON 端点兼容）。4 块样本板（`stm32f405` / `current_0_20ma` / `usb_hub` / `ra6e2`）含全量 metadata 包体：`1147→992 KB`、`1102→926 KB`、`1427→1268 KB`、`575→503 KB`（缩小约 11%–16%，编码 `7.0–13.2 ms`）。
-- **纯 Python 确定性引擎重构**：新增 `BoardContext`（`src/layout_polish/board_context.py`，单板共享 `CopperLayerIndex` 与空间网格）；`PolygonSlabIndex` 水平扫描线索引 + 精确边界求交（移除 `copper_index.py` 原 6 mil 均匀采样）；`point_to_pad_distance` 解析解与全量 `SpatialHash2D`（覆盖 `power_graph`、`right_angle`、`split_plane_audit`、`esch2_loader` 等）；丝印优化内接安全框快路径、扁平缓存与增量模拟退火；`eprj3_loader` 解码/三角函数缓存（保留 `SHA-256` 缓存键校验）；`write_lease` 增加 `os.scandir` + `(size, mtime_ns)` claims 缓存。
+- **纯 Python 确定性引擎重构**：新增 `BoardContext`（`src/layout_polish/board_context.py`，单板共享 `CopperLayerIndex` 与空间网格）；`PolygonSlabIndex` 水平扫描线索引 + 精确边界求交（移除 `copper_index.py` 原 6 mil 均匀采样）；`point_to_pad_distance` 解析解与全量 `SpatialHash2D`（覆盖 `power_graph`、`right_angle`、`split_plane_audit`、`esch2_loader` 等）；丝印优化内接安全框快路径、扁平缓存与增量模拟退火；`eprj3_loader` 解码/三角函数缓存（保留 `SHA-256` 缓存键校验）；`write_lease` 保留 `os.scandir` 枚举、逐文件读当前内容判定 claims（`(size, mtime_ns)` 缓存因探针实测可漏报 `STATE_UNKNOWN` 已回退，并有回归测试钉住）。
+- **Studio 四态判定面板**：体检面板按 PASS/FAIL/REVIEW/UNKNOWN 分开计数与筛选（已确认/待审/未知，REVIEW/UNKNOWN 不计入已确认问题），单条 finding 显示 verdict；已实机确认（usb_hub：已确认 29 · 待审 84 · 未知 1）。
 - **Live Link 事件驱动推送**：`LiveLinkStore` 新增 `threading.Condition` 与 `wait_for_change()`，新增 `GET /api/live/link/events`（SSE，15s 心跳）与 `GET /api/live/link/result?wait_ms=...` 长轮询；前端 `ContextDrawer` 优先事件驱动并保留轮询兜底。`LiveLinkStore.wait_for_change` 单测唤醒 `53.7 ms`（含测试中 `50 ms` 触发延迟，实际约 `3.7 ms`）。
 
 离线单板实测（Windows，Python 3.13.4；单位 ms，依次为 `stm32f405` / `current_0_20ma` / `usb_hub` / `ra6e2`，优化前本地基线 → `f72aeaf`）：
@@ -151,7 +152,7 @@ Studio 不再只是个好看的壳，改的东西能直接回到板子上：
 | `load_eprj3_project`（热读） | `49.31 / 52.03 / 61.36 / 44.67` | `20.2 / 21.5 / 20.3 / 35.4` | 解码缓存，保留 `SHA-256` 校验 |
 | `studio_geometry` 端到端 | `748.6 / 487.0 / 477.2 / 521.6` | `170.6 / 191.9 / 182.6 / 173.0` | 供 Studio 视口拉取 |
 
-> **诚实边界（待实机验证）**：以上前端仅完成 `tsc --noEmit && vite build`、`frontend-manifest.json` 新鲜度校验与自动化测试，**WebGL2 在 WebView2 图形窗口中拖拽/缩放 6/8 层大板的帧率与视觉效果、以及嘉立创实机下的 SSE / 长轮询双向联动均待实机验证**。插件端（`.eext`）三拷贝与 `cli.py` 顶层懒加载本次未修改；便携版 `LayoutPolishStudio.exe` 需重跑 `python scripts/build_studio_exe.py --skip-frontend-build --zip` 以纳入新构建的 `web_dist/`。
+> **诚实边界**：WebGL2 视口已在 2/6/8 层板实机确认拖拽/缩放/拾取/单层/底面镜像（6 层 SODIMM 3929 走线、8 层 Jetson Nano 15588 走线；帧率未量化，`onion` 对比视图未验）；便携版 exe 已重打包。**嘉立创实机下的 SSE / 长轮询联动仍待验证**。插件端（`.eext`）三拷贝与 `cli.py` 顶层懒加载本次未修改。
 
 ### 不止体检：还能做的事
 
