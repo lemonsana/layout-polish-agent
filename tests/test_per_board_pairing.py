@@ -310,7 +310,12 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
 
 class TestPerBoardPairingZeroDifference(unittest.TestCase):
     """Single-board projects (and the twin USB boards) must be
-    byte-identical to the old merged-schematic output."""
+    byte-identical to the old merged-schematic output.
+
+    ``list_findings`` additionally attaches the stage-3
+    ``layout_gate_assessments`` service-layer key per board; that key
+    is asserted present and then stripped before the zero-difference
+    comparison (it is not part of the FindingCollection output)."""
 
     def test_single_board_samples_unchanged(self) -> None:
         for name in SAMPLES:
@@ -318,9 +323,12 @@ class TestPerBoardPairingZeroDifference(unittest.TestCase):
                 proj = load_eprj3_project(ROOT / "samples" / name)
                 self.assertEqual(len(proj.pcbs), 1)
                 listed = services.list_findings(str(ROOT / "samples" / name))
+                board = dict(listed["boards"][0])
+                self.assertIn("layout_gate_assessments", board)
+                board.pop("layout_gate_assessments")
                 direct = collect_findings(proj.pcbs[0], proj.schematic).to_dict()
                 self.assertEqual(
-                    json.dumps(listed["boards"][0], sort_keys=True, ensure_ascii=False),
+                    json.dumps(board, sort_keys=True, ensure_ascii=False),
                     json.dumps(direct, sort_keys=True, ensure_ascii=False),
                 )
 
@@ -334,9 +342,12 @@ class TestPerBoardPairingZeroDifference(unittest.TestCase):
             by_title = {b["pcb_title"]: b for b in listed["boards"]}
             for pcb in proj.pcbs:
                 if pcb.title.startswith("USB小板"):
+                    board = dict(by_title[pcb.title])
+                    self.assertIn("layout_gate_assessments", board)
+                    board.pop("layout_gate_assessments")
                     direct = collect_findings(pcb, proj.schematic).to_dict()
                     self.assertEqual(
-                        json.dumps(by_title[pcb.title], sort_keys=True, ensure_ascii=False),
+                        json.dumps(board, sort_keys=True, ensure_ascii=False),
                         json.dumps(direct, sort_keys=True, ensure_ascii=False),
                         pcb.title,
                     )

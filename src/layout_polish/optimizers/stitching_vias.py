@@ -27,15 +27,17 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from layout_polish.checkers.multilayer_config import MultilayerConfig
 
 from layout_polish.bridge.lceda_cli import LcedaCli
-from layout_polish.checkers.cross_layer import build_cross_layer_topology
-from layout_polish.checkers.multilayer_config import MultilayerConfig
-from layout_polish.checkers.stitching import (
-    assess_layer_change_stitching,
-    stitching_fix_evidence,
-)
+# NOTE: checkers.cross_layer / checkers.stitching / multilayer_config
+# are imported lazily inside place_stitching_vias.  Top-level imports
+# here close a cycle (checkers.power_graph -> optimizers/__init__ ->
+# stitching_vias -> checkers.stitching -> power_graph) that broke
+# import-order-sensitive entry points (ablation / eval_models).
 from layout_polish.optimizers.canvas_ops import build_gnd_vias_canvas_ops
 from layout_polish.optimizers.geometry2d import point_in_filled_region
 from layout_polish.optimizers.gnd_vias import (
@@ -183,6 +185,13 @@ def place_stitching_vias(
     ``only_event_via_ids`` restricts placement to the layer-change vias
     of the selected findings; ``None`` considers every eligible event.
     """
+    from layout_polish.checkers.cross_layer import build_cross_layer_topology
+    from layout_polish.checkers.multilayer_config import MultilayerConfig
+    from layout_polish.checkers.stitching import (
+        assess_layer_change_stitching,
+        stitching_fix_evidence,
+    )
+
     cfg = config or MultilayerConfig.defaults()
     window = float(window_mm) if window_mm is not None else float(cfg.stitch_window_mm)
     topology = build_cross_layer_topology(pcb, role_table=role_table, config=cfg)
