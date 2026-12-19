@@ -2353,6 +2353,9 @@ class BridgeBackend:
                 "manual_switches",
                 "layout_gate_approved",
                 "layout_gate_approved_hashes",
+                "permission_mode",
+                "permission_session_id",
+                "human_decisions",
                 "include_m6",
                 "request_id",
             ):

@@ -314,6 +314,44 @@ def cmd_findings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_human_decisions(raw: Any) -> dict[str, str] | None:
+    if not raw:
+        return None
+    out: dict[str, str] = {}
+    for item in raw:
+        fid, sep, decision = str(item).rpartition("=")
+        if not sep or not fid.strip():
+            raise ValueError(f"--human-decision 须为 finding_id=approve|reject|modified，收到：{item}")
+        out[fid.strip()] = decision.strip()
+    return out
+
+
+def cmd_permission_experience(args: argparse.Namespace) -> int:
+    """Show / clear / pause / unfreeze auto-review experience buckets."""
+    from layout_polish.permission_modes import ExperienceStore
+
+    store = ExperienceStore(getattr(args, "experience_store", None))
+    action = args.experience_action
+    try:
+        if action == "show":
+            payload = {"ok": True, **store.summary()}
+        elif action == "clear":
+            payload = {"ok": True, **store.clear(getattr(args, "bucket", None))}
+        elif action in ("pause", "unpause", "unfreeze"):
+            if not getattr(args, "bucket", None):
+                raise ValueError(f"{action} 需要 --bucket 动作:风险:对象类")
+            payload = {"ok": True, **(
+                store.set_paused(args.bucket, action == "pause")
+                if action != "unfreeze" else store.unfreeze(args.bucket))}
+        else:
+            raise ValueError(f"未知 experience 操作：{action}")
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, getattr(args, "out", None))
+        return 1
+    _emit(payload, getattr(args, "out", None))
+    return 0
+
+
 def cmd_selective_fix(args: argparse.Namespace) -> int:
     """Fix ONLY the user-selected findings; never touch unselected objects."""
     finding_ids: list[str] | None = None
@@ -351,6 +389,11 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             manual_switches=getattr(args, "manual_switch", None),
             layout_gate_approved=bool(getattr(args, "layout_gate_approved", False)),
             layout_gate_approved_hashes=getattr(args, "layout_gate_approved_hash", None),
+            permission_mode=getattr(args, "permission_mode", None) or "authorized",
+            permission_session_id=getattr(args, "permission_session_id", None),
+            experience_store=getattr(args, "experience_store", None),
+            human_decisions=_parse_human_decisions(
+                getattr(args, "human_decision", None)),
             include_m6=bool(getattr(args, "include_m6", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -1338,6 +1381,19 @@ def build_parser() -> argparse.ArgumentParser:
                            "layout_gate_assessments，绑定影响面评估与板指纹，写入审计与执行令牌）")
     p_sf.add_argument("--include-m6", action="store_true",
                       help="收集 M6 多层发现（证据充分的换层缝合可选择修复）")
+    p_sf.add_argument("--permission-mode",
+                      choices=("read_only", "authorized", "auto_review", "full_access"),
+                      default=None,
+                      help="权限四模式：read_only 只读零写 / authorized 授权更改逐项审批（默认）/ "
+                           "auto_review 自动审查（≥30 次人工决定且跨≥3 会话或≥2 板解锁，"
+                           "经验桶低置信回退逐项）/ full_access 完全权限（硬清单仍需手动开关）")
+    p_sf.add_argument("--permission-session-id", default=None,
+                      help="权限经验的会话标识（自动审查解锁的跨会话计数；不传记为 unspecified）")
+    p_sf.add_argument("--experience-store", default=None,
+                      help="经验存储文件路径（默认 ~/.layout_polish/repair_experience.json）")
+    p_sf.add_argument("--human-decision", action="append", default=None,
+                      help="逐项人工决定 finding_id=approve|reject|modified（可重复；"
+                           "拒绝冻结对应经验桶）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
@@ -1680,6 +1736,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--note", default="", help="审批备注")
     p_ap.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
     p_ap.set_defaults(func=cmd_approvals)
+
+    p_pe = sub.add_parser("permission-experience",
+                          help="自动审查经验桶：show 查看 / clear 清零 / pause 分桶暂停 / unpause / unfreeze 解冻")
+    p_pe.add_argument("experience_action",
+                      choices=["show", "clear", "pause", "unpause", "unfreeze"])
+    p_pe.add_argument("--bucket", default=None,
+                      help="经验桶 动作:风险:对象类（如 silkscreen_move:low:silkscreen；clear 不传清全部）")
+    p_pe.add_argument("--experience-store", default=None,
+                      help="经验存储文件路径（默认 ~/.layout_polish/repair_experience.json）")
+    p_pe.add_argument("--out", default=None, help="可选：将 JSON 结果写入指定文件")
+    p_pe.set_defaults(func=cmd_permission_experience)
 
     p_wf = sub.add_parser("workflow", help="执行 9 阶段可恢复工程工作流（Stage 6 用户确认断点暂停，--resume 校验指纹后从 Stage 7-9 恢复）")
     p_wf.add_argument("project", nargs="?", default=None, help=".eprj3 目录、.eprj3 文件或单个 .epcb2 文件路径（--resume 模式可省略）")

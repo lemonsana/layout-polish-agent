@@ -98,6 +98,11 @@ ACTION_REGISTRY: dict[str, ActionSpec] = {s.action_id: s for s in (
                manual_switch="ground_net_merge", implemented=False),
     ActionSpec("unconfirmed_pour_modify", "修改未确认铺铜", "low", "plane", None,
                manual_switch="unconfirmed_pour", implemented=False),
+    # Hard list (stage 4): never auto, never learned, no fixer exists.
+    ActionSpec("capacitor_value_change", "改电容值", "low", "topology", None,
+               implemented=False),
+    ActionSpec("power_net_change", "改电源网", "low", "topology", None,
+               implemented=False),
 )}
 
 
@@ -257,7 +262,12 @@ def authorize_action(
             True, spec.action_id, f"手动模式已授权：{spec.label}")
     # Auto mode: hard whitelist by level.
     if spec.min_auto_level is None:
-        label = MANUAL_SWITCHES.get(spec.manual_switch or "", spec.label)
+        if not spec.manual_switch:
+            return AuthorizationDecision(
+                False, spec.action_id,
+                f"自动模式任何档位都不允许{spec.label}：硬清单动作，"
+                "只能逐项人工确认（且当前无修复器）", "hard_list")
+        label = MANUAL_SWITCHES.get(spec.manual_switch, spec.label)
         return AuthorizationDecision(
             False, spec.action_id,
             f"自动模式任何档位都不允许{spec.label}：设计意图无法由几何推断，"

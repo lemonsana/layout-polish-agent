@@ -95,6 +95,13 @@ def _board_audit_summary(board: dict[str, Any], before: dict[str, Any]) -> dict[
             for r in results if isinstance(r, dict)
         ],
         "authorization_violation": bool(board.get("authorization_violation")),
+        # Stage 3/4 basis in the audit hash chain: why each item was
+        # allowed / fell back, and the layout-gate assessments.
+        "repair_authorization": board.get("repair_authorization"),
+        "permission_mode": board.get("permission_mode"),
+        "permission_decisions": board.get("permission_decisions") or [],
+        "authorization_decisions": board.get("authorization_decisions") or [],
+        "layout_gate_assessments": board.get("layout_gate_assessments") or [],
         "ok": board.get("ok"),
         "error_code": board.get("error_code"),
         "status": board.get("status"),

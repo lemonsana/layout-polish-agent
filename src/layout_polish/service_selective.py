@@ -5,7 +5,9 @@ Extracted from services.py; public callers keep importing layout_polish.services
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
+import os
 import re
 import shutil
 import subprocess
@@ -79,6 +81,12 @@ from layout_polish.layout_gate import (
     assess_layout_gate,
     assessment_summary,
     is_layout_gate_relevant,
+)
+from layout_polish.permission_modes import (
+    ExperienceStore,
+    PermissionDecision,
+    evaluate_permission,
+    parse_permission_mode,
 )
 from layout_polish.repair_modes import (
     RepairAuthorization,
@@ -519,6 +527,11 @@ def _run_selective_board(
     repair_auth: RepairAuthorization | None = None,
     layout_gate_approved: bool = False,
     layout_gate_approved_hashes: Any = None,
+    permission_mode: str = "authorized",
+    permission_store: Any = None,
+    permission_session_id: str = "unspecified",
+    human_decisions: dict[str, str] | None = None,
+    record_experience: bool = False,
 ) -> dict[str, Any]:
     """Selective fix for one PCB. See :func:`run_selective_fix`."""
     baseline = baseline_override if baseline_override is not None else collect_findings(pcb, schematic, **audit_opts)
@@ -537,6 +550,8 @@ def _run_selective_board(
         "repair_authorization": (repair_auth or parse_repair_authorization()).to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
         "layout_gate_approved_hashes": sorted(_split_ids(layout_gate_approved_hashes)),
+        "permission_mode": permission_mode,
+        "human_decisions": dict(sorted((human_decisions or {}).items())),
     }
     registry_key = ""
     if request_id and not dry_run:
@@ -641,6 +656,8 @@ def _run_selective_board(
         "authorization_violation": False,
         "repair_authorization": auth.to_dict(),
         "layout_gate_assessments": [a.to_dict() for a in _assessments.values()],
+        "permission_mode": permission_mode,
+        "permission_decisions": [],
         "authorization_decisions": [],
         "regressions": [],
         "shared_resolutions": [],
@@ -689,6 +706,42 @@ def _run_selective_board(
                     + assessment_summary(assessment)
                     + "；确认后以 --layout-gate-approved-hash "
                     + assessment.assessment_hash + " 重提交",
+                    batch=by_id[fid].fix_command)
+            continue
+        # Permission four-mode gate (stage 4): read_only / authorized /
+        # auto_review (experience buckets) / full_access.  Hard-list
+        # and REVIEW/UNKNOWN items fall back to per-item approval.
+        _perm = PermissionDecision(
+            True, permission_mode, permission_mode,
+            "只读模式预演：只算不落，零写", "",
+            {"decision": "read_only_preview"}) if (
+            permission_mode == "read_only" and dry_run and not live
+        ) else evaluate_permission(
+            permission_mode, action_id=action_id or "",
+            verdict=str(by_id[fid].verdict or ""),
+            store=permission_store,
+            human_decision=(human_decisions or {}).get(fid),
+            explicit_selected=bool(
+                fid in set(_split_ids(finding_ids))
+                and not select_all_fixable_flag),
+            batch_selected=bool(select_all_fixable_flag),
+            manual_switches=auth.switches)
+        board["permission_decisions"].append(
+            {"finding_id": fid, **_perm.to_dict()})
+        if record_experience and action_id and (
+                (human_decisions or {}).get(fid)
+                or (fid in set(_split_ids(finding_ids))
+                    and not select_all_fixable_flag)):
+            _decision = (human_decisions or {}).get(fid) or "approve"
+            _board_key = hashlib.sha256(
+                str(Path(pcb.pcb_path).resolve()).encode()).hexdigest()[:16]
+            _rec = permission_store.record_human_decision(
+                action_id=action_id, verdict=str(by_id[fid].verdict or ""),
+                decision=_decision, session_id=permission_session_id,
+                board_key=_board_key, finding_id=fid)
+            board["permission_decisions"][-1]["experience_record"] = _rec
+        if not _perm.allowed:
+            _record(fid, "BLOCKED", f"权限模式未放行：{_perm.reason}",
                     batch=by_id[fid].fix_command)
             continue
         if action_id is None:
@@ -1056,6 +1109,10 @@ def run_selective_fix(
     manual_switches: Any = None,
     layout_gate_approved: bool = False,
     layout_gate_approved_hashes: Any = None,
+    permission_mode: Any = None,
+    permission_session_id: Any = None,
+    experience_store: Any = None,
+    human_decisions: Any = None,
     include_m6: bool = False,
     **opts: Any,
 ) -> dict[str, Any]:
@@ -1129,6 +1186,63 @@ def run_selective_fix(
     layout_gate_approved_hashes = _split_ids(layout_gate_approved_hashes)
     include_m6 = bool(include_m6 or opts.pop("include_m6", False))
     repair_auth = parse_repair_authorization(repair_mode, auto_level, manual_switches)
+    # Permission four modes (stage 4).  Default authorized; experience
+    # recording only when the caller explicitly enters the permission
+    # system (mode / store / env) and this is a real execution --
+    # legacy library calls and dry-run previews never learn.
+    if permission_mode is None:
+        permission_mode = opts.pop("permission_mode", None)
+    else:
+        opts.pop("permission_mode", None)
+    if permission_session_id is None:
+        permission_session_id = opts.pop("permission_session_id", None)
+    else:
+        opts.pop("permission_session_id", None)
+    if experience_store is None:
+        experience_store = opts.pop("experience_store", None)
+    else:
+        opts.pop("experience_store", None)
+    if human_decisions is None:
+        human_decisions = opts.pop("human_decisions", None)
+    else:
+        opts.pop("human_decisions", None)
+    _perm_mode, _perm_explicit = parse_permission_mode(permission_mode)
+    _perm_store = experience_store if isinstance(
+        experience_store, ExperienceStore) else ExperienceStore(experience_store)
+    _human_decisions: dict[str, str] = {}
+    if isinstance(human_decisions, dict):
+        _human_decisions = {str(k): str(v) for k, v in human_decisions.items()}
+    elif isinstance(human_decisions, (list, tuple)):
+        for _item in human_decisions:
+            if isinstance(_item, dict) and _item.get("finding_id"):
+                _human_decisions[str(_item["finding_id"])] = str(
+                    _item.get("decision") or "")
+    _decision_aliases = {"approved": "approve", "rejected": "reject",
+                         "modified_approve": "modified"}
+    for _fid, _dec in list(_human_decisions.items()):
+        _dec = _decision_aliases.get(_dec.strip().lower(), _dec.strip().lower())
+        if _dec not in ("approve", "reject", "modified"):
+            raise ValueError(f"未知人工决定 {_dec}（finding {_fid}）")
+        _human_decisions[_fid] = _dec
+    _record_experience = bool(
+        (_perm_explicit or experience_store is not None
+         or os.environ.get("LAYOUT_POLISH_EXPERIENCE_FILE"))
+        and not dry_run and not live)
+    _perm_summary = {
+        "mode": _perm_mode, "explicit": _perm_explicit,
+        "session_id": str(permission_session_id or "unspecified"),
+        "recording_enabled": _record_experience,
+        "experience": _perm_store.summary(),
+    }
+    if _perm_mode == "read_only" and (not dry_run or live):
+        return {
+            "ok": False, "error_code": "PERMISSION_READ_ONLY",
+            "error": "未改盘：只读模式零写，拒绝执行修复；"
+                     "请以 dry_run 预演，或切换授权更改/自动审查/完全权限",
+            "dry_run": dry_run, "live": live, "request_id": request_id,
+            "board_count": 0, "boards": [], "permission": _perm_summary,
+            "repair_authorization": repair_auth.to_dict(),
+        }
     if drc_cli is None:
         drc_cli = opts.pop("drc_cli", None)
     else:
@@ -1159,6 +1273,8 @@ def run_selective_fix(
         "repair_authorization": repair_auth.to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
         "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
+        "permission": _perm_summary,
+        "human_decisions": dict(sorted(_human_decisions.items())),
     }
     keep_partial_success = bool(opts.pop("keep_partial_success", False))
     # P0-3 fail-closed: a disk write without the official format gate is
@@ -1258,6 +1374,11 @@ def run_selective_fix(
             "repair_authorization": repair_auth.to_dict(),
             "layout_gate_approved": bool(layout_gate_approved),
             "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
+            "permission_mode": _perm_mode,
+            "permission_session_id": _perm_summary["session_id"],
+            "human_decisions": dict(sorted(_human_decisions.items())),
+            "experience_snapshot_hash":
+                _perm_summary["experience"]["snapshot_hash"],
             "include_m6": bool(include_m6),
         },
         dry_run=dry_run or live, execution_token=execution_token,
@@ -1279,6 +1400,11 @@ def run_selective_fix(
         "repair_authorization": repair_auth.to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
         "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
+        "permission_mode": _perm_mode,
+        "permission_session_id": _perm_summary["session_id"],
+        "human_decisions": dict(sorted(_human_decisions.items())),
+        "experience_snapshot_hash":
+            _perm_summary["experience"]["snapshot_hash"],
         "include_m6": bool(include_m6),
         "pcb_index": pcb_index,
         "pcb_title": pcb_title,
@@ -1376,6 +1502,11 @@ def run_selective_fix(
                 repair_auth=repair_auth,
                 layout_gate_approved=layout_gate_approved,
                 layout_gate_approved_hashes=layout_gate_approved_hashes,
+                permission_mode=_perm_mode,
+                permission_store=_perm_store,
+                permission_session_id=_perm_summary["session_id"],
+                human_decisions=_human_decisions,
+                record_experience=_record_experience,
             )
             for idx, pcb in enumerate(pcbs)
         ]
@@ -1396,6 +1527,7 @@ def run_selective_fix(
         "boards": boards,
         "repair_authorization": repair_auth.to_dict(),
         "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
+        "permission": _perm_summary,
         "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
     result["ok"] = all(bool(b.get("ok", True)) for b in boards)
