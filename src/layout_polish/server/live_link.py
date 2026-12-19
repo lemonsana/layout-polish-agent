@@ -326,6 +326,25 @@ class LiveLinkStore:
             existing = self._state["requests"].get(rid)
             if existing is not None:
                 return copy.deepcopy(existing)
+            # P1-11 / stage5 L2: one applying batch per board, checked
+            # atomically under the store lock at submit time. A second
+            # apply submitted while one is already delivered (claimed
+            # and presumably executing) is refused outright -- queueing
+            # it let a later poll claim it while the first was still
+            # delivered, so two batches executed concurrently. A merely
+            # queued apply does not block submission (it queues behind,
+            # and _poll_filtered claims at most one); a delivered apply
+            # past CLAIM_TIMEOUT_S is presumed abandoned and also does
+            # not block (the poll guard still prevents double-claim).
+            if str(kind or "apply") == "apply":
+                applying = self._applying_locked(
+                    str(pcb_uuid or "").strip(), time.time())
+                if applying is not None:
+                    raise ValueError(
+                        "该板已有正在执行的 apply 批次"
+                        f"（request {applying.get('request_id')}），"
+                        "请等待画布回执后再提交新的 apply"
+                    )
             rec: dict[str, Any] = {
                 "request_id": rid,
                 "kind": str(kind or "apply"),
@@ -354,6 +373,24 @@ class LiveLinkStore:
             self._save_locked()
             self._bump_locked()
             return copy.deepcopy(rec)
+
+    def _applying_locked(self, uuid: str, now: float) -> dict[str, Any] | None:
+        """The delivered, unexpired, not-claim-timed-out apply for a
+        board (the batch actually executing), or None. Caller holds
+        ``self._lock``."""
+        for rec in self._state["requests"].values():
+            if (rec.get("pcb_uuid") != uuid or rec.get("kind") != "apply"
+                    or rec.get("status") != "delivered"):
+                continue
+            expires_at = rec.get("expires_at")
+            if isinstance(expires_at, (int, float)) and now > float(expires_at):
+                continue
+            delivered_at = rec.get("delivered_at")
+            if (isinstance(delivered_at, (int, float))
+                    and now - float(delivered_at) > CLAIM_TIMEOUT_S):
+                continue  # claimer presumed dead; reclaimable, not applying
+            return rec
+        return None
 
     def active_apply(self, pcb_uuid: str) -> dict[str, Any] | None:
         """The one applying batch for a board, if any (P1-11)."""
@@ -398,6 +435,20 @@ class LiveLinkStore:
         claimed: list[dict[str, Any]] = []
         apply_claimed = False  # P1-11: one applying batch per board
         with self._lock:
+            # Stage5 L2 defence in depth: an apply already delivered
+            # (fresh or claim-timed-out/reclaimable) blocks claiming any
+            # *other* apply this poll, whatever the queue order. Submit
+            # already refuses new applies while one is applying; this
+            # covers pairs queued before that guard / restored from disk.
+            delivered_apply_id: str | None = None
+            for rec in self._state["requests"].values():
+                if (rec.get("pcb_uuid") == uuid and rec.get("kind") == "apply"
+                        and rec.get("status") == "delivered"):
+                    expires_at = rec.get("expires_at")
+                    if isinstance(expires_at, (int, float)) and now > float(expires_at):
+                        continue
+                    delivered_apply_id = str(rec.get("request_id") or "")
+                    break
             for rid in list(self._state["request_order"]):
                 rec = self._state["requests"].get(rid)
                 if rec is None or rec.get("pcb_uuid") != uuid:
@@ -410,7 +461,9 @@ class LiveLinkStore:
                     continue
                 if only_kinds is not None and rec.get("kind") not in only_kinds:
                     continue
-                if rec.get("kind") == "apply" and apply_claimed:
+                if rec.get("kind") == "apply" and (
+                        apply_claimed
+                        or (delivered_apply_id is not None and rid != delivered_apply_id)):
                     continue  # queued behind the applying batch
                 if status == "queued":
                     rec["status"] = "delivered"

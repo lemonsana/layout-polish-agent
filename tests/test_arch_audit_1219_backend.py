@@ -165,5 +165,67 @@ class TestMultilayerCtxLocking(unittest.TestCase):
         self.assertNotEqual(cfg2.pour_significant_frac, 0.99)
 
 
+class TestLiveLinkOneApplyingPerBoard(unittest.TestCase):
+    """stage5 L2: a second apply must never be delivered while one is
+    already delivered (applying) for the same board."""
+
+    def _store(self):
+        import tempfile
+
+        from layout_polish.server.live_link import LiveLinkStore
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return LiveLinkStore(Path(td.name) / "link")
+
+    def _submit_apply(self, store, rid, uuid="pcb-1"):
+        return store.submit_request(
+            request_id=rid, kind="apply", pcb_uuid=uuid,
+            snapshot_id="s1", canvas_ops={"batch_id": rid})
+
+    def test_second_submit_while_first_delivered_rejected(self):
+        store = self._store()
+        self._submit_apply(store, "r1")
+        claimed = store.poll_requests("pcb-1")
+        self.assertEqual([c["request_id"] for c in claimed], ["r1"])
+        # The stage5 probe A2 sequence: r1 delivered, submit r2, poll.
+        with self.assertRaises(ValueError):
+            self._submit_apply(store, "r2")
+        self.assertIsNone(store.get_request("r2"))
+        self.assertEqual(store.poll_requests("pcb-1"), [])
+        delivered = [r for r in (store.get_request("r1"), store.get_request("r2"))
+                     if r and r["status"] == "delivered"]
+        self.assertEqual(len(delivered), 1)
+
+    def test_queued_second_apply_queues_but_never_double_delivered(self):
+        store = self._store()
+        self._submit_apply(store, "r1")
+        self._submit_apply(store, "r2")  # r1 merely queued: queueing is fine
+        self.assertEqual([c["request_id"] for c in store.poll_requests("pcb-1")], ["r1"])
+        # r1 now delivered; further polls must not claim r2.
+        self.assertEqual(store.poll_requests("pcb-1"), [])
+        self.assertEqual(store.get_request("r2")["status"], "queued")
+        # After r1's result lands, r2 may be claimed.
+        store.record_result("r1", {"ok": True})
+        self.assertEqual([c["request_id"] for c in store.poll_requests("pcb-1")], ["r2"])
+
+    def test_locate_and_other_board_unaffected_while_applying(self):
+        store = self._store()
+        self._submit_apply(store, "r1")
+        store.poll_requests("pcb-1")
+        store.submit_request(request_id="loc1", kind="locate",
+                             pcb_uuid="pcb-1", x=1.0, y=2.0)
+        self._submit_apply(store, "r-other", uuid="pcb-2")
+        self.assertEqual([c["request_id"] for c in store.poll_requests("pcb-1")], ["loc1"])
+        self.assertEqual([c["request_id"] for c in store.poll_requests("pcb-2")], ["r-other"])
+
+    def test_resubmit_same_request_id_idempotent_not_rejected(self):
+        store = self._store()
+        self._submit_apply(store, "r1")
+        store.poll_requests("pcb-1")
+        again = self._submit_apply(store, "r1")
+        self.assertEqual(again["status"], "delivered")
+
+
 if __name__ == "__main__":
     unittest.main()
