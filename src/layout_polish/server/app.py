@@ -3660,11 +3660,15 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             cur = self._backend.live_link.version()
-            if cur >= last_ver:
-                msg = f"data: {json.dumps({'version': cur, 'type': 'sync'})}\n\n".encode("utf-8")
-                self.wfile.write(msg)
-                self.wfile.flush()
-                last_ver = cur
+            # Always sync to the current version first -- including
+            # cur < last_ver (client synced to a previous process
+            # incarnation after a restart): without this the client
+            # heartbeats forever on its stale, larger `since` until
+            # new bumps overtake it (stage5 L3).
+            msg = f"data: {json.dumps({'version': cur, 'type': 'sync'})}\n\n".encode("utf-8")
+            self.wfile.write(msg)
+            self.wfile.flush()
+            last_ver = cur
             # Wait up to 15s per SSE connection tick so servers shut down cleanly
             nxt = self._backend.live_link.wait_for_change(last_ver, timeout_s=15.0)
             if nxt > last_ver:

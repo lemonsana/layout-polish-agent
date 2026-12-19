@@ -227,5 +227,90 @@ class TestLiveLinkOneApplyingPerBoard(unittest.TestCase):
         self.assertEqual(again["status"], "delivered")
 
 
+class TestLiveLinkVersionAndExpiry(unittest.TestCase):
+    """stage5 L1/L3/L4: claim/expiry bump + persist; version survives
+    restart; stale ``since > cur`` resyncs immediately."""
+
+    def _store(self, td):
+        from layout_polish.server.live_link import LiveLinkStore
+
+        return LiveLinkStore(Path(td) / "link")
+
+    def test_claim_bumps_version_and_wakes_waiter(self):
+        import tempfile
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            store.submit_request(request_id="r1", kind="locate",
+                                 pcb_uuid="pcb-1", x=1.0, y=2.0)
+            ver_before = store.version()
+            woke: list[int] = []
+            waiter = threading.Thread(
+                target=lambda: woke.append(
+                    store.wait_for_change(ver_before, timeout_s=5.0)))
+            waiter.start()
+            time.sleep(0.1)  # let the waiter block
+            claimed = store.poll_requests("pcb-1")
+            self.assertEqual([c["request_id"] for c in claimed], ["r1"])
+            waiter.join(timeout=5)
+            self.assertFalse(waiter.is_alive(), "claim must wake SSE waiters")
+            self.assertGreater(store.version(), ver_before)
+            self.assertEqual(woke, [store.version()])
+
+    def test_expiry_void_bumps_and_persists_across_restart(self):
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            store.submit_request(request_id="r1", kind="locate",
+                                 pcb_uuid="pcb-1", x=1.0, y=2.0)
+            ver_before = store.version()
+            with store._lock:  # force expiry without waiting out the TTL
+                store._state["requests"]["r1"]["expires_at"] = time.time() - 1.0
+            self.assertEqual(store.poll_requests("pcb-1"), [])
+            self.assertGreater(store.version(), ver_before,
+                               "expiry void must bump the version")
+            self.assertEqual(store.get_request("r1")["status"], "void")
+            # L4: the void is on disk -- a fresh store must not
+            # resurrect the request as queued.
+            reloaded = self._store(td)
+            self.assertEqual(reloaded.get_request("r1")["status"], "void")
+            self.assertEqual(reloaded.count_non_done("pcb-1"), 0)
+
+    def test_version_persists_across_restart_monotonic(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            store.register_push("snap-1", "pcb-1")
+            store.submit_request(request_id="r1", kind="locate",
+                                 pcb_uuid="pcb-1", x=1.0, y=2.0)
+            ver = store.version()
+            self.assertGreater(ver, 0)
+            reloaded = self._store(td)
+            self.assertEqual(reloaded.version(), ver,
+                             "restart must resume the persisted version")
+            reloaded.register_push("snap-2", "pcb-1")
+            self.assertEqual(reloaded.version(), ver + 1)
+
+    def test_wait_with_since_ahead_of_current_returns_immediately(self):
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(td)
+            store.register_push("snap-1", "pcb-1")
+            cur = store.version()
+            t0 = time.monotonic()
+            got = store.wait_for_change(cur + 99, timeout_s=15.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(got, cur)
+            self.assertLess(elapsed, 1.0,
+                            "stale since>cur must resync, not heartbeat")
+
+
 if __name__ == "__main__":
     unittest.main()

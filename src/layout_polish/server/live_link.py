@@ -39,6 +39,10 @@ REQUEST_TTL_S = 600.0
 def _empty_state() -> dict[str, Any]:
     return {
         "version": LIVE_LINK_VERSION,
+        # Monotonic mailbox event version, persisted so a restart does
+        # not reset it to 0 and strand clients polling with a larger
+        # ``since`` (stage5 L3). Absent in pre-fix state files -> 0.
+        "event_version": 0,
         "pushes": {},
         "push_order": [],
         "requests": {},
@@ -67,11 +71,25 @@ class LiveLinkStore:
         self._snapshot_getter = snapshot_getter
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
-        self._version = 0
         self._state = self._load()
+        try:
+            self._version = max(0, int(self._state.get("event_version") or 0))
+        except (TypeError, ValueError):
+            self._version = 0
 
     def _bump_locked(self) -> None:
+        """Advance the event version, persist it, wake all waiters.
+
+        Persisting inside the bump (not just in the preceding save)
+        keeps the on-disk ``event_version`` equal to the in-memory one,
+        so a restart resumes monotonicity instead of resetting to 0
+        (stage5 L3). The save happens while the lock is held and
+        waiters need the same lock to return, so a woken waiter still
+        only ever reads already-persisted state.
+        """
         self._version += 1
+        self._state["event_version"] = self._version
+        self._save_locked()
         self._cv.notify_all()
 
     def version(self) -> int:
@@ -79,9 +97,18 @@ class LiveLinkStore:
             return self._version
 
     def wait_for_change(self, after_version: int, timeout_s: float = 15.0) -> int:
-        """Block until the mailbox version advances past `after_version` or timeout."""
+        """Block until the mailbox version advances past `after_version` or timeout.
+
+        ``after_version`` greater than the current version means the
+        caller is synced to a previous incarnation of the store
+        (restart with a pre-fix state file): return the current
+        version immediately so the caller resyncs, instead of sleeping
+        until enough new bumps overtake its stale version (stage5 L3).
+        """
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         with self._cv:
+            if after_version > self._version:
+                return self._version
             while self._version <= after_version:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
@@ -124,6 +151,7 @@ class LiveLinkStore:
             pass
 
     def _save_locked(self) -> None:
+        self._state["event_version"] = self._version
         self.base_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.base_dir / f"{LIVE_LINK_FILENAME}.tmp-{os.getpid()}"
         tmp.write_text(
@@ -433,6 +461,7 @@ class LiveLinkStore:
         uuid = (pcb_uuid or "").strip()
         now = time.time()
         claimed: list[dict[str, Any]] = []
+        voided_expired = 0
         apply_claimed = False  # P1-11: one applying batch per board
         with self._lock:
             # Stage5 L2 defence in depth: an apply already delivered
@@ -458,6 +487,7 @@ class LiveLinkStore:
                 if status in ("queued", "delivered") and isinstance(expires_at, (int, float)) and now > float(expires_at):
                     rec["status"] = "void"
                     rec["void_reason"] = "expired"
+                    voided_expired += 1
                     continue
                 if only_kinds is not None and rec.get("kind") not in only_kinds:
                     continue
@@ -478,8 +508,15 @@ class LiveLinkStore:
                         claimed.append(copy.deepcopy(rec))
                         if rec.get("kind") == "apply":
                             apply_claimed = True
-            if claimed:
+            if claimed or voided_expired:
+                # Stage5 L1/L4: a claim (queued->delivered) and an
+                # expiry void are state changes like any other: persist
+                # them (an unpersisted void resurrects as queued after
+                # restart) and bump the version so SSE/long-poll
+                # waiters wake now instead of at the next unrelated
+                # bump or the 15s heartbeat.
                 self._save_locked()
+                self._bump_locked()
         return claimed
 
     def poll_requests(self, pcb_uuid: str) -> list[dict[str, Any]]:
