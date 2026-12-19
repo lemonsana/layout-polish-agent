@@ -4,6 +4,9 @@ import type {
   AuditLogResponse,
   AssemblyExportResponse,
   DiffView,
+  EvidenceQaResponse,
+  EvidenceQuestionKind,
+  PermissionExperienceResponse,
   EgressManifest,
   FocusDiagnosis,
   GeometryBundleResponse,
@@ -516,6 +519,24 @@ class StudioApiClient {
         ...(pcbIndex != null ? { pcb_index: pcbIndex } : {}),
       }),
     });
+  }
+
+  async evidenceQa(payload: {
+    project: string;
+    finding_id: string;
+    question_kind: EvidenceQuestionKind;
+    model: string;
+    pcb_index?: number;
+    repair_context?: Record<string, unknown> | null;
+  }): Promise<EvidenceQaResponse> {
+    return this.postWithEgress(
+      "/api/studio/evidence-qa",
+      payload as unknown as Record<string, unknown>
+    );
+  }
+
+  async getPermissionExperience(): Promise<PermissionExperienceResponse> {
+    return this.request("/api/studio/permission-experience");
   }
 
   async getAuditLog(project: string, limit = 100, offset = 0): Promise<AuditLogResponse> {

@@ -3053,6 +3053,88 @@ class BridgeBackend:
             limit=limit, offset=offset)
         return {"ok": True, "project": resolved, **view}
 
+    def studio_permission_experience(self) -> dict[str, Any]:
+        """GET /api/studio/permission-experience — auto-review unlock
+        progress + experience buckets (read-only; store path withheld)."""
+        from layout_polish.permission_modes import ExperienceStore
+
+        summary = ExperienceStore().summary()
+        return {"ok": True, "unlock": summary["unlock"],
+                "buckets": summary["buckets"],
+                "snapshot_hash": summary["snapshot_hash"]}
+
+    def studio_evidence_qa(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/studio/evidence-qa — right-sidebar evidence Q&A.
+
+        The finding is re-collected server-side from the current board
+        (the client only names it), so the evidence packet cannot be
+        client-fabricated.  ``repair_context`` is the caller's own
+        selective preview/apply record for this finding (before/after),
+        size-capped.  Cloud model use goes through the egress gate
+        (purpose=evidence_qa); unconfirmed egress degrades to the
+        structured evidence display with the manifest attached, and
+        zero project data is sent.
+        """
+        from layout_polish.evidence_qa import answer_evidence_question
+
+        resolved = self.resolve_project(payload.get("project"), None)
+        if not resolved:
+            raise ValueError("请先选择或导入工程")
+        finding_id = str(payload.get("finding_id") or "").strip()
+        if not finding_id:
+            raise ValueError("证据问答需要 finding_id")
+        question_kind = str(payload.get("question_kind") or "why_reported")
+        pcb_index = self._payload_pcb_index(payload)
+        bundle = self.studio_geometry(resolved, pcb_index=pcb_index)
+        findings = (bundle.get("findings") or {}).get("findings") or []
+        finding = next(
+            (f for f in findings
+             if f.get("finding_id") == finding_id
+             or f.get("legacy_finding_id") == finding_id),
+            None)
+        if finding is None:
+            raise ValueError(
+                f"当前板上未找到 finding {finding_id}（板可能已变化，请刷新体检）")
+        repair_context = payload.get("repair_context")
+        if repair_context is not None:
+            if not isinstance(repair_context, dict):
+                raise ValueError("repair_context 必须是对象")
+            if len(json.dumps(repair_context, ensure_ascii=False)) > 20000:
+                raise ValueError("repair_context 过大（>20000 字符）")
+        model_id = str(payload.get("model") or RULES_MODEL_ID)
+        vendor, notices = self._effective_vendor(model_id, None)
+        endpoint = None
+        egress_info: dict[str, Any] = {"status": "offline_rules", "manifest": None}
+        if vendor != RULES_MODEL_ID:
+            endpoint = _find_endpoint(vendor)
+            if endpoint is not None:
+                live_snap = self._resolve_live_snapshot(resolved)
+                target = (live_snap.manifest_path if live_snap is not None
+                          else resolved)
+                endpoint, egress_info = services._egress_gate(
+                    endpoint, purpose="evidence_qa",
+                    pcbs=self._project_pcbs(target) or [],
+                    egress_confirmation_ids=self._egress_ids(
+                        payload.get("egress_confirmation_ids")),
+                    audit_log=self.audit_log, entrypoint="bridge",
+                    consent_store=self.consent_store)
+                if egress_info.get("notice"):
+                    notices.append(str(egress_info["notice"]))
+        if repair_context is not None:
+            repair_context = {"source": "client_held_repair_record",
+                              "record": repair_context}
+        res = answer_evidence_question(
+            finding, question_kind, endpoint=endpoint,
+            repair_context=repair_context)
+        out = {**res, "project": resolved,
+               "pcb_index": bundle.get("pcb_index"),
+               "egress": egress_info, "notices": notices}
+        if egress_info.get("status") == "confirmation_required_fallback_rules":
+            out["egress_confirmation_required"] = True
+            out["egress_manifest"] = egress_info.get("manifest")
+            out["egress_manifests"] = [egress_info.get("manifest")]
+        return out
+
     def state_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
         """GET /api/state/snapshot — unified ProjectStateSnapshot for disk or Live projects."""
         raw_project = str(payload.get("project") or "").strip()
@@ -3818,6 +3900,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 "limit": (qs.get("limit") or [None])[0],
                 "offset": (qs.get("offset") or [None])[0],
             }))
+        elif path == "/api/studio/permission-experience":
+            if not self._token_ok():
+                return
+            self._dispatch(self._backend.studio_permission_experience)
         elif path == "/api/state/snapshot":
             if not self._token_ok():
                 return
@@ -3919,6 +4005,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/studio/preview": lambda: self._backend.studio_preview(payload),
             "/api/studio/apply": lambda: self._backend.studio_apply(payload),
             "/api/studio/diff": lambda: self._backend.studio_diff(payload),
+            "/api/studio/evidence-qa": lambda: self._backend.studio_evidence_qa(payload),
             "/api/studio/snapshots/restore": lambda: self._backend.studio_restore_snapshot(payload),
             "/api/state/reconcile": lambda: self._backend.state_reconcile(payload),
             "/api/workflow/staged": lambda: self._backend.workflow_staged(payload),

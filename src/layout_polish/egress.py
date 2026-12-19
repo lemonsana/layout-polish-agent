@@ -62,6 +62,15 @@ PURPOSE_SPECS: dict[str, dict[str, Any]] = {
                    "designator", "model", "distance_mm", "skew_mm"],
         "sanitization": "secrets_redacted_only; findings/coordinates are NOT anonymized",
     },
+    "evidence_qa": {
+        "label": "Finding 证据问答（右侧栏）",
+        "categories": ["audit_findings", "net_names", "component_identity",
+                       "geometry_measurements"],
+        "fields": ["finding_id", "rule_id", "finding_title", "finding_detail",
+                   "evidence", "location", "target_ids", "before_after",
+                   "unverified_items"],
+        "sanitization": "secrets_redacted_only; evidence packet is NOT anonymized",
+    },
     "chat_routing": {
         "label": "对话意图路由",
         "categories": ["user_text"],

@@ -942,3 +942,86 @@ export interface AuditLogResponse {
   chains: AuditLogChain[];
   chain_ok: boolean;
 }
+
+// ---- Stage 5: evidence sidebar + repair/permission modes ----
+
+export type EvidenceQuestionKind = "why_reported" | "why_fix" | "if_not_fixed";
+
+export interface EvidenceCitation {
+  id: string;
+  kind: string;
+  label: string;
+  value: unknown;
+}
+
+export interface EvidencePacket {
+  schema: string;
+  finding_id: string;
+  module: string;
+  rule: string;
+  rule_registered: boolean;
+  rule_spec: Record<string, unknown> | null;
+  verdict: string;
+  alert_class: string;
+  confidence: { level?: string; basis?: string; source?: string };
+  fixable: boolean;
+  fix_command: string | null;
+  before_after: unknown;
+  unverified: string[];
+  citations: EvidenceCitation[];
+}
+
+export interface EvidenceQaResponse {
+  ok: boolean;
+  question_kind: EvidenceQuestionKind;
+  question: string;
+  mode: "structured" | "model" | "model_unknown" | "citation_rejected" | "structured_fallback";
+  answer: string;
+  structured_answer: string;
+  packet: EvidencePacket;
+  model: string | null;
+  citation_check: {
+    ok: boolean;
+    cited: string[];
+    invalid: string[];
+    has_rule_id: boolean;
+    says_unknown: boolean;
+  } | null;
+  notice: string;
+  egress_confirmation_required?: boolean;
+  egress_manifest?: EgressManifest | null;
+  egress_manifests?: EgressManifest[];
+  egress_rejected?: boolean;
+  notices?: string[];
+}
+
+export type RepairMode = "manual" | "auto";
+export type AutoLevel = "conservative" | "balanced" | "aggressive";
+export type PermissionMode = "read_only" | "authorized" | "auto_review" | "full_access";
+export type ManualSwitch =
+  | "agnd_dgnd_connection"
+  | "ground_net_merge"
+  | "unconfirmed_pour"
+  | "reference_layer_change";
+
+export interface RepairSettings {
+  repairMode: RepairMode;
+  autoLevel: AutoLevel;
+  manualSwitches: ManualSwitch[];
+  permissionMode: PermissionMode;
+  verifyDrc: boolean;
+}
+
+export interface PermissionExperienceResponse {
+  ok: boolean;
+  unlock: {
+    human_decisions: number;
+    sessions: number;
+    boards: number;
+    required_decisions: number;
+    required_sessions_or_boards: string;
+    unlocked: boolean;
+  };
+  buckets: Array<Record<string, unknown>>;
+  snapshot_hash: string;
+}

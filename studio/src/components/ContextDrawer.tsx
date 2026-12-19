@@ -24,6 +24,7 @@ import {
 import { studioApi } from "../api/client";
 import { AuditLogPanel } from "./AuditLogPanel";
 import { LiveSyncPanel } from "./LiveSyncPanel";
+import { RepairModeControls } from "./RepairModeControls";
 import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
 import { copperLayerColor, copperLayerDisplayName } from "../lib/copperLayers";
@@ -46,6 +47,7 @@ import type {
   PreviewResponse,
   ProjectEntry,
   RailTab,
+  RepairSettings,
   RecommendationItem,
   SelectiveBatchItem,
   SnapshotItem,
@@ -117,6 +119,9 @@ interface ContextDrawerProps {
   onGenerateReport: () => void;
   onQuickRecommendation: (rec: RecommendationItem) => void;
   validateNotice?: string | null;
+  repairSettings: RepairSettings;
+  onChangeRepairSettings: (next: RepairSettings) => void;
+  permissionSessionId: string;
   busy: boolean;
   projectLoaded: boolean;
   liveSyncStatus?: LiveSyncStatusResponse | null;
@@ -303,6 +308,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   onGenerateReport,
   onQuickRecommendation,
   validateNotice,
+  repairSettings,
+  onChangeRepairSettings,
+  permissionSessionId,
   busy,
   projectLoaded,
   liveSyncStatus = null,
@@ -398,16 +406,38 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     return findings?.fixable_total ?? uniq.size;
   }, [overlays, findings]);
 
-  const selectiveCanPreview = projectLoaded && !busy && selectedFindingIds.length > 0;
+  // Auto-review / full-access with nothing ticked uses the whole
+  // fixable set as the candidate pool (select_all_fixable); ticked
+  // items stay explicit per-item human approvals.
+  const selectiveCandidatePool =
+    selectedFindingIds.length === 0 &&
+    (repairSettings.permissionMode === "auto_review" ||
+      repairSettings.permissionMode === "full_access");
+  const selectiveCanPreview =
+    projectLoaded && !busy &&
+    (selectedFindingIds.length > 0 || selectiveCandidatePool);
   const selectivePreviewReady =
     projectLoaded &&
     !busy &&
+    repairSettings.permissionMode !== "read_only" &&
     lastPreview?.command === "selective-fix" &&
     !selectedProject.startsWith("live:");
+  const selectiveOptions = (): Record<string, unknown> => ({
+    ...(selectiveCandidatePool
+      ? { select_all_fixable: true }
+      : { finding_ids: selectedFindingIds }),
+    include_m6: true,
+    repair_mode: repairSettings.repairMode,
+    auto_level: repairSettings.autoLevel,
+    manual_switches: repairSettings.manualSwitches,
+    permission_mode: repairSettings.permissionMode,
+    permission_session_id: permissionSessionId,
+    verify_drc: repairSettings.verifyDrc,
+  });
 
   const currentOptions = (): Record<string, unknown> => {
     if (optCommand === "selective-fix") {
-      return { finding_ids: selectedFindingIds };
+      return selectiveOptions();
     }
     if (optCommand === "silkscreen") {
       return {
@@ -804,10 +834,18 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
               </span>
             </div>
 
+            <div className="mt-2.5">
+              <RepairModeControls
+                settings={repairSettings}
+                onChange={onChangeRepairSettings}
+                refreshKey={lastApply?.elapsed_ms ?? 0}
+              />
+            </div>
             <div className="mt-2.5 space-y-1.5 rounded-xl border border-black/[0.08] bg-black/[0.025] p-2 dark:border-white/[0.08] dark:bg-white/[0.03]">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-medium text-zinc-700 dark:text-zinc-200">
                   选择性修复 · 可修 {fixableOverlayCount} · 已选 {selectedFindingIds.length}
+                  {selectiveCandidatePool ? " · 候选池=全部可修" : ""}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -841,12 +879,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   disabled={!selectiveCanPreview}
                   onClick={async () => {
                     setConfirmSelectiveApplyOpen(false);
-                    await onRunPreview("selective-fix", { finding_ids: selectedFindingIds });
+                    await onRunPreview("selective-fix", selectiveOptions());
                   }}
                   className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-900 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950"
                 >
                   <Play className="h-3 w-3" />
-                  预演选中 ({selectedFindingIds.length})
+                  {selectiveCandidatePool
+                    ? "预演候选池（全部可修）"
+                    : `预演选中 (${selectedFindingIds.length})`}
                 </button>
                 {!confirmSelectiveApplyOpen ? (
                   <button
@@ -865,7 +905,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                       disabled={busy}
                       onClick={async () => {
                         setConfirmSelectiveApplyOpen(false);
-                        await onRunApply("selective-fix", { finding_ids: selectedFindingIds });
+                        await onRunApply("selective-fix", selectiveOptions());
                       }}
                       className="flex-1 rounded-lg bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
                     >
@@ -881,6 +921,11 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   </div>
                 )}
               </div>
+              {repairSettings.permissionMode === "read_only" && (
+                <div className="text-[10px] text-amber-600 dark:text-amber-300">
+                  只读模式：仅预演，零写；应用按钮已禁用（后端同样拒绝写回）。
+                </div>
+              )}
               {selectedProject.startsWith("live:") && lastPreview?.command === "selective-fix" && (
                 <div className="text-[10px] text-amber-600 dark:text-amber-300">
                   当前为实时画布工程，请在「工作区 → 嘉立创画布联动」点击应用。

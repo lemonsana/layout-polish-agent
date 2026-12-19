@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { UploadCloud } from "lucide-react";
 import { studioApi } from "./api/client";
 import { ContextDrawer } from "./components/ContextDrawer";
+import { EvidenceSidebar } from "./components/EvidenceSidebar";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
 import { SystemPanel } from "./components/SystemPanel";
@@ -21,7 +22,9 @@ import type {
   OptCommand,
   OverlayItem,
   PreviewResponse,
+  FindingItem,
   ProjectEntry,
+  RepairSettings,
   RailTab,
   RecommendationItem,
   SnapshotItem,
@@ -140,6 +143,17 @@ export function App() {
   const [activeModule, setActiveModule] = useState<ModuleId>("ALL");
   const [selectedOverlay, setSelectedOverlay] = useState<OverlayItem | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [repairSettings, setRepairSettings] = useState<RepairSettings>({
+    repairMode: "auto",
+    autoLevel: "conservative",
+    manualSwitches: [],
+    permissionMode: "authorized",
+    verifyDrc: false,
+  });
+  const [permissionSessionId] = useState(
+    () => `studio-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
 
   const [models, setModels] = useState<ModelVendor[]>([]);
   const [selectedModel, setSelectedModel] = useState("rules");
@@ -680,10 +694,65 @@ export function App() {
 
   const handleSelectOverlay = (ov: OverlayItem) => {
     setSelectedOverlay(ov);
+    if (ov.finding_id) setEvidenceOpen(true);
     if (ov.x !== null && ov.y !== null) {
       setFocusTrigger((n) => n + 1);
     }
   };
+
+  // Evidence sidebar finding: prefer the server-collected Finding;
+  // fall back to the overlay's own semantic fields (unmatched M1/M4
+  // overlays still carry verdict/evidence/limitations).
+  const evidenceFinding: FindingItem | null = (() => {
+    const fid = selectedOverlay?.finding_id;
+    if (!fid || !evidenceOpen) return null;
+    const hit = (findingsCollection?.findings || []).find(
+      (f) => f.finding_id === fid || f.legacy_finding_id === fid
+    );
+    if (hit) return hit;
+    const ov = selectedOverlay;
+    return {
+      finding_id: fid,
+      module: ov.module,
+      rule: ov.kind,
+      target_ids: ov.designator ? [ov.designator] : ov.net ? [ov.net] : [],
+      title: ov.title,
+      detail: ov.detail,
+      severity: ov.severity,
+      fixable: Boolean(ov.fixable),
+      unfixable_reason: ov.unfixable_reason || "",
+      fix_command: ov.fix_command ?? null,
+      alert_class: ov.alert_class ?? "D",
+      verdict: ov.verdict ?? "UNKNOWN",
+      confidence: ov.confidence ?? { level: "", basis: "", source: "rules" },
+      evidence: ov.evidence ?? {},
+      location: ov.location ?? {},
+      limitations: ov.limitations ?? [],
+      requires_human_review: Boolean(ov.requires_human_review),
+    };
+  })();
+
+  // Before/after record for the sidebar: this session's selective
+  // preview/apply result row + diff group for the clicked finding.
+  const evidenceRepairContext: Record<string, unknown> | null = (() => {
+    const fid = evidenceFinding?.finding_id;
+    if (!fid) return null;
+    for (const src of [lastApply, lastPreview]) {
+      if (!src || src.command !== "selective-fix") continue;
+      const board = (src as { board?: Record<string, unknown> }).board;
+      const results = (board?.results as Array<Record<string, unknown>>) || [];
+      const row = results.find((r) => r.finding_id === fid);
+      const group = src.diff_view?.groups.find((g) => g.finding_id === fid);
+      if (row || group) {
+        return {
+          source_label: src === lastApply ? "selective-apply" : "selective-preview",
+          ...(row || {}),
+          ...(group ? { diff_group: group } : {}),
+        };
+      }
+    }
+    return null;
+  })();
 
   const handleToggleFindingId = (fid: string) => {
     setSelectedFindingIds((prev) =>
@@ -1048,6 +1117,9 @@ export function App() {
             validateNotice={validateNotice}
             busy={busy}
             projectLoaded={Boolean(selectedProject)}
+            repairSettings={repairSettings}
+            onChangeRepairSettings={setRepairSettings}
+            permissionSessionId={permissionSessionId}
             liveSyncStatus={liveSyncStatus}
             liveSyncBusy={liveSyncBusy}
             onRefreshLiveSync={() => void refreshLiveSync()}
@@ -1057,6 +1129,15 @@ export function App() {
           </div>
         </div>
       </aside>
+
+      <EvidenceSidebar
+        finding={evidenceFinding}
+        project={selectedProject}
+        pcbIndex={pcbIndex}
+        model={selectedModel}
+        repairContext={evidenceRepairContext}
+        onClose={() => setEvidenceOpen(false)}
+      />
 
       <SystemPanel
         open={settingsOpen}
