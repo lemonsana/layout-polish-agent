@@ -224,14 +224,22 @@ class StudioApiClient {
       qs.set("vendor", opts.vendor);
     }
     const tok = await this.ensureToken();
-    const binResp = await fetch(this.url(`/api/studio/geometry.bin?${qs.toString()}`), {
-      headers: { [TOKEN_HEADER]: tok },
-    }).catch(() => null);
-    let bundle: GeometryBundleResponse;
-    if (binResp && binResp.ok && (binResp.headers.get("Content-Type") || "").includes("octet-stream")) {
-      const buf = await binResp.arrayBuffer();
-      bundle = decodeGeometryBundleBin(buf);
-    } else {
+    let bundle: GeometryBundleResponse | null = null;
+    try {
+      const binResp = await fetch(this.url(`/api/studio/geometry.bin?${qs.toString()}`), {
+        headers: { [TOKEN_HEADER]: tok },
+      });
+      if (binResp.ok && (binResp.headers.get("Content-Type") || "").includes("octet-stream")) {
+        bundle = decodeGeometryBundleBin(await binResp.arrayBuffer());
+      }
+    } catch (e) {
+      // Network failure, truncated payload, or LPGB version skew between the
+      // embedded web_dist and the backend: degrade to the JSON endpoint
+      // instead of failing geometry load outright (stage-4 audit P1).
+      console.warn("LPGB 几何拉取/解码失败，回退 JSON 端点:", e);
+      bundle = null;
+    }
+    if (!bundle) {
       bundle = await this.request<GeometryBundleResponse>(
         `/api/studio/geometry?${qs.toString()}`);
     }

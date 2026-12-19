@@ -85,6 +85,22 @@ function pointToSegDist(px: number, py: number, x1: number, y1: number, x2: numb
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
+/**
+ * What the renderer actually shows; the picker must not report hidden
+ * geometry (solo/hidden copper layer, object toggles off). Caller computes
+ * `visibleCopperLayers` from the layer panel state. Omitted = all visible.
+ */
+export interface PickerVisibility {
+  visibleCopperLayers?: ReadonlySet<number> | null;
+  /** Solo layer id, for silkscreen side visibility (3=top→copper 1, 4=bottom→copper 2),
+   * mirroring the renderer's outerVisible rule. */
+  soloCopperLayer?: number | null;
+  showTracks?: boolean;
+  showPads?: boolean;
+  showVias?: boolean;
+  showSilkscreen?: boolean;
+}
+
 export class SpatialPicker {
   private readonly pads = new UniformGrid2D<StudioPad>(120);
   private readonly vias = new UniformGrid2D<StudioVia>(120);
@@ -93,28 +109,53 @@ export class SpatialPicker {
   private readonly overlays = new UniformGrid2D<OverlayItem>(150);
   private readonly layerLabel: (lid: number) => string;
 
-  constructor(geom: StudioGeometry, visibleOverlays: OverlayItem[], layerLabel: (lid: number) => string) {
+  constructor(
+    geom: StudioGeometry,
+    visibleOverlays: OverlayItem[],
+    layerLabel: (lid: number) => string,
+    visibility?: PickerVisibility
+  ) {
     this.layerLabel = layerLabel;
-    for (const p of geom.pads) {
-      const r = Math.max(p.w, p.h) * 0.5 + 2;
-      this.pads.insert(p.x - r, p.y - r, p.x + r, p.y + r, p);
+    const visible = visibility?.visibleCopperLayers ?? null;
+    const copperVisible = (lid: number) => visible === null || visible.has(lid);
+    const anyVisible = (lids: number[]) => lids.some((id) => copperVisible(id));
+    const solo = visibility?.soloCopperLayer ?? null;
+    const silkSideVisible = (gfxLid: number) =>
+      solo === null || solo === (gfxLid === 4 ? 2 : 1);
+    if (visibility?.showPads !== false) {
+      for (const p of geom.pads) {
+        const lids = p.layer_ids && p.layer_ids.length > 0 ? p.layer_ids : [p.layer_id];
+        if (!anyVisible(lids)) continue;
+        const r = Math.max(p.w, p.h) * 0.5 + 2;
+        this.pads.insert(p.x - r, p.y - r, p.x + r, p.y + r, p);
+      }
     }
-    for (const v of geom.vias) {
-      const r = v.d * 0.5 + 2;
-      this.vias.insert(v.x - r, v.y - r, v.x + r, v.y + r, v);
+    if (visibility?.showVias !== false) {
+      for (const v of geom.vias) {
+        const lids = v.layer_ids && v.layer_ids.length > 0 ? v.layer_ids : [1];
+        if (!anyVisible(lids)) continue;
+        const r = v.d * 0.5 + 2;
+        this.vias.insert(v.x - r, v.y - r, v.x + r, v.y + r, v);
+      }
     }
-    for (const t of geom.tracks) {
-      const hw = t.w * 0.5 + 2;
-      this.tracks.insert(
-        Math.min(t.x1, t.x2) - hw,
-        Math.min(t.y1, t.y2) - hw,
-        Math.max(t.x1, t.x2) + hw,
-        Math.max(t.y1, t.y2) + hw,
-        t
-      );
+    if (visibility?.showTracks !== false) {
+      for (const t of geom.tracks) {
+        if (!copperVisible(t.layer_id)) continue;
+        const hw = t.w * 0.5 + 2;
+        this.tracks.insert(
+          Math.min(t.x1, t.x2) - hw,
+          Math.min(t.y1, t.y2) - hw,
+          Math.max(t.x1, t.x2) + hw,
+          Math.max(t.y1, t.y2) + hw,
+          t
+        );
+      }
     }
-    for (const s of geom.silkscreen.designators) {
-      this.silks.insert(s.bbox[0], s.bbox[1], s.bbox[2], s.bbox[3], s);
+    if (visibility?.showSilkscreen !== false) {
+      for (const s of geom.silkscreen.designators) {
+        if (!silkSideVisible(s.layer_id)) continue;
+        this.silks.insert(s.bbox[0], s.bbox[1], s.bbox[2], s.bbox[3], s);
+      }
     }
     for (const o of visibleOverlays) {
       if (o.bbox && o.bbox.length === 4) {

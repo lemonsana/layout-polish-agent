@@ -21,7 +21,12 @@ import type {
 } from "../types/studio";
 import { copperLayerLabel } from "../lib/copperLayers";
 import { SpatialPicker } from "../viewport/spatialPick";
-import { drawOverlayCanvas2D, ViewBox, WebGLPcbRenderer } from "../viewport/webglRenderer";
+import {
+  drawOverlayCanvas2D,
+  RendererState,
+  ViewBox,
+  WebGLPcbRenderer,
+} from "../viewport/webglRenderer";
 
 interface PcbViewportProps {
   geometry: StudioGeometry | null;
@@ -95,6 +100,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   const interactingRef = useRef<boolean>(false);
   const [bottomMirrored, setBottomMirrored] = useState(false);
   const [isInteracting, setIsInteracting] = useState(false);
+  const [rendererState, setRendererState] = useState<RendererState | null>(null);
 
   const primaryGeom = compareAfter || geometry;
   const hasCompare = Boolean(compareBefore && compareAfter);
@@ -157,8 +163,37 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
           return true;
         })
       : [];
-    return new SpatialPicker(primaryGeom, visibleOv, (lid) => copperLayerLabel(copperLayers, lid));
-  }, [primaryGeom, layers.overlays, layers.copper, layers.soloCopperLayer, activeModule]);
+    // Visible copper layer set over every layer id the picker can encounter,
+    // so solo/hidden layers are not hover-reported (stage-4 audit P2).
+    const universe = new Set<number>(copperLayers.map((l) => l.id));
+    for (const t of primaryGeom.tracks) universe.add(t.layer_id);
+    for (const p of primaryGeom.pads) {
+      universe.add(p.layer_id);
+      for (const lid of p.layer_ids || []) universe.add(lid);
+    }
+    for (const v of primaryGeom.vias) {
+      for (const lid of v.layer_ids || [1]) universe.add(lid);
+    }
+    const visibleCopperLayers = new Set([...universe].filter((lid) => copperVisible(lid)));
+    return new SpatialPicker(primaryGeom, visibleOv, (lid) => copperLayerLabel(copperLayers, lid), {
+      visibleCopperLayers,
+      soloCopperLayer: layers.soloCopperLayer,
+      showTracks: layers.tracksAndPours,
+      showPads: layers.pads,
+      showVias: layers.vias,
+      showSilkscreen: layers.silkscreen,
+    });
+  }, [
+    primaryGeom,
+    layers.overlays,
+    layers.copper,
+    layers.soloCopperLayer,
+    layers.tracksAndPours,
+    layers.pads,
+    layers.vias,
+    layers.silkscreen,
+    activeModule,
+  ]);
 
   const renderStateRef = useRef({
     primaryGeom,
@@ -296,8 +331,16 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   useEffect(() => {
     const canvas = glCanvasRef.current;
     if (!canvas) return;
-    const renderer = new WebGLPcbRenderer(canvas);
+    const renderer = new WebGLPcbRenderer(canvas, (state) => {
+      setRendererState(state);
+      scheduleRender(); // context restored: redraw with recompiled scenes
+    });
     rendererRef.current = renderer;
+    setRendererState({
+      isWebGL: renderer.isWebGL,
+      error: renderer.renderError,
+      contextLost: renderer.contextLost,
+    });
     scheduleRender();
     return () => {
       if (rafRef.current !== null) {
@@ -694,6 +737,22 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
       >
         <canvas ref={glCanvasRef} className="absolute inset-0 h-full w-full block" />
         <canvas ref={overlayCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full block" />
+
+        {rendererState?.error ? (
+          <div
+            data-renderer-error="true"
+            className="pointer-events-none absolute bottom-12 left-3 z-20 max-w-[70%] rounded-lg border border-rose-400/50 bg-rose-950/90 px-2.5 py-1.5 text-[11px] font-medium leading-snug text-rose-200 shadow-lg"
+          >
+            {rendererState.error}
+          </div>
+        ) : rendererState && !rendererState.isWebGL ? (
+          <div
+            data-renderer-fallback="canvas2d"
+            className="pointer-events-none absolute bottom-12 left-3 z-20 rounded-lg border border-amber-400/40 bg-amber-950/85 px-2.5 py-1 text-[11px] font-medium text-amber-200 shadow-lg"
+          >
+            Canvas2D 降级渲染（WebGL2 不可用，保真度与帧率下降）
+          </div>
+        ) : null}
 
         {!primaryGeom && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-zinc-400">

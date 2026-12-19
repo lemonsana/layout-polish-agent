@@ -129,11 +129,15 @@ layout(location = 0) in vec2 a_quad;     // x in [0,1], y in [-1,1]
 layout(location = 1) in vec4 a_seg;      // x1, y1, x2, y2 (PCB Y-up)
 layout(location = 2) in vec2 a_meta;     // width, capMode (0=round, 1=butt)
 layout(location = 3) in vec4 a_color;    // rgba
+layout(location = 4) in float a_netIdx;  // 0 = never focus-highlighted, else net index+1
 uniform vec4 u_vb;
 uniform float u_mirror;
 uniform float u_mirrorCx;
 uniform float u_minPxWidth;
 uniform float u_unitsPerPx;
+uniform vec2 u_focusNet;                 // focused net indices, -1 = none
+uniform vec4 u_focusColor0;
+uniform vec4 u_focusColor1;
 out vec2 v_local;
 out float v_len;
 out float v_halfW;
@@ -161,7 +165,10 @@ void main() {
   v_len = len;
   v_halfW = hw;
   v_butt = a_meta.y;
-  v_color = a_color;
+  vec4 col = a_color;
+  if (a_netIdx > 0.5 && a_netIdx == u_focusNet.x) col = vec4(u_focusColor0.rgb, a_color.a);
+  else if (a_netIdx > 0.5 && a_netIdx == u_focusNet.y) col = vec4(u_focusColor1.rgb, a_color.a);
+  v_color = col;
 }`;
 
 const SEG_FS = `#version 300 es
@@ -197,10 +204,14 @@ layout(location = 0) in vec2 a_quad;     // [-1, 1]
 layout(location = 1) in vec4 a_posRot;   // x, y, w, h
 layout(location = 2) in vec4 a_extra;    // angleDeg, holeW, holeH, shapeCode
 layout(location = 3) in vec4 a_color;
+layout(location = 4) in float a_netIdx;  // 0 = never focus-highlighted, else net index+1
 uniform vec4 u_vb;
 uniform float u_mirror;
 uniform float u_mirrorCx;
 uniform float u_unitsPerPx;
+uniform vec2 u_focusNet;
+uniform vec4 u_focusColor0;
+uniform vec4 u_focusColor1;
 out vec2 v_local;
 out vec2 v_half;
 out vec2 v_holeHalf;
@@ -224,7 +235,10 @@ void main() {
   v_half = halfSize;
   v_holeHalf = a_extra.yz * 0.5;
   v_shape = a_extra.w;
-  v_color = a_color;
+  vec4 col = a_color;
+  if (a_netIdx > 0.5 && a_netIdx == u_focusNet.x) col = vec4(u_focusColor0.rgb, a_color.a);
+  else if (a_netIdx > 0.5 && a_netIdx == u_focusNet.y) col = vec4(u_focusColor1.rgb, a_color.a);
+  v_color = col;
 }`;
 
 const PAD_FS = `#version 300 es
@@ -313,7 +327,9 @@ interface CompiledScene {
   fpOutlines: SegBatch[];
   padBatches: PadBatch[];
   viaBatches: PadBatch[];
-  focusedKey: string;
+  /** net name -> instance a_netIdx value (index+1); focus highlight is a
+   * uniform lookup against this, so selecting a finding never recompiles. */
+  netIndex: Map<string, number>;
   disposed: boolean;
 }
 
@@ -341,15 +357,26 @@ function getCachedTriangles(geom: StudioGeometry) {
   return hit;
 }
 
-function appendPolyEdges(out: number[], poly: [number, number][], w: number, col: [number, number, number, number], closed = true, capButt = 0): void {
+function appendPolyEdges(out: number[], poly: [number, number][], w: number, col: [number, number, number, number], closed = true, capButt = 0, netIdx = 0): void {
   const n = poly.length;
   if (n < 2) return;
   const end = closed ? n : n - 1;
   for (let i = 0; i < end; i++) {
     const a = poly[i];
     const b = poly[(i + 1) % n];
-    out.push(a[0], a[1], b[0], b[1], w, capButt, col[0], col[1], col[2], col[3]);
+    out.push(a[0], a[1], b[0], b[1], w, capButt, col[0], col[1], col[2], col[3], netIdx);
   }
+}
+
+const FOCUS_COLOR0 = hexToRgba("#ffda58", 1.0);
+const FOCUS_COLOR1 = hexToRgba("#55e5ff", 1.0);
+
+export interface RendererState {
+  isWebGL: boolean;
+  /** Non-null when the board cannot be drawn (shader failure on a canvas
+   * already bound to WebGL2, context lost, or no 2D fallback either). */
+  error: string | null;
+  contextLost: boolean;
 }
 
 export class WebGLPcbRenderer {
@@ -366,67 +393,148 @@ export class WebGLPcbRenderer {
   private segUniforms: Record<string, WebGLUniformLocation | null> = {};
   private padUniforms: Record<string, WebGLUniformLocation | null> = {};
   private allScenes: CompiledScene[] = [];
-  readonly isWebGL: boolean;
+  private readonly onStateChange?: (state: RendererState) => void;
+  isWebGL = false;
+  renderError: string | null = null;
+  contextLost = false;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, onStateChange?: (state: RendererState) => void) {
     this.canvas = canvas;
+    this.onStateChange = onStateChange;
+    canvas.addEventListener("webglcontextlost", this.handleContextLost);
+    canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
+    let gl: WebGL2RenderingContext | null = null;
     try {
-      const gl = canvas.getContext("webgl2", {
+      gl = canvas.getContext("webgl2", {
         alpha: false,
         antialias: true,
         preserveDrawingBuffer: false,
         powerPreference: "high-performance",
       });
-      if (gl) {
-        this.gl = gl;
-        this.triProg = createProgram(gl, TRI_VS, TRI_FS);
-        this.segProg = createProgram(gl, SEG_VS, SEG_FS);
-        this.padProg = createProgram(gl, PAD_VS, PAD_FS);
-
-        this.triUniforms = {
-          u_vb: gl.getUniformLocation(this.triProg, "u_vb"),
-          u_mirror: gl.getUniformLocation(this.triProg, "u_mirror"),
-          u_mirrorCx: gl.getUniformLocation(this.triProg, "u_mirrorCx"),
-          u_color: gl.getUniformLocation(this.triProg, "u_color"),
-        };
-        this.segUniforms = {
-          u_vb: gl.getUniformLocation(this.segProg, "u_vb"),
-          u_mirror: gl.getUniformLocation(this.segProg, "u_mirror"),
-          u_mirrorCx: gl.getUniformLocation(this.segProg, "u_mirrorCx"),
-          u_minPxWidth: gl.getUniformLocation(this.segProg, "u_minPxWidth"),
-          u_unitsPerPx: gl.getUniformLocation(this.segProg, "u_unitsPerPx"),
-        };
-        this.padUniforms = {
-          u_vb: gl.getUniformLocation(this.padProg, "u_vb"),
-          u_mirror: gl.getUniformLocation(this.padProg, "u_mirror"),
-          u_mirrorCx: gl.getUniformLocation(this.padProg, "u_mirrorCx"),
-          u_unitsPerPx: gl.getUniformLocation(this.padProg, "u_unitsPerPx"),
-        };
-
-        this.segQuadBuf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.segQuadBuf);
-        gl.bufferData(
-          gl.ARRAY_BUFFER,
-          new Float32Array([0, -1, 1, -1, 0, 1, 0, 1, 1, -1, 1, 1]),
-          gl.STATIC_DRAW
-        );
-        this.padQuadBuf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.padQuadBuf);
-        gl.bufferData(
-          gl.ARRAY_BUFFER,
-          new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-          gl.STATIC_DRAW
-        );
-        gl.enable(gl.BLEND);
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        this.isWebGL = true;
-        return;
-      }
-    } catch {
-      this.gl = null;
+    } catch (e) {
+      console.warn("WebGL2 getContext 抛错，尝试 Canvas2D 回退:", e);
+      gl = null;
     }
+    if (gl) {
+      // The canvas is now bound to WebGL2 mode: getContext("2d") would
+      // return null, so a shader failure here has NO Canvas2D fallback.
+      // Surface an explicit error state instead of a silent white screen
+      // (stage-4 audit P1); the UI shows renderError as a badge.
+      this.gl = gl;
+      try {
+        this.initGlPrograms(gl);
+        this.isWebGL = true;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.isWebGL = false;
+        this.renderError =
+          `WebGL2 初始化失败（${msg}）。该画布已绑定 WebGL2、无法回退 Canvas2D，` +
+          "板图无法显示——请重启 Studio；若反复出现请更新显卡驱动。";
+        console.error(this.renderError);
+      }
+      return;
+    }
+    // No WebGL2 context was created, so the canvas is still free for 2D.
     this.ctx2d = canvas.getContext("2d");
     this.isWebGL = false;
+    if (this.ctx2d) {
+      console.warn("WebGL2 不可用，降级 Canvas2D 渲染（保真度与帧率下降）");
+    } else {
+      this.renderError = "WebGL2 与 Canvas2D 均不可用，板图无法显示——请重启 Studio。";
+      console.error(this.renderError);
+    }
+  }
+
+  private notifyState(): void {
+    this.onStateChange?.({
+      isWebGL: this.isWebGL,
+      error: this.renderError,
+      contextLost: this.contextLost,
+    });
+  }
+
+  private handleContextLost = (e: Event): void => {
+    // preventDefault opts in to a later webglcontextrestored event.
+    e.preventDefault();
+    this.contextLost = true;
+    this.renderError =
+      "WebGL2 上下文丢失（GPU 重置/驱动崩溃），等待恢复中…若画面长时间不恢复请重启 Studio。";
+    console.error(this.renderError);
+    this.notifyState();
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    // Every GL object from the lost context is invalid; drop scene handles
+    // without deleting and rebuild programs/buffers from scratch. Scenes
+    // recompile lazily on the next renderPane.
+    for (const sc of this.allScenes) sc.disposed = true;
+    this.allScenes = [];
+    this.scenes = new WeakMap();
+    this.triProg = this.segProg = this.padProg = null;
+    this.segQuadBuf = this.padQuadBuf = null;
+    try {
+      if (!this.gl) throw new Error("恢复时无 WebGL2 上下文");
+      this.initGlPrograms(this.gl);
+      this.isWebGL = true;
+      this.renderError = null;
+      console.warn("WebGL2 上下文已恢复，场景将重新编译");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.isWebGL = false;
+      this.renderError = `WebGL2 上下文恢复失败（${msg}），板图无法显示——请重启 Studio。`;
+      console.error(this.renderError);
+    }
+    this.notifyState();
+  };
+
+  private initGlPrograms(gl: WebGL2RenderingContext): void {
+    this.triProg = createProgram(gl, TRI_VS, TRI_FS);
+    this.segProg = createProgram(gl, SEG_VS, SEG_FS);
+    this.padProg = createProgram(gl, PAD_VS, PAD_FS);
+
+    this.triUniforms = {
+      u_vb: gl.getUniformLocation(this.triProg, "u_vb"),
+      u_mirror: gl.getUniformLocation(this.triProg, "u_mirror"),
+      u_mirrorCx: gl.getUniformLocation(this.triProg, "u_mirrorCx"),
+      u_color: gl.getUniformLocation(this.triProg, "u_color"),
+    };
+    this.segUniforms = {
+      u_vb: gl.getUniformLocation(this.segProg, "u_vb"),
+      u_mirror: gl.getUniformLocation(this.segProg, "u_mirror"),
+      u_mirrorCx: gl.getUniformLocation(this.segProg, "u_mirrorCx"),
+      u_minPxWidth: gl.getUniformLocation(this.segProg, "u_minPxWidth"),
+      u_unitsPerPx: gl.getUniformLocation(this.segProg, "u_unitsPerPx"),
+      u_focusNet: gl.getUniformLocation(this.segProg, "u_focusNet"),
+      u_focusColor0: gl.getUniformLocation(this.segProg, "u_focusColor0"),
+      u_focusColor1: gl.getUniformLocation(this.segProg, "u_focusColor1"),
+    };
+    this.padUniforms = {
+      u_vb: gl.getUniformLocation(this.padProg, "u_vb"),
+      u_mirror: gl.getUniformLocation(this.padProg, "u_mirror"),
+      u_mirrorCx: gl.getUniformLocation(this.padProg, "u_mirrorCx"),
+      u_unitsPerPx: gl.getUniformLocation(this.padProg, "u_unitsPerPx"),
+      u_focusNet: gl.getUniformLocation(this.padProg, "u_focusNet"),
+      u_focusColor0: gl.getUniformLocation(this.padProg, "u_focusColor0"),
+      u_focusColor1: gl.getUniformLocation(this.padProg, "u_focusColor1"),
+    };
+
+    this.segQuadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.segQuadBuf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([0, -1, 1, -1, 0, 1, 0, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    this.padQuadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.padQuadBuf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
   private buildTriBatch(verts: Float32Array, colorHex: string, alpha: number, layerId?: number): TriBatch | null {
@@ -449,7 +557,7 @@ export class WebGLPcbRenderer {
     opts: { layerId?: number; isOutline?: boolean; isSpoke?: boolean; isTrack?: boolean; isSilkSide?: number; fixedPxMin?: number }
   ): SegBatch | null {
     const gl = this.gl;
-    if (!gl || data.length < 10 || !this.segQuadBuf) return null;
+    if (!gl || data.length < 11 || !this.segQuadBuf) return null;
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
     if (!vao || !vbo) return null;
@@ -460,7 +568,7 @@ export class WebGLPcbRenderer {
 
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
-    const stride = 10 * 4;
+    const stride = 11 * 4;
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 0);
     gl.vertexAttribDivisor(1, 1);
@@ -470,11 +578,14 @@ export class WebGLPcbRenderer {
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 24);
     gl.vertexAttribDivisor(3, 1);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 40);
+    gl.vertexAttribDivisor(4, 1);
     gl.bindVertexArray(null);
     return {
       vao,
       vbo,
-      instanceCount: data.length / 10,
+      instanceCount: data.length / 11,
       fixedPxMin: opts.fixedPxMin ?? 0,
       ...opts,
     };
@@ -482,7 +593,7 @@ export class WebGLPcbRenderer {
 
   private buildPadBatch(data: number[], layerIds: number[], isVia = false): PadBatch | null {
     const gl = this.gl;
-    if (!gl || data.length < 12 || !this.padQuadBuf) return null;
+    if (!gl || data.length < 13 || !this.padQuadBuf) return null;
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
     if (!vao || !vbo) return null;
@@ -493,7 +604,7 @@ export class WebGLPcbRenderer {
 
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
-    const stride = 12 * 4;
+    const stride = 13 * 4;
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 0);
     gl.vertexAttribDivisor(1, 1);
@@ -503,14 +614,20 @@ export class WebGLPcbRenderer {
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 32);
     gl.vertexAttribDivisor(3, 1);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 48);
+    gl.vertexAttribDivisor(4, 1);
     gl.bindVertexArray(null);
-    return { vao, vbo, instanceCount: data.length / 12, layerIds, isVia };
+    return { vao, vbo, instanceCount: data.length / 13, layerIds, isVia };
   }
 
   private deleteScene(sc: CompiledScene): void {
-    const gl = this.gl;
-    if (!gl || sc.disposed) return;
+    const idx = this.allScenes.indexOf(sc);
+    if (idx >= 0) this.allScenes.splice(idx, 1);
+    if (sc.disposed) return;
     sc.disposed = true;
+    const gl = this.gl;
+    if (!gl) return;
     for (const b of [...sc.outlineTris, ...sc.cutoutTris, ...sc.keepoutTris, ...sc.pourTris]) {
       gl.deleteBuffer(b.vbo);
       gl.deleteVertexArray(b.vao);
@@ -525,10 +642,9 @@ export class WebGLPcbRenderer {
     }
   }
 
-  private getOrCompileScene(geom: StudioGeometry, focusedNets: string[]): CompiledScene {
-    const focusedKey = focusedNets.join("|");
+  private getOrCompileScene(geom: StudioGeometry): CompiledScene {
     const existing = this.scenes.get(geom);
-    if (existing && !existing.disposed && existing.focusedKey === focusedKey) {
+    if (existing && !existing.disposed) {
       return existing;
     }
     if (existing) {
@@ -539,8 +655,18 @@ export class WebGLPcbRenderer {
     const colorByLayer = copperColorMap(copperLayers);
     const layerColor = (lid: number) =>
       colorByLayer.get(lid) || copperLayerColor(undefined, lid, copperLayers.length);
-    const netColorHex = (net: string, fallback: string) =>
-      net === focusedNets[0] ? "#ffda58" : net === focusedNets[1] ? "#55e5ff" : fallback;
+    // Focus highlight is resolved in-shader from a_netIdx + u_focusNet, so
+    // instance colors stay focus-independent and selecting a finding does
+    // not recompile the scene (stage-4 audit P1).
+    const netIndex = new Map<string, number>();
+    const netIdxOf = (net: string): number => {
+      let i = netIndex.get(net);
+      if (i === undefined) {
+        i = netIndex.size + 1;
+        netIndex.set(net, i);
+      }
+      return i;
+    };
 
     const tris = getCachedTriangles(geom);
 
@@ -656,10 +782,11 @@ export class WebGLPcbRenderer {
       const diffFlag = geom.diff_nets[t.net];
       if (diffFlag) {
         const hc = hexToRgba(diffFlag === "WARN" ? "#fb923c" : "#22d3ee", diffFlag === "WARN" ? 0.5 : 0.3);
-        arr.push(t.x1, t.y1, t.x2, t.y2, Math.max(8, t.w + 5), 0, hc[0], hc[1], hc[2], hc[3]);
+        arr.push(t.x1, t.y1, t.x2, t.y2, Math.max(8, t.w + 5), 0, hc[0], hc[1], hc[2], hc[3], 0);
       }
-      const col = hexToRgba(t.is_new ? "#4ade80" : netColorHex(t.net, layerColor(t.layer_id)), 0.9);
-      arr.push(t.x1, t.y1, t.x2, t.y2, t.is_new ? Math.max(4, t.w + 2) : t.w, 0, col[0], col[1], col[2], col[3]);
+      const col = hexToRgba(t.is_new ? "#4ade80" : layerColor(t.layer_id), 0.9);
+      // is_new green wins over focus highlight, as before: netIdx 0.
+      arr.push(t.x1, t.y1, t.x2, t.y2, t.is_new ? Math.max(4, t.w + 2) : t.w, 0, col[0], col[1], col[2], col[3], t.is_new ? 0 : netIdxOf(t.net));
     }
     for (const a of geom.arcs) {
       let arr = trByLayer.get(a.layer_id);
@@ -667,11 +794,11 @@ export class WebGLPcbRenderer {
         arr = [];
         trByLayer.set(a.layer_id, arr);
       }
-      const col = hexToRgba(netColorHex(a.net, layerColor(a.layer_id)), 0.9);
+      const col = hexToRgba(layerColor(a.layer_id), 0.9);
       if (a.points && a.points.length >= 2) {
-        appendPolyEdges(arr, a.points, a.w, col, false, 0);
+        appendPolyEdges(arr, a.points, a.w, col, false, 0, netIdxOf(a.net));
       } else {
-        arr.push(a.x1, a.y1, a.x2, a.y2, a.w, 0, col[0], col[1], col[2], col[3]);
+        arr.push(a.x1, a.y1, a.x2, a.y2, a.w, 0, col[0], col[1], col[2], col[3], netIdxOf(a.net));
       }
     }
     const trackBatches: SegBatch[] = [];
@@ -710,13 +837,13 @@ export class WebGLPcbRenderer {
         b = { layerIds: lids, data: [] };
         padBuckets.set(key, b);
       }
-      const hex = netColorHex(p.net, p.tht ? "#eab308" : layerColor(p.layer_id));
+      const hex = p.tht ? "#eab308" : layerColor(p.layer_id);
       const col = hexToRgba(hex, 0.92);
       const shape = (p.shape || "rect").toLowerCase();
       const shapeCode = shape === "circle" || shape === "oval" ? 2 : shape === "roundrect" ? 1 : 0;
       const holeW = p.hole_w && p.hole_w > 0 ? p.hole_w : p.tht ? Math.min(p.w, p.h) * 0.56 : 0;
       const holeH = p.hole_h && p.hole_h > 0 ? p.hole_h : holeW;
-      b.data.push(p.x, p.y, p.w, p.h, p.angle, holeW, holeH, shapeCode, col[0], col[1], col[2], col[3]);
+      b.data.push(p.x, p.y, p.w, p.h, p.angle, holeW, holeH, shapeCode, col[0], col[1], col[2], col[3], netIdxOf(p.net));
     }
     const padBatches: PadBatch[] = [];
     for (const b of padBuckets.values()) {
@@ -735,7 +862,7 @@ export class WebGLPcbRenderer {
         viaBuckets.set(key, b);
       }
       const col = hexToRgba(v.is_new ? "#4ade80" : "#34d399", v.is_new ? 1.0 : 0.85);
-      b.data.push(v.x, v.y, v.d, v.d, 0, v.hole_d, v.hole_d, 2, col[0], col[1], col[2], col[3]);
+      b.data.push(v.x, v.y, v.d, v.d, 0, v.hole_d, v.hole_d, 2, col[0], col[1], col[2], col[3], 0);
     }
     const viaBatches: PadBatch[] = [];
     for (const b of viaBuckets.values()) {
@@ -759,15 +886,18 @@ export class WebGLPcbRenderer {
       fpOutlines,
       padBatches,
       viaBatches,
-      focusedKey,
+      netIndex,
       disposed: false,
     };
     this.scenes.set(geom, scene);
     this.allScenes.push(scene);
-    // Cap GPU scene cache gently to avoid unbounded VRAM growth across dozens of boards
+    // Cap GPU scene cache gently to avoid unbounded VRAM growth across dozens
+    // of boards. deleteScene removes the victim from allScenes, so disposed
+    // scenes never occupy slots or evict live compare/current scenes.
     while (this.allScenes.length > 6) {
-      const old = this.allScenes.shift()!;
-      if (old !== scene) this.deleteScene(old);
+      const old = this.allScenes[0];
+      if (old === scene) break;
+      this.deleteScene(old);
     }
     return scene;
   }
@@ -779,6 +909,7 @@ export class WebGLPcbRenderer {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
     }
+    if (this.contextLost) return;
     if (this.gl) {
       const gl = this.gl;
       gl.disable(gl.SCISSOR_TEST);
@@ -797,13 +928,21 @@ export class WebGLPcbRenderer {
     const vb = meetViewBox(params.vb, params.paneW, params.paneH);
     const unitsPerPx = vb.w / Math.max(1, params.paneW);
 
+    if (this.contextLost) return; // badge explains; restored event re-renders
     if (!this.gl || !this.triProg || !this.segProg || !this.padProg) {
+      // Canvas2D fallback only when a 2d context exists; shader-failure on a
+      // WebGL2-bound canvas has ctx2d=null and renderError set (no white-screen
+      // silence: PcbViewport shows the error badge).
       this.renderPaneCanvas2D(geom, params, vb, focusedNets, dpr);
       return;
     }
 
     const gl = this.gl;
-    const sc = this.getOrCompileScene(geom, focusedNets);
+    const sc = this.getOrCompileScene(geom);
+    const focusIdx: [number, number] = [
+      focusedNets[0] !== undefined ? sc.netIndex.get(focusedNets[0]) ?? -1 : -1,
+      focusedNets[1] !== undefined ? sc.netIndex.get(focusedNets[1]) ?? -1 : -1,
+    ];
     const canvasH = this.canvas.height;
     const vpX = Math.round(params.paneX * dpr);
     const vpY = Math.round(canvasH - (params.paneY + params.paneH) * dpr);
@@ -854,6 +993,9 @@ export class WebGLPcbRenderer {
       gl.uniform1f(this.segUniforms.u_mirror, mirrorF);
       gl.uniform1f(this.segUniforms.u_mirrorCx, params.mirrorCx);
       gl.uniform1f(this.segUniforms.u_unitsPerPx, unitsPerPx);
+      gl.uniform2f(this.segUniforms.u_focusNet, focusIdx[0], focusIdx[1]);
+      gl.uniform4f(this.segUniforms.u_focusColor0, FOCUS_COLOR0[0], FOCUS_COLOR0[1], FOCUS_COLOR0[2], FOCUS_COLOR0[3]);
+      gl.uniform4f(this.segUniforms.u_focusColor1, FOCUS_COLOR1[0], FOCUS_COLOR1[1], FOCUS_COLOR1[2], FOCUS_COLOR1[3]);
       for (const b of batches) {
         if (b.isTrack && (!params.layers.tracksAndPours || (b.layerId !== undefined && !copperVisible(b.layerId)))) continue;
         if (b.isSpoke && (!params.layers.tracksAndPours || (b.layerId !== undefined && !copperVisible(b.layerId)))) continue;
@@ -872,6 +1014,9 @@ export class WebGLPcbRenderer {
       gl.uniform1f(this.padUniforms.u_mirror, mirrorF);
       gl.uniform1f(this.padUniforms.u_mirrorCx, params.mirrorCx);
       gl.uniform1f(this.padUniforms.u_unitsPerPx, unitsPerPx);
+      gl.uniform2f(this.padUniforms.u_focusNet, focusIdx[0], focusIdx[1]);
+      gl.uniform4f(this.padUniforms.u_focusColor0, FOCUS_COLOR0[0], FOCUS_COLOR0[1], FOCUS_COLOR0[2], FOCUS_COLOR0[3]);
+      gl.uniform4f(this.padUniforms.u_focusColor1, FOCUS_COLOR1[0], FOCUS_COLOR1[1], FOCUS_COLOR1[2], FOCUS_COLOR1[3]);
       for (const b of batches) {
         if (!anyCopperVisible(b.layerIds)) continue;
         gl.bindVertexArray(b.vao);
@@ -978,8 +1123,13 @@ export class WebGLPcbRenderer {
       ctx.lineCap = "round";
       for (const t of geom.tracks) {
         if (!copperVisible(t.layer_id)) continue;
-        ctx.strokeStyle =
-          t.net === focusedNets[0] ? "#ffda58" : t.net === focusedNets[1] ? "#55e5ff" : layerColor(t.layer_id);
+        ctx.strokeStyle = t.is_new
+          ? "#4ade80"
+          : t.net === focusedNets[0]
+            ? "#ffda58"
+            : t.net === focusedNets[1]
+              ? "#55e5ff"
+              : layerColor(t.layer_id);
         ctx.lineWidth = Math.max(t.w, vb.w / 1000);
         ctx.beginPath();
         ctx.moveTo(t.x1, -t.y1);
@@ -995,7 +1145,14 @@ export class WebGLPcbRenderer {
         ctx.save();
         ctx.translate(p.x, -p.y);
         if (p.angle) ctx.rotate((-p.angle * Math.PI) / 180);
-        ctx.fillStyle = p.tht ? "#eab308" : layerColor(p.layer_id);
+        ctx.fillStyle =
+          p.net === focusedNets[0]
+            ? "#ffda58"
+            : p.net === focusedNets[1]
+              ? "#55e5ff"
+              : p.tht
+                ? "#eab308"
+                : layerColor(p.layer_id);
         ctx.fillRect(-p.w * 0.5, -p.h * 0.5, p.w, p.h);
         ctx.restore();
       }
@@ -1016,9 +1173,11 @@ export class WebGLPcbRenderer {
   }
 
   dispose(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     const gl = this.gl;
     if (!gl) return;
-    for (const sc of this.allScenes) this.deleteScene(sc);
+    for (const sc of [...this.allScenes]) this.deleteScene(sc);
     this.allScenes = [];
     if (this.segQuadBuf) gl.deleteBuffer(this.segQuadBuf);
     if (this.padQuadBuf) gl.deleteBuffer(this.padQuadBuf);
