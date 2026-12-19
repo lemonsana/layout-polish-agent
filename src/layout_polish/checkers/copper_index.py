@@ -7,6 +7,7 @@ to evaluate poured copper coverage, keepout voids, and split-plane crossings.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -111,6 +112,31 @@ def find_reference_layer(
     return others[0][1]
 
 
+def _region_signature(
+    net_name: str,
+    outer: list[tuple[float, float]],
+    holes: list[list[tuple[float, float]]],
+) -> tuple[str, bytes]:
+    """Strong identity for one filled region: net + hash of *every* vertex.
+
+    The previous signature (net, vertex count, first/mid point, bbox, hole
+    count) collided for distinct regions sharing those summary fields, so a
+    real region could be silently dropped as a "duplicate" and its copper
+    reported as void (arch audit 2026-12-19, stage2 F1). Hashing all outer
+    and hole vertices (rounded to 0.1 mil, as before, so re-decoded copies
+    of the same fill still dedupe) makes the signature prove geometric
+    identity up to that rounding. Cost is one O(V) hash, negligible next
+    to building the edge grid over the same vertices.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    for ring in (outer, *holes):
+        h.update(b"R")
+        for x, y in ring:
+            # +0.0 normalises -0.0 so jitter across zero still dedupes.
+            h.update(f"{round(x, 1) + 0.0},{round(y, 1) + 0.0};".encode("ascii"))
+    return (net_name, h.digest())
+
+
 def deduplicate_layer_regions(
     pcb: PcbModel,
     layer_id: int,
@@ -135,20 +161,7 @@ def deduplicate_layer_regions(
             if len(outer) < 3:
                 continue
             bb = polygon_bbox(outer)
-            mid = outer[len(outer) >> 1]
-            sig = (
-                pour.net_name,
-                len(outer),
-                round(outer[0][0], 1),
-                round(outer[0][1], 1),
-                round(mid[0], 1),
-                round(mid[1], 1),
-                round(bb[0], 1),
-                round(bb[1], 1),
-                round(bb[2], 1),
-                round(bb[3], 1),
-                len(holes),
-            )
+            sig = _region_signature(pour.net_name, outer, holes)
             if sig in seen_sigs:
                 continue
             seen_sigs.add(sig)
