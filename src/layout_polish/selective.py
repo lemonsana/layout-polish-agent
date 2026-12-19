@@ -76,7 +76,7 @@ class Finding:
     severity: str  # ERROR | WARN
     fixable: bool
     unfixable_reason: str = ""
-    fix_command: str | None = None  # silkscreen | chamfer | gnd-vias | None
+    fix_command: str | None = None  # silkscreen | chamfer | gnd-vias | stitching-vias | None
     before_state: dict[str, Any] = field(default_factory=dict)
     pcb_title: str = ""
     # Schema v2 datasheet provenance (DS_* findings only; "" otherwise).
@@ -1252,6 +1252,9 @@ def _target_exists(finding: Finding, fresh_pcb: PcbModel) -> bool:
         return any(c.designator == finding.before_state.get("ic") for c in fresh_pcb.components.values())
     if finding.module == "M4":
         return all(n in fresh_pcb.nets for n in finding.target_ids)
+    if finding.module == "M6":
+        via_id = str(finding.before_state.get("via_id") or "")
+        return bool(via_id) and any(v.via_id == via_id for v in fresh_pcb.vias)
     # M5
     if finding.rule in ("CROSS_GROUND_DOMAIN", "REF_PLANE_SLOT_CROSSING", "SW_NODE_SPLIT_CROSSING"):
         return finding.target_ids[0] in {t.line_id for t in fresh_pcb.tracks}
@@ -1396,6 +1399,7 @@ def allowlist_for_command(
 
     - ``chamfer`` -> set of M2 finding_ids.
     - ``silkscreen`` / ``gnd-vias`` -> set of designators (fix targets).
+    - ``stitching-vias`` -> set of layer-change via_ids (fix targets).
     """
     out: set[str] = set()
     for f in findings:
@@ -1409,6 +1413,10 @@ def allowlist_for_command(
             des = str(f.before_state.get("fix_designator") or "")
             if des:
                 out.add(des)
+        elif command == "stitching-vias":
+            via_id = str(f.before_state.get("via_id") or "")
+            if via_id:
+                out.add(via_id)
     return out
 
 

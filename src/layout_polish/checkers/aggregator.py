@@ -382,6 +382,18 @@ def project_m6_findings(
             fl, tl = d.get("from_layer"), d.get("to_layer")
             ev.update({"stitching_verdict": d.get("verdict"), "via_id": via_id,
                        "from_layer": fl, "to_layer": tl, "net_name": net, "source": "rules"})
+            # Stitching-via repair (2026-12-20): only evidence-sufficient
+            # STITCHING_MISSING events are fixable (provably missing
+            # bridge, continuous ground plane + same ground net pour on
+            # both sides). Degraded/unjudgeable planes and cross-ground
+            # bridges stay advice-only / manual-switch territory.
+            fix_evidence: dict[str, Any] = {"eligible": False, "reason": ""}
+            if rule == "STITCHING_MISSING" and pcb is not None:
+                from layout_polish.checkers.stitching import stitching_fix_evidence
+
+                fix_evidence = stitching_fix_evidence(d, pcb)
+            ev["stitching_fix"] = fix_evidence
+            stitch_fixable = bool(fix_evidence.get("eligible"))
             out.append(Finding(
                 finding_id=f"{pfx}M6:{rule}:{net}:{via_id}:{fl}->{tl}",
                 module="M6",
@@ -390,8 +402,11 @@ def project_m6_findings(
                 title=title,
                 detail=reason,
                 severity="WARN",
-                fixable=False,
-                unfixable_reason="换层缝合与参考面调整属多层规划，无自动写回器",
+                fixable=stitch_fixable,
+                fix_command="stitching-vias" if stitch_fixable else None,
+                unfixable_reason=(
+                    "" if stitch_fixable else
+                    f"换层缝合自动修复证据不足：{fix_evidence.get('reason') or '参考面调整属多层规划'}"),
                 before_state={"net": net, "via_id": via_id, "from_layer": fl, "to_layer": tl},
                 pcb_title=pcb_title,
                 alert_class=alert_cls,

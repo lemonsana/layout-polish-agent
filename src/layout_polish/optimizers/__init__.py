@@ -20,6 +20,11 @@ from layout_polish.optimizers.pin_labels import (
     SkippedPinLabel,
     generate_pin_labels,
 )
+from layout_polish.optimizers.stitching_vias import (
+    PlacedStitchingVia,
+    StitchingViaReport,
+    place_stitching_vias,
+)
 from layout_polish.optimizers.silkscreen import (
     SilkscreenAction,
     SilkscreenAuditReport,
@@ -37,10 +42,12 @@ __all__ = [
     "PinLabelReport",
     "PlacedGndVia",
     "PlacedPinLabel",
+    "PlacedStitchingVia",
     "SilkscreenAction",
     "SilkscreenAuditReport",
     "SilkscreenOptimizeReport",
     "SilkscreenSkipped",
+    "StitchingViaReport",
     "SkippedGndVia",
     "SkippedPinLabel",
     "audit_silkscreen",
@@ -48,6 +55,7 @@ __all__ = [
     "generate_pin_labels",
     "optimize_silkscreen",
     "place_gnd_vias",
+    "place_stitching_vias",
     "segment_to_pad_distance",
     "segment_to_segment_distance",
 ]

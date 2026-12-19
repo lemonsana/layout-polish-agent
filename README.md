@@ -54,6 +54,7 @@
 - 体检结果按条列出，每条有稳定 `finding_id`；你单选、多选或全选，只修选中的，没选中的绝不动。
 - 每条修复执行前重读真实工程状态做预检（基线变了就拒绝），执行后逐条验证：`APPLIED_VERIFIED` / `APPLIED_UNVERIFIED` / `FAILED` / `BLOCKED` / `SKIPPED`，一键修复只是你主动选的批量操作，不是默认行为。
 - 真机实测（隔离板）：146 条发现中 34 条可修，选中 3 条全部 `APPLIED_VERIFIED`，未选中项经全量快照对比确认未被改动；M3 去耦类无写回通道的仍被明确拒绝，不静默丢弃。
+- 修复双模式（后端，`repair_modes` 白名单写死）：手动四开关（AGND/DGND 连接/地网合并/未确认铺铜/参考层，显式授权写入审计日志）与自动三档（保守=丝印/倒角/落同网地平面地过孔/缝合孔；均衡加铺铜/参考层须 `--verify-drc` 前后对比；激进加布局移动须过布局判断门）。地过孔必须落同网地平面才计已修复，无平面可落降级标注「仅缩短距离未接平面」且不打孔；缝合孔仅在证据充分（确定缺桥接、双侧连续地平面、同名地网）时打。未授权动作被拒并指明缺的开关/档位。布局移动修复器与 Studio 模式 UI 为后续阶段，当前仅白名单与门禁接口。
 
 ### 新增：ECO Diff 视图（只看本次修复改了什么）
 
@@ -515,6 +516,6 @@ python -m unittest discover -s tests -v
 | :--- | ---: | :--- |
 | MCP 工具 | 21 | `mcp_server.TOOL_DEFINITIONS` |
 | 模型预设 | 10 | `agent.llm_client.PRESET_COUNT` |
-| Python 源码模块 | 138 | `src/layout_polish/**/*.py` |
-| 测试函数（静态） | 1263 | `tests/test_*.py` 中 `test_*` 函数 |
+| Python 源码模块 | 140 | `src/layout_polish/**/*.py` |
+| 测试函数（静态） | 1273 | `tests/test_*.py` 中 `test_*` 函数 |
 <!-- DOC-COUNTS:END -->

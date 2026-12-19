@@ -380,6 +380,46 @@ class _ViaObstacleIndex:
 
         return True
 
+    def is_via_safe(
+        self,
+        vx: float,
+        vy: float,
+        net: str,
+        via_radius: float,
+        min_clearance: float,
+        board_margin: float,
+    ) -> bool:
+        """Clearance check for a bare through via (no fanout trace).
+
+        Used by the stitching-via optimizer: board containment, keepouts
+        on every layer, and barrel clearance against all pads, vias and
+        other-net tracks on all copper layers.
+        """
+        via_need = via_radius + min_clearance
+        if not self._inside_board(vx, vy, via_radius + board_margin):
+            return False
+        for _klid, kpoly, kbox in self.keepouts:
+            if kbox[0] - via_need <= vx <= kbox[2] + via_need and kbox[1] - via_need <= vy <= kbox[3] + via_need:
+                if point_in_polygon(vx, vy, kpoly, margin=via_need):
+                    return False
+        qbox = (vx - via_need - 10.0, vy - via_need - 10.0,
+                vx + via_need + 10.0, vy + via_need + 10.0)
+        for other_pad in self.all_pads.query(qbox, margin=min_clearance):
+            if segment_to_pad_distance(vx, vy, vx, vy, other_pad) < via_need - 1e-6:
+                return False
+        for other_via in self.all_vias.query(qbox, margin=via_need + 20.0):
+            o_rad = other_via.diameter * 0.5
+            if math.hypot(vx - other_via.x, vy - other_via.y) < via_radius + o_rad + min_clearance - 1e-6:
+                return False
+        vbox = (vx - via_need - 12.0, vy - via_need - 12.0,
+                vx + via_need + 12.0, vy + via_need + 12.0)
+        for tr in self.all_tracks.query(vbox, margin=min_clearance):
+            if tr.net_name == net:
+                continue
+            if point_to_segment_distance(vx, vy, tr.x1, tr.y1, tr.x2, tr.y2) < via_radius + tr.width * 0.5 + min_clearance - 1e-6:
+                return False
+        return True
+
     def evaluate_pour_stitch(self, vx: float, vy: float, pad_layer: int, net: str) -> tuple[bool, bool]:
         """Return `(lands_on_other_layer_same_net_pour, pierces_other_net_pour)`."""
         hits_ref_same = False

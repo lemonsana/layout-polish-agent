@@ -2348,6 +2348,11 @@ class BridgeBackend:
                 "allow_unvalidated_write",
                 "keep_partial_success",
                 "verify_drc",
+                "repair_mode",
+                "auto_level",
+                "manual_switches",
+                "layout_gate_approved",
+                "include_m6",
                 "request_id",
             ):
                 if key in payload and payload[key] is not None and key not in raw_opts:

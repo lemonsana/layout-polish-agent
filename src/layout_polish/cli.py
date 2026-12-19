@@ -346,6 +346,11 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
             keep_partial_success=bool(getattr(args, "keep_partial_success", False)),
             verify_drc=bool(getattr(args, "verify_drc", False)),
+            repair_mode=getattr(args, "repair_mode", None),
+            auto_level=getattr(args, "auto_level", None),
+            manual_switches=getattr(args, "manual_switch", None),
+            layout_gate_approved=bool(getattr(args, "layout_gate_approved", False)),
+            include_m6=bool(getattr(args, "include_m6", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
             expected_fingerprint=getattr(args, "expected_fingerprint", None),
@@ -1315,6 +1320,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--allow-unvalidated-write", action="store_true", help="无 lceda-pro 时显式允许无校验写盘（默认拒绝；结果降级 APPLIED_UNVERIFIED_FORMAT）")
     p_sf.add_argument("--keep-partial-success", action="store_true", help="预先声明保留部分成功（默认整批回滚；该声明绑定进 execution token；不豁免 --verify-drc 门禁）")
     _add_verify_drc_arg(p_sf, selective=True)
+    p_sf.add_argument("--repair-mode", choices=("manual", "auto"), default=None,
+                      help="修复模式：manual=手动开关授权；auto=自动三档白名单（默认 auto/conservative）")
+    p_sf.add_argument("--auto-level", choices=("conservative", "balanced", "aggressive"), default=None,
+                      help="自动档位：conservative 保守（丝印/倒角/落平面地过孔/缝合孔）；"
+                           "balanced 均衡（加铺铜/参考层，须 --verify-drc 前后对比）；"
+                           "aggressive 激进（加布局移动，须过布局判断门）")
+    p_sf.add_argument("--manual-switch", action="append", default=None,
+                      choices=("agnd_dgnd_connection", "ground_net_merge",
+                               "unconfirmed_pour", "reference_layer_change"),
+                      help="手动开关（可重复）：AGND/DGND 连接/地网合并/未确认铺铜/参考层；写入审计日志")
+    p_sf.add_argument("--layout-gate-approved", action="store_true",
+                      help="布局判断门已确认（影响面评估后用户批准布局级修复）")
+    p_sf.add_argument("--include-m6", action="store_true",
+                      help="收集 M6 多层发现（证据充分的换层缝合可选择修复）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")

@@ -74,6 +74,13 @@ from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
+from layout_polish.optimizers.stitching_vias import place_stitching_vias
+from layout_polish.repair_modes import (
+    RepairAuthorization,
+    action_for_finding,
+    authorize_action,
+    parse_repair_authorization,
+)
 from layout_polish.audit_log import AuditLog, AuditLogError, file_sha256, project_stream_key, token_hash
 from layout_polish.egress import (
     authorize_egress,
@@ -163,7 +170,7 @@ _SELECTIVE_RESULT_REGISTRY: dict[str, dict[str, Any]] = {}
 _SELECTIVE_REGISTRY_LOCK = threading.Lock()
 
 
-_SELECTIVE_BATCH_ORDER = ("chamfer", "gnd-vias", "silkscreen")
+_SELECTIVE_BATCH_ORDER = ("chamfer", "gnd-vias", "stitching-vias", "silkscreen")
 
 
 _OPTIMIZER_OPTS: dict[str, frozenset[str]] = {
@@ -183,6 +190,11 @@ _OPTIMIZER_OPTS: dict[str, frozenset[str]] = {
         "max_gnd_via_mm", "max_offset_mm", "via_diameter_mil", "hole_diameter_mil",
         "fanout_width_mil", "min_clearance_mil", "board_margin_mil",
         "include_power_modules", "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
+    }),
+    "stitching-vias": frozenset({
+        "window_mm", "via_diameter_mil", "hole_diameter_mil",
+        "min_clearance_mil", "board_margin_mil",
+        "validate", "allow_preexisting_errors", "backup_dir", "allow_active_session",
     }),
 }
 
@@ -215,6 +227,14 @@ def _action_finding_ids(command: str, action: dict[str, Any], findings: list[Fin
                     if f.module == "M2" and set(f.target_ids) == wanted
                     and f.finding_id in selected]
         return []
+    if command == "stitching-vias":
+        event_via_id = str(action.get("event_via_id") or "")
+        if not event_via_id:
+            return []
+        return [f.finding_id for f in findings
+                if f.fix_command == "stitching-vias"
+                and str(f.before_state.get("via_id") or "") == event_via_id
+                and f.finding_id in selected]
     designator = str(action.get("designator") or "")
     if not designator:
         return []
@@ -250,7 +270,7 @@ def _expected_state_found(command: str, action: dict[str, Any], fresh_pcb: PcbMo
                     and abs(silk.y - float(to.get("y_mil", silk.y))) <= 0.01
                     and abs((round(silk.angle) % 360) - (round(float(to.get("angle_deg", silk.angle))) % 360)) <= 0.1)
         return False
-    if command == "gnd-vias":
+    if command in ("gnd-vias", "stitching-vias"):
         via_mil = action.get("via_mil") or []
         if len(via_mil) != 2:
             return False
@@ -491,6 +511,8 @@ def _run_selective_board(
     validation_note: str = "",
     baseline_override: Any = None,
     verify_drc: bool = False,
+    repair_auth: RepairAuthorization | None = None,
+    layout_gate_approved: bool = False,
 ) -> dict[str, Any]:
     """Selective fix for one PCB. See :func:`run_selective_fix`."""
     baseline = baseline_override if baseline_override is not None else collect_findings(pcb, schematic, **audit_opts)
@@ -506,6 +528,8 @@ def _run_selective_board(
         "dry_run": bool(dry_run),
         "live": bool(live),
         "verify_drc": bool(verify_drc),
+        "repair_authorization": (repair_auth or parse_repair_authorization()).to_dict(),
+        "layout_gate_approved": bool(layout_gate_approved),
     }
     registry_key = ""
     if request_id and not dry_run:
@@ -543,10 +567,19 @@ def _run_selective_board(
                         "not_verified": scope["not_verified"]}
 
     # Unfixable items the user explicitly selected are BLOCKED, never queued.
+    auth = repair_auth or parse_repair_authorization()
     if not select_all_fixable_flag:
         _sel, _unk, unfixable = validate_selection(baseline.findings, finding_ids, skip_ids)
         for fid in unfixable:
-            _record(fid, "BLOCKED", f"不可自动修复：{by_id[fid].unfixable_reason}")
+            detail = f"不可自动修复：{by_id[fid].unfixable_reason}"
+            action_id = action_for_finding(by_id[fid])
+            if action_id:
+                decision = authorize_action(
+                    action_id, auth, verify_drc=verify_drc,
+                    layout_gate_approved=layout_gate_approved)
+                if not decision.allowed:
+                    detail += f"；且未授权：{decision.reason}"
+            _record(fid, "BLOCKED", detail)
     for fid in sorted(selection.skipped):
         _record(fid, "SKIPPED", "用户主动跳过")
 
@@ -574,6 +607,8 @@ def _run_selective_board(
         "format_validation": format_validation,
         "notices": [validation_note] if validation_note else [],
         "authorization_violation": False,
+        "repair_authorization": auth.to_dict(),
+        "authorization_decisions": [],
         "regressions": [],
         "shared_resolutions": [],
         "batches": [],
@@ -601,6 +636,27 @@ def _run_selective_board(
         return board
 
     executable = sorted(precheck.ok_ids)
+    # Repair-mode authorization gate (2026-12-20): every selected fix
+    # must be inside the manual switches / auto-level whitelist.
+    # Unauthorized items are BLOCKED naming the missing switch/level;
+    # they never reach an optimizer.
+    authorized_executable: list[str] = []
+    for fid in executable:
+        action_id = action_for_finding(by_id[fid])
+        if action_id is None:
+            authorized_executable.append(fid)
+            continue
+        decision = authorize_action(
+            action_id, auth, verify_drc=verify_drc,
+            layout_gate_approved=layout_gate_approved)
+        board["authorization_decisions"].append(
+            {"finding_id": fid, **decision.to_dict()})
+        if decision.allowed:
+            authorized_executable.append(fid)
+        else:
+            _record(fid, "BLOCKED", f"未授权修复动作：{decision.reason}",
+                    batch=by_id[fid].fix_command)
+    executable = authorized_executable
     batches_done = 0
     cancelled = False
     # finding_ids whose batch actually started (results for a started batch
@@ -639,6 +695,12 @@ def _run_selective_board(
                     batch_pcb, schematic=schematic, dry_run=dry_run or live, lceda_bin=lceda_bin,
                     only_designators=allow, **_filter_opts(optimizer_opts, _OPTIMIZER_OPTS["gnd-vias"]),
                 ).to_dict()
+            elif command == "stitching-vias":
+                report = place_stitching_vias(
+                    batch_pcb, dry_run=dry_run or live, lceda_bin=lceda_bin,
+                    only_event_via_ids=allow,
+                    **_filter_opts(optimizer_opts, _OPTIMIZER_OPTS["stitching-vias"]),
+                ).to_dict()
             else:  # silkscreen
                 report = optimize_silkscreen(
                     batch_pcb, dry_run=dry_run or live, lceda_bin=lceda_bin,
@@ -653,7 +715,7 @@ def _run_selective_board(
             batches_done += 1
             continue
         batch_info["report_summary"] = report.get("summary") or {}
-        if command in ("chamfer", "gnd-vias") and report.get("pour_rebuild_status") not in (
+        if command in ("chamfer", "gnd-vias", "stitching-vias") and report.get("pour_rebuild_status") not in (
                 None, "NOT_REQUIRED"):
             batch_info["pour_rebuild_status"] = report["pour_rebuild_status"]
             pour_unverified_ids.update(batch_ids)
@@ -721,6 +783,14 @@ def _run_selective_board(
                                     and f.finding_id in batch_ids):
                                 skipped_reasons[f.finding_id] = (
                                     f"{skip.get('reason_code')}: {skip.get('detail')}")
+                elif command == "stitching-vias":
+                    event_via_id = str(skip.get("event_via_id") or "")
+                    for f in baseline.findings:
+                        if (f.fix_command == "stitching-vias"
+                                and str(f.before_state.get("via_id") or "") == event_via_id
+                                and f.finding_id in batch_ids):
+                            skipped_reasons[f.finding_id] = (
+                                f"{skip.get('reason_code')}: {skip.get('detail')}")
                 else:
                     des = str(skip.get("designator") or "")
                     for f in findings_for_designator(baseline.findings, des, command):
@@ -845,6 +915,11 @@ def _run_selective_board(
                 set(gone.target_ids) & set(other.target_ids)
             ):
                 explained = True
+            elif gone.fix_command == "stitching-vias" and other.fix_command == "stitching-vias" and (
+                str(gone.before_state.get("via_id") or "")
+                == str(other.before_state.get("via_id") or "")
+            ):
+                explained = True
         if explained:
             board["shared_resolutions"].append({
                 "finding_id": fid,
@@ -925,6 +1000,11 @@ def run_selective_fix(
     expected_fingerprint: str | None = None,
     verify_drc: bool = False,
     drc_cli: Any = None,
+    repair_mode: Any = None,
+    auto_level: Any = None,
+    manual_switches: Any = None,
+    layout_gate_approved: bool = False,
+    include_m6: bool = False,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -959,12 +1039,39 @@ def run_selective_fix(
     模式不落盘，显式要求 DRC 时拒绝（``DRC_LIVE_UNSUPPORTED``），不静默
     降级。门禁通过只证明未新增原生 DRC 违例，不证明连通性/电气功能。
     ``drc_cli`` 为测试注入点（mock/fake），生产走 ``lceda_bin``。
+
+    Repair modes (2026-12-20, ``repair_modes``): ``repair_mode``
+    manual/auto + ``manual_switches`` (AGND/DGND 连接 / 地网合并 /
+    未确认铺铜 / 参考层） or ``auto_level``
+    conservative/balanced/aggressive whitelist. Default
+    auto/conservative = previously verified fixers only. The
+    authorization object is bound into the execution token and written
+    to the audit log; unauthorized actions are BLOCKED naming the
+    missing switch/level. ``include_m6=True`` collects M6 findings so
+    evidence-sufficient stitching events can be selected/repaired.
     """
     if finding_ids is None and not select_all_fixable:
         raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
     if request_id is None:
         request_id = uuid.uuid4().hex
     verify_drc = bool(verify_drc or opts.pop("verify_drc", False))
+    # Repair authorization: explicit kwargs win, Studio/MCP pass via opts.
+    if repair_mode is None:
+        repair_mode = opts.pop("repair_mode", None)
+    else:
+        opts.pop("repair_mode", None)
+    if auto_level is None:
+        auto_level = opts.pop("auto_level", None)
+    else:
+        opts.pop("auto_level", None)
+    if manual_switches is None:
+        manual_switches = opts.pop("manual_switches", None)
+    else:
+        opts.pop("manual_switches", None)
+    layout_gate_approved = bool(
+        layout_gate_approved or opts.pop("layout_gate_approved", False))
+    include_m6 = bool(include_m6 or opts.pop("include_m6", False))
+    repair_auth = parse_repair_authorization(repair_mode, auto_level, manual_switches)
     if drc_cli is None:
         drc_cli = opts.pop("drc_cli", None)
     else:
@@ -986,6 +1093,15 @@ def run_selective_fix(
                                                 "electrical_function": "not_verified"}},
         }
     _audit = _pop_audit_opts(opts)
+    _prior_auth = _audit.get("authorization") if isinstance(
+        _audit.get("authorization"), dict) else {}
+    _audit["authorization"] = {
+        **_prior_auth,
+        "mode": _prior_auth.get("mode") or "explicit_entrypoint",
+        "entrypoint": _audit.get("entrypoint", "service"),
+        "repair_authorization": repair_auth.to_dict(),
+        "layout_gate_approved": bool(layout_gate_approved),
+    }
     keep_partial_success = bool(opts.pop("keep_partial_success", False))
     # P0-3 fail-closed: a disk write without the official format gate is
     # only allowed on explicit opt-in (allow_unvalidated_write), and its
@@ -1052,6 +1168,7 @@ def run_selective_fix(
         "endpoint": _sel_endpoint,
         "timeout": timeout,
         "constraint_sheets": constraint_sheets,
+        "include_m6": bool(include_m6),
     }
     # Optional pre-collected baseline (the UI flow: list findings -> user
     # picks -> execute against THAT baseline). A list must align with the
@@ -1080,6 +1197,9 @@ def run_selective_fix(
             "allow_unvalidated_write": bool(allow_unvalidated_write),
             "keep_partial_success": keep_partial_success,
             "verify_drc": bool(verify_drc),
+            "repair_authorization": repair_auth.to_dict(),
+            "layout_gate_approved": bool(layout_gate_approved),
+            "include_m6": bool(include_m6),
         },
         dry_run=dry_run or live, execution_token=execution_token,
         require_execution_token=require_execution_token and not live,
@@ -1097,6 +1217,9 @@ def run_selective_fix(
         "select_all_fixable": bool(select_all_fixable),
         "keep_partial_success": bool(keep_partial_success),
         "verify_drc": bool(verify_drc),
+        "repair_authorization": repair_auth.to_dict(),
+        "layout_gate_approved": bool(layout_gate_approved),
+        "include_m6": bool(include_m6),
         "pcb_index": pcb_index,
         "pcb_title": pcb_title,
     }
@@ -1190,6 +1313,8 @@ def run_selective_fix(
                 validation_note=validation_note,
                 baseline_override=baselines[idx],
                 verify_drc=verify_drc,
+                repair_auth=repair_auth,
+                layout_gate_approved=layout_gate_approved,
             )
             for idx, pcb in enumerate(pcbs)
         ]
@@ -1208,6 +1333,7 @@ def run_selective_fix(
         "request_id": request_id,
         "board_count": len(boards),
         "boards": boards,
+        "repair_authorization": repair_auth.to_dict(),
         "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
     result["ok"] = all(bool(b.get("ok", True)) for b in boards)

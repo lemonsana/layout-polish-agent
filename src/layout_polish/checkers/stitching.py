@@ -470,3 +470,63 @@ def assess_layer_change_stitching(
         notes=notes,
         reason_counts=dict(sorted(reason_counts.items())),
     )
+
+
+def stitching_fix_evidence(assessment: Any, pcb: PcbModel) -> dict[str, Any]:
+    """Whether a stitching assessment may be auto-repaired by adding a via.
+
+    Evidence is sufficient only when ALL hold (2026-12-20 repair modes):
+
+    - verdict ``B`` with basis ``missing_no_candidate`` /
+      ``missing_non_bridging`` (a bridge is provably absent, not unknown);
+    - the reference sets are disjoint and each side has at least one
+      ``GROUND_PLANE`` reference layer (continuous plane, established
+      role -- degraded/unjudgeable planes stay advice-only);
+    - one and the same ground net has filled pour regions on a
+      ground-plane reference layer of BOTH sides. Different ground nets
+      per side (e.g. AGND vs DGND) would make the via a ground-net
+      merge, which is manual-switch territory, never auto.
+
+    Position safety (clearance, landing on both pours, no other-net
+    pour piercing) is the optimizer's job; this predicate only gates
+    whether attempting it is authorized by evidence.
+    """
+    d = assessment if isinstance(assessment, dict) else assessment.to_dict()
+    ev = dict(d.get("evidence") or {})
+    out: dict[str, Any] = {"eligible": False, "ground_net": "", "reason": ""}
+    if d.get("verdict") != "B" or ev.get("verdict_basis") not in (
+            "missing_no_candidate", "missing_non_bridging"):
+        out["reason"] = "缝合证据不足（非确定缺桥接），仅建议"
+        return out
+    before = [int(x) for x in ev.get("reference_before") or []]
+    after = [int(x) for x in ev.get("reference_after") or []]
+    if not before or not after or set(before) & set(after):
+        out["reason"] = "参考集不互斥或未知，无需/无法缝合修复"
+        return out
+    roles_before = ev.get("reference_before_roles") or {}
+    roles_after = ev.get("reference_after_roles") or {}
+    plane_before = [lid for lid in before if roles_before.get(str(lid)) == "GROUND_PLANE"]
+    plane_after = [lid for lid in after if roles_after.get(str(lid)) == "GROUND_PLANE"]
+    if not plane_before or not plane_after:
+        out["reason"] = "双侧参考面非连续地平面（退化/未确认），仅建议"
+        return out
+
+    def _pour_nets(layers: list[int]) -> set[str]:
+        return {
+            p.net_name for p in pcb.pours
+            if int(p.layer_id) in layers and p.net_name
+            and _is_ground_net(p.net_name) and p.filled_regions
+        }
+
+    common = _pour_nets(plane_before) & _pour_nets(plane_after)
+    if not common:
+        out["reason"] = (
+            "双侧地平面无同名地网铺铜：补孔将合并不同地网"
+            "（如 AGND/DGND），须手动模式打开地网合并/AGND-DGND 开关，仅建议")
+        return out
+    out["eligible"] = True
+    out["ground_net"] = "GND" if "GND" in common else sorted(common)[0]
+    out["plane_layers_before"] = plane_before
+    out["plane_layers_after"] = plane_after
+    out["reason"] = "证据充分：确定缺桥接、双侧连续地平面、同名地网可落"
+    return out
