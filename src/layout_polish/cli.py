@@ -350,6 +350,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             auto_level=getattr(args, "auto_level", None),
             manual_switches=getattr(args, "manual_switch", None),
             layout_gate_approved=bool(getattr(args, "layout_gate_approved", False)),
+            layout_gate_approved_hashes=getattr(args, "layout_gate_approved_hash", None),
             include_m6=bool(getattr(args, "include_m6", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
@@ -1331,7 +1332,10 @@ def build_parser() -> argparse.ArgumentParser:
                                "unconfirmed_pour", "reference_layer_change"),
                       help="手动开关（可重复）：AGND/DGND 连接/地网合并/未确认铺铜/参考层；写入审计日志")
     p_sf.add_argument("--layout-gate-approved", action="store_true",
-                      help="布局判断门已确认（影响面评估后用户批准布局级修复）")
+                      help="旧式布局门布尔标志（单独使用不放行布局级动作，须改用评估哈希确认）")
+    p_sf.add_argument("--layout-gate-approved-hash", action="append", default=None,
+                      help="布局判断门评估哈希确认（可重复；哈希见 findings/selective-fix 输出的 "
+                           "layout_gate_assessments，绑定影响面评估与板指纹，写入审计与执行令牌）")
     p_sf.add_argument("--include-m6", action="store_true",
                       help="收集 M6 多层发现（证据充分的换层缝合可选择修复）")
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")

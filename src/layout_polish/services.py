@@ -67,6 +67,7 @@ from layout_polish.service_contracts import AuditExitVerdict
 from layout_polish.checkers.stitching import assess_layer_change_stitching
 from layout_polish.checkers.tapeout import audit_tapeout
 from layout_polish.finding_contract import alert_counts
+from layout_polish.layout_gate import assess_layout_gate, is_layout_gate_relevant
 from layout_polish.optimizers.chamfer import chamfer_pcb
 from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
@@ -1416,6 +1417,14 @@ def list_findings(
                     elapsed_ms=round((time.perf_counter() - t_corr) * 1000),
                 )
         board_dict = coll.to_dict()
+        # Stage 3: routing- vs layout-level gate assessments for
+        # decoupling/return findings, so the user can confirm an
+        # assessment hash before any layout-level repair is attempted.
+        board_dict["layout_gate_assessments"] = [
+            assess_layout_gate(f, pcb,
+                               board_fingerprint=coll.fingerprint).to_dict()
+            for f in coll.findings if is_layout_gate_relevant(f)
+        ]
         if corr_agg_dict is not None:
             board_dict["cross_module"] = corr_agg_dict
             for fd in board_dict["findings"]:

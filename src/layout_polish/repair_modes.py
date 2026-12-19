@@ -161,13 +161,13 @@ def parse_repair_authorization(
 
 @dataclass
 class LayoutGateAssessment:
-    """Layout-judgment gate interface (assessment filled by a later stage).
+    """Layout-judgment gate assessment (filled by ``layout_gate``).
 
     A layout-level repair may only proceed when an assessment exists --
-    which components move, which nets are affected, expected benefit --
-    and the user has explicitly approved it. ``approved`` alone without
-    an assessment is not enough once the fixer lands; for now the gate
-    checks the explicit approval flag carried by the request.
+    which components move, which nets are affected, expected benefit,
+    risks -- and the user has confirmed *that* assessment by its hash.
+    ``approved`` is set only when the assessment hash was explicitly
+    confirmed; a bare boolean flag never approves an assessment.
     """
 
     is_layout_level: bool
@@ -175,13 +175,35 @@ class LayoutGateAssessment:
     affected_nets: tuple[str, ...] = ()
     estimated_benefit: str = ""
     approved: bool = False
+    finding_id: str = ""
+    module: str = ""
+    rule: str = ""
+    classification: str = ""  # routing | layout | topology
+    reasons: tuple[str, ...] = ()
+    move_designators: tuple[str, ...] = ()
+    risks: tuple[str, ...] = ()
+    assessment_hash: str = ""
+    board_fingerprint: str = ""
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.is_layout_level and not self.approved
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "finding_id": self.finding_id, "module": self.module,
+            "rule": self.rule, "classification": self.classification,
             "is_layout_level": self.is_layout_level,
+            "reasons": list(self.reasons),
             "affected_designators": list(self.affected_designators),
+            "move_designators": list(self.move_designators),
+            "move_component_count": len(self.move_designators),
             "affected_nets": list(self.affected_nets),
             "estimated_benefit": self.estimated_benefit,
+            "risks": list(self.risks),
+            "assessment_hash": self.assessment_hash,
+            "board_fingerprint": self.board_fingerprint,
+            "requires_confirmation": self.requires_confirmation,
             "approved": self.approved,
         }
 
@@ -212,7 +234,11 @@ def authorize_action(
         return AuthorizationDecision(
             False, str(action_id), f"未知修复动作 {action_id}，不在白名单内，拒绝",
             "unknown_action")
-    gate_ok = layout_gate_approved or bool(layout_gate and layout_gate.approved)
+    # An assessment, when present, is authoritative: only its own
+    # hash-confirmed ``approved`` opens the gate.  The legacy boolean
+    # only applies to callers that carry no assessment at all.
+    gate_ok = (bool(layout_gate.approved) if layout_gate is not None
+               else bool(layout_gate_approved))
     if auth.mode == "manual":
         if spec.manual_switch and spec.manual_switch not in auth.switches:
             label = MANUAL_SWITCHES[spec.manual_switch]
@@ -285,6 +311,10 @@ _RULE_ACTIONS = {
     "REF_PLANE_SLOT_CROSSING": "pour_modify",
     "TOO_FAR": "layout_move",
     "REVERSED_ORDER": "layout_move",
+    "DAISY_CHAIN": "layout_move",
+    "MISSING_CAP": "layout_move",
+    "UNROUTED": "layout_move",
+    "DOMAIN_MIXING": "layout_move",
     "LONG_GND_RETURN_LOOP": "layout_move",
     "DOMAIN_ZONE_OVERLAP": "layout_move",
     "UNIFIED_GND_ANALOG_POWER_MIX": "layout_move",

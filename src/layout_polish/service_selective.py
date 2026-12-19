@@ -75,6 +75,11 @@ from layout_polish.optimizers.gnd_vias import place_gnd_vias
 from layout_polish.optimizers.pin_labels import generate_pin_labels
 from layout_polish.optimizers.silkscreen import audit_silkscreen, optimize_silkscreen
 from layout_polish.optimizers.stitching_vias import place_stitching_vias
+from layout_polish.layout_gate import (
+    assess_layout_gate,
+    assessment_summary,
+    is_layout_gate_relevant,
+)
 from layout_polish.repair_modes import (
     RepairAuthorization,
     action_for_finding,
@@ -513,6 +518,7 @@ def _run_selective_board(
     verify_drc: bool = False,
     repair_auth: RepairAuthorization | None = None,
     layout_gate_approved: bool = False,
+    layout_gate_approved_hashes: Any = None,
 ) -> dict[str, Any]:
     """Selective fix for one PCB. See :func:`run_selective_fix`."""
     baseline = baseline_override if baseline_override is not None else collect_findings(pcb, schematic, **audit_opts)
@@ -530,6 +536,7 @@ def _run_selective_board(
         "verify_drc": bool(verify_drc),
         "repair_authorization": (repair_auth or parse_repair_authorization()).to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
+        "layout_gate_approved_hashes": sorted(_split_ids(layout_gate_approved_hashes)),
     }
     registry_key = ""
     if request_id and not dry_run:
@@ -566,6 +573,19 @@ def _run_selective_board(
                         "batch": batch, "verification_scope": scope,
                         "not_verified": scope["not_verified"]}
 
+    # Layout-judgment gate (stage 3): classify selected decoupling /
+    # return findings routing- vs layout-level before any repair.
+    # Layout-level items need hash confirmation of the impact
+    # assessment; the bare boolean never approves an assessment.
+    _gate_hashes = set(_split_ids(layout_gate_approved_hashes))
+    _assessments = {
+        fid: assess_layout_gate(
+            by_id[fid], pcb, board_fingerprint=baseline.fingerprint,
+            approved_hashes=_gate_hashes)
+        for fid in sorted(set(selection.selected)
+                          | set(_split_ids(finding_ids)))
+        if fid in by_id and is_layout_gate_relevant(by_id[fid])
+    }
     # Unfixable items the user explicitly selected are BLOCKED, never queued.
     auth = repair_auth or parse_repair_authorization()
     if not select_all_fixable_flag:
@@ -573,12 +593,24 @@ def _run_selective_board(
         for fid in unfixable:
             detail = f"不可自动修复：{by_id[fid].unfixable_reason}"
             action_id = action_for_finding(by_id[fid])
+            assessment = _assessments.get(fid)
             if action_id:
                 decision = authorize_action(
                     action_id, auth, verify_drc=verify_drc,
+                    layout_gate=assessment,
                     layout_gate_approved=layout_gate_approved)
                 if not decision.allowed:
                     detail += f"；且未授权：{decision.reason}"
+            if assessment is not None and assessment.is_layout_level:
+                detail += "；" + assessment_summary(assessment)
+                if assessment.requires_confirmation:
+                    detail += ("；布局判断门未确认，未执行任何布局级动作："
+                               "确认评估后以 --layout-gate-approved-hash "
+                               f"{assessment.assessment_hash} 重提交"
+                               "（旧 --layout-gate-approved 布尔不单独放行）")
+                else:
+                    detail += ("；布局判断门已确认（评估哈希绑定），但布局移动"
+                               "修复器未实现，未执行、未计已修复")
             _record(fid, "BLOCKED", detail)
     for fid in sorted(selection.skipped):
         _record(fid, "SKIPPED", "用户主动跳过")
@@ -608,6 +640,7 @@ def _run_selective_board(
         "notices": [validation_note] if validation_note else [],
         "authorization_violation": False,
         "repair_authorization": auth.to_dict(),
+        "layout_gate_assessments": [a.to_dict() for a in _assessments.values()],
         "authorization_decisions": [],
         "regressions": [],
         "shared_resolutions": [],
@@ -643,14 +676,32 @@ def _run_selective_board(
     authorized_executable: list[str] = []
     for fid in executable:
         action_id = action_for_finding(by_id[fid])
+        assessment = _assessments.get(fid)
+        if assessment is not None and assessment.requires_confirmation:
+            board["authorization_decisions"].append({
+                "finding_id": fid, "allowed": False,
+                "action_id": action_id or "layout_move",
+                "reason": "布局级修复未经布局判断门确认",
+                "missing": "layout_gate_confirmation",
+                "layout_gate": assessment.to_dict()})
+            _record(fid, "BLOCKED",
+                    "布局判断门未确认，未执行布局级动作；"
+                    + assessment_summary(assessment)
+                    + "；确认后以 --layout-gate-approved-hash "
+                    + assessment.assessment_hash + " 重提交",
+                    batch=by_id[fid].fix_command)
+            continue
         if action_id is None:
             authorized_executable.append(fid)
             continue
         decision = authorize_action(
             action_id, auth, verify_drc=verify_drc,
+            layout_gate=assessment,
             layout_gate_approved=layout_gate_approved)
-        board["authorization_decisions"].append(
-            {"finding_id": fid, **decision.to_dict()})
+        entry = {"finding_id": fid, **decision.to_dict()}
+        if assessment is not None:
+            entry["layout_gate"] = assessment.to_dict()
+        board["authorization_decisions"].append(entry)
         if decision.allowed:
             authorized_executable.append(fid)
         else:
@@ -1004,6 +1055,7 @@ def run_selective_fix(
     auto_level: Any = None,
     manual_switches: Any = None,
     layout_gate_approved: bool = False,
+    layout_gate_approved_hashes: Any = None,
     include_m6: bool = False,
     **opts: Any,
 ) -> dict[str, Any]:
@@ -1070,6 +1122,11 @@ def run_selective_fix(
         opts.pop("manual_switches", None)
     layout_gate_approved = bool(
         layout_gate_approved or opts.pop("layout_gate_approved", False))
+    if layout_gate_approved_hashes is None:
+        layout_gate_approved_hashes = opts.pop("layout_gate_approved_hashes", None)
+    else:
+        opts.pop("layout_gate_approved_hashes", None)
+    layout_gate_approved_hashes = _split_ids(layout_gate_approved_hashes)
     include_m6 = bool(include_m6 or opts.pop("include_m6", False))
     repair_auth = parse_repair_authorization(repair_mode, auto_level, manual_switches)
     if drc_cli is None:
@@ -1101,6 +1158,7 @@ def run_selective_fix(
         "entrypoint": _audit.get("entrypoint", "service"),
         "repair_authorization": repair_auth.to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
+        "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
     }
     keep_partial_success = bool(opts.pop("keep_partial_success", False))
     # P0-3 fail-closed: a disk write without the official format gate is
@@ -1199,6 +1257,7 @@ def run_selective_fix(
             "verify_drc": bool(verify_drc),
             "repair_authorization": repair_auth.to_dict(),
             "layout_gate_approved": bool(layout_gate_approved),
+            "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
             "include_m6": bool(include_m6),
         },
         dry_run=dry_run or live, execution_token=execution_token,
@@ -1219,6 +1278,7 @@ def run_selective_fix(
         "verify_drc": bool(verify_drc),
         "repair_authorization": repair_auth.to_dict(),
         "layout_gate_approved": bool(layout_gate_approved),
+        "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
         "include_m6": bool(include_m6),
         "pcb_index": pcb_index,
         "pcb_title": pcb_title,
@@ -1315,6 +1375,7 @@ def run_selective_fix(
                 verify_drc=verify_drc,
                 repair_auth=repair_auth,
                 layout_gate_approved=layout_gate_approved,
+                layout_gate_approved_hashes=layout_gate_approved_hashes,
             )
             for idx, pcb in enumerate(pcbs)
         ]
@@ -1334,6 +1395,7 @@ def run_selective_fix(
         "board_count": len(boards),
         "boards": boards,
         "repair_authorization": repair_auth.to_dict(),
+        "layout_gate_approved_hashes": list(layout_gate_approved_hashes),
         "notices": [n for n in (_sel_egress_info.get("notice"), validation_note) if n],
     }
     result["ok"] = all(bool(b.get("ok", True)) for b in boards)

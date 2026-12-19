@@ -2352,6 +2352,7 @@ class BridgeBackend:
                 "auto_level",
                 "manual_switches",
                 "layout_gate_approved",
+                "layout_gate_approved_hashes",
                 "include_m6",
                 "request_id",
             ):
