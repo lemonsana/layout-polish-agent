@@ -118,9 +118,16 @@ def _gnd_vias_summary(res: dict[str, Any]) -> str:
         else:
             des_list = "、".join(p.get("designator", "") for p in (b.get("placed") or [])[:6] if p.get("designator"))
             des_note = f"（{des_list}）" if des_list else ""
+            downgraded = int(s.get("downgraded_no_ref_pour_count", 0) or 0)
+            down_note = (
+                f"，其中 {downgraded} 处无同网地平面可落已降级"
+                "（仅缩短距离未接平面，未打孔、不计已修复）"
+                if downgraded else ""
+            )
             parts.append(
                 f"M3 远地过孔 {bf.get('m3_far_vias', 0)} → {af.get('m3_far_vias', 0)}，"
-                f"安全补打 {placed} 颗地过孔与扇出短线{des_note}，跳过 {skipped} 处"
+                f"安全补打 {placed} 颗落同网地平面的地过孔与扇出短线{des_note}，"
+                f"跳过 {skipped} 处{down_note}"
             )
     head = "补打地过孔预览（未写盘）" if res.get("dry_run") else "补打地过孔已写回"
     return f"{head}：" + "；".join(parts) + "。"

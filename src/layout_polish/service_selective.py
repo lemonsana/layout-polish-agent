@@ -691,6 +691,19 @@ def _run_selective_board(
                 for fid in batch_ids:
                     _record(fid, "FAILED", "优化器产出未授权动作，整批作废", batch=command)
                 break
+            if command == "gnd-vias" and action.get("lands_on_ref_pour") is not True:
+                # Defense in depth (2026-12-20): a GND via that does not
+                # land on a same-net plane only shortens the measured
+                # distance. It must never count as a repair, even if an
+                # optimizer regression produced one.
+                batch_info["ok"] = False
+                batch_info.setdefault("downgraded_no_ref_pour", []).append(
+                    str(action.get("designator") or ""))
+                for fid in mapped:
+                    _record(fid, "FAILED",
+                            "降级：地过孔未落同网地平面（仅缩短距离未接平面），不计已修复",
+                            batch=command)
+                continue
             for fid in mapped:
                 applied_by_finding[fid] = action
                 applied_action_by_finding[fid] = (command, action)

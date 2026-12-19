@@ -5,6 +5,15 @@ M5 power-module checks (`FAR_CAP_GND_VIA` / `FAR_POWER_GND_VIA`), searches conce
 candidate rings using 2D spatial hashing across all copper layers, places a through-hole
 GND via plus a short same-layer fanout trace with full DRC clearance pre-checks, and
 writes back safely via `Epcb2Writer` (snapshot + LF + `lceda-pro format validate`).
+
+Repair-credibility rule (2026-12-20): a placed via only counts as a repair
+when it lands on a same-net pour on another layer (`lands_on_ref_pour`).
+A candidate that would merely shorten the pad-to-via distance without
+connecting to a same-net plane is NOT placed and NOT counted as fixed; it
+is reported as a downgraded skip (``NO_REF_POUR_LANDING`` /
+「仅缩短距离未接平面」). The before/after counts use the same caliber:
+only landed vias enter the after simulation, so floating vias can never
+clear a finding count.
 """
 
 from __future__ import annotations
@@ -85,6 +94,12 @@ class PlacedGndVia:
             "before_dist_mm": round(self.before_dist_mm, 3) if self.before_dist_mm is not None else None,
             "after_dist_mm": round(self.after_dist_mm, 3),
             "lands_on_ref_pour": self.lands_on_ref_pour,
+            # Only a via landing on a same-net plane counts as a repair.
+            "repair_status": (
+                "landed_on_ref_pour" if self.lands_on_ref_pour
+                else "downgraded_no_ref_pour"
+            ),
+            "counts_as_fixed": bool(self.lands_on_ref_pour),
             "source_module": self.source_module,
         }
 
@@ -146,8 +161,17 @@ class GndViaReport:
             },
             "summary": {
                 "placed_count": len(self.placed),
+                "landed_on_ref_pour_count": sum(
+                    1 for p in self.placed if p.lands_on_ref_pour),
+                "floating_count": sum(
+                    1 for p in self.placed if not p.lands_on_ref_pour),
+                "downgraded_no_ref_pour_count": sum(
+                    1 for s in self.skipped
+                    if s.reason_code == "NO_REF_POUR_LANDING"),
                 "skipped_count": len(self.skipped),
                 "fixed_m3_vias": max(0, self.before_far_vias - self.after_far_vias),
+                "fixed_m5_vias": max(
+                    0, self.before_m5_far_vias - self.after_m5_far_vias),
                 "rebuild_pour_required": self.rebuild_pour_required,
             },
             "placed": [p.to_dict() for p in self.placed],
@@ -395,7 +419,7 @@ def _nearest_same_net_via_mm(pad: PadWorld, vias: list[ViaItem]) -> float | None
     return best
 
 
-def _find_best_via_candidate(
+def _find_via_candidates(
     comp: ComponentItem,
     pad: PadWorld,
     obs: _ViaObstacleIndex,
@@ -405,7 +429,15 @@ def _find_best_via_candidate(
     min_clearance: float,
     board_margin: float,
     max_offset_mil: float,
-) -> tuple[float, float, bool] | None:
+) -> tuple[tuple[float, float, bool] | None, tuple[float, float, bool] | None]:
+    """Return ``(landed, floating)`` best candidates.
+
+    ``landed`` lands on a same-net pour on another layer and is the only
+    kind that may be placed / counted as a repair. ``floating`` is the
+    best clearance-safe candidate that does NOT land on a same-net plane;
+    it is returned only so the caller can report the downgrade
+    (「仅缩短距离未接平面」) — it must never be placed as a fix.
+    """
     pad_box = pad_world_aabb(pad, margin=0.0)
     pad_half_x = (pad_box[2] - pad_box[0]) * 0.5
     pad_half_y = (pad_box[3] - pad_box[1]) * 0.5
@@ -421,8 +453,8 @@ def _find_best_via_candidate(
         float(a) for a in range(15, 360, 15) if a % 45 != 0
     ]
 
-    best_score: float | None = None
-    best_pt: tuple[float, float, bool] | None = None
+    best_landed: tuple[float, tuple[float, float, bool]] | None = None
+    best_floating: tuple[float, tuple[float, float, bool]] | None = None
     body_box = comp.outline_bbox
 
     for r in radii:
@@ -436,8 +468,6 @@ def _find_best_via_candidate(
                 continue
             hits_ref, hits_other = obs.evaluate_pour_stitch(vx, vy, int(pad.layer_id), pad.net_name)
             score = r
-            if hits_ref:
-                score -= 28.0
             if hits_other:
                 score += 45.0
             if deg % 90.0 == 0.0:
@@ -447,10 +477,41 @@ def _find_best_via_candidate(
             if body_box is not None:
                 if body_box[0] <= vx <= body_box[2] and body_box[1] <= vy <= body_box[3]:
                     score += 10.0
-            if best_score is None or score < best_score:
-                best_score = score
-                best_pt = (vx, vy, hits_ref)
-    return best_pt
+            if hits_ref:
+                if best_landed is None or score < best_landed[0]:
+                    best_landed = (score, (vx, vy, True))
+            elif best_floating is None or score < best_floating[0]:
+                best_floating = (score, (vx, vy, False))
+    return (
+        best_landed[1] if best_landed is not None else None,
+        best_floating[1] if best_floating is not None else None,
+    )
+
+
+def _find_best_via_candidate(
+    comp: ComponentItem,
+    pad: PadWorld,
+    obs: _ViaObstacleIndex,
+    *,
+    via_radius: float,
+    fanout_width: float,
+    min_clearance: float,
+    board_margin: float,
+    max_offset_mil: float,
+) -> tuple[float, float, bool] | None:
+    """Best candidate that lands on a same-net plane, or ``None``.
+
+    Floating candidates (distance-only, no plane connection) are never
+    returned here: placing one would clear the distance checker without
+    improving the return path — a fake repair.
+    """
+    landed, _floating = _find_via_candidates(
+        comp, pad, obs,
+        via_radius=via_radius, fanout_width=fanout_width,
+        min_clearance=min_clearance, board_margin=board_margin,
+        max_offset_mil=max_offset_mil,
+    )
+    return landed
 
 
 def _collect_target_pads(
@@ -574,7 +635,7 @@ def place_gnd_vias(
             continue
 
         fw = max(8.0, min(float(fanout_width_mil), max(8.0, min(pad.width, pad.height))))
-        cand = _find_best_via_candidate(
+        cand, floating = _find_via_candidates(
             comp,
             pad,
             obs,
@@ -588,7 +649,7 @@ def place_gnd_vias(
             # One gentle retry expanding search radius up to 75% of max_gnd_via_mm
             expanded_max = max(max_offset_mil, min(max_gnd_via_mm * MM_TO_MIL * 0.75, 95.0))
             if expanded_max > max_offset_mil + 2.0:
-                cand = _find_best_via_candidate(
+                cand, floating2 = _find_via_candidates(
                     comp,
                     pad,
                     obs,
@@ -598,20 +659,47 @@ def place_gnd_vias(
                     board_margin=float(board_margin_mil),
                     max_offset_mil=expanded_max,
                 )
+                if floating is None:
+                    floating = floating2
 
         if cand is None:
-            skipped.append(
-                SkippedGndVia(
-                    designator=comp.designator,
-                    pad_num=pad.pad_num,
-                    net_name=pad.net_name,
-                    layer_id=int(pad.layer_id),
-                    pad_x=pad.x,
-                    pad_y=pad.y,
-                    reason_code="NO_SAFE_CLEARANCE",
-                    detail=f"{comp.designator}.{pad.pad_num} 周围 {max_offset_mm:.1f}mm 内无满足 {min_clearance_mil:.1f}mil 间距的安全打孔位置，已安全跳过。",
+            if floating is not None:
+                # Downgrade, never a fake repair: a clearance-safe spot
+                # exists but no same-net plane to land on. Placing it
+                # would only shorten the measured distance. Do not
+                # place it and do not count the finding as fixed.
+                fx, fy, _ = floating
+                fdist = math.hypot(fx - pad.x, fy - pad.y) * MIL_TO_MM
+                skipped.append(
+                    SkippedGndVia(
+                        designator=comp.designator,
+                        pad_num=pad.pad_num,
+                        net_name=pad.net_name,
+                        layer_id=int(pad.layer_id),
+                        pad_x=pad.x,
+                        pad_y=pad.y,
+                        reason_code="NO_REF_POUR_LANDING",
+                        detail=(
+                            f"{comp.designator}.{pad.pad_num} 附近无可落的同网地平面铺铜："
+                            f"最近安全位置 ({fx:.1f}, {fy:.1f}) 距焊盘 {fdist:.2f}mm "
+                            "仅缩短距离未接平面，未打孔、不计已修复；"
+                            "需先有同网参考平面铺铜（或改布局/铺铜）再补孔。"
+                        ),
+                    )
                 )
-            )
+            else:
+                skipped.append(
+                    SkippedGndVia(
+                        designator=comp.designator,
+                        pad_num=pad.pad_num,
+                        net_name=pad.net_name,
+                        layer_id=int(pad.layer_id),
+                        pad_x=pad.x,
+                        pad_y=pad.y,
+                        reason_code="NO_SAFE_CLEARANCE",
+                        detail=f"{comp.designator}.{pad.pad_num} 周围 {max_offset_mm:.1f}mm 内无满足 {min_clearance_mil:.1f}mil 间距的安全打孔位置，已安全跳过。",
+                    )
+                )
             continue
 
         vx, vy, hits_ref = cand
@@ -665,7 +753,16 @@ def place_gnd_vias(
             )
         )
 
+    # Invariant: every placed via lands on a same-net plane. Anything
+    # else must have been downgraded to a skip above, never placed.
+    assert all(p.lands_on_ref_pour for p in placed), "floating via placed"
     notices: list[str] = []
+    downgraded = [s for s in skipped if s.reason_code == "NO_REF_POUR_LANDING"]
+    if downgraded:
+        notices.append(
+            f"{len(downgraded)} 处因无同网地平面可落已降级为「仅缩短距离未接平面」："
+            "未打孔、不计已修复，after 计数与 before 同口径（悬空孔不清零）。"
+        )
     pour_layers = sorted({int(p.layer_id) for p in pcb.pours})
     if placed and pour_layers:
         notices.append(
