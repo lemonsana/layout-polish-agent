@@ -263,6 +263,215 @@ def _expected_state_found(command: str, action: dict[str, Any], fresh_pcb: PcbMo
     return False
 
 
+# --- Native DRC gate for selective fix (P0) ---------------------------------
+# Reuses bridge.drc_gate capture/compare (same probe, isolated temp copy,
+# multiset diff: pre-existing violations are distinguished from new ones)
+# and the existing selective transaction manifest for whole-batch rollback.
+# Unlike the bulk writers (which degrade to OFFLINE_SKIPPED when the EDA
+# client is unreachable), an explicitly requested selective-fix DRC gate is
+# fail-closed, mirroring the format-validator policy above: baseline
+# unavailable/incomplete refuses before any write; new violations, an
+# incomplete/failed/timed-out re-check, or a capture exception roll the
+# whole batch back and never report success. A passing gate proves only
+# "no new native-DRC violations vs baseline"; connectivity and electrical
+# function stay not_verified.
+
+def _drc_baseline_complete(snap: Any) -> bool:
+    return bool(
+        snap is not None and getattr(snap, "available", False)
+        and getattr(snap, "ok", False)
+        and not getattr(snap, "has_incomplete", True)
+        and int(getattr(snap, "failed_items", 1) or 0) == 0
+    )
+
+
+def _capture_selective_drc(target: Any, pcbs: list, *, lceda_bin: str | None,
+                           drc_cli: Any, rebuild_pours: bool = False):
+    """(snapshot_or_None, error_or_None); capture exceptions never propagate."""
+    try:
+        snap = capture_drc_snapshot(
+            target, cli=drc_cli, lceda_bin=lceda_bin,
+            pcb_names=[p.title for p in pcbs if p.title] or None,
+            rebuild_pours=rebuild_pours)
+        return snap, None
+    except Exception as exc:  # CLI missing/crash/timeout injected by fakes
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _drc_gate_dict(before: Any, after: Any, *, passed: bool | None = None,
+                   status: str | None = None, reason: str | None = None,
+                   rolled_back: bool = False) -> dict[str, Any]:
+    gate = compare_drc_snapshots(before, after).to_dict()
+    if passed is not None:
+        gate["passed"] = passed
+    if status:
+        gate["status"] = status
+    if reason:
+        gate["reason"] = reason
+        gate["notices"] = [reason]
+    gate["rolled_back"] = bool(rolled_back)
+    gate["verification_scope"]["drc"] = "verified" if gate["passed"] else "not_verified"
+    return gate
+
+
+def _manifest_hash_evidence(txn: dict[str, Any] | None) -> list[dict[str, Any]]:
+    evidence = []
+    for entry in (txn or {}).get("manifest") or []:
+        current = file_sha256(entry["path"])
+        evidence.append({
+            "pcb_title": entry.get("pcb_title"), "path": entry.get("path"),
+            "sha256_before": entry.get("sha256_before"),
+            "sha256_current": current,
+            "restored": current == entry.get("sha256_before"),
+            "backup_path": entry.get("backup_path"),
+        })
+    return evidence
+
+
+def _apply_selective_drc_gate(result: dict[str, Any], txn: dict[str, Any] | None,
+                              *, before: Any, target: Any, pcbs: list,
+                              lceda_bin: str | None, drc_cli: Any,
+                              request_id: str | None) -> dict[str, Any]:
+    """Post-write DRC comparison; any non-pass rolls back the whole batch.
+
+    Runs after _selective_transaction_finish. If that already rolled back
+    (critical item failure), no post-write capture is taken on the restored
+    board and the gate is reported as skipped, never as passed.
+    keep_partial_success does not exempt the DRC gate: it pre-declares
+    keeping item-level partial success, not keeping a change that added
+    DRC violations or could not be re-verified.
+    """
+    txn_out = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
+    txn_state = str(txn_out.get("state") or "")
+    if txn_state in ("ROLLED_BACK", "ROLLBACK_FAILED_STATE_UNKNOWN"):
+        result["drc_gate"] = _drc_gate_dict(
+            before, None, passed=None,
+            status="SKIPPED_ALREADY_ROLLED_BACK" if txn_state == "ROLLED_BACK"
+                   else "SKIPPED_STATE_UNKNOWN",
+            reason="整批已因关键失败回滚（或回滚状态未知），未在恢复后的板上再跑"
+                   "写回后 DRC；门禁未通过、未报告成功。",
+            rolled_back=txn_state == "ROLLED_BACK")
+        return result
+    evidence_before = _manifest_hash_evidence(txn)
+    changed = any(not e["restored"] for e in evidence_before)
+    if not changed:
+        gate = _drc_gate_dict(before, before)
+        if gate["passed"]:
+            gate["status"] = "PASS_NO_CHANGES"
+            gate["reason"] = ("本次修复未产生落盘变化（文件哈希与修改前一致），"
+                              "最终状态即 DRC 基线，无新增违例。")
+        gate["hash_evidence"] = evidence_before
+        result["drc_gate"] = gate
+        return result
+    need_rebuild = any(
+        bool(batch.get("pour_rebuild_status"))
+        for board in result.get("boards") or [] if isinstance(board, dict)
+        for batch in board.get("batches") or [] if isinstance(batch, dict))
+    after, capture_error = _capture_selective_drc(
+        target, pcbs, lceda_bin=lceda_bin, drc_cli=drc_cli,
+        rebuild_pours=need_rebuild)
+    if capture_error is not None:
+        status = "DRC_TIMEOUT" if "Timeout" in capture_error else "DRC_FAILED"
+        gate = _drc_gate_dict(
+            before, None, passed=False, status=status,
+            reason=f"写回后原生 DRC 复验未能完成（{capture_error}），整批回滚。")
+    else:
+        gate = _drc_gate_dict(before, after)
+        if after is not None and getattr(after, "status", "") == "TIMEOUT":
+            gate["status"] = "DRC_TIMEOUT"
+    if gate["passed"] is True:
+        gate["hash_evidence"] = evidence_before
+        result["drc_gate"] = gate
+        return result
+    # Non-pass: whole-batch rollback via the existing transaction manifest,
+    # then hash-verify every board file against its pre-write state.
+    rollback = _transaction_rollback(txn) if txn is not None else {
+        "rolled_back_boards": [], "unknown_boards": [{"pcb_title": None}]}
+    evidence = _manifest_hash_evidence(txn)
+    rollback_ok = bool(evidence) and all(e["restored"] for e in evidence) \
+        and not rollback.get("unknown_boards")
+    gate["rolled_back"] = rollback_ok
+    gate["rollback"] = rollback
+    gate["hash_evidence"] = evidence
+    result["drc_gate"] = gate
+    result["ok"] = False
+    applied_ids: list[str] = []
+    for board in result.get("boards") or []:
+        if not isinstance(board, dict):
+            continue
+        board["ok"] = False
+        for r in board.get("results") or []:
+            if isinstance(r, dict) and str(r.get("status") or "").startswith("APPLIED"):
+                applied_ids.append(str(r.get("finding_id")))
+                if rollback_ok:
+                    r["status"] = "ROLLED_BACK"
+                    r["detail"] = (str(r.get("detail") or "")
+                                   + "；原生 DRC 门禁未通过，已整批回滚，未保留部分成功")
+                    scope = verification_scope("ROLLBACK_VERIFIED")
+                else:
+                    r["status"] = "STATE_UNKNOWN"
+                    r["detail"] = (str(r.get("detail") or "")
+                                   + "；原生 DRC 门禁未通过且整批回滚失败，"
+                                     "文件状态未知，需对账（reconcile）")
+                    scope = verification_scope("STATE_UNKNOWN")
+                r["verification_scope"] = scope
+                r["not_verified"] = scope["not_verified"]
+    if isinstance(result.get("transaction"), dict):
+        result["transaction"]["state"] = (
+            "ROLLED_BACK" if rollback_ok else "ROLLBACK_FAILED_STATE_UNKNOWN")
+        result["transaction"]["rolled_back"] = (
+            applied_ids if rollback_ok else result["transaction"].get("rolled_back") or [])
+        result["transaction"]["applied"] = [] if rollback_ok else applied_ids
+        result["transaction"]["unknown"] = rollback.get("unknown_boards") or []
+        result["transaction"]["rolled_back_boards"] = rollback.get("rolled_back_boards") or []
+    if rollback_ok:
+        result["error_code"] = "DRC_GATE_FAILED"
+        result["error"] = "原生 DRC 门禁未通过，已整批回滚到修改前状态（哈希已核对）"
+    else:
+        result["error_code"] = "DRC_ROLLBACK_FAILED"
+        result["error"] = "原生 DRC 门禁未通过且整批回滚失败，文件状态未知，需对账"
+        result["transaction_status"] = "STATE_UNKNOWN"
+        result["reconcile_required"] = True
+    # The per-board idempotency registry stored pre-gate APPLIED results;
+    # evict them so a retry cannot replay a rolled-back success.
+    if request_id:
+        with _SELECTIVE_REGISTRY_LOCK:
+            for pcb in pcbs:
+                _SELECTIVE_RESULT_REGISTRY.pop(
+                    f"{Path(pcb.pcb_path).resolve()}|{request_id}", None)
+    return result
+
+
+def _upgrade_selective_drc_scope(result: dict[str, Any]) -> None:
+    """Raise only the drc level; connectivity/electrical stay not_verified."""
+    scopes: list[dict[str, Any]] = []
+    if isinstance(result.get("verification_scope"), dict):
+        scopes.append(result["verification_scope"])
+    for board in result.get("boards") or []:
+        if not isinstance(board, dict):
+            continue
+        if isinstance(board.get("verification_scope"), dict):
+            scopes.append(board["verification_scope"])
+        for r in board.get("results") or []:
+            if (isinstance(r, dict)
+                    and str(r.get("status") or "").startswith("APPLIED")
+                    and isinstance(r.get("verification_scope"), dict)):
+                scopes.append(r["verification_scope"])
+    for scope in scopes:
+        scope["levels"]["drc"] = "verified"
+        scope["verified"] = [k for k, v in scope["levels"].items() if v == "verified"]
+        scope["not_verified"] = [k for k, v in scope["levels"].items() if v != "verified"]
+        scope["note"] = ("原生 DRC 门禁已验证写回未新增违例（相对写回前基线、隔离副本）；"
+                         "连通性/电气功能未经验证，不得作为投板签核")
+    if isinstance(result.get("verification_scope"), dict):
+        result["not_verified"] = result["verification_scope"]["not_verified"]
+    for board in result.get("boards") or []:
+        if isinstance(board, dict) and isinstance(board.get("verification_scope"), dict):
+            board["not_verified"] = board["verification_scope"]["not_verified"]
+        for r in (board.get("results") or []) if isinstance(board, dict) else []:
+            if isinstance(r, dict) and isinstance(r.get("verification_scope"), dict):
+                r["not_verified"] = r["verification_scope"]["not_verified"]
+
 def _run_selective_board(
     pcb: PcbModel,
     schematic: Any,
@@ -281,6 +490,7 @@ def _run_selective_board(
     format_validation: str = "lceda-pro",
     validation_note: str = "",
     baseline_override: Any = None,
+    verify_drc: bool = False,
 ) -> dict[str, Any]:
     """Selective fix for one PCB. See :func:`run_selective_fix`."""
     baseline = baseline_override if baseline_override is not None else collect_findings(pcb, schematic, **audit_opts)
@@ -295,6 +505,7 @@ def _run_selective_board(
         "select_all_fixable": bool(select_all_fixable_flag),
         "dry_run": bool(dry_run),
         "live": bool(live),
+        "verify_drc": bool(verify_drc),
     }
     registry_key = ""
     if request_id and not dry_run:
@@ -699,6 +910,8 @@ def run_selective_fix(
     execution_token: str | None = None,
     require_execution_token: bool = False,
     expected_fingerprint: str | None = None,
+    verify_drc: bool = False,
+    drc_cli: Any = None,
     **opts: Any,
 ) -> dict[str, Any]:
     """Execute ONLY the user-selected findings, with precheck + per-item verification.
@@ -722,11 +935,43 @@ def run_selective_fix(
     precheck still re-loads from disk and re-checks against it, so edits made
     between listing and execution are caught (whole-batch ``PCB_CHANGED`` on
     disk, per-item codes in the precheck unit path).
+
+    ``verify_drc=True`` (CLI ``--verify-drc``)接入既有原生 DRC 门禁且
+    fail-closed：写租约内先在隔离副本采集写回前基线，基线不可用/不完整
+    则未改盘拒绝（``DRC_UNAVAILABLE`` / ``DRC_BASELINE_INCOMPLETE``）；
+    写回并完成逐项复检后采集写回后快照并做多重集比对（区分已有违例与
+    新增违例），新增违例、复验不完整/失败/超时一律整批回滚到修改前
+    哈希并报告失败（``keep_partial_success`` 不豁免 DRC 门禁）。
+    ``dry_run`` 预演不写原板、门禁记 ``DRY_RUN_SKIPPED``；``live`` 画布
+    模式不落盘，显式要求 DRC 时拒绝（``DRC_LIVE_UNSUPPORTED``），不静默
+    降级。门禁通过只证明未新增原生 DRC 违例，不证明连通性/电气功能。
+    ``drc_cli`` 为测试注入点（mock/fake），生产走 ``lceda_bin``。
     """
     if finding_ids is None and not select_all_fixable:
         raise ValueError("必须指定 finding_ids 或 select_all_fixable=True")
     if request_id is None:
         request_id = uuid.uuid4().hex
+    verify_drc = bool(verify_drc or opts.pop("verify_drc", False))
+    if drc_cli is None:
+        drc_cli = opts.pop("drc_cli", None)
+    else:
+        opts.pop("drc_cli", None)
+    if verify_drc and live:
+        return {
+            "ok": False, "error_code": "DRC_LIVE_UNSUPPORTED",
+            "error": "未改盘：live 画布模式不落盘，无法做写回前后原生 DRC 门禁；"
+                     "请改用落盘 selective-fix --verify-drc，或去掉 verify_drc "
+                     "走画布应用后对账（结果保持 APPLIED_UNVERIFIED）。",
+            "dry_run": dry_run, "live": live, "request_id": request_id,
+            "board_count": 0, "boards": [],
+            "drc_gate": {"available": False, "status": "LIVE_UNSUPPORTED",
+                         "passed": False, "rolled_back": False,
+                         "before_count": 0, "after_count": 0,
+                         "new_count": 0, "resolved_count": 0,
+                         "verification_scope": {"drc": "not_verified",
+                                                "connectivity": "not_verified",
+                                                "electrical_function": "not_verified"}},
+        }
     _audit = _pop_audit_opts(opts)
     keep_partial_success = bool(opts.pop("keep_partial_success", False))
     # P0-3 fail-closed: a disk write without the official format gate is
@@ -821,6 +1066,7 @@ def run_selective_fix(
             "optimizer_opts": {k: v for k, v in opts.items() if k != "validate"},
             "allow_unvalidated_write": bool(allow_unvalidated_write),
             "keep_partial_success": keep_partial_success,
+            "verify_drc": bool(verify_drc),
         },
         dry_run=dry_run or live, execution_token=execution_token,
         require_execution_token=require_execution_token and not live,
@@ -837,6 +1083,7 @@ def run_selective_fix(
         "skip_ids": sorted(_split_ids(skip_ids)),
         "select_all_fixable": bool(select_all_fixable),
         "keep_partial_success": bool(keep_partial_success),
+        "verify_drc": bool(verify_drc),
         "pcb_index": pcb_index,
         "pcb_title": pcb_title,
     }
@@ -859,6 +1106,52 @@ def run_selective_fix(
     _claim = _gate.get("claim")
     _lease = _gate.get("lease")
     _actx = _gate.get("actx")
+    # Native DRC baseline, inside the write lease and before any write:
+    # explicitly requested verification that cannot produce a complete
+    # baseline refuses with zero writes instead of degrading silently.
+    _drc_before_snap = None
+    if verify_drc and not dry_run and not live:
+        _drc_before_snap, _drc_capture_error = _capture_selective_drc(
+            target, pcbs, lceda_bin=lceda_bin, drc_cli=drc_cli)
+        if _drc_capture_error is not None or not _drc_baseline_complete(_drc_before_snap):
+            if _drc_capture_error is not None:
+                _gate_status = ("DRC_TIMEOUT" if "Timeout" in _drc_capture_error
+                                else "DRC_FAILED")
+                _reason = f"原生 DRC 基线采集失败（{_drc_capture_error}）"
+                _code = "DRC_UNAVAILABLE"
+            elif not getattr(_drc_before_snap, "available", False):
+                _gate_status = str(getattr(_drc_before_snap, "status", "OFFLINE_SKIPPED"))
+                _reason = (getattr(_drc_before_snap, "offline_reason", None)
+                           or getattr(_drc_before_snap, "error", None)
+                           or "原生 DRC 不可用（lceda-pro/EDA 客户端未就绪）")
+                _code = "DRC_UNAVAILABLE"
+            else:
+                _gate_status = str(getattr(_drc_before_snap, "status", "INCOMPLETE"))
+                _reason = (getattr(_drc_before_snap, "error", None)
+                           or f"基线不完整 failedItems={_drc_before_snap.failed_items}, "
+                              f"state={_drc_before_snap.state}")
+                _code = "DRC_BASELINE_INCOMPLETE"
+            refusal = {
+                "project": name, "dry_run": False, "live": False,
+                "request_id": request_id, "ok": False, "error_code": _code,
+                "error": f"未改盘：已显式要求原生 DRC 门禁，但{_reason}；"
+                         "默认拒绝无 DRC 基线写盘（fail-closed）。",
+                "board_count": 0, "boards": [],
+                "drc_gate": _drc_gate_dict(
+                    _drc_before_snap, None, passed=False,
+                    status=_gate_status, reason=_reason),
+                "notices": [f"{_code}: zero writes"],
+            }
+            final = _audit_finish(_actx, attach_scope(refusal))
+            _attach_state_snapshot(
+                final, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
+                audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"],
+                dry_run=False)
+            if _claim is not None:
+                _claim.abandon("RELEASED")
+            if _lease is not None:
+                _lease.release()
+            return final
     _txn = None if (dry_run or live) else _transaction_begin(pcbs, request_id)
     try:
         boards = [
@@ -883,6 +1176,7 @@ def run_selective_fix(
                 format_validation="lceda-pro" if opts.get("validate", True) else "unvalidated-explicit-opt-in",
                 validation_note=validation_note,
                 baseline_override=baselines[idx],
+                verify_drc=verify_drc,
             )
             for idx, pcb in enumerate(pcbs)
         ]
@@ -911,6 +1205,21 @@ def run_selective_fix(
     if first_error_code:
         result["error_code"] = first_error_code
     if dry_run or live:
+        if verify_drc and dry_run:
+            # Preview never writes the original board and never captures
+            # DRC; the gate is honestly reported as skipped, not passed.
+            result["drc_gate"] = {
+                "available": False, "status": "DRY_RUN_SKIPPED",
+                "passed": None, "rolled_back": False,
+                "before_count": 0, "after_count": 0,
+                "new_count": 0, "resolved_count": 0,
+                "reason": "dry-run 预演未写原板，跳过写回前后原生 DRC 门禁；"
+                          "正式执行需同样带 --verify-drc（绑定执行令牌）。",
+                "notices": [],
+                "verification_scope": {"drc": "not_verified",
+                                       "connectivity": "not_verified",
+                                       "electrical_function": "not_verified"},
+            }
         if _lease is not None:
             _lease.release()
         preview = _audit_preview(_actx, _attach_execution_token(attach_scope(result, live=live), _sel_binding))
@@ -921,7 +1230,16 @@ def run_selective_fix(
     try:
         result = _selective_transaction_finish(
             result, _txn, keep_partial_success=keep_partial_success)
-        final = _audit_finish(_actx, attach_scope(result))
+        if verify_drc:
+            result = _apply_selective_drc_gate(
+                result, _txn, before=_drc_before_snap, target=target,
+                pcbs=pcbs, lceda_bin=lceda_bin, drc_cli=drc_cli,
+                request_id=request_id)
+        attach_scope(result)
+        if (verify_drc and result.get("ok")
+                and (result.get("drc_gate") or {}).get("passed") is True):
+            _upgrade_selective_drc_scope(result)
+        final = _audit_finish(_actx, result)
         _attach_state_snapshot(
             final, pcbs, entrypoint=str(_audit.get("entrypoint") or "service"),
             audit_log=_audit.get("log"), baseline_fp=_gate["baseline_fp"], dry_run=False,

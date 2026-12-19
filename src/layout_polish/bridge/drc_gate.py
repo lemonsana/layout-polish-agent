@@ -232,7 +232,8 @@ def capture_drc_snapshot(
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return DrcSnapshot(
             available=True,
-            status="ERROR",
+            status=("TIMEOUT" if isinstance(
+                exc, (subprocess.TimeoutExpired, TimeoutError)) else "ERROR"),
             ok=False,
             project_manifest=str(manifest),
             rebuilt_pours=rebuild_pours,

@@ -104,7 +104,7 @@
 
 ### 新增：原生 DRC 门禁与 Live Sync（写回边界再收紧）
 
-- **原生 DRC 门禁 `--verify-drc`**（chamfer / gnd-vias / silkscreen / pin-labels）：在隔离临时副本里跑嘉立创原生 `PCB_Drc.checkDetailed()`，写回前后比对违例、零新增才通过，失败走既有快照回滚 + SHA-256 校验；接入执行令牌与审计日志。它只升级 verification_scope 的 `drc` 一项，**连通性/电气功能仍为 not_verified，DRC 通过不等于电气验证**。当前为自动测试（mock）等级、**待实机验证**；选择性修复尚未接此门禁。
+- **原生 DRC 门禁 `--verify-drc`**（chamfer / gnd-vias / silkscreen / pin-labels / selective-fix）：在隔离临时副本里跑嘉立创原生 `PCB_Drc.checkDetailed()`，写回前后比对违例（区分已有违例与新增违例）、零新增才通过，失败走既有快照/事务回滚 + SHA-256 校验；接入执行令牌与审计日志。它只升级 verification_scope 的 `drc` 一项，**连通性/电气功能仍为 not_verified，DRC 通过不等于电气验证**。其中 selective-fix 为 fail-closed：基线不可用/不完整则未改盘拒绝，新增违例/复验不完整/超时整批回滚（`--keep-partial-success` 不豁免），dry-run 预演记 `DRY_RUN_SKIPPED` 不写原板。当前为自动测试（mock）等级、**待实机验证（pending-live）**。
 - **Live Sync 只读队列**：同步通道只承载 navigate / capture_snapshot 等只读命令，写指令在 manager 与 HTTP 双层被拒绝；真正的写回只能委托既有 mailbox + 执行令牌 + 确认体系，无旁路。自动测试已证无写旁路，真机联动待验证。
 - **审计日志查看器**：Studio 侧边栏「审计日志」页只读展示当前工程的授权/执行/验证/回滚记录（跨指纹文件合并、哈希链逐文件校验、篡改明示）；日志不保存令牌与工程内容。面板已实机打开确认，完整点击流待走完。
 - **Studio T7 工具面板 + 镜像/洋葱皮视口**：SMT 基础库平替与装配图入口进 Studio，底面镜像查看与多层透视叠加；新功能先落引擎 + CLI/MCP，Studio 只做显示接线。
@@ -516,5 +516,5 @@ python -m unittest discover -s tests -v
 | MCP 工具 | 21 | `mcp_server.TOOL_DEFINITIONS` |
 | 模型预设 | 10 | `agent.llm_client.PRESET_COUNT` |
 | Python 源码模块 | 138 | `src/layout_polish/**/*.py` |
-| 测试函数（静态） | 1226 | `tests/test_*.py` 中 `test_*` 函数 |
+| 测试函数（静态） | 1243 | `tests/test_*.py` 中 `test_*` 函数 |
 <!-- DOC-COUNTS:END -->

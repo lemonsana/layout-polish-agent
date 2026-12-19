@@ -427,6 +427,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "request_id": {"type": "string", "description": "Idempotency key; resubmitting it returns the first result."},
                 "cancel_after": {"type": "integer", "description": "Cancel after N batches (rest are SKIPPED)."},
                 "allow_unvalidated_write": {"type": "boolean", "default": False, "description": "Explicitly allow disk write without lceda-pro format validate (default: refuse; result downgraded to APPLIED_UNVERIFIED_FORMAT)."},
+                "verify_drc": {"type": "boolean", "default": False, "description": "Fail-closed native JLCEDA DRC gate: complete pre-write baseline required (else zero writes), post-write multiset compare distinguishes pre-existing vs new violations; new violations or incomplete/failed/timed-out re-check roll back the whole batch. Proves only no new DRC violations, not connectivity/electrical function. Dry-run reports DRY_RUN_SKIPPED."},
             },
             required=("project",),
         ),

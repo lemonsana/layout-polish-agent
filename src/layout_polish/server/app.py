@@ -2347,6 +2347,7 @@ class BridgeBackend:
                 "skip_ids",
                 "allow_unvalidated_write",
                 "keep_partial_success",
+                "verify_drc",
                 "request_id",
             ):
                 if key in payload and payload[key] is not None and key not in raw_opts:

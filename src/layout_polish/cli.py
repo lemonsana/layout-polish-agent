@@ -60,12 +60,20 @@ def _audit_kwargs() -> dict[str, Any]:
     return {"audit_log": AuditLog(), "audit_entrypoint": "cli"}
 
 
-def _add_verify_drc_arg(parser: Any) -> None:
-    parser.add_argument(
-        "--verify-drc", action="store_true",
-        help="写回前后在隔离临时副本跑嘉立创原生 DRC（PCB_Drc.checkDetailed），"
-             "新增违例则回滚并退出 1；仅证明未新增 DRC 违例，不证明电气功能。"
-             "实机通道需 LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1，未就绪时诚实降级 OFFLINE_SKIPPED")
+def _add_verify_drc_arg(parser: Any, *, selective: bool = False) -> None:
+    if selective:
+        help_text = (
+            "显式要求原生 DRC 门禁（fail-closed）：写回前后在隔离临时副本跑嘉立创"
+            "原生 DRC（PCB_Drc.checkDetailed）并区分已有/新增违例；基线不可用或"
+            "不完整则未改盘拒绝，新增违例/复验失败/超时则整批回滚并退出 1。"
+            "dry-run 预演不写原板、门禁记 DRY_RUN_SKIPPED 且该声明绑定执行令牌。"
+            "仅证明未新增 DRC 违例，不证明连通性/电气功能。")
+    else:
+        help_text = (
+            "写回前后在隔离临时副本跑嘉立创原生 DRC（PCB_Drc.checkDetailed），"
+            "新增违例则回滚并退出 1；仅证明未新增 DRC 违例，不证明电气功能。"
+            "实机通道需 LAYOUT_POLISH_ENABLE_EXPERIMENTAL_CLI=1，未就绪时诚实降级 OFFLINE_SKIPPED")
+    parser.add_argument("--verify-drc", action="store_true", help=help_text)
 
 
 def _add_allow_cloud_egress_arg(parser: Any) -> None:
@@ -337,6 +345,7 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
             validate=not args.no_validate,
             allow_unvalidated_write=bool(args.allow_unvalidated_write or args.no_validate),
             keep_partial_success=bool(getattr(args, "keep_partial_success", False)),
+            verify_drc=bool(getattr(args, "verify_drc", False)),
             execution_token=args.execution_token,
             require_execution_token=not args.dry_run,
             expected_fingerprint=getattr(args, "expected_fingerprint", None),
@@ -350,6 +359,8 @@ def cmd_selective_fix(args: argparse.Namespace) -> int:
         return _emit_validation_error(exc)
     _emit(payload, args.out)
     if payload.get("error_code"):
+        return 1
+    if isinstance(payload.get("drc_gate"), dict) and payload["drc_gate"].get("passed") is False:
         return 1
     boards = payload.get("boards") or []
     return 0 if all(bool(b.get("ok")) for b in boards) else 1
@@ -1302,7 +1313,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sf.add_argument("--no-validate", action="store_true", help="跳过写回后 lceda-pro format validate 门禁（等价显式允许无校验写盘，结果降级未验证）")
     _add_execution_token_arg(p_sf)
     p_sf.add_argument("--allow-unvalidated-write", action="store_true", help="无 lceda-pro 时显式允许无校验写盘（默认拒绝；结果降级 APPLIED_UNVERIFIED_FORMAT）")
-    p_sf.add_argument("--keep-partial-success", action="store_true", help="预先声明保留部分成功（默认整批回滚；该声明绑定进 execution token）")
+    p_sf.add_argument("--keep-partial-success", action="store_true", help="预先声明保留部分成功（默认整批回滚；该声明绑定进 execution token；不豁免 --verify-drc 门禁）")
+    _add_verify_drc_arg(p_sf, selective=True)
     p_sf.add_argument("--backup-dir", default=None, help="自定义快照备份目录")
     _add_constraint_sheets_arg(p_sf)
     p_sf.add_argument("--out", default=None, help="将 JSON 修复报告保存到文件")
