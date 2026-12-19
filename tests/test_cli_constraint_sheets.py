@@ -207,6 +207,15 @@ class TestCliFlagDefaultOff(unittest.TestCase):
         self.assertEqual(code, 0)
         code, bundled = _run_cli(["audit", "--constraint-sheets", "bundled", str(STM32F405)])
         self.assertEqual(code, 0)
+        # Identical apart from datasheet_coverage: default reports
+        # enabled=False (not silent), bundled reports the chip gaps (P2).
+        for payload, enabled in ((default, False), (bundled, True)):
+            cov = payload["boards"][0]["datasheet_coverage"]
+            self.assertEqual(cov["enabled"], enabled)
+            self.assertGreater(cov["gap_count"], 0)
+            payload["boards"][0].pop("datasheet_coverage")
+            payload["boards"][0]["M3_decoupling_audit"].pop(
+                "datasheet_coverage", None)
         self.assertEqual(default, bundled)
         text = json.dumps(default, ensure_ascii=False)
         self.assertNotIn("DS_", text)
@@ -223,8 +232,16 @@ class TestCliFlagDefaultOff(unittest.TestCase):
         self.assertEqual(code, 0)
         code, bundled = _run_cli(["findings", "--constraint-sheets", "bundled", str(STM32F405)])
         self.assertEqual(code, 0)
-        self.assertEqual(default, bundled)
-        self.assertEqual(_ds_rules(bundled), set())
+        # Non-DS findings identical; bundled adds explicit coverage gaps.
+        self.assertEqual(_ds_rules(bundled), {"DS_COVERAGE_GAP"})
+        for payload in (default, bundled):
+            for board in payload["boards"]:
+                board["findings"] = [f for f in board["findings"]
+                                     if f["rule"] != "DS_COVERAGE_GAP"]
+                board.pop("summary", None)
+        self.assertEqual(
+            [b["findings"] for b in default["boards"]],
+            [b["findings"] for b in bundled["boards"]])
 
     def test_audit_custom_path_loads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,7 +275,8 @@ class TestCollectFindingsDsThreading(unittest.TestCase):
         # (no matching chips), proving the flag path reaches the checkers
         # without changing existing findings.
         payload = services.list_findings(STM32F405, constraint_sheets=STORE)
-        self.assertEqual(_ds_rules(payload), set())
+        # No DS violations; uncovered chips surface as coverage gaps (P2).
+        self.assertEqual(_ds_rules(payload), {"DS_COVERAGE_GAP"})
 
 
 class TestSelectiveFixCliThreading(unittest.TestCase):

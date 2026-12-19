@@ -49,9 +49,9 @@ from layout_polish.checkers.aggregator import (
 )
 from layout_polish.checkers.bom_gate import audit_bom_gate
 from layout_polish.checkers.constraint_checks import build_constraint_resolution_context
-from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore, assess_constraint_coverage
 from layout_polish.checkers.cross_layer import build_cross_layer_topology
-from layout_polish.checkers.decoupling import audit_decoupling
+from layout_polish.checkers.decoupling import _ic_chip_models, audit_decoupling
 from layout_polish.checkers.diff_pair import DiffPairAuditResult, audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
 from layout_polish.checkers.multilayer_config import (
@@ -873,6 +873,10 @@ def _build_modular_board_summary(
         cm = _exec_mod("CORR", _run_corr)
         if cm is not None:
             board_summary["cross_module"] = cm
+    # DS coverage is always reported (enabled or not): default-off must
+    # not read as "datasheet-checked, no problems".
+    board_summary["datasheet_coverage"] = assess_constraint_coverage(
+        ds_active, _ic_chip_models(pcb, comp_models))
     recs = build_board_recommendations(board_summary)
     if any(mod_res.statuses[m]["status"] != EXECUTED for m in ("M1", "M2", "M3", "M4", "M5")):
         recs = [r for r in recs if r.get("id") != "run_validate"]
@@ -1092,6 +1096,8 @@ def build_audit_report_for_project(
             "M5_ground_system": gnd.to_dict(),
             "parse_loss": pcb.parse_loss or None,
             "parse_coverage_pct": (pcb.parse_loss or {}).get("parse_coverage_pct"),
+            "datasheet_coverage": assess_constraint_coverage(
+                eff_sheets, _ic_chip_models(pcb, comp_models)),
         }
         declared_layers = board_role_table.declared_layer_count or 0
         is_ml = board_dispatch.route == "multilayer" or declared_layers >= 4

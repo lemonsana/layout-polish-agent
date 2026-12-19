@@ -29,7 +29,7 @@ from layout_polish.agent.module_registry import (
 )
 
 from layout_polish.checkers.constraint_checks import build_constraint_resolution_context
-from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore, assess_constraint_coverage
 from layout_polish.checkers.decoupling import audit_decoupling
 from layout_polish.checkers.diff_pair import audit_diff_pairs
 from layout_polish.checkers.ground_plane import check_ground_system
@@ -134,6 +134,17 @@ class Finding:
         object.__setattr__(self, "requires_human_review", sem["requires_human_review"])
         object.__setattr__(self, "severity", sem["severity"])
         object.__setattr__(self, "verdict", verdict_for_alert(self.alert_class))
+        # DS hard gate: no safe fixer exists for datasheet-constraint
+        # findings (power/ground/return/high-speed changes), whatever the
+        # sheet's fix_permission says -- AUTO_FIX_ALLOWED is advisory
+        # metadata only.  DS stays REVIEW/advice-only until a fixer with
+        # evidence + rollback exists for that specific rule.
+        if (self.module == "DS" or self.rule.startswith("DS_")) and self.fixable:
+            object.__setattr__(self, "fixable", False)
+            object.__setattr__(self, "fix_command", None)
+            if not self.unfixable_reason:
+                object.__setattr__(self, "unfixable_reason",
+                                   "DS 数据手册约束发现无安全自动修复路径，仅建议人工复核")
         if self.alert_class == "D" and self.fixable:
             object.__setattr__(self, "fixable", False)
             object.__setattr__(self, "fix_command", None)
@@ -1041,6 +1052,29 @@ def collect_findings(
         _m6_out = _run_mod("M6", _step_m6)
         if isinstance(_m6_out, tuple):
             topo_obj, stitch_obj = _m6_out
+    if ds_sheets_active is not None and (mod_res is None or mod_res.is_enabled("DS")):
+        # Opted-in sheets but uncovered chips must not be silent: one
+        # UNKNOWN/human-review gap finding per uncovered IC.
+        from layout_polish.checkers.decoupling import _ic_chip_models
+        for gap in assess_constraint_coverage(
+                ds_sheets_active, _ic_chip_models(pcb, comp_models))["gaps"]:
+            _add(Finding(
+                finding_id=f"DS:DS_COVERAGE_GAP:{gap['designator']}:{gap['reason']}",
+                module="DS", rule="DS_COVERAGE_GAP",
+                target_ids=(gap["designator"],),
+                title="数据手册约束单覆盖缺口",
+                detail=gap["detail"] + "；零 DS 命中不代表该芯片符合数据手册。",
+                severity="WARN", fixable=False,
+                unfixable_reason="覆盖缺口需人工补约束单/型号，不可自动修复",
+                before_state={"designator": gap["designator"],
+                              "model": gap.get("model") or ""},
+                pcb_title=pcb.title, alert_class="D",
+                requires_human_review=True,
+                evidence={"reason": gap["reason"], "model": gap.get("model"),
+                          "mpn": gap.get("mpn"), "source": "rules"},
+                location={"pcb_title": pcb.title,
+                          "designator": gap["designator"]},
+            ))
     if mod_res is not None and mod_res.is_enabled("DS"):
         if _enabled("M3") or _enabled("M5"):
             ds_cnt = sum(1 for f in findings if f.module == "DS" or f.rule.startswith("DS_"))
@@ -1055,7 +1089,7 @@ def collect_findings(
                 ds_raw: list[Any] = []
                 for comp in pcb.components.values():
                     model = (comp_models or {}).get(comp.designator) or comp.attrs.get("Manufacturer Part") or comp.attrs.get("Name") or ""
-                    sheet = ds_sheets_active.lookup(model) if model else None
+                    sheet = ds_sheets_active.get_for(model, comp.designator) if model else None
                     if sheet is None:
                         continue
                     cf, _meas = check_ic_constraints(

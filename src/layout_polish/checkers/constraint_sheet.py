@@ -102,6 +102,7 @@ __all__ = [
     "STATIONS",
     "CHECK_TYPES",
     "find_version_conflict",
+    "assess_constraint_coverage",
     "migrate_v1_dict",
     "normalize_model",
     "parse_capacitance_uF",
@@ -890,3 +891,63 @@ def _load_sheet_file(path: Path) -> ConstraintSheet:
         return ConstraintSheet.from_dict(raw)
     except ConstraintSheetError as exc:
         raise ConstraintSheetError(f"{path}: {exc}") from exc
+
+
+def assess_constraint_coverage(store, chips) -> dict:
+    """Per-chip datasheet-constraint coverage: covered vs explicit gaps.
+
+    ``chips`` is an iterable of ``(designator, model_or_None)`` for the
+    board's IC-designator components.  A chip is covered only when a sheet
+    matches its model AND that sheet has enabled constraints backed by
+    provenance A/B evidence.  Everything else is a named gap, never a
+    silent skip: sheets not loaded, model unknown, no sheet for the model
+    (device mismatch / not yet generated), sheet with no enabled
+    constraints, or C-only (experience) evidence.  Covered entries carry
+    the datasheet revision + sheet version so staleness is visible; the
+    schema has no expiry date, and same-device/different-revision sheets
+    are refused loudly at store construction (find_version_conflict).
+    """
+    chips = [(str(d), (str(m).strip() if m else None)) for d, m in chips]
+    covered: list[dict] = []
+    gaps: list[dict] = []
+    for des, model in chips:
+        if store is None:
+            gaps.append({"designator": des, "model": model,
+                         "reason": "sheets_not_loaded",
+                         "detail": "未加载数据手册约束单（默认关闭；--constraint-sheets bundled|PATH 开启），该芯片未做 DS 检查"})
+            continue
+        if not model:
+            gaps.append({"designator": des, "model": None,
+                         "reason": "model_unknown",
+                         "detail": "原理图/BOM 未给出型号，不猜型号，该芯片未做 DS 检查"})
+            continue
+        sheet = store.get_for(model, des)
+        if sheet is None:
+            gaps.append({"designator": des, "model": model,
+                         "reason": "no_sheet_for_model",
+                         "detail": f"已加载约束单库无 {model} 的单子（器件不匹配或尚未生成），该芯片未做 DS 检查"})
+            continue
+        enabled = sheet.enabled_constraints()
+        prov = {k: sum(1 for c in enabled if c.get("provenance") == k)
+                for k in PROVENANCE}
+        entry = {"designator": des, "model": model, "mpn": sheet.mpn,
+                 "datasheet_revision": str(sheet.datasheet.get("revision", "")),
+                 "sheet_version": sheet.sheet_version,
+                 "enabled_constraints": len(enabled), "provenance": prov}
+        if not enabled:
+            gaps.append({**entry, "reason": "sheet_no_enabled_constraints",
+                         "detail": f"{sheet.mpn} 约束单存在但无启用约束，该芯片实际未做 DS 检查"})
+        elif prov["A"] + prov["B"] == 0:
+            gaps.append({**entry, "reason": "evidence_insufficient_c_only",
+                         "detail": f"{sheet.mpn} 启用约束全部为 C 级经验出处，无数据手册证据支撑，不作 DS 判定依据"})
+        else:
+            covered.append(entry)
+    return {
+        "enabled": store is not None,
+        "store_mpns": store.mpns() if store is not None else [],
+        "chip_count": len(chips),
+        "covered_count": len(covered),
+        "gap_count": len(gaps),
+        "covered": covered,
+        "gaps": gaps,
+    }

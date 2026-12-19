@@ -66,7 +66,7 @@
 - 每颗芯片一张约束单：只收与体检有关的约束（引脚定义、极限值、推荐工作条件、典型应用、布局要求），每个值都读自真实数据手册并标注来源章节，拒绝凭记忆填数。
 - 随仓库发布 3 张试点约束单：MP1584EN（buck，12 条）、AMS1117-3.3（LDO，8 条）、ME6210（LDO，6 条）。另有 STM32F405 的约束单已生成，待人工复核后决定是否收录。
 - 约束单 schema v2：每条约束带出处等级 A/B/C（C 级永不是数据手册要求）、原文引用、MANDATORY / RECOMMENDED / ADVISORY 三档、能否验证、置信度、人工确认、修复权限、启用开关；来源页码缺失时必须如实标注“已查无页码”，不能编造。
-- M3 / M5 默认关闭约束单检查，开启后用 `--constraint-sheets bundled` 接入；DS 类发现只给建议、不自动修（没有对应的修复器）。管理命令：`layout-polish constraint-sheets sheets/show/edit/delete/enable/disable/import/export/conflicts/resolve/user-add/user-list`（12 个）。
+- M3 / M5 默认关闭约束单检查，开启后用 `--constraint-sheets bundled` 接入；DS 类发现只给建议、不自动修（没有对应的修复器，`AUTO_FIX_ALLOWED` 也只是建议元数据，Finding 层硬门禁）。覆盖缺口不静默：`audit` 报告恒带 `datasheet_coverage`（默认关闭时 `enabled: false` 并逐芯片报 `sheets_not_loaded`；开启后逐芯片报已覆盖（含数据手册 revision / 约束单版本）或缺口原因——型号未知、无匹配单子、单子无启用约束、仅 C 级证据），`findings` 对未覆盖芯片产 `DS_COVERAGE_GAP`（UNKNOWN、人工复核、不可自动修复）；同器件不同数据手册版本在加载时大声拒绝。约束单无过期日期字段，版本新旧靠 revision 明示 + 人工核对。管理命令：`layout-polish constraint-sheets sheets/show/edit/delete/enable/disable/import/export/conflicts/resolve/user-add/user-list`（12 个）。
 - 现场生成管线：对一块新板，先识别芯片清单（按板配对各自的原理图，型号来自原理图/BOM，未知不猜），再下载数据手册（ST、TI 直链；LCSC 只能打开产品页，型号搜索走不通），最后按五站法抽约束并过校验门。没有公开数据手册的芯片如实报 `not_found`，不编一张假的。
 - 诚实边界：真实 PCB 元器件不带 Value / 型号属性，电容电感值只在原理图里，所以 M3 的值检查需要原理图值，没有就判 `CANNOT_JUDGE`，不硬判。
 
@@ -516,5 +516,5 @@ python -m unittest discover -s tests -v
 | MCP 工具 | 21 | `mcp_server.TOOL_DEFINITIONS` |
 | 模型预设 | 10 | `agent.llm_client.PRESET_COUNT` |
 | Python 源码模块 | 138 | `src/layout_polish/**/*.py` |
-| 测试函数（静态） | 1251 | `tests/test_*.py` 中 `test_*` 函数 |
+| 测试函数（静态） | 1261 | `tests/test_*.py` 中 `test_*` 函数 |
 <!-- DOC-COUNTS:END -->

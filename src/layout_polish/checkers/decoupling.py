@@ -27,7 +27,7 @@ from layout_polish.checkers.decoupling_constraints import (
     evaluate_user_constraints,
     gnd_pad_directly_on_pour,
 )
-from layout_polish.checkers.constraint_sheet import ConstraintSheetStore
+from layout_polish.checkers.constraint_sheet import ConstraintSheetStore, assess_constraint_coverage
 from layout_polish.checkers.multilayer_config import dispatch_note, resolve_multilayer_context
 from layout_polish.checkers.power_graph import (
     GND_NET_RE,
@@ -130,6 +130,9 @@ class DecouplingAuditSummary:
     # Datasheet-constraint results (empty when no store was passed).
     datasheet_measurements: list[dict[str, Any]] = field(default_factory=list)
     datasheet_checked_chips: list[str] = field(default_factory=list)
+    # Per-chip DS coverage (covered vs named gaps); None = sheets not
+    # loaded (default off), serialized only when sheets were passed.
+    datasheet_coverage: dict[str, Any] | None = None
     # Multilayer dispatch note (Phase 4 hook; empty on the legacy 2-layer
     # route, so 2-layer output is byte-identical).
     dispatch_notes: list[str] = field(default_factory=list)
@@ -153,6 +156,8 @@ class DecouplingAuditSummary:
             out["datasheet_measurements"] = list(self.datasheet_measurements)
         if self.datasheet_checked_chips:
             out["datasheet_checked_chips"] = list(self.datasheet_checked_chips)
+        if self.datasheet_coverage is not None:
+            out["datasheet_coverage"] = self.datasheet_coverage
         # Only present off the legacy 2-layer route (see field comment).
         if self.dispatch_notes:
             out["dispatch_notes"] = list(self.dispatch_notes)
@@ -925,7 +930,10 @@ def audit_decoupling(
     counts = dict(sorted(Counter(i.issue_type for i in issues).items()))
     ds_measurements: list[dict[str, Any]] = []
     ds_chips: list[str] = []
+    ds_coverage = None
     if constraint_sheets is not None:
+        ds_coverage = assess_constraint_coverage(
+            constraint_sheets, _ic_chip_models(pcb, component_models))
         ds_issues, ds_measurements, ds_chips = _apply_constraint_sheets_m3(
             pcb, constraint_sheets, component_models, schematic_values
         )
@@ -962,10 +970,26 @@ def audit_decoupling(
         cap_gnd_via_distances_mm=cap_gnd_via_distances_mm,
         datasheet_measurements=ds_measurements,
         datasheet_checked_chips=ds_chips,
+        datasheet_coverage=ds_coverage,
         dispatch_notes=[_dnote] if _dnote is not None else [],
         combinations_by_net=combinations,
         user_constraint_verdicts=verdicts,
     )
+
+
+def _ic_chip_models(pcb, component_models):
+    """(designator, model|None) for IC-designator components (DS scope)."""
+    out = []
+    for comp in pcb.components.values():
+        if not IC_DESIGNATOR_RE.match(comp.designator.strip()):
+            continue
+        model = (component_models or {}).get(comp.designator) or (
+            comp.attrs.get("Manufacturer Part")
+            or comp.attrs.get("Name")
+            or comp.attrs.get("Value")
+        )
+        out.append((comp.designator, model))
+    return out
 
 
 def _apply_constraint_sheets_m3(

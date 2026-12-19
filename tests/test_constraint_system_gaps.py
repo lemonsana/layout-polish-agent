@@ -1199,7 +1199,10 @@ class TestRealBoardProtection(unittest.TestCase):
             for pcb in project.pcbs:
                 base = audit_decoupling(pcb)
                 with_store = audit_decoupling(pcb, constraint_sheets=BUNDLED)
-                self.assertEqual(base.to_dict(), with_store.to_dict(), name)
+                with_dict = with_store.to_dict()
+                cov = with_dict.pop("datasheet_coverage")  # P2 gap report
+                self.assertEqual(base.to_dict(), with_dict, name)
+                self.assertGreater(cov["gap_count"], 0, name)
                 base_g = check_ground_system(pcb, project.schematics[0] if project.schematics else None)
                 with_g = check_ground_system(
                     pcb, project.schematics[0] if project.schematics else None,
@@ -1242,8 +1245,14 @@ class TestLinhaiFourSheets(unittest.TestCase):
             self.manifest, constraint_sheets=self.store4
         )
         main = self._board(payload, MAIN_TITLE)
-        ds = [f for f in main["findings"] if f["rule"].startswith("DS_")]
+        ds = [f for f in main["findings"]
+              if f["rule"].startswith("DS_") and f["rule"] != "DS_COVERAGE_GAP"]
         self.assertEqual(ds, [])
+        # Uncovered chips (e.g. AT7456E) are explicit UNKNOWN gaps (P2).
+        gaps = [f for f in main["findings"] if f["rule"] == "DS_COVERAGE_GAP"]
+        self.assertTrue(gaps)
+        self.assertTrue(all(f["verdict"] == "UNKNOWN" and not f["fixable"]
+                            for f in gaps))
 
     def test_power_board_no_sheet_no_ds(self):
         # NDP23511KC / TP181A1-CR have no sheets: the power board must
@@ -1253,8 +1262,11 @@ class TestLinhaiFourSheets(unittest.TestCase):
             self.manifest, constraint_sheets=self.store4
         )
         power = self._board(payload, POWER_TITLE)
-        ds = [f for f in power["findings"] if f["rule"].startswith("DS_")]
+        ds = [f for f in power["findings"]
+              if f["rule"].startswith("DS_") and f["rule"] != "DS_COVERAGE_GAP"]
         self.assertEqual(ds, [])
+        gaps = [f for f in power["findings"] if f["rule"] == "DS_COVERAGE_GAP"]
+        self.assertTrue(gaps)  # missing sheets reported, not silent (P2)
         self.assertTrue(any(f["module"] == "M5" for f in power["findings"]))
 
     def test_stm32_pin_match_measured_on_main_board(self):

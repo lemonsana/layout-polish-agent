@@ -109,9 +109,9 @@ def _extract_ds_constraints(
             for ev in rel["evidence_ids"]:
                 if ev.startswith("ds:"):
                     _add(ev[3:], des, verdict=rel["confidence_level"])
-    if constraint_sheets is not None and hasattr(constraint_sheets, "lookup"):
+    if constraint_sheets is not None and hasattr(constraint_sheets, "get"):
         for des in sorted(anchor_des):
-            sheet = constraint_sheets.lookup(comp_models.get(des, "")) if comp_models.get(des) else None
+            sheet = constraint_sheets.get(comp_models.get(des, "")) if comp_models.get(des) else None
             for c in (getattr(sheet, "constraints", ())[:6] if sheet is not None else ()):
                 _add(str(getattr(c, "constraint_id", "") or getattr(c, "id", "")), des, mpn=getattr(sheet, "mpn", ""), constraint_type=getattr(c, "constraint_type", ""))
     return rows

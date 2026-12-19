@@ -382,7 +382,12 @@ class TestM3ConstraintChecks(unittest.TestCase):
             [i.to_dict() for i in base.issues],
             [i.to_dict() for i in no_match.issues],
         )
-        self.assertEqual(base.to_dict(), no_match.to_dict())
+        # Issues identical; the only delta is the explicit coverage gap
+        # (P2: uncovered chips are reported, never silent).
+        no_match_dict = no_match.to_dict()
+        cov = no_match_dict.pop("datasheet_coverage")
+        self.assertEqual(base.to_dict(), no_match_dict)
+        self.assertEqual([g["reason"] for g in cov["gaps"]], ["no_sheet_for_model"])
         self.assertEqual(no_match.datasheet_checked_chips, [])
 
 
@@ -530,13 +535,18 @@ class TestGroundSystemIntegration(unittest.TestCase):
 class TestRealBoardZeroDifference(unittest.TestCase):
     def test_sample_boards_identical_with_and_without_store(self) -> None:
         """Two-layer output zero-difference gate: a board with no matching
-        chip must audit byte-identically with the store loaded or not."""
+        chip must audit identically with the store loaded or not, apart
+        from the explicit datasheet_coverage gap report (P2)."""
         for name in ("stm32f405_board", "current_0_20ma_board", "usb_hub_board"):
             proj = load_eprj3_project(SAMPLES / name)
             for pcb in proj.pcbs:
                 base_dec = audit_decoupling(pcb)
                 with_dec = audit_decoupling(pcb, constraint_sheets=STORE)
-                self.assertEqual(base_dec.to_dict(), with_dec.to_dict(), name)
+                with_dict = with_dec.to_dict()
+                cov = with_dict.pop("datasheet_coverage")
+                self.assertEqual(base_dec.to_dict(), with_dict, name)
+                self.assertEqual(cov["covered_count"], 0, name)
+                self.assertGreater(cov["gap_count"], 0, name)
                 base_gnd = check_ground_system(pcb)
                 with_gnd = check_ground_system(pcb, constraint_sheets=STORE)
                 self.assertEqual(base_gnd.to_dict(), with_gnd.to_dict(), name)

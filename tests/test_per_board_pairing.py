@@ -88,7 +88,10 @@ def _m5_low_ref(board: dict) -> list[dict]:
 
 
 def _ds(board: dict) -> list[dict]:
-    return [f for f in board["findings"] if f["rule"].startswith("DS_")]
+    # DS violations only; DS_COVERAGE_GAP is the P2 explicit uncovered-chip
+    # report (UNKNOWN), not a spurious datasheet finding.
+    return [f for f in board["findings"]
+            if f["rule"].startswith("DS_") and f["rule"] != "DS_COVERAGE_GAP"]
 
 
 @unittest.skipUnless(_linhai_available(), "Lin Hai .epro2 evidence file not present")
@@ -182,14 +185,14 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
     def test_list_findings_with_sheets_no_spurious_ds(self) -> None:
         """With all four sheets, the phantom models no longer trigger DS
         pin-mismatch findings: the boards are correct on every checked
-        item (0 DS findings, totals identical to the no-sheet run)."""
+        item (0 DS violations; totals grow only by DS_COVERAGE_GAP
+        findings for chips without sheets, P2)."""
         plain = services.list_findings(self.manifest)
         with_sheets = services.list_findings(self.manifest, constraint_sheets=self.store4)
-        self.assertEqual(
-            [b["total"] for b in with_sheets["boards"]],
-            [b["total"] for b in plain["boards"]],
-        )
-        for board in with_sheets["boards"]:
+        for plain_board, board in zip(plain["boards"], with_sheets["boards"]):
+            gaps = [f for f in board["findings"] if f["rule"] == "DS_COVERAGE_GAP"]
+            self.assertEqual(board["total"], plain_board["total"] + len(gaps),
+                             board["pcb_title"])
             self.assertEqual(_ds(board), [], board["pcb_title"])
 
     def test_merged_schematic_contrast_still_produces_phantoms(self) -> None:
@@ -207,7 +210,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         self.assertIn("DCDC 芯片 U5", lows["U5"].detail)
         self.assertIn("25.9%", lows["U5"].detail)
         self.assertNotIn("U3", lows)
-        ds = [f for f in merged.findings if f.rule.startswith("DS_")]
+        ds = [f for f in merged.findings if f.rule.startswith("DS_") and f.rule != "DS_COVERAGE_GAP"]
         self.assertEqual(len(ds), 2)
         self.assertEqual({f.finding_id.split(":")[1] for f in ds}, {"U1", "U4"})
 
@@ -228,7 +231,7 @@ class TestPerBoardPairingLinhai(unittest.TestCase):
         self.assertEqual(power_unres["U4"].alert_class, "D")
         self.assertIn("U4（GND）", power_unres["U4"].detail)
         self.assertIn("未测量覆盖率", power_unres["U4"].detail)
-        power_ds = [f for f in merged_power.findings if f.rule.startswith("DS_")]
+        power_ds = [f for f in merged_power.findings if f.rule.startswith("DS_") and f.rule != "DS_COVERAGE_GAP"]
         self.assertEqual(len(power_ds), 2)
         merged_snap = services._audit_single_snapshot(power_pcb, self.project.schematic)
         merged_mods = {m.designator: m for m in merged_snap.ground.power_modules}
