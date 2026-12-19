@@ -210,6 +210,9 @@ def _prune_diverse(
     preferred_angle: float,
 ) -> list[SilkCandidate]:
     raw_sorted = sorted(raw, key=lambda c: c.unary_cost)
+    # box_center is pure; compute each candidate's centre once instead
+    # of once per _fill pass that reaches it (identical floats).
+    centers = {id(c): box_center(c.box) for c in raw_sorted}
     kept: list[SilkCandidate] = []
     kept_ctrs: list[tuple[float, float, float, float]] = []
     kept_ids: set[int] = set()
@@ -217,7 +220,7 @@ def _prune_diverse(
     orig = next((c for c in raw_sorted if c.is_original), None)
     if orig is not None:
         kept.append(orig)
-        kept_ctrs.append((orig.angle, orig.font_size, *box_center(orig.box)))
+        kept_ctrs.append((orig.angle, orig.font_size, *centers[id(orig)]))
         kept_ids.add(id(orig))
 
     def _fill(pool: list[SilkCandidate], limit: int, sep: float) -> None:
@@ -228,7 +231,7 @@ def _prune_diverse(
                 break
             if id(cand) in kept_ids:
                 continue
-            cx, cy = box_center(cand.box)
+            cx, cy = centers[id(cand)]
             if sep_sq > 0.0:
                 too_close = False
                 for pa, pfs, px, py in kept_ctrs:

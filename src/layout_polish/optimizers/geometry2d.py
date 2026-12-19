@@ -845,15 +845,49 @@ def aabb_intersects_circle(
     return (dx * dx + dy * dy) < (lim * lim - 1e-12)
 
 
+PolygonEdge = tuple[float, float, float, float, float, float, float, float]
+
+
+def polygon_edges(polygon: list[tuple[float, float]]) -> tuple[PolygonEdge, ...]:
+    """Precompute `(x1, y1, x2, y2, min_x, max_x, min_y, max_y)` per edge.
+
+    Hot callers that test many boxes against one fixed polygon (board
+    outline / cutouts in the M1 obstacle map) build this once instead of
+    re-deriving every edge's endpoints and min/max per query. Values are
+    exactly the ones the per-query code computed, so results are
+    bit-identical.
+    """
+    n = len(polygon)
+    edges: list[PolygonEdge] = []
+    for i in range(n):
+        px1, py1 = polygon[i]
+        px2, py2 = polygon[(i + 1) % n]
+        edges.append((
+            px1, py1, px2, py2,
+            px1 if px1 <= px2 else px2,
+            px1 if px1 >= px2 else px2,
+            py1 if py1 <= py2 else py2,
+            py1 if py1 >= py2 else py2,
+        ))
+    return tuple(edges)
+
+
 def box_inside_polygon(
     box: tuple[float, float, float, float],
     polygon: list[tuple[float, float]],
     margin: float = 0.0,
+    edges: tuple[PolygonEdge, ...] | None = None,
 ) -> bool:
-    """Return True if AABB `box` lies completely inside `polygon` with at least `margin` clearance."""
+    """Return True if AABB `box` lies completely inside `polygon` with at least `margin` clearance.
+
+    `edges` may carry :func:`polygon_edges` precomputed for `polygon`;
+    the arithmetic is identical either way.
+    """
     n = len(polygon)
     if n < 3:
         return False
+    if edges is None:
+        edges = polygon_edges(polygon)
     x1, y1, x2, y2 = box
     # All 4 corners must lie strictly inside polygon
     for cx, cy in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
@@ -870,16 +904,9 @@ def box_inside_polygon(
         (x2, y2, x1, y2),
         (x1, y2, x1, y1),
     )
-    for i in range(n):
-        px1, py1 = polygon[i]
-        px2, py2 = polygon[(i + 1) % n]
+    for px1, py1, px2, py2, emin_x, emax_x, emin_y, emax_y in edges:
         # Fast AABB rejection for this polygon edge against expanded box
-        if (
-            max(px1, px2) < ex1
-            or min(px1, px2) > ex2
-            or max(py1, py2) < ey1
-            or min(py1, py2) > ey2
-        ):
+        if emax_x < ex1 or emin_x > ex2 or emax_y < ey1 or emin_y > ey2:
             continue
         for bx1, by1, bx2, by2 in box_edges:
             if margin > 0.0:

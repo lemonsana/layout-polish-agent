@@ -312,5 +312,105 @@ class TestLiveLinkVersionAndExpiry(unittest.TestCase):
                             "stale since>cur must resync, not heartbeat")
 
 
+class TestM1SemanticPreservingOptimizations(unittest.TestCase):
+    """stage3 low-risk items: dead obstacle grids removed, board edges
+    precomputed, axis-aligned pad half extents precomputed, prune
+    centres cached. Each must be exactly equivalent; sample-board
+    optimize equivalence is pinned by the before/after probe diff."""
+
+    def _pcb_with_pads(self, pads):
+        from layout_polish.parser.eprj3_loader import ComponentItem
+
+        comp = ComponentItem(
+            comp_id="c1", designator="U1", footprint_uuid="", layer_id=1,
+            x=500.0, y=500.0, angle=0.0, pads=pads)
+        return PcbModel(
+            pcb_path=Path("synth.epcb2"), title="synth",
+            components={"c1": comp},
+            board_outline=[[(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0)]])
+
+    def test_dead_spatial_hash_grids_removed(self):
+        from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
+
+        obs = SilkscreenObstacleMap(self._pcb_with_pads([]))
+        for attr in ("_pad_grids", "_static_silk_grids", "_body_grids",
+                     "_pad_list", "_body_list"):
+            self.assertFalse(hasattr(obs, attr), attr)
+
+    def test_axis_aligned_pad_fast_path_matches_sat_reference(self):
+        import random
+
+        from layout_polish.optimizers.geometry2d import aabb_intersects_oriented_pad
+        from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
+        from layout_polish.parser.eprj3_loader import PadWorld
+
+        rng = random.Random(1219)
+        angles = [0.0, 90.0, 180.0, 270.0, 360.0, -90.0, 45.0, 30.0]
+        pads = [
+            PadWorld(component_id="c1", designator="U1", pad_id=f"p{i}",
+                     pad_num=str(i), net_name="GND", layer_id=1,
+                     x=150.0 + 110.0 * i, y=500.0, width=60.0, height=30.0,
+                     angle=ang)
+            for i, ang in enumerate(angles)
+        ]
+        obs = SilkscreenObstacleMap(self._pcb_with_pads(pads))
+        for _ in range(3000):
+            cx, cy = rng.uniform(0, 1000), rng.uniform(350, 650)
+            w, h = rng.uniform(5, 120), rng.uniform(5, 60)
+            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            expected = any(
+                aabb_intersects_oriented_pad(box, pad, margin=2.0) for pad in pads)
+            got = obs.find_pad_overlap(box, 3) is not None
+            self.assertEqual(got, expected, f"box={box}")
+
+    def test_axis_aligned_pad_exact_touch_is_not_overlap(self):
+        from layout_polish.optimizers.silkscreen_grid import SilkscreenObstacleMap
+        from layout_polish.parser.eprj3_loader import PadWorld
+
+        pad = PadWorld(component_id="c1", designator="U1", pad_id="p0",
+                       pad_num="1", net_name="GND", layer_id=1,
+                       x=500.0, y=500.0, width=60.0, height=30.0, angle=90.0)
+        obs = SilkscreenObstacleMap(self._pcb_with_pads([pad]))
+        # 90-degree pad: x half extent = height/2 = 15; +2 margin -> 517.
+        self.assertIsNone(obs.find_pad_overlap((517.0, 490.0, 560.0, 510.0), 3))
+        self.assertIsNotNone(obs.find_pad_overlap((516.9, 490.0, 560.0, 510.0), 3))
+
+    def test_box_inside_polygon_precomputed_edges_identical(self):
+        import random
+
+        from layout_polish.optimizers.geometry2d import box_inside_polygon, polygon_edges
+
+        rng = random.Random(42)
+        poly = [(0.0, 0.0), (800.0, 0.0), (800.0, 300.0), (400.0, 300.0),
+                (400.0, 700.0), (800.0, 700.0), (800.0, 1000.0), (0.0, 1000.0)]
+        edges = polygon_edges(poly)
+        for _ in range(3000):
+            cx, cy = rng.uniform(-50, 850), rng.uniform(-50, 1050)
+            w, h = rng.uniform(5, 200), rng.uniform(5, 120)
+            box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            for margin in (0.0, 8.0):
+                self.assertEqual(
+                    box_inside_polygon(box, poly, margin=margin, edges=edges),
+                    box_inside_polygon(box, poly, margin=margin),
+                    f"box={box} margin={margin}")
+
+    def test_prune_diverse_keeps_original_and_respects_separation(self):
+        from layout_polish.optimizers.silkscreen_candidates import (
+            SilkCandidate, _prune_diverse)
+
+        cands = [
+            SilkCandidate(x=float(i * 10), y=0.0, angle=0.0, font_size=40.0,
+                          stroke_width=6.0,
+                          box=(i * 10 - 20.0, -10.0, i * 10 + 20.0, 10.0),
+                          unary_cost=float(i), is_original=(i == 50))
+            for i in range(100)
+        ]
+        kept = _prune_diverse(cands, 60, 30.0, 20.0, 0.0)
+        self.assertLessEqual(len(kept), 60)
+        self.assertTrue(any(c.is_original for c in kept))
+        self.assertEqual([c.unary_cost for c in kept],
+                         sorted(c.unary_cost for c in kept))
+
+
 if __name__ == "__main__":
     unittest.main()

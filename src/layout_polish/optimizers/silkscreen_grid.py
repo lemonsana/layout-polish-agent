@@ -12,7 +12,6 @@ import math
 from dataclasses import dataclass
 
 from layout_polish.optimizers.geometry2d import (
-    SpatialHash2D,
     aabb_distance,
     aabb_intersects_aabb,
     aabb_intersects_oriented_pad,
@@ -26,11 +25,11 @@ from layout_polish.optimizers.geometry2d import (
     pad_world_aabb,
     point_to_segment_distance,
     polygon_bbox,
+    polygon_edges,
 )
 from layout_polish.parser.eprj3_loader import ComponentItem, PadWorld, PcbModel, SilkscreenItem
 
 BBox = tuple[float, float, float, float]
-_SpatialHash2D = SpatialHash2D  # Backwards-compatible alias
 
 _MOUNTING_HOLE_PREFIXES = ("SCREW", "MH", "HOLE", "MTG")
 
@@ -117,22 +116,18 @@ class SilkscreenObstacleMap:
         self.use_solder_mask_expansion = bool(use_solder_mask_expansion)
         self._max_pad_extra_margin = 0.0
 
-        self._pad_grids: dict[int, SpatialHash2D] = {
-            1: SpatialHash2D(cell_size_mil),
-            2: SpatialHash2D(cell_size_mil),
-        }
-        self._static_silk_grids: dict[int, SpatialHash2D] = {
-            3: SpatialHash2D(cell_size_mil),
-            4: SpatialHash2D(cell_size_mil),
-        }
-        self._body_grids: dict[int, SpatialHash2D] = {
-            1: SpatialHash2D(cell_size_mil),
-            2: SpatialHash2D(cell_size_mil),
-        }
-        # Flat inline cell caches (no `items[idx]` indirection, no `aabb_overlap_area` call overhead)
+        # Flat inline cell caches (no `items[idx]` indirection, no `aabb_overlap_area` call overhead).
+        # (The parallel SpatialHash2D grids that used to be built here were
+        # never queried -- every lookup goes through these flat caches --
+        # so they were removed; stage3 dead-grid finding.)
         self._cell_size = max(10.0, float(cell_size_mil))
         self._inv_cell = 1.0 / self._cell_size
-        self._pad_flat: dict[int, dict[tuple[int, int], list[tuple[float, float, float, float, PadObstacle]]]] = {
+        # Pad entries carry precomputed axis-aligned half extents
+        # (hx, hy) for pads at a multiple of 90 degrees, else None:
+        # find_pad_overlap then decides those with the exact same
+        # arithmetic as aabb_intersects_oriented_pad's axis-aligned
+        # branch, without the angle modulo / SAT call per candidate.
+        self._pad_flat: dict[int, dict[tuple[int, int], list[tuple[float, float, float, float, PadObstacle, tuple[float, float] | None]]]] = {
             1: {},
             2: {},
         }
@@ -144,8 +139,6 @@ class SilkscreenObstacleMap:
             1: {},
             2: {},
         }
-        self._body_list: dict[int, list[tuple[float, float, float, float, str]]] = {1: [], 2: []}
-        self._pad_list: dict[int, list[tuple[float, float, float, float, PadObstacle]]] = {1: [], 2: []}
         self.comp_bodies: dict[str, BBox] = {}
         self.comp_sides: dict[str, int] = {}
 
@@ -172,10 +165,8 @@ class SilkscreenObstacleMap:
             self.comp_bodies[comp.comp_id] = body
             c_side = 2 if comp.layer_id == 2 else 1
             self.comp_sides[comp.comp_id] = c_side
-            self._body_grids[c_side].insert(body, (comp.comp_id, body))
             b_entry = (body[0], body[1], body[2], body[3], comp.comp_id)
             _insert_flat(self._body_flat[c_side], body, b_entry)
-            self._body_list[c_side].append(b_entry)
 
             for pad in comp.pads:
                 pbox = pad_world_aabb(pad, 0.0)
@@ -192,22 +183,24 @@ class SilkscreenObstacleMap:
                     extra_margin_mil=extra,
                     is_mounting_hole=is_mh,
                 )
-                p_entry = (pbox[0], pbox[1], pbox[2], pbox[3], obs)
+                ang = pad.angle % 360.0
+                if ang <= 1e-9 or ang >= 360.0 - 1e-9 or abs(ang - 180.0) <= 1e-9:
+                    axis_half: tuple[float, float] | None = (
+                        pad.width * 0.5, pad.height * 0.5)
+                elif abs(ang - 90.0) <= 1e-9 or abs(ang - 270.0) <= 1e-9:
+                    axis_half = (pad.height * 0.5, pad.width * 0.5)
+                else:
+                    axis_half = None
+                p_entry = (pbox[0], pbox[1], pbox[2], pbox[3], obs, axis_half)
                 if pad.is_through_hole:
-                    self._pad_grids[1].insert(pbox, obs)
-                    self._pad_grids[2].insert(pbox, obs)
                     _insert_flat(self._pad_flat[1], pbox, p_entry)
                     _insert_flat(self._pad_flat[2], pbox, p_entry)
-                    self._pad_list[1].append(p_entry)
-                    self._pad_list[2].append(p_entry)
                 elif pad.layer_id in (1, 2):
-                    self._pad_grids[pad.layer_id].insert(pbox, obs)
                     _insert_flat(self._pad_flat[pad.layer_id], pbox, p_entry)
-                    self._pad_list[pad.layer_id].append(p_entry)
 
         # Index standalone silkscreen STRING primitives
         for st in pcb.silkscreen_texts:
-            if st.layer_id in self._static_silk_grids:
+            if st.layer_id in self._silk_flat:
                 sbox = st.approx_bbox()
                 obs = StaticSilkObstacle(
                     label=f"STRING({st.text[:16]})",
@@ -215,14 +208,12 @@ class SilkscreenObstacleMap:
                     aabb=sbox,
                     source_type="STRING",
                 )
-                self._static_silk_grids[st.layer_id].insert(sbox, obs)
                 _insert_flat(self._silk_flat[st.layer_id], sbox, (sbox[0], sbox[1], sbox[2], sbox[3], obs))
 
         # Optionally index locked designators as immovable static silkscreen obstacles
         if locked_designators:
             for item in locked_designators:
-                grid = self._static_silk_grids.get(item.layer_id)
-                if grid is not None:
+                if item.layer_id in self._silk_flat:
                     sbox = item.approx_bbox()
                     obs = StaticSilkObstacle(
                         label=item.designator,
@@ -230,7 +221,6 @@ class SilkscreenObstacleMap:
                         aabb=sbox,
                         source_type="LOCKED_DESIGNATOR",
                     )
-                    grid.insert(sbox, obs)
                     _insert_flat(self._silk_flat[item.layer_id], sbox, (sbox[0], sbox[1], sbox[2], sbox[3], obs))
 
         # Decode board outlines & inner cutouts (slots/holes)
@@ -245,6 +235,10 @@ class SilkscreenObstacleMap:
         self.cutout_aabbs: list[BBox] = [
             polygon_bbox(poly) for poly in self.cutout_polygons
         ]
+        # Precomputed polygon edges (endpoints + per-edge min/max) so the
+        # per-candidate board checks never re-derive them (stage3).
+        self._outline_edges = [polygon_edges(poly) for poly in self.outline_polygons]
+        self._cutout_edges = [polygon_edges(poly) for poly in self.cutout_polygons]
         # Exact fast-path metadata: axis-aligned rectangular outlines and an
         # inscribed safe box for rounded-rect / chamfered PCB outlines so
         # interior silkscreen candidates pass `is_inside_board` in O(1).
@@ -317,9 +311,17 @@ class SilkscreenObstacleMap:
             bucket = grid.get((cx1, cy1))
             if not bucket:
                 return None
-            for px1, py1, px2, py2, obs in bucket:
+            for px1, py1, px2, py2, obs, axis_half in bucket:
                 if px2 > qx1 and qx2 > px1 and py2 > qy1 and qy2 > py1:
-                    if aabb_intersects_oriented_pad(box, obs.pad, margin=m + obs.extra_margin_mil):
+                    if axis_half is not None:
+                        mt = m + obs.extra_margin_mil
+                        phw = axis_half[0] + mt
+                        phh = axis_half[1] + mt
+                        pad = obs.pad
+                        if not (box[2] <= pad.x - phw or pad.x + phw <= box[0]
+                                or box[3] <= pad.y - phh or pad.y + phh <= box[1]):
+                            return obs
+                    elif aabb_intersects_oriented_pad(box, obs.pad, margin=m + obs.extra_margin_mil):
                         return obs
             return None
         seen_ids: set[int] = set()
@@ -328,14 +330,22 @@ class SilkscreenObstacleMap:
                 bucket = grid.get((gx, gy))
                 if not bucket:
                     continue
-                for px1, py1, px2, py2, obs in bucket:
+                for px1, py1, px2, py2, obs, axis_half in bucket:
                     oid = id(obs)
                     if oid in seen_ids:
                         continue
                     if px2 > qx1 and qx2 > px1 and py2 > qy1 and qy2 > py1:
                         seen_ids.add(oid)
-                        if aabb_intersects_oriented_pad(box, obs.pad, margin=m + obs.extra_margin_mil):
+                    if axis_half is not None:
+                        mt = m + obs.extra_margin_mil
+                        phw = axis_half[0] + mt
+                        phh = axis_half[1] + mt
+                        pad = obs.pad
+                        if not (box[2] <= pad.x - phw or pad.x + phw <= box[0]
+                                or box[3] <= pad.y - phh or pad.y + phh <= box[1]):
                             return obs
+                    elif aabb_intersects_oriented_pad(box, obs.pad, margin=m + obs.extra_margin_mil):
+                        return obs
         return None
 
     def find_static_silk_overlap(
@@ -370,11 +380,12 @@ class SilkscreenObstacleMap:
         m = self.board_margin_mil if margin is None else margin
         bx1, by1, bx2, by2 = box
         inside_outer = False
-        for poly, poly_aabb, aa, safe in zip(
+        for poly, poly_aabb, aa, safe, edges in zip(
             self.outline_polygons,
             self.outline_aabbs,
             self._outline_aa_rects,
             self._outline_inscribed_rects,
+            self._outline_edges,
         ):
             if (
                 bx1 < poly_aabb[0] + m - 1e-9
@@ -394,7 +405,7 @@ class SilkscreenObstacleMap:
             ):
                 inside_outer = True
                 break
-            if box_inside_polygon(box, poly, margin=m):
+            if box_inside_polygon(box, poly, margin=m, edges=edges):
                 inside_outer = True
                 break
         if not inside_outer:
@@ -481,7 +492,7 @@ class SilkscreenObstacleMap:
                 bucket = pgrid.get((gx, gy))
                 if not bucket:
                     continue
-                for px1, py1, px2, py2, obs in bucket:
+                for px1, py1, px2, py2, obs, _axis_half in bucket:
                     if px2 <= qx1 or qx2 <= px1 or py2 <= qy1 or qy2 <= py1:
                         continue
                     dx = px1 - bx2 if px1 > bx2 else (bx1 - px2 if bx1 > px2 else 0.0)
@@ -527,8 +538,8 @@ class SilkscreenObstacleMap:
                 ):
                     skip_outer = True
             if not skip_outer:
-                for poly, poly_aabb, aa in zip(
-                    self.outline_polygons, self.outline_aabbs, self._outline_aa_rects
+                for poly_aabb, aa, edges in zip(
+                    self.outline_aabbs, self._outline_aa_rects, self._outline_edges
                 ):
                     if (
                         aa is not None
@@ -538,22 +549,19 @@ class SilkscreenObstacleMap:
                         and y2 <= poly_aabb[3] - best
                     ):
                         continue
-                    n = len(poly)
-                    for i in range(n):
-                        ax, ay = poly[i]
-                        bx, by = poly[(i + 1) % n]
+                    for ax, ay, bx, by, emin_x, emax_x, emin_y, emax_y in edges:
                         if (
-                            (ax if ax >= bx else bx) < x1 - best
-                            or (ax if ax <= bx else bx) > x2 + best
-                            or (ay if ay >= by else by) < y1 - best
-                            or (ay if ay <= by else by) > y2 + best
+                            emax_x < x1 - best
+                            or emin_x > x2 + best
+                            or emax_y < y1 - best
+                            or emin_y > y2 + best
                         ):
                             continue
                         for cx, cy in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
                             d = point_to_segment_distance(cx, cy, ax, ay, bx, by)
                             if d < best:
                                 best = d
-            for poly, cbb in zip(self.cutout_polygons, self.cutout_aabbs):
+            for cbb, edges in zip(self.cutout_aabbs, self._cutout_edges):
                 if (
                     cbb[2] < x1 - best
                     or cbb[0] > x2 + best
@@ -561,15 +569,12 @@ class SilkscreenObstacleMap:
                     or cbb[1] > y2 + best
                 ):
                     continue
-                n = len(poly)
-                for i in range(n):
-                    ax, ay = poly[i]
-                    bx, by = poly[(i + 1) % n]
+                for ax, ay, bx, by, emin_x, emax_x, emin_y, emax_y in edges:
                     if (
-                        (ax if ax >= bx else bx) < x1 - best
-                        or (ax if ax <= bx else bx) > x2 + best
-                        or (ay if ay >= by else by) < y1 - best
-                        or (ay if ay <= by else by) > y2 + best
+                        emax_x < x1 - best
+                        or emin_x > x2 + best
+                        or emax_y < y1 - best
+                        or emin_y > y2 + best
                     ):
                         continue
                     for cx, cy in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
