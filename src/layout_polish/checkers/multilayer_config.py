@@ -412,14 +412,15 @@ def resolve_multilayer_context(
 
         bctx = get_board_context(pcb)
         if bctx is not None and config is None and ov_file is None:
-            cached_ml = bctx._multilayer_ctx.get(("default",))
-            if cached_ml is not None:
-                return cached_ml
-            role_table = identify_layer_roles(pcb, config=cfg, role_overrides=None)
-            dispatch = dispatch_for_board(pcb, config=cfg, role_table=role_table)
-            dispatch.config_status = status
-            bctx._multilayer_ctx[("default",)] = (cfg, role_table, dispatch)
-            return cfg, role_table, dispatch
+            def _build() -> tuple[MultilayerConfig, Any, MultilayerDispatch]:
+                table = identify_layer_roles(pcb, config=cfg, role_overrides=None)
+                disp = dispatch_for_board(pcb, config=cfg, role_table=table)
+                disp.config_status = status
+                return cfg, table, disp
+
+            # Locked double-checked build + deep-copied handout; never
+            # touch bctx._multilayer_ctx directly (stage1 P1).
+            return bctx.get_multilayer_ctx(_build)
         role_table = identify_layer_roles(pcb, config=cfg, role_overrides=ov_file)
     dispatch = dispatch_for_board(pcb, config=cfg, role_table=role_table)
     # dispatch_for_board recomputes the config status from the config

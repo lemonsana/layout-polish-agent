@@ -12,6 +12,7 @@ Mutating optimizers must never reuse a context across a mutation.
 from __future__ import annotations
 
 import contextvars
+import copy
 import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -46,7 +47,10 @@ class BoardContext:
         self._via_grid: Any = None
         self._th_pad_grid: Any = None
         self._multilayer_ctx: dict[tuple[Any, ...], Any] = {}
-        self._lock = threading.Lock()
+        # RLock: get_multilayer_ctx runs its builder under the lock (so
+        # concurrent resolvers build exactly once) and the builder may
+        # legitimately re-enter other getters on the same thread.
+        self._lock = threading.RLock()
 
     def get_copper_index(
         self,
@@ -124,6 +128,30 @@ class BoardContext:
                         grid.insert((pad.x - r, pad.y - r, pad.x + r, pad.y + r), pad)
             self._th_pad_grid = grid
             return self._th_pad_grid
+
+    def get_multilayer_ctx(self, builder: Any, key: tuple[Any, ...] = ("default",)) -> Any:
+        """Return the cached multilayer context for `key`, building it once.
+
+        `builder` is a zero-arg callable returning the
+        ``(config, role_table, dispatch)`` triple. It runs under the
+        context lock with double-checked lookup, so concurrent resolvers
+        share exactly one build (arch audit 2026-12-19 stage1 P1: the
+        previous direct ``_multilayer_ctx`` access built once per thread
+        and handed each caller a different dispatch).
+
+        The cached triple is pristine and never handed out: every caller
+        receives a deep copy, so mutating ``dispatch.notes`` (or the role
+        table / config) cannot pollute later resolvers.
+        """
+        cached = self._multilayer_ctx.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        with self._lock:
+            cached = self._multilayer_ctx.get(key)
+            if cached is None:
+                cached = builder()
+                self._multilayer_ctx[key] = cached
+            return copy.deepcopy(cached)
 
     def get_silkscreen_map(
         self,

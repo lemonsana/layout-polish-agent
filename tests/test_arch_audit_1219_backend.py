@@ -93,5 +93,77 @@ class TestCopperRegionDedupeSignature(unittest.TestCase):
         self.assertEqual(len(regions), 2)
 
 
+class TestMultilayerCtxLocking(unittest.TestCase):
+    """stage1 P1: one build under concurrency; callers cannot pollute
+    the cached (config, role_table, dispatch) triple."""
+
+    def _patched_slow_identify(self, counter):
+        """Patch identify once (main thread); worker threads must not
+        each mock.patch the same global -- save/restore would race."""
+        import time
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import layout_polish.checkers.layer_roles as layer_roles
+
+        def slow_identify(pcb_, config=None, role_overrides=None):
+            counter.append(1)
+            time.sleep(0.05)
+            return SimpleNamespace(declared_layer_count=2, notes=["pristine"])
+
+        return mock.patch.object(layer_roles, "identify_layer_roles", slow_identify)
+
+    def test_concurrent_resolve_builds_exactly_once(self):
+        import contextvars
+        import threading
+
+        from layout_polish.board_context import board_context
+        from layout_polish.checkers.multilayer_config import resolve_multilayer_context
+
+        pcb = PcbModel(pcb_path=Path("synth.epcb2"), title="synth")
+        counter: list[int] = []
+        results: list = []
+        with board_context(pcb), self._patched_slow_identify(counter):
+            # One Context copy per thread (a Context cannot be entered
+            # concurrently); all copies share the same BoardContext.
+            contexts = [contextvars.copy_context() for _ in range(8)]
+            threads = [
+                threading.Thread(
+                    target=lambda c=ctx: results.append(
+                        c.run(resolve_multilayer_context, pcb)))
+                for ctx in contexts
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        self.assertEqual(len(counter), 1, "builder must run exactly once")
+        self.assertEqual(len(results), 8)
+        routes = {(cfg.source, table.notes[0], disp.route, tuple(disp.notes))
+                  for cfg, table, disp in results}
+        self.assertEqual(len(routes), 1, "every caller sees the same dispatch")
+        # Deep-copied handout: no two callers share the dispatch object.
+        self.assertEqual(len({id(disp) for _, _, disp in results}), 8)
+
+    def test_caller_mutation_does_not_pollute_cache(self):
+        from layout_polish.board_context import board_context
+        from layout_polish.checkers.multilayer_config import resolve_multilayer_context
+
+        pcb = PcbModel(pcb_path=Path("synth.epcb2"), title="synth")
+        counter: list[int] = []
+        with board_context(pcb), self._patched_slow_identify(counter):
+            cfg, table, disp = resolve_multilayer_context(pcb)
+            disp.notes.append("POLLUTED")
+            disp.route = "POLLUTED"
+            table.notes.append("POLLUTED")
+            cfg.pour_significant_frac = 0.99
+            cfg2, table2, disp2 = resolve_multilayer_context(pcb)
+        self.assertEqual(len(counter), 1, "second resolve must hit the cache")
+        self.assertNotIn("POLLUTED", disp2.notes)
+        self.assertEqual(disp2.route, "legacy-2-layer")
+        self.assertEqual(table2.notes, ["pristine"])
+        self.assertNotEqual(cfg2.pour_significant_frac, 0.99)
+
+
 if __name__ == "__main__":
     unittest.main()
