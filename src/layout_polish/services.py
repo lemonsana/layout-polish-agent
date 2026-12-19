@@ -693,6 +693,7 @@ def _build_m6_multilayer_summary(
         "stitching": {
             "window_mm": stitch.window_mm,
             "summary": dict(stitch.summary),
+            "reason_counts": dict(getattr(stitch, "reason_counts", {}) or {}),
             "non_intact_count": len(non_intact),
             "assessments": non_intact[:50],
             "notes": list(stitch.notes),

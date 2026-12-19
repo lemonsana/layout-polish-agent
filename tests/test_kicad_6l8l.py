@@ -23,6 +23,14 @@ parse counts) and recorded in PHASE4-REPORT.md §4.4. A future parser
 change that moves these numbers fails loudly here instead of drifting
 silently.
 
+NOTE (P1 remediation): the pinned stitching counts below are the
+2026-12-11 first-run numbers. The M6c evidence-grading fix (disjoint
+transition with an unconfirmed reference side grades C, not B; bridging
+is existential over the window) will move the B/C split -- on the 8L
+role pattern every routed transition has an unconfirmed reference side,
+so B405/C66 is expected to become predominantly C with the same total.
+Re-pin from a board-present run; do not edit these numbers blind.
+
 APPROVAL GATE: the engine runs are blocked in this session by a system
 execution-risk notice on the fetched files. These tests skip unless
 ALL of: the file is present, its sha256 matches, AND the environment

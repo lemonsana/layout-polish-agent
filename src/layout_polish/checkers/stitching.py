@@ -68,7 +68,24 @@ never an electrical-safety verdict):
   ``"C"`` says the data is missing, nothing about the board.
 
 The assessment is read-only: it consumes a ``CrossLayerTopology`` and a
-role table and emits per-event assessments. No checker consumes it yet.
+role table and emits per-event assessments. Consumers: the M6 audit
+summary (``services._build_m6_multilayer_summary``, multilayer boards),
+``selective.collect_findings(include_m6=True)`` projecting B/C verdicts
+to ``STITCHING_*`` findings via ``checkers.aggregator.project_m6_findings``
+(B -> alert B / REVIEW, C -> alert D / UNKNOWN, never FAIL, never
+auto-fixable), and the cross-module evidence correlation. M5 itself does
+not call this module; M6c is its sibling under M6.
+
+Evidence grading: a verdict is only as strong as its reference-plane
+evidence. If every reference layer on one side of a disjoint transition
+is ``UNKNOWN``/``UNUSED_DECLARED``, that side's plane is unconfirmed and
+the verdict is ``C``, not ``B`` (same grade as the shared/bridging paths
+give that evidence). ``B`` ("no bridge") requires every in-window
+candidate proven non-bridging; unknown contact could still bridge, so
+that is ``C``. ``A`` is existential: one shared continuous GND plane, or
+the best bridging via in the window landing on one per side, establishes
+the path despite other degraded/unjudgeable contacts. Each assessment
+records ``evidence["verdict_basis"]`` so B/C totals decompose by reason.
 """
 
 from __future__ import annotations
@@ -125,7 +142,11 @@ class StitchingReport:
     window_mm: float
     assessments: list[StitchingAssessment] = field(default_factory=list)
     summary: dict[str, int] = field(default_factory=dict)
-    notes: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=dict)
+    # Decomposition of the A/B/C totals by evidence basis
+    # (evidence["verdict_basis"]); a B/C total must never be quoted
+    # without this split.
+    reason_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +154,7 @@ class StitchingReport:
             "window_mm": self.window_mm,
             "assessments": [a.to_dict() for a in self.assessments],
             "summary": dict(self.summary),
+            "reason_counts": dict(self.reason_counts),
             "notes": list(self.notes),
         }
 
@@ -146,13 +168,58 @@ def _gnd_contact_layers(span: Any) -> set[int]:
     }
 
 
-def _ref_contact_known(span: Any, ref_layers: set[int]) -> bool:
-    """True when at least one reference layer has a determinate contact
-    judgement (contact or no-contact) for this via's span."""
-    for c in span.pour_contacts or []:
-        if c.layer_id in ref_layers and c.status in ("contact", "no-contact"):
-            return True
-    return False
+def _side_grade(hit_layers: set[int], role_table: LayerRoleTable) -> str:
+    """Grade one side of a bridging via from the layers it contacts.
+
+    ``A`` when it lands on a continuous GND plane (extra contacts on
+    degraded/unjudgeable layers do not undo that), ``C`` when every
+    contacted layer's role is unjudgeable, else ``B`` (established but
+    degraded plane).
+    """
+    roles = [role_table.role_of(lid) for lid in hit_layers]
+    if any(role == "GROUND_PLANE" for role in roles):
+        return "A"
+    if all(role in _UNJUDGEABLE_ROLES for role in roles):
+        return "C"
+    return "B"
+
+
+def _candidate_could_bridge(
+    span: Any,
+    established_before: set[int],
+    established_after: set[int],
+) -> bool:
+    """True when a non-bridging candidate is not *proven* non-bridging.
+
+    A candidate could still bridge when, on each side, at least one
+    established reference layer either is actually contacted or its
+    contact is unknown (unknown status, missing contact entry for a
+    spanned layer, or unknown span). Contact with an unjudgeable-role
+    layer does not count: that side's reference plane is unconfirmed
+    and is graded separately, never as a proven bridge.
+    """
+    if span is None:
+        return True
+    contacts = {c.layer_id: c for c in (span.pour_contacts or [])}
+    span_layers = getattr(span, "span_layers", None)
+
+    def possible(side: set[int]) -> bool:
+        for lid in side:
+            contact = contacts.get(lid)
+            if contact is None:
+                if span_layers is None or lid in span_layers:
+                    return True
+            elif contact.status == "unknown":
+                return True
+            elif (
+                contact.status == "contact"
+                and contact.pour_net is not None
+                and _is_ground_net(contact.pour_net)
+            ):
+                return True
+        return False
+
+    return possible(established_before) and possible(established_after)
 
 
 def _assess_one_event(
@@ -182,58 +249,53 @@ def _assess_one_event(
         x=event.x, y=event.y, from_layer=event.from_layer, to_layer=event.to_layer,
     )
 
+    def done(verdict: str, basis: str, reason: str) -> StitchingAssessment:
+        evidence["verdict_basis"] = basis
+        return StitchingAssessment(**base, verdict=verdict, reason=reason, evidence=evidence)
+
     # C: the reference sets are unknown or empty -- nothing to judge.
     if event.reference_plane_change == "unknown" or not before or not after:
-        return StitchingAssessment(
-            **base, verdict="C",
-            reason=(
-                "cannot judge: the reference-plane set of one or both "
-                "layers is unknown, so no stitching question can be asked"
-            ),
-            evidence=evidence,
+        return done(
+            "C", "unknown_reference",
+            "cannot judge: the reference-plane set of one or both "
+            "layers is unknown, so no stitching question can be asked",
         )
 
     # Shared reference plane: the return current can stay on it, so no
     # stitching via is required. The verdict turns on its quality.
+    # Existential: one shared continuous GND plane establishes the path
+    # even if another shared layer is degraded or unjudgeable.
     if shared:
         shared_roles = {lid: role_table.role_of(lid) for lid in shared}
         evidence["shared_reference_roles"] = {str(k): v for k, v in sorted(shared_roles.items())}
-        if any(role in _UNJUDGEABLE_ROLES for role in shared_roles.values()):
-            bad = sorted(lid for lid, role in shared_roles.items() if role in _UNJUDGEABLE_ROLES)
-            return StitchingAssessment(
-                **base, verdict="C",
-                reason=(
-                    "cannot judge: shared reference layer(s) "
-                    + ", ".join(f"L{lid}" for lid in bad)
-                    + " have no established role"
-                ),
-                evidence=evidence,
+        continuous = sorted(lid for lid, role in shared_roles.items() if role == "GROUND_PLANE")
+        if continuous:
+            return done(
+                "A", "shared_continuous",
+                "deterministic: reference sets share continuous GND "
+                "plane(s) "
+                + ", ".join(f"L{lid}" for lid in continuous)
+                + "; the return current stays on the shared plane, "
+                "no stitching via is required",
             )
-        if all(role == "GROUND_PLANE" for role in shared_roles.values()):
-            return StitchingAssessment(
-                **base, verdict="A",
-                reason=(
-                    "deterministic: reference sets share continuous GND "
-                    "plane(s) "
-                    + ", ".join(f"L{lid}" for lid in sorted(shared))
-                    + "; the return current stays on the shared plane, "
-                    "no stitching via is required"
-                ),
-                evidence=evidence,
+        if all(role in _UNJUDGEABLE_ROLES for role in shared_roles.values()):
+            return done(
+                "C", "shared_unjudgeable",
+                "cannot judge: shared reference layer(s) "
+                + ", ".join(f"L{lid}" for lid in sorted(shared))
+                + " have no established role",
             )
         degraded = sorted(
-            f"L{lid} ({role})" for lid, role in shared_roles.items() if role != "GROUND_PLANE"
+            f"L{lid} ({role})" for lid, role in shared_roles.items()
+            if role not in _UNJUDGEABLE_ROLES
         )
-        return StitchingAssessment(
-            **base, verdict="B",
-            reason=(
-                "potential risk (not a violation, not a safety verdict): "
-                "the shared reference plane is degraded ("
-                + ", ".join(degraded)
-                + "); the return current must detour around the cuts, "
-                "and that detour is not established by this measurement"
-            ),
-            evidence=evidence,
+        return done(
+            "B", "shared_degraded",
+            "potential risk (not a violation, not a safety verdict): "
+            "the shared reference plane is degraded ("
+            + ", ".join(degraded)
+            + "); the return current must detour around the cuts, "
+            "and that detour is not established by this measurement",
         )
 
     # Disjoint reference sets: the return current must move from one plane
@@ -252,102 +314,111 @@ def _assess_one_event(
     evidence["nearest_gnd_via_mm"] = round(nearest_mm, 2) if nearest_mm is not None else None
     evidence["n_gnd_vias_within_window"] = len(candidates)
 
-    bridging: list[tuple[float, ViaItem, set[int], set[int]]] = []
-    any_determinate = False
+    bridging: list[tuple[str, float, ViaItem, set[int], set[int]]] = []
     for dist_mm, via in candidates:
         span = spans.get(via.via_id)
         if span is None:
             continue
-        if _ref_contact_known(span, before | after):
-            any_determinate = True
         contacts = _gnd_contact_layers(span)
         hit_before, hit_after = contacts & before, contacts & after
         if hit_before and hit_after:
-            bridging.append((dist_mm, via, hit_before, hit_after))
+            grades = (_side_grade(hit_before, role_table), _side_grade(hit_after, role_table))
+            grade = "A" if grades == ("A", "A") else ("C" if "C" in grades else "B")
+            bridging.append((grade, dist_mm, via, hit_before, hit_after))
+    evidence["n_bridging_vias_within_window"] = len(bridging)
     if bridging:
-        bridging.sort(key=lambda item: item[0])
-        dist_mm, via, hit_before, hit_after = bridging[0]
+        # Best grade in the window decides (A before B before C), nearest
+        # within that grade: a nearer degraded bridge does not hide a
+        # farther continuous one, and vice versa.
+        bridging.sort(key=lambda item: ({"A": 0, "B": 1, "C": 2}[item[0]], item[1]))
+        grade, dist_mm, via, hit_before, hit_after = bridging[0]
         landed = sorted(hit_before | hit_after)
         evidence["bridging_via_id"] = via.via_id
         evidence["bridging_via_mm"] = round(dist_mm, 2)
         evidence["bridging_contact_layers"] = landed
         landed_roles = {lid: role_table.role_of(lid) for lid in landed}
         evidence["bridging_contact_roles"] = {str(k): v for k, v in sorted(landed_roles.items())}
-        if any(role in _UNJUDGEABLE_ROLES for role in landed_roles.values()):
-            return StitchingAssessment(
-                **base, verdict="C",
-                reason=(
-                    "cannot judge: bridging via "
-                    f"{via.via_id} contacts a plane whose role is not "
-                    "established"
-                ),
-                evidence=evidence,
+        if grade == "C":
+            return done(
+                "C", "bridging_unjudgeable",
+                "cannot judge: bridging via "
+                f"{via.via_id} contacts a plane whose role is not "
+                "established",
             )
-        if all(role == "GROUND_PLANE" for role in landed_roles.values()):
-            return StitchingAssessment(
-                **base, verdict="A",
-                reason=(
-                    "deterministic: GND via "
-                    f"{via.via_id} within {dist_mm:.2f} mm bridges the "
-                    "reference planes (contacts GND pour on "
-                    + ", ".join(f"L{lid}" for lid in landed)
-                    + ")"
-                ),
-                evidence=evidence,
+        if grade == "A":
+            return done(
+                "A", "bridging_continuous",
+                "deterministic: GND via "
+                f"{via.via_id} within {dist_mm:.2f} mm bridges the "
+                "reference planes (contacts GND pour on "
+                + ", ".join(f"L{lid}" for lid in landed)
+                + ")",
             )
         degraded = sorted(
-            f"L{lid} ({role})" for lid, role in landed_roles.items() if role != "GROUND_PLANE"
+            f"L{lid} ({role})" for lid, role in landed_roles.items()
+            if role != "GROUND_PLANE" and role not in _UNJUDGEABLE_ROLES
         )
-        return StitchingAssessment(
-            **base, verdict="B",
-            reason=(
-                "potential risk (not a violation, not a safety verdict): "
-                f"GND via {via.via_id} bridges the reference planes, but "
-                "lands on a degraded plane (" + ", ".join(degraded) + ")"
-            ),
-            evidence=evidence,
+        return done(
+            "B", "bridging_degraded",
+            "potential risk (not a violation, not a safety verdict): "
+            f"GND via {via.via_id} bridges the reference planes, but "
+            "lands on a degraded plane (" + ", ".join(degraded) + ")",
         )
 
-    # No bridging via. If no candidate's contact could even be judged on
-    # the reference layers, the question itself is unanswerable (C);
-    # otherwise the file fact is "no bridge within the window" (B).
-    if candidates and not any_determinate:
-        return StitchingAssessment(
-            **base, verdict="C",
-            reason=(
-                "cannot judge: GND via(s) exist within the window, but "
-                "their contact with the reference planes is unknown (no "
-                "usable pour data on the reference layers)"
-            ),
-            evidence=evidence,
+    # No bridging via. If every reference layer on one side is
+    # unjudgeable, that side's reference plane is unconfirmed: the
+    # stitching question cannot be asked (C), exactly as on the shared
+    # and bridging paths -- absence of a bridge to an unconfirmed plane
+    # is not stronger evidence than a bridge to one.
+    established_before = {lid for lid in before if before_roles[lid] not in _UNJUDGEABLE_ROLES}
+    established_after = {lid for lid in after if after_roles[lid] not in _UNJUDGEABLE_ROLES}
+    if not established_before or not established_after:
+        unconfirmed = sorted(
+            (before if not established_before else set())
+            | (after if not established_after else set())
+        )
+        return done(
+            "C", "unjudgeable_reference",
+            "cannot judge: reference layer(s) "
+            + ", ".join(f"L{lid} ({role_table.role_of(lid)})" for lid in unconfirmed)
+            + " have no established role, so the reference plane on "
+            "that side is unconfirmed and no stitching verdict can be "
+            "based on it (human layer-role annotation required)",
+        )
+    # B ("none bridges") requires every candidate proven non-bridging.
+    # A candidate whose contact with an established reference layer is
+    # unknown could still bridge: that is missing data (C), not risk.
+    if any(
+        _candidate_could_bridge(spans.get(via.via_id), established_before, established_after)
+        for _dist, via in candidates
+    ):
+        return done(
+            "C", "unjudgeable_contact",
+            "cannot judge: GND via(s) exist within the window, but "
+            "their contact with the reference planes is unknown (no "
+            "usable pour data on the reference layers)",
         )
     if candidates:
-        return StitchingAssessment(
-            **base, verdict="B",
-            reason=(
-                "potential risk (not a violation, not a safety verdict): "
-                f"{len(candidates)} GND via(s) within {window_mm:.1f} mm, "
-                "but none bridges both reference planes -- the return "
-                "current must find another path between "
-                + ", ".join(f"L{lid}" for lid in sorted(before))
-                + " and "
-                + ", ".join(f"L{lid}" for lid in sorted(after))
-                + "; proximity alone is not stitching"
-            ),
-            evidence=evidence,
-        )
-    return StitchingAssessment(
-        **base, verdict="B",
-        reason=(
-            "potential risk (not a violation, not a safety verdict): no "
-            f"GND via within {window_mm:.1f} mm bridges the reference "
-            "planes "
+        return done(
+            "B", "missing_non_bridging",
+            "potential risk (not a violation, not a safety verdict): "
+            f"{len(candidates)} GND via(s) within {window_mm:.1f} mm, "
+            "but none bridges both reference planes -- the return "
+            "current must find another path between "
             + ", ".join(f"L{lid}" for lid in sorted(before))
             + " and "
             + ", ".join(f"L{lid}" for lid in sorted(after))
-            + "; the return current must find another path"
-        ),
-        evidence=evidence,
+            + "; proximity alone is not stitching",
+        )
+    return done(
+        "B", "missing_no_candidate",
+        "potential risk (not a violation, not a safety verdict): no "
+        f"GND via within {window_mm:.1f} mm bridges the reference "
+        "planes "
+        + ", ".join(f"L{lid}" for lid in sorted(before))
+        + " and "
+        + ", ".join(f"L{lid}" for lid in sorted(after))
+        + "; the return current must find another path",
     )
 
 
@@ -387,10 +458,15 @@ def assess_layer_change_stitching(
         "turns on the shared plane's quality (continuous GND plane -> A, "
         "degraded plane -> B).",
     ]
+    reason_counts: dict[str, int] = {}
+    for assessment in assessments:
+        basis = str(assessment.evidence.get("verdict_basis") or "unknown_basis")
+        reason_counts[basis] = reason_counts.get(basis, 0) + 1
     return StitchingReport(
         board_title=topology.board_title,
         window_mm=cfg.stitch_window_mm,
         assessments=assessments,
         summary=summary,
         notes=notes,
+        reason_counts=dict(sorted(reason_counts.items())),
     )

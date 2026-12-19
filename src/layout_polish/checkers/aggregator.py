@@ -368,7 +368,10 @@ def project_m6_findings(
             if alert_cls == "D":
                 rule = "STITCHING_UNJUDGEABLE"
                 title = f"换层缝合无法判定（{d.get('net', '')}）"
-            elif "degraded" in reason.lower() or ev.get("bridging_via_id") or ev.get("shared_reference_layers"):
+            elif ev.get("verdict_basis") in ("shared_degraded", "bridging_degraded") or (
+                not ev.get("verdict_basis")
+                and ("degraded" in reason.lower() or ev.get("bridging_via_id") or ev.get("shared_reference_layers"))
+            ):
                 rule = "STITCHING_DEGRADED_PLANE"
                 title = f"换层参考面退化（{d.get('net', '')}）"
             else:

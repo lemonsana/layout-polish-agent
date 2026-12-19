@@ -225,6 +225,127 @@ class TestStitchingSynthetic(unittest.TestCase):
         self.assertNotIn("电气安全", repr(rep.to_dict()))
 
 
+class TestStitchingEvidenceGrading(unittest.TestCase):
+    """P1: verdict grade must not exceed reference-plane evidence."""
+
+    def test_disjoint_unknown_reference_side_is_C_not_B(self) -> None:
+        # No GND via at all, but the before-side reference layer role is
+        # UNKNOWN: absence of a bridge to an unconfirmed plane is
+        # cannot-judge, not potential risk.
+        pcb = _board([])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "UNKNOWN", 16: "GROUND_PLANE", 2: "MIXED_SIGNAL_POUR"})
+        rep = assess_layer_change_stitching(pcb, _topo(_event([15], [16]), []), role_table=table)
+        a = rep.assessments[0]
+        self.assertEqual(a.verdict, "C")
+        self.assertEqual(a.evidence["verdict_basis"], "unjudgeable_reference")
+        self.assertEqual(rep.reason_counts, {"unjudgeable_reference": 1})
+
+    def test_disjoint_unused_reference_side_is_C_not_B(self) -> None:
+        # Zynq 8L pattern: adjacent layer UNUSED_DECLARED (no copper),
+        # so it cannot be the reference plane the verdict names.
+        gnd = ViaItem("g1", "GND", 1050.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        pcb = _board([gnd])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "UNUSED_DECLARED", 16: "MIXED_SIGNAL_POUR", 2: "MIXED_SIGNAL_POUR"})
+        span = _gnd_span("g1", [(15, "unknown"), (16, "contact")])
+        rep = assess_layer_change_stitching(pcb, _topo(_event([15], [16]), [span]), role_table=table)
+        self.assertEqual(rep.assessments[0].verdict, "C")
+        self.assertEqual(rep.assessments[0].evidence["verdict_basis"], "unjudgeable_reference")
+
+    def test_established_side_alongside_unknown_still_B(self) -> None:
+        # before={UNKNOWN, GROUND_PLANE}: the question is askable via the
+        # established plane, so no bridge remains B (not downgraded).
+        pcb = _board([])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "UNKNOWN", 16: "GROUND_PLANE", 17: "GROUND_PLANE", 2: "MIXED_SIGNAL_POUR"})
+        rep = assess_layer_change_stitching(pcb, _topo(_event([15, 17], [16]), []), role_table=table)
+        self.assertEqual(rep.assessments[0].verdict, "B")
+        self.assertEqual(rep.assessments[0].evidence["verdict_basis"], "missing_no_candidate")
+
+    def test_candidate_with_unknown_contact_blocks_B(self) -> None:
+        # One candidate proven non-bridging plus one whose after-side
+        # contact is unknown: "none bridges" is not established -> C.
+        g1 = ViaItem("g1", "GND", 1050.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        g2 = ViaItem("g2", "GND", 1100.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        pcb = _board([g1, g2])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "GROUND_PLANE", 16: "GROUND_PLANE", 2: "MIXED_SIGNAL_POUR"})
+        spans = [
+            _gnd_span("g1", [(15, "contact"), (16, "no-contact")]),
+            _gnd_span("g2", [(15, "contact"), (16, "unknown")]),
+        ]
+        rep = assess_layer_change_stitching(pcb, _topo(_event([15], [16]), spans), role_table=table)
+        self.assertEqual(rep.assessments[0].verdict, "C")
+        self.assertEqual(rep.assessments[0].evidence["verdict_basis"], "unjudgeable_contact")
+
+    def test_shared_continuous_plane_wins_over_unknown_shared(self) -> None:
+        pcb = _board([])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "UNKNOWN", 16: "GROUND_PLANE", 2: "MIXED_SIGNAL_POUR"})
+        rep = assess_layer_change_stitching(pcb, _topo(_event([15, 16], [15, 16]), []), role_table=table)
+        self.assertEqual(rep.assessments[0].verdict, "A")
+        self.assertEqual(rep.assessments[0].evidence["verdict_basis"], "shared_continuous")
+
+    def test_best_bridging_via_wins_over_nearest_degraded(self) -> None:
+        near = ViaItem("g_near", "GND", 1050.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        far = ViaItem("g_far", "GND", 1100.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        pcb = _board([near, far])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "GROUND_PLANE", 16: "GROUND_PLANE", 17: "MIXED_GND_ROUTING", 18: "MIXED_GND_ROUTING", 2: "MIXED_SIGNAL_POUR"})
+        spans = [
+            _gnd_span("g_near", [(17, "contact"), (18, "contact")]),
+            _gnd_span("g_far", [(15, "contact"), (16, "contact")]),
+        ]
+        rep = assess_layer_change_stitching(
+            pcb, _topo(_event([15, 17], [16, 18]), spans), role_table=table
+        )
+        a = rep.assessments[0]
+        self.assertEqual(a.verdict, "A")
+        self.assertEqual(a.evidence["bridging_via_id"], "g_far")
+        self.assertEqual(a.evidence["n_bridging_vias_within_window"], 2)
+
+    def test_extra_degraded_contact_does_not_undo_continuous_bridge(self) -> None:
+        gnd = ViaItem("g1", "GND", 1050.0, 1000.0, 20.0, 10.0, via_type="NORMAL")
+        pcb = _board([gnd])
+        table = _table({1: "MIXED_SIGNAL_POUR", 15: "GROUND_PLANE", 16: "GROUND_PLANE", 17: "MIXED_SIGNAL_POUR", 2: "MIXED_SIGNAL_POUR"})
+        span = _gnd_span("g1", [(15, "contact"), (17, "contact"), (16, "contact")])
+        rep = assess_layer_change_stitching(
+            pcb, _topo(_event([15, 17], [16]), [span]), role_table=table
+        )
+        self.assertEqual(rep.assessments[0].verdict, "A")
+        self.assertEqual(rep.assessments[0].evidence["verdict_basis"], "bridging_continuous")
+
+    def test_zynq_role_pattern_never_yields_A_or_B(self) -> None:
+        """Constructed 8L board with the pinned Zynq role pattern
+        (MSP/UNUSED/UNKNOWN/MSP/UNUSED/MSP/UNUSED/MSP, no GROUND_PLANE):
+        every routed-layer transition is C -- A is structurally
+        impossible and B would name an unconfirmed reference plane.
+        This is the mechanism behind the historical A0/B405/C66."""
+        ordered = [1, 15, 16, 17, 18, 19, 20, 2]
+        roles = {1: "MIXED_SIGNAL_POUR", 15: "UNUSED_DECLARED", 16: "UNKNOWN",
+                 17: "MIXED_SIGNAL_POUR", 18: "UNUSED_DECLARED",
+                 19: "MIXED_SIGNAL_POUR", 20: "UNUSED_DECLARED",
+                 2: "MIXED_SIGNAL_POUR"}
+        refs = {lid: [ordered[j] for j in (i - 1, i + 1) if 0 <= j < len(ordered)]
+                for i, lid in enumerate(ordered)}
+        routed = [lid for lid in ordered if roles[lid] != "UNUSED_DECLARED"]
+        events = []
+        for a in routed:
+            for b in routed:
+                if a != b:
+                    ev = _event(refs[a], refs[b])
+                    ev.from_layer, ev.to_layer = a, b
+                    events.append(ev)
+        topo = CrossLayerTopology(
+            board_title="Synth8L", ordered_copper_layers=ordered,
+            layer_order_basis="stackup", via_spans=[], events=events,
+        )
+        rep = assess_layer_change_stitching(_board([]), topo, role_table=_table(roles))
+        self.assertEqual(rep.summary["n_events"], 20)
+        self.assertEqual(rep.summary["n_verdict_A"], 0)
+        self.assertEqual(rep.summary["n_verdict_B"], 0)
+        self.assertEqual(rep.summary["n_verdict_C"], 20)
+        self.assertEqual(
+            rep.reason_counts,
+            {"shared_unjudgeable": 6, "unjudgeable_reference": 14},
+        )
+
+
 @unittest.skipUnless(_linhai_available(), "Lin Hai .epro2 evidence file not present")
 class TestStitchingLinhai(unittest.TestCase):
     @classmethod

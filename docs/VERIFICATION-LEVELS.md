@@ -49,7 +49,7 @@
 | 换层事件检测 | L3（JLCEDA 4L）/ L2（KiCad 6/8L） | 林海 85 事件实测依据；语料换层事件逐板记录；连接判定只认端点重合 | 6/8L 人工事件真值 |
 | 盲孔（blind via）跨度 | L2（KiCad 声明跨度）/ L1（JLCEDA） | 语料 231 个 blind via 按文件 `declared_layers` 判跨度；JLCEDA 无真实盲孔实例，跨度诚实报 unknown | JLCEDA 含盲孔真板实机核对 |
 | 埋孔（buried via）跨度 | **L1** | 仅合成用例（declared_layers）；语料 0 个 buried 实例 | 真实文件实例（任一格式） |
-| M6c 缝合规则 | **L1** | 13 个单元测试 + 语料 verdict 计数；无生产消费者，审计报告不呈现 | 接入报告/检查链并有样本对照 |
+| M6c 缝合规则 | **L2** | 已接入检查链：多层 `audit` 的 `M6_multilayer.stitching`（含 `reason_counts` 证据分解）、`findings --include-m6` 的 `STITCHING_*` Finding（B→REVIEW、C→UNKNOWN、不可自动修复）、Studio M6 投影与跨模块关联；合成构造 + 林海真板 86 事件 B（共享退化面）+ 语料 verdict 计数；无人工真值，B/C 不是误报率 | 6/8L 人工角色真值 + 板文件在场复跑重钉 B/C 分界 |
 | 原理图 S1–S5/S7 | L3 | 林海 482 次比对 0 不一致；BSD 真实检出 U7；无配对原理图板有伪影风险（已知未决） | 伪影二选一落地 + 更多真板 |
 | BOM 门禁 G1–G7 | L2 | 样本派生 BOM/CPL（标注 derived/synthetic）+ 损坏变体（缺件/重复位号/位号不一致/封装不符/CPL 出板框/旋转 180° 与非正交/缺 BOM/缺 CPL/空 CPL）判定测试；缺数据判 UNMEASURED、自洽永不 PASS；无真实工厂 BOM/CPL 独立验证 | 一份真实外部 BOM/CPL 独立验证 |
 | 约束单引擎（出处/冲突） | L3 | 真板 DS 链路真跑 + 1 真实 WARN；随仓仅 3 张 | 约束单覆盖扩至常用器件并经人工复核 |
