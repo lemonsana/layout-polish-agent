@@ -10,6 +10,7 @@ import type {
   LayerVisibility,
   ModuleId,
   OverlayItem,
+  StitchingEvent,
   StudioCopperLayer,
   StudioGeometry,
 } from "../types/studio";
@@ -1212,6 +1213,8 @@ export function drawOverlayCanvas2D(
   extra?: {
     compareBefore?: StudioGeometry | null;
     onionVectors?: DiffMeta["moved_designators"];
+    /** M6c layer-change events for the heat layer (stage 6). */
+    heatEvents?: StitchingEvent[];
   }
 ): void {
   const vb = meetViewBox(params.vb, params.paneW, params.paneH);
@@ -1412,6 +1415,69 @@ export function drawOverlayCanvas2D(
         ctx.restore();
       }
     }
+  }
+
+  // 6. M6c layer-change heat layer: screen-space density bins over
+  // stitching events.  Colour = dominant verdict in the bin
+  // (A intact teal / B potential-risk amber / C unjudgeable violet);
+  // radius/alpha grow with weighted count.  Density is a display
+  // aggregate only -- per-event verdicts stay in findings/audit.
+  if (params.layers.stitchingHeat && extra?.heatEvents?.length) {
+    const BIN = 26;
+    const bins = new Map<string, {
+      sx: number; sy: number; w: number; a: number; b: number; c: number;
+    }>();
+    for (const ev of extra.heatEvents) {
+      if (ev.x < wxMin || ev.x > wxMax || ev.y < wyMin || ev.y > wyMax) continue;
+      const [sx, sy] = worldToScreen(ev.x, ev.y);
+      const key = `${Math.floor(sx / BIN)}:${Math.floor(sy / BIN)}`;
+      let bin = bins.get(key);
+      if (!bin) {
+        bin = { sx: 0, sy: 0, w: 0, a: 0, b: 0, c: 0 };
+        bins.set(key, bin);
+      }
+      const weight = ev.verdict === "B" ? 1 : ev.verdict === "C" ? 0.7 : 0.35;
+      bin.sx += sx * weight;
+      bin.sy += sy * weight;
+      bin.w += weight;
+      if (ev.verdict === "B") bin.b += 1;
+      else if (ev.verdict === "C") bin.c += 1;
+      else bin.a += 1;
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (const bin of bins.values()) {
+      const cx = bin.sx / bin.w;
+      const cy = bin.sy / bin.w;
+      const radius = Math.min(64, 14 + 10 * Math.sqrt(bin.w));
+      const rgb = bin.b >= bin.c && bin.b >= bin.a
+        ? "245,158,11"
+        : bin.c >= bin.a
+          ? "167,139,250"
+          : "45,212,191";
+      const alpha = Math.min(0.55, 0.16 + 0.09 * Math.sqrt(bin.w));
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+      grad.addColorStop(0, `rgba(${rgb},${alpha.toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${rgb},0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    // Event dots on top so density never hides individual events.
+    ctx.save();
+    for (const ev of extra.heatEvents) {
+      if (ev.x < wxMin || ev.x > wxMax || ev.y < wyMin || ev.y > wyMax) continue;
+      const [sx, sy] = worldToScreen(ev.x, ev.y);
+      ctx.fillStyle = ev.verdict === "B" ? "#f59e0b"
+        : ev.verdict === "C" ? "#a78bfa" : "#2dd4bf";
+      ctx.globalAlpha = ev.verdict === "A" ? 0.55 : 0.95;
+      ctx.beginPath();
+      ctx.arc(sx, sy, ev.verdict === "A" ? 1.8 : 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   ctx.restore();

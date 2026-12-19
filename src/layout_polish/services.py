@@ -697,6 +697,15 @@ def _build_m6_multilayer_summary(
             "reason_counts": dict(getattr(stitch, "reason_counts", {}) or {}),
             "non_intact_count": len(non_intact),
             "assessments": non_intact[:50],
+            # Compact all-events list (incl. intact A) for the Studio
+            # M6c layer-change heat layer; verdict A/B/C per event.
+            "events": [
+                {"x": round(a.x, 2), "y": round(a.y, 2),
+                 "net": a.net, "via_id": a.via_id,
+                 "from_layer": a.from_layer, "to_layer": a.to_layer,
+                 "verdict": a.verdict}
+                for a in stitch.assessments
+            ],
             "notes": list(stitch.notes),
         },
         "findings": [f.to_dict() for f in m6_findings],

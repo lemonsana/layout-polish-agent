@@ -344,6 +344,29 @@ export interface BoardAudit {
     warnings: string[];
   };
   recommendations: RecommendationItem[];
+  M6_multilayer?: {
+    stitching?: {
+      window_mm: number;
+      summary: Record<string, number>;
+      reason_counts?: Record<string, number>;
+      non_intact_count: number;
+      events?: StitchingEvent[];
+      notes?: string[];
+    };
+    cross_layer?: { event_count: number; via_count: number };
+    layer_roles?: { declared_layer_count: number; unknown_layers: number[] };
+  };
+}
+
+export interface StitchingEvent {
+  x: number;
+  y: number;
+  net: string;
+  via_id: string;
+  from_layer: number;
+  to_layer: number;
+  /** A intact / B potential risk / C cannot judge (M6c grading). */
+  verdict: "A" | "B" | "C" | string;
 }
 
 export interface EgressManifest {
@@ -441,7 +464,7 @@ export interface DiffMeta {
 export interface PreviewResponse {
   ok: boolean;
   execution_token?: string;
-  result?: { execution_token?: string };
+  result?: { execution_token?: string; drc_gate?: DrcGate | null; [key: string]: unknown };
   write_scope?: { allowed: string[]; changed: string[]; protected: string[] } | null;
   command: OptCommand;
   project: string;
@@ -640,6 +663,7 @@ export interface LiveLinkResult {
 
 export interface ApplyResponse {
   ok: boolean;
+  result?: { drc_gate?: DrcGate | null; [key: string]: unknown };
   command: OptCommand;
   project: string;
   pcb_index: number;
@@ -689,6 +713,8 @@ export interface LayerVisibility {
   silkscreen: boolean;
   overlays: boolean;
   pourOpacity: number;
+  /** M6c layer-change heat layer (stage 6). */
+  stitchingHeat: boolean;
 }
 
 export interface ChatPendingAction {
@@ -1024,4 +1050,17 @@ export interface PermissionExperienceResponse {
   };
   buckets: Array<Record<string, unknown>>;
   snapshot_hash: string;
+}
+
+
+export interface DrcGate {
+  available: boolean;
+  status: string;
+  passed: boolean | null;
+  rolled_back?: boolean;
+  before_count?: number;
+  after_count?: number;
+  new_count?: number;
+  resolved_count?: number;
+  reason?: string;
 }

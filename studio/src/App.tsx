@@ -3,6 +3,8 @@ import { UploadCloud } from "lucide-react";
 import { studioApi } from "./api/client";
 import { ContextDrawer } from "./components/ContextDrawer";
 import { EvidenceSidebar } from "./components/EvidenceSidebar";
+import { RepairDemoBar } from "./components/RepairDemoBar";
+import { buildSelectiveOptions } from "./lib/repairOptions";
 import { FloatingRail } from "./components/FloatingRail";
 import { PcbViewport } from "./components/PcbViewport";
 import { SystemPanel } from "./components/SystemPanel";
@@ -69,6 +71,7 @@ const DEFAULT_LAYERS: LayerVisibility = {
   silkscreen: true,
   overlays: true,
   pourOpacity: 0.24,
+  stitchingHeat: false,
 };
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -144,6 +147,7 @@ export function App() {
   const [selectedOverlay, setSelectedOverlay] = useState<OverlayItem | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [demoOpen, setDemoOpen] = useState(false);
   const [repairSettings, setRepairSettings] = useState<RepairSettings>({
     repairMode: "auto",
     autoLevel: "conservative",
@@ -777,6 +781,52 @@ export function App() {
     setSelectedFindingIds([]);
   };
 
+  const selectiveDemoOptions = (ids: string[]) =>
+    buildSelectiveOptions(repairSettings, permissionSessionId, ids);
+
+  /** One-click demo entry: select fixable + dry-run preview only.
+   * Write-back always needs the demo bar's explicit confirm click. */
+  const handleStartDemo = async () => {
+    setDemoOpen(true);
+    setActiveTab("audit");
+    setDrawerOpen(true);
+    let ids = selectedFindingIds;
+    const { candidatePool } = selectiveDemoOptions(ids);
+    if (ids.length === 0 && !candidatePool) {
+      const fixable = new Set<string>();
+      for (const f of findingsCollection?.findings || []) {
+        if (f.fixable && f.finding_id) fixable.add(f.finding_id);
+      }
+      if (fixable.size === 0) {
+        for (const ov of geometry?.overlays || []) {
+          if (ov.fixable && ov.finding_id) fixable.add(ov.finding_id);
+        }
+      }
+      ids = Array.from(fixable);
+      setSelectedFindingIds(ids);
+    }
+    if (ids.length > 0 || candidatePool) {
+      await handleRunPreview(
+        "selective-fix",
+        selectiveDemoOptions(ids).options
+      );
+    }
+  };
+
+  const handleDemoPreview = async () => {
+    await handleRunPreview(
+      "selective-fix",
+      selectiveDemoOptions(selectedFindingIds).options
+    );
+  };
+
+  const handleDemoApply = async () => {
+    await handleRunApply(
+      "selective-fix",
+      selectiveDemoOptions(selectedFindingIds).options
+    );
+  };
+
   const handleRunAdvise = async (focus: "M2" | "M3" | "M4" | "M5"): Promise<string> => {
     if (!selectedProject) return "请先选择工程";
     if (selectedProject.startsWith("example:")) {
@@ -1042,6 +1092,7 @@ export function App() {
         onSelectOverlay={handleSelectOverlay}
         focusTrigger={focusTrigger}
         loading={busy}
+        stitchingEvents={audit?.M6_multilayer?.stitching?.events || []}
         drawerOpen={drawerOpen}
       />
 
@@ -1117,6 +1168,7 @@ export function App() {
             validateNotice={validateNotice}
             busy={busy}
             projectLoaded={Boolean(selectedProject)}
+            onStartDemo={() => void handleStartDemo()}
             repairSettings={repairSettings}
             onChangeRepairSettings={setRepairSettings}
             permissionSessionId={permissionSessionId}
@@ -1129,6 +1181,40 @@ export function App() {
           </div>
         </div>
       </aside>
+
+      {demoOpen && (
+        <RepairDemoBar
+          state={{
+            selectedCount: selectedFindingIds.length,
+            candidatePool: selectiveDemoOptions(selectedFindingIds).candidatePool,
+            previewReady: lastPreview?.command === "selective-fix",
+            previewOps:
+              lastPreview?.command === "selective-fix"
+                ? Number(lastPreview.summary?.total_ops ?? NaN) || null
+                : null,
+            applied: lastApply?.command === "selective-fix",
+            appliedSummary:
+              lastApply?.command === "selective-fix"
+                ? `已写回 · ${lastApply.elapsed_ms}ms`
+                : null,
+            drcGate:
+              lastApply?.result?.drc_gate ?? lastPreview?.result?.drc_gate ?? null,
+            verifyDrc: repairSettings.verifyDrc,
+            readOnly: repairSettings.permissionMode === "read_only",
+            isLiveOrExample:
+              selectedProject.startsWith("live:") ||
+              selectedProject.startsWith("example:"),
+            busy,
+          }}
+          onPreview={() => void handleDemoPreview()}
+          onApply={() => void handleDemoApply()}
+          onOpenAuditLog={() => {
+            setActiveTab("auditlog");
+            setDrawerOpen(true);
+          }}
+          onClose={() => setDemoOpen(false)}
+        />
+      )}
 
       <EvidenceSidebar
         finding={evidenceFinding}

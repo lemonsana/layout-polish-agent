@@ -228,6 +228,12 @@ class TestM6MultilayerWiring(unittest.TestCase):
             self.assertEqual(m6["cross_layer"]["event_count"], 1)
             self.assertEqual(m6["stitching"]["window_mm"], 1.0)
             self.assertEqual(m6["stitching"]["summary"]["n_verdict_B"], 1)
+            # Stage 6 heat layer: compact all-events list incl. verdict.
+            events = m6["stitching"]["events"]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["verdict"], "B")
+            self.assertIn("x", events[0])
+            self.assertIn("from_layer", events[0])
 
             rules = {f["rule"] for f in m6["findings"]}
             self.assertIn("LAYER_ROLE_DISAGREEMENT", rules)

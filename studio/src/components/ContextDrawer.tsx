@@ -25,6 +25,7 @@ import { studioApi } from "../api/client";
 import { AuditLogPanel } from "./AuditLogPanel";
 import { LiveSyncPanel } from "./LiveSyncPanel";
 import { RepairModeControls } from "./RepairModeControls";
+import { buildSelectiveOptions } from "../lib/repairOptions";
 import { T7ToolsPanel } from "./T7ToolsPanel";
 import { evidenceFor, groupCrossings } from "../review";
 import { copperLayerColor, copperLayerDisplayName } from "../lib/copperLayers";
@@ -119,6 +120,7 @@ interface ContextDrawerProps {
   onGenerateReport: () => void;
   onQuickRecommendation: (rec: RecommendationItem) => void;
   validateNotice?: string | null;
+  onStartDemo?: () => void;
   repairSettings: RepairSettings;
   onChangeRepairSettings: (next: RepairSettings) => void;
   permissionSessionId: string;
@@ -308,6 +310,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
   onGenerateReport,
   onQuickRecommendation,
   validateNotice,
+  onStartDemo,
   repairSettings,
   onChangeRepairSettings,
   permissionSessionId,
@@ -406,13 +409,8 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     return findings?.fixable_total ?? uniq.size;
   }, [overlays, findings]);
 
-  // Auto-review / full-access with nothing ticked uses the whole
-  // fixable set as the candidate pool (select_all_fixable); ticked
-  // items stay explicit per-item human approvals.
-  const selectiveCandidatePool =
-    selectedFindingIds.length === 0 &&
-    (repairSettings.permissionMode === "auto_review" ||
-      repairSettings.permissionMode === "full_access");
+  const { options: selectiveOpts, candidatePool: selectiveCandidatePool } =
+    buildSelectiveOptions(repairSettings, permissionSessionId, selectedFindingIds);
   const selectiveCanPreview =
     projectLoaded && !busy &&
     (selectedFindingIds.length > 0 || selectiveCandidatePool);
@@ -422,18 +420,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
     repairSettings.permissionMode !== "read_only" &&
     lastPreview?.command === "selective-fix" &&
     !selectedProject.startsWith("live:");
-  const selectiveOptions = (): Record<string, unknown> => ({
-    ...(selectiveCandidatePool
-      ? { select_all_fixable: true }
-      : { finding_ids: selectedFindingIds }),
-    include_m6: true,
-    repair_mode: repairSettings.repairMode,
-    auto_level: repairSettings.autoLevel,
-    manual_switches: repairSettings.manualSwitches,
-    permission_mode: repairSettings.permissionMode,
-    permission_session_id: permissionSessionId,
-    verify_drc: repairSettings.verifyDrc,
-  });
+  const selectiveOptions = (): Record<string, unknown> => selectiveOpts;
 
   const currentOptions = (): Record<string, unknown> => {
     if (optCommand === "selective-fix") {
@@ -858,6 +845,15 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                     className="text-zinc-600 underline disabled:opacity-40 dark:text-zinc-300"
                   >
                     全选可修
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!projectLoaded || busy || fixableOverlayCount === 0}
+                    onClick={() => onStartDemo?.()}
+                    title="选中全部可修并 Dry-Run 预演；写回仍须在演示链中确认"
+                    className="font-medium text-emerald-600 underline disabled:opacity-40 dark:text-emerald-400"
+                  >
+                    一键演示
                   </button>
                   {selectedFindingIds.length > 0 && (
                     <button
@@ -1286,6 +1282,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
                   silkscreen: true,
                   overlays: true,
                   pourOpacity: 0.24,
+                  stitchingHeat: layers.stitchingHeat,
                 })
               }
               className="rounded-lg border border-black/[0.1] py-1 text-[11px] font-medium text-zinc-700 hover:bg-black/[0.06] dark:border-white/[0.1] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
@@ -1343,6 +1340,25 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
             step={5}
             onChange={(v) => onChangeLayers({ ...layers, pourOpacity: v / 100 })}
           />
+
+          <div className="rounded-xl border border-black/[0.07] bg-black/[0.03] p-2.5 dark:border-white/[0.08] dark:bg-white/[0.04]">
+            <label className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+              <span className="font-medium">M6c 换层事件热力层</span>
+              <input
+                type="checkbox"
+                checked={layers.stitchingHeat}
+                onChange={(e) =>
+                  onChangeLayers({ ...layers, stitchingHeat: e.target.checked })
+                }
+                className="accent-zinc-900 dark:accent-zinc-100"
+              />
+            </label>
+            <div className="mt-1 text-[10px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {audit?.M6_multilayer?.stitching?.events?.length
+                ? `当前板 ${audit.M6_multilayer.stitching.events.length} 个换层事件（A 完整 / B 潜在风险 / C 无法判定），密度聚合仅作显示，逐事件判定见体检 finding。`
+                : "当前板无 M6 换层事件数据（2 层板或未跑多层分析时为空，不虚构热力）。"}
+            </div>
+          </div>
 
           {copperLayers.length > 0 && (
             <div className="space-y-1">
@@ -1762,7 +1778,7 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({
 
       {/* Tab: 审计日志 (read-only viewer; engine via API) */}
       {activeTab === "auditlog" && (
-        <AuditLogPanel project={selectedProject} projectLoaded={projectLoaded} />
+        <AuditLogPanel project={selectedProject} projectLoaded={projectLoaded} findings={findings} />
       )}
     </div>
   );

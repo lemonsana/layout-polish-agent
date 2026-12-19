@@ -16,6 +16,7 @@ import type {
   LayerVisibility,
   ModuleId,
   OverlayItem,
+  StitchingEvent,
   StudioGeometry,
   ViewportMode,
 } from "../types/studio";
@@ -46,6 +47,7 @@ interface PcbViewportProps {
   onSelectOverlay: (ov: OverlayItem) => void;
   focusTrigger: number;
   loading: boolean;
+  stitchingEvents?: StitchingEvent[];
   drawerOpen?: boolean;
 }
 
@@ -78,6 +80,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   onSelectOverlay,
   focusTrigger,
   loading,
+  stitchingEvents = [],
   drawerOpen = true,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -207,6 +210,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     selectedOverlay,
     onionVectors,
     baseViewBox,
+    stitchingEvents,
   });
   renderStateRef.current = {
     primaryGeom,
@@ -220,6 +224,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     selectedOverlay,
     onionVectors,
     baseViewBox,
+    stitchingEvents,
   };
 
   const renderFrame = useCallback(() => {
@@ -273,7 +278,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
       renderer.renderPane(s.compareAfter, pRight, dpr);
       if (ovCtx) {
         drawOverlayCanvas2D(ovCtx, s.compareBefore, pLeft, dpr);
-        drawOverlayCanvas2D(ovCtx, s.compareAfter, pRight, dpr);
+        drawOverlayCanvas2D(ovCtx, s.compareAfter, pRight, dpr, { heatEvents: s.stitchingEvents });
         ovCtx.save();
         ovCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ovCtx.strokeStyle = "#27272a";
@@ -292,7 +297,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
       renderer.renderPane(s.compareBefore, pBefore, dpr);
       if (ovCtx) {
         const pAfterClip = { ...pAfter, scissor: [splitX, 0, w - splitX, h] as [number, number, number, number] };
-        drawOverlayCanvas2D(ovCtx, s.compareAfter, pAfterClip, dpr);
+        drawOverlayCanvas2D(ovCtx, s.compareAfter, pAfterClip, dpr, { heatEvents: s.stitchingEvents });
         drawOverlayCanvas2D(ovCtx, s.compareBefore, pBefore, dpr);
       }
     } else if (s.effectiveMode === "onion" && s.compareBefore && s.compareAfter) {
@@ -310,13 +315,14 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
         drawOverlayCanvas2D(ovCtx, s.compareAfter, pOnion, dpr, {
           compareBefore: s.compareBefore,
           onionVectors: s.onionVectors,
+          heatEvents: s.stitchingEvents,
         });
       }
     } else {
       const pMain = { ...baseParams, paneX: 0, paneY: 0, paneW: w, paneH: h };
       renderer.renderPane(s.primaryGeom, pMain, dpr);
       if (ovCtx) {
-        drawOverlayCanvas2D(ovCtx, s.primaryGeom, pMain, dpr);
+        drawOverlayCanvas2D(ovCtx, s.primaryGeom, pMain, dpr, { heatEvents: s.stitchingEvents });
       }
     }
   }, []);
@@ -402,6 +408,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     activeModule,
     selectedOverlay,
     onionVectors,
+    stitchingEvents,
     scheduleRender,
   ]);
 
@@ -782,6 +789,21 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             }`}
           >
             洋葱皮对比 · 旧丝印 (红灰) → 新丝印 (黄绿) · 位移矢量箭头 ({onionVectors.length} 处)
+          </div>
+        )}
+
+        {layers.stitchingHeat && stitchingEvents.length > 0 && (
+          <div
+            data-stitching-heat="true"
+            className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-lg border border-amber-400/35 bg-zinc-950/85 px-2.5 py-1 text-[11px] font-medium text-amber-200"
+          >
+            M6c 换层热力 · {stitchingEvents.length} 事件 ·{" "}
+            <span className="text-teal-300">A 完整</span>{" "}
+            {stitchingEvents.filter((e) => e.verdict === "A").length} ·{" "}
+            <span className="text-amber-300">B 潜在风险</span>{" "}
+            {stitchingEvents.filter((e) => e.verdict === "B").length} ·{" "}
+            <span className="text-violet-300">C 无法判定</span>{" "}
+            {stitchingEvents.filter((e) => e.verdict === "C").length}
           </div>
         )}
 
