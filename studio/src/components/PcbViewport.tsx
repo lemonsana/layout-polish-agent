@@ -611,9 +611,29 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     bar.style.borderRadius = `${(12 + 4 * morphShape(t, 0.55)).toFixed(2)}px`;
     const seg = evidenceSegRef.current;
     if (seg) {
-      // scrollWidth stays the natural content width while the segment
-      // is squeezed, so the collapse is measured, not hard-coded.
-      const natural = seg.scrollWidth;
+      if (t === 0) {
+        // At rest closed, hand sizing back to layout entirely: no
+        // measured pixel width may linger as empty toolbar space.
+        seg.style.width = "";
+        seg.style.opacity = "";
+        seg.style.pointerEvents = "";
+        return;
+      }
+      // Measure the natural width from the children, never from
+      // seg.scrollWidth: scrollWidth is max(clientWidth, content),
+      // so during the close overshoot (t < 0, remain > 1) the width
+      // just written reads back as the "natural" width and compounds
+      // frame over frame, leaving a growing empty gap in the toolbar
+      // after every expand/collapse cycle. Child offsetWidths are
+      // independent of the segment's own squeezed/stretched width.
+      let natural = 0;
+      for (const child of Array.from(seg.children) as HTMLElement[]) {
+        const style = window.getComputedStyle(child);
+        natural +=
+          child.offsetWidth +
+          (parseFloat(style.marginLeft) || 0) +
+          (parseFloat(style.marginRight) || 0);
+      }
       const remain = Math.max(0, 1 - morphShape(t, 1.18));
       seg.style.width = `${(natural * remain).toFixed(2)}px`;
       seg.style.opacity = String(1 - clamp01(t / 0.35));
@@ -789,7 +809,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
             ref={evidenceSegRef}
             aria-hidden={evidenceOpen}
             style={{ willChange: "width, opacity" }}
-            className="flex items-center overflow-hidden"
+            className="flex shrink-0 items-center overflow-hidden"
           >
             <div className="mx-0.5 h-3.5 w-px shrink-0 bg-white/15" />
             <button
