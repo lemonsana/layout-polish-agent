@@ -148,7 +148,8 @@ def default_experience_path() -> Path:
     override = os.environ.get("LAYOUT_POLISH_EXPERIENCE_FILE")
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".layout_polish" / "repair_experience.json"
+    from layout_polish.state_dir import state_root
+    return state_root() / "repair_experience.json"
 
 
 class ExperienceStore:

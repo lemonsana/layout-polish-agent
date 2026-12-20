@@ -53,10 +53,8 @@ def bridge_state_dir(state_dir: Path | None = None) -> Path:
     env_dir = os.environ.get(STATE_DIR_ENV_VAR, "").strip()
     if env_dir:
         return Path(env_dir)
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "LayoutPolish" / "bridge"
-    return Path.home() / ".layout_polish" / "bridge"
+    from layout_polish.state_dir import state_root
+    return state_root() / "bridge"
 
 
 def bridge_state_file(port: int, *, state_dir: Path | None = None) -> Path:

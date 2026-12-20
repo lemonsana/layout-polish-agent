@@ -41,6 +41,10 @@ def _lock_for_path(path: Path) -> Path:
     return lease_dir() / "locks" / f"{digest}.lock"
 
 
+class LeaseStateError(Exception):
+    """State directory unwritable even after fallback; fail closed."""
+
+
 class LeaseBusy(Exception):
     def __init__(self, holder: dict[str, Any]) -> None:
         super().__init__("write lease held by another process")
@@ -163,7 +167,7 @@ class WriteLease:
             pass
 
 
-def acquire_lease(key: str, *, holder: str, token_hash: str = "",
+def _acquire_lease_once(key: str, *, holder: str, token_hash: str = "",
                   ttl_seconds: float = 900.0) -> WriteLease:
     """Atomically acquire the write lease for ``key`` (project identity)."""
     path = _key_file("write", key)
@@ -242,7 +246,7 @@ class RequestClaim:
             })
 
 
-def claim_request(
+def _claim_request_once(
     key: str,
     *,
     params_hash: str = "",
@@ -414,3 +418,41 @@ def clear_reconciled_lease_and_claims(
         "cleared_claims": cleared_claims,
         "skipped_active_claims": skipped_active,
     }
+
+
+def _with_state_fallback(fn, *args, **kwargs):
+    """Run a lease operation; on a late HIPS write block, switch the state
+    root to the fallback directory and retry once.  Explicit env-pinned
+    directories and a second failure fail closed with a clear message --
+    never a bare PermissionError, never a skipped lease/claim."""
+    try:
+        return fn(*args, **kwargs)
+    except (LeaseBusy, LeaseExpiredUnknown):
+        raise
+    except OSError as exc:
+        if os.environ.get("LAYOUT_POLISH_LEASE_DIR") or \
+                os.environ.get("LAYOUT_POLISH_AUDIT_DIR"):
+            raise LeaseStateError(
+                f"写租约状态目录不可写（已拒绝执行）：{exc}") from exc
+        from layout_polish.state_dir import mark_state_root_unwritable
+        mark_state_root_unwritable(exc)
+        try:
+            return fn(*args, **kwargs)
+        except (LeaseBusy, LeaseExpiredUnknown):
+            raise
+        except OSError as retry_exc:
+            raise LeaseStateError(
+                "写租约状态目录不可写（主目录与降级目录均被拒，"
+                f"已拒绝执行）：{retry_exc}") from retry_exc
+
+
+def acquire_lease(key: str, *, holder: str, token_hash: str = "",
+                  ttl_seconds: float = 900.0) -> WriteLease:
+    return _with_state_fallback(_acquire_lease_once, key, holder=holder,
+                                token_hash=token_hash, ttl_seconds=ttl_seconds)
+
+
+def claim_request(key: str, *, params_hash: str = "",
+                  lease_key: str = "") -> tuple[RequestClaim | None, dict[str, Any] | None]:
+    return _with_state_fallback(_claim_request_once, key,
+                                params_hash=params_hash, lease_key=lease_key)

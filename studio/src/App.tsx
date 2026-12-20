@@ -1061,8 +1061,8 @@ export function App() {
       {/* Floating error toast */}
       {bannerError && (
         <div className="pointer-events-none fixed inset-x-0 top-3 z-50 flex justify-center px-4">
-          <div className="studio-glass lp-toast pointer-events-auto flex max-w-lg items-center gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
-            <span className="truncate">{bannerError}</span>
+          <div className="studio-glass lp-toast pointer-events-auto flex max-w-2xl items-start gap-3 rounded-xl border border-rose-500/40 px-4 py-2 text-xs text-rose-600 dark:text-rose-300">
+            <span className="max-h-32 overflow-y-auto break-all" title={bannerError}>{bannerError}</span>
             <button
               type="button"
               onClick={() => setBannerError(null)}

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from layout_polish.execution_token import canonical_hash
+from layout_polish.state_dir import state_root
 
 AUDIT_LOG_VERSION = 2
 RETENTION_DAYS = 180
@@ -45,10 +46,7 @@ def default_audit_dir() -> Path:
     override = os.environ.get(_ENV_DIR)
     if override:
         return Path(override).expanduser()
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return base / "LayoutPolish" / "audit"
-    return Path.home() / ".layout_polish" / "audit"
+    return state_root() / "audit"
 
 
 def _sanitize(value: Any, key: str = "") -> Any:

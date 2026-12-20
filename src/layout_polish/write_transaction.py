@@ -19,6 +19,7 @@ from layout_polish.verification import verification_scope
 from layout_polish.write_lease import (
     LeaseBusy,
     LeaseExpiredUnknown,
+    LeaseStateError,
     acquire_lease,
 )
 
@@ -174,6 +175,12 @@ def _acquire_write_lease(pcbs: list, command: str, token: str | None):
                 "lease_holder": {k: exc.holder.get(k) for k in ("holder", "pid", "acquired_at")},
                 "boards": [], "board_count": 0,
             },
+        ).to_dict()
+    except LeaseStateError as exc:
+        return None, Refusal(
+            "WRITE_LEASE_UNAVAILABLE",
+            f"{exc}；未改盘",
+            extras={"boards": [], "board_count": 0},
         ).to_dict()
     except OSError as exc:
         return None, Refusal(

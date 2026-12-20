@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from layout_polish.state_dir import mark_state_root_unwritable, state_root
+
 TOKEN_TTL_SECONDS = 1800
 TOKEN_VERSION = 2
 _MAX_CLOCK_SKEW_SECONDS = 60
@@ -95,10 +97,7 @@ def _lease_base() -> Path:
     audit_override = os.environ.get("LAYOUT_POLISH_AUDIT_DIR")
     if audit_override:
         return Path(audit_override).expanduser().parent / "leases"
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return base / "LayoutPolish" / "leases"
-    return Path.home() / ".layout_polish" / "leases"
+    return state_root() / "leases"
 
 
 def _secret_key_path() -> Path:
@@ -250,7 +249,22 @@ def issue_token(binding: dict[str, Any], *, ttl_seconds: int = TOKEN_TTL_SECONDS
         "created_at": real_now,
         "status": "PENDING",
     }
-    _write_json_atomic(_operation_path(nonce), record)
+    try:
+        _write_json_atomic(_operation_path(nonce), record)
+    except OSError as exc:
+        # Late HIPS block the writability probe could not see: switch the
+        # whole state root to the fallback and retry once; never bubble a
+        # bare PermissionError, and never issue an unregistered token.
+        if os.environ.get("LAYOUT_POLISH_LEASE_DIR"):
+            raise ValueError(
+                f"执行令牌登记失败（状态目录不可写，已拒绝签发）：{exc}") from exc
+        mark_state_root_unwritable(exc)
+        try:
+            _write_json_atomic(_operation_path(nonce), record)
+        except OSError as retry_exc:
+            raise ValueError(
+                "执行令牌登记失败（主状态目录与降级目录均不可写，"
+                f"已拒绝签发）：{retry_exc}") from retry_exc
     return token
 
 
