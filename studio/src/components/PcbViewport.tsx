@@ -7,7 +7,8 @@ import {
   Layers2,
   Maximize2,
   MoveHorizontal,
-  PanelRight,
+  PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   ZoomIn,
   ZoomOut,
@@ -742,7 +743,11 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                   : "text-zinc-300 hover:bg-white/10 hover:text-white"
               }`}
             >
-              <PanelRight className="h-3.5 w-3.5" />
+              {evidenceOpen ? (
+                <PanelRightClose className="h-[18px] w-[18px] stroke-[1.75]" />
+              ) : (
+                <PanelRightOpen className="h-[18px] w-[18px] stroke-[1.75]" />
+              )}
               <span>侧边栏</span>
             </button>
           </>

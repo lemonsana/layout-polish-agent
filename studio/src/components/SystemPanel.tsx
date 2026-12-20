@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, KeyRound, Loader2, Settings, Stethoscope, X } from "lucide-react";
 import { studioApi } from "../api/client";
 import { ExamplesPanel } from "./ExamplesPanel";
-import { clamp01, useSpringDriver } from "../lib/motion";
+import { clamp01, FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
 import type { ModelVendor } from "../types/studio";
 
 interface SystemPanelProps {
@@ -21,15 +21,13 @@ const TRIGGER_R = 12;
 const PANEL_W = 440;
 const PANEL_H = 560;
 const PANEL_R = 22;
-// Underdamped fluid spring: zeta 0.72 overshoots the target size by
-// about 4% and settles back, which is the visible damping feel. The
-// enter takes about 0.65s to settle, the exit about 0.58s; both run the
-// same curve, the exit just slightly faster. (The previous critically
-// damped omega 9/14 finished 75-77% of the travel in 200-300ms, which
-// read as a pop on open and as no animation at all on close.)
-const OMEGA_OPEN = 11.2;
-const OMEGA_CLOSE = 12.8;
-const ZETA = 0.72;
+// Fluid spring parameters live in lib/motion (FLUID_MORPH), shared
+// with the evidence sidebar morph. (The previous critically damped
+// omega 9/14 finished 75-77% of the travel in 200-300ms, which read
+// as a pop on open and as no animation at all on close.)
+const OMEGA_OPEN = FLUID_MORPH.omegaOpen;
+const OMEGA_CLOSE = FLUID_MORPH.omegaClose;
+const ZETA = FLUID_MORPH.zeta;
 
 const QUICK_PRESETS = [
   { label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-3.5-flash-lite" },
@@ -81,7 +79,7 @@ export const SystemPanel: React.FC<SystemPanelProps> = ({
     // Sign-preserving shaping: the underdamped spring overshoots past
     // 1 on open and below 0 on close, and the size/radius must follow
     // it there and settle back instead of clamping flat.
-    const shape = (p: number) => Math.sign(t) * Math.pow(Math.abs(t), p);
+    const shape = (p: number) => morphShape(t, p);
     const tw = shape(1.18);
     const th = shape(0.82);
     const tr = shape(0.55);

@@ -12,6 +12,24 @@ export interface SpringDriver {
   dispose(): void;
 }
 
+/**
+ * The one fluid-morph spring (user-tuned 2026-12-13 on the system
+ * panel): zeta 0.72 overshoots the target size by about 4% and settles
+ * back; open settles in about 0.65s, close about 0.58s. Every
+ * button-to-panel morph (system panel, evidence sidebar) uses these
+ * exact parameters -- do not fork a second curve.
+ */
+export const FLUID_MORPH = { omegaOpen: 11.2, omegaClose: 12.8, zeta: 0.72 } as const;
+
+/**
+ * Sign-preserving shaping for morph mappings: the underdamped spring
+ * overshoots past 1 on open and below 0 on close, and size/radius must
+ * follow it there and settle back instead of clamping flat.
+ */
+export function morphShape(t: number, power: number): number {
+  return Math.sign(t) * Math.pow(Math.abs(t), power);
+}
+
 const REST = 0.0008;
 const MAX_STEP = 1 / 30;
 

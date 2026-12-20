@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, SendHorizonal, ShieldAlert, Sparkles, X } from "lucide-react";
 import { studioApi } from "../api/client";
+import { clamp01, FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
 import type {
   EvidenceQaResponse,
   EvidenceQuestionKind,
@@ -16,6 +17,16 @@ interface EvidenceSidebarProps {
   repairContext: Record<string, unknown> | null;
   onClose: () => void;
 }
+
+// Fluid morph geometry: the shell starts at the top-right toolbar
+// trigger pill and flows into the sidebar panel, anchored to the
+// top-right corner, on the shared FLUID_MORPH spring (same curve and
+// shaping exponents as the system panel; flat material, no shadow).
+const TRIGGER_W = 88;
+const TRIGGER_H = 36;
+const TRIGGER_R = 12;
+const PANEL_W = 340;
+const PANEL_R = 16;
 
 const QUESTIONS: Array<[EvidenceQuestionKind, string]> = [
   ["why_reported", "为什么报"],
@@ -165,15 +176,72 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
     if (el) el.scrollTop = el.scrollHeight;
   }, [chats, finding?.finding_id, open]);
 
-  // Stay mounted while closed (hidden) so evidence + chat history
-  // survive close/reopen; only visibility toggles.
-  const hiddenCls = open ? "" : "hidden ";
-  if (!finding) {
-    return (
-      <aside
-        data-evidence-sidebar="true"
-        className={`${hiddenCls}studio-glass pointer-events-auto absolute bottom-3 right-3 top-3 z-30 flex w-[340px] max-w-[86vw] flex-col rounded-2xl`}
-      >
+  const shellRef = useRef<HTMLElement>(null);
+  const materialRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const sizeRef = useRef({ w: PANEL_W, h: 600 });
+
+  const applyMorph = useCallback((t: number) => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const { w, h } = sizeRef.current;
+    const tw = morphShape(t, 1.18);
+    const th = morphShape(t, 0.82);
+    const tr = morphShape(t, 0.55);
+    shell.style.width = `${(TRIGGER_W + (w - TRIGGER_W) * tw).toFixed(2)}px`;
+    shell.style.height = `${(TRIGGER_H + (h - TRIGGER_H) * th).toFixed(2)}px`;
+    shell.style.borderRadius = `${(TRIGGER_R + (PANEL_R - TRIGGER_R) * tr).toFixed(2)}px`;
+    shell.style.visibility = Math.abs(t) < 0.0008 ? "hidden" : "visible";
+    if (materialRef.current) {
+      materialRef.current.style.opacity = String(clamp01(t / 0.25));
+      const blur = (30 * clamp01(t)).toFixed(1);
+      const saturate = Math.round(100 + 80 * clamp01(t));
+      materialRef.current.style.backdropFilter = `blur(${blur}px) saturate(${saturate}%)`;
+      materialRef.current.style.setProperty(
+        "-webkit-backdrop-filter",
+        `blur(${blur}px) saturate(${saturate}%)`
+      );
+    }
+    if (bodyRef.current) {
+      const bodyT = clamp01((t - 0.25) / 0.55);
+      bodyRef.current.style.opacity = String(bodyT);
+      bodyRef.current.style.visibility = bodyT > 0 ? "visible" : "hidden";
+      bodyRef.current.style.transform = `translateY(${((1 - bodyT) * 10).toFixed(2)}px)`;
+    }
+  }, []);
+
+  const morphDriver = useSpringDriver(open ? 1 : 0, FLUID_MORPH.omegaOpen, applyMorph);
+
+  const syncMorphSize = useCallback(() => {
+    const w = Math.min(PANEL_W, Math.floor(window.innerWidth * 0.86));
+    const h = Math.max(240, window.innerHeight - 24);
+    sizeRef.current = { w, h };
+    if (bodyRef.current) {
+      bodyRef.current.style.width = `${w}px`;
+      bodyRef.current.style.height = `${h}px`;
+    }
+    applyMorph(morphDriver.current?.read() ?? 0);
+  }, [applyMorph, morphDriver]);
+
+  useEffect(() => {
+    syncMorphSize();
+    window.addEventListener("resize", syncMorphSize);
+    return () => window.removeEventListener("resize", syncMorphSize);
+  }, [syncMorphSize]);
+
+  useEffect(() => {
+    morphDriver.current?.setTarget(
+      open ? 1 : 0,
+      open ? FLUID_MORPH.omegaOpen : FLUID_MORPH.omegaClose,
+      FLUID_MORPH.zeta
+    );
+  }, [open, morphDriver]);
+
+  // Stay mounted while closed (morph shell at trigger size, material
+  // faded out) so evidence + chat history survive close/reopen.
+  const packet = result?.packet;
+  const content = !finding ? (
+    <>
         <div className="flex items-start justify-between gap-2 border-b border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
             <Sparkles className="h-3.5 w-3.5 text-amber-500" /> 证据侧边栏
@@ -192,16 +260,9 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
           结构化证据、未验证限制与证据包引用，并可继续追问；关闭再打开会
           保留上次点击的问题与对话。
         </div>
-      </aside>
-    );
-  }
-  const packet = result?.packet;
-
-  return (
-    <aside
-      data-evidence-sidebar="true"
-      className={`${hiddenCls}studio-glass pointer-events-auto absolute bottom-3 right-3 top-3 z-30 flex w-[340px] max-w-[86vw] flex-col rounded-2xl`}
-    >
+    </>
+  ) : (
+    <>
       <div className="flex items-start justify-between gap-2 border-b border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
@@ -399,6 +460,28 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
         </div>
         <div className="mt-1.5 text-[10px] text-zinc-400">
           Enter 发送 · Shift+Enter 换行 · 无模型时追问降级为结构化证据，不虚构回答
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <aside
+      ref={shellRef}
+      data-evidence-sidebar="true"
+      data-state={open ? "open" : "closed"}
+      aria-hidden={!open}
+      className="absolute right-3 top-3 z-30"
+      style={{
+        pointerEvents: open ? "auto" : "none",
+        contain: "layout paint style",
+        willChange: "width, height, border-radius",
+      }}
+    >
+      <div className="absolute inset-0 overflow-hidden" style={{ borderRadius: "inherit" }}>
+        <div ref={materialRef} aria-hidden="true" className="lp-evidence-material" />
+        <div ref={bodyRef} className="absolute right-0 top-0 flex flex-col">
+          {content}
         </div>
       </div>
     </aside>

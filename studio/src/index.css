@@ -534,3 +534,17 @@
     animation: none;
   }
 }
+
+/* Evidence sidebar morph material: pure flat design -- one border,
+   flat panel background, backdrop blur ramped by the spring driver.
+   No shadow stacking (unlike .studio-glass); the fluid size/radius
+   morph carries the depth cue on its own. */
+.lp-evidence-material {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--lp-glass-line);
+  background: var(--lp-panel-bg);
+  box-shadow: none;
+  pointer-events: none;
+}
