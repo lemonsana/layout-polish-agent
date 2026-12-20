@@ -7,8 +7,6 @@ import {
   Layers2,
   Maximize2,
   MoveHorizontal,
-  PanelRightClose,
-  PanelRightOpen,
   RefreshCw,
   ZoomIn,
   ZoomOut,
@@ -23,6 +21,8 @@ import type {
   ViewportMode,
 } from "../types/studio";
 import { copperLayerLabel } from "../lib/copperLayers";
+import { FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
+import { PanelToggleIcon } from "./PanelToggleIcon";
 import { SpatialPicker } from "../viewport/spatialPick";
 import {
   drawOverlayCanvas2D,
@@ -587,6 +587,42 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     }
   };
 
+  // Whole-toolbar linkage: when the evidence sidebar morphs open,
+  // the entire top-right toolbar (底面镜像/刷新/缩放/侧边栏) flows
+  // with it on the same FLUID_MORPH spring -- sliding left clear of
+  // the panel and easing its radius 12 -> 16 to match the panel --
+  // instead of only the sidebar button animating while the bar sits
+  // static underneath. Flat material throughout; the spring driver
+  // is the only writer of transform/border-radius here.
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const applyToolbarMorph = useCallback((t: number) => {
+    const bar = toolbarRef.current;
+    if (!bar) return;
+    const panelW = Math.min(340, Math.floor(window.innerWidth * 0.86));
+    const desired = panelW + 12;
+    const room = Math.max(0, window.innerWidth - 24 - bar.offsetWidth);
+    const shift = Math.min(desired, room) * morphShape(t, 0.82);
+    bar.style.transform = `translateX(${(-shift).toFixed(2)}px)`;
+    bar.style.borderRadius = `${(12 + 4 * morphShape(t, 0.55)).toFixed(2)}px`;
+  }, []);
+  const toolbarDriver = useSpringDriver(
+    evidenceOpen ? 1 : 0,
+    FLUID_MORPH.omegaOpen,
+    applyToolbarMorph
+  );
+  useEffect(() => {
+    toolbarDriver.current?.setTarget(
+      evidenceOpen ? 1 : 0,
+      evidenceOpen ? FLUID_MORPH.omegaOpen : FLUID_MORPH.omegaClose,
+      FLUID_MORPH.zeta
+    );
+  }, [evidenceOpen, toolbarDriver]);
+  useEffect(() => {
+    const onResize = () => applyToolbarMorph(toolbarDriver.current?.read() ?? 0);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [applyToolbarMorph, toolbarDriver]);
+
   const hudGlass = isInteracting
     ? "border border-white/15 bg-zinc-950/90 shadow-lg"
     : "studio-hud-glass";
@@ -672,7 +708,12 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
         </div>
       )}
 
-      <div className={`${hudGlass} pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-0.5 rounded-xl px-1.5 py-1`}>
+      <div
+        ref={toolbarRef}
+        data-viewport-toolbar="true"
+        style={{ willChange: "transform, border-radius" }}
+        className={`${hudGlass} pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-0.5 rounded-xl px-1.5 py-1`}
+      >
         <button
           type="button"
           onClick={() => setBottomMirrored((m) => !m)}
@@ -743,11 +784,7 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
                   : "text-zinc-300 hover:bg-white/10 hover:text-white"
               }`}
             >
-              {evidenceOpen ? (
-                <PanelRightClose className="h-[18px] w-[18px] stroke-[1.75]" />
-              ) : (
-                <PanelRightOpen className="h-[18px] w-[18px] stroke-[1.75]" />
-              )}
+              <PanelToggleIcon open={evidenceOpen} side="right" className="h-[18px] w-[18px]" />
               <span>侧边栏</span>
             </button>
           </>

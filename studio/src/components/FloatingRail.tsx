@@ -7,8 +7,6 @@ import {
   Home,
   Layers,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   ScrollText,
   ShieldCheck,
@@ -18,6 +16,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useSpringDriver } from "../lib/motion";
+import { PanelToggleIcon } from "./PanelToggleIcon";
 import type { RailTab, ThemeMode } from "../types/studio";
 
 interface FloatingRailProps {
@@ -114,11 +113,7 @@ export const FloatingRail: React.FC<FloatingRailProps> = ({
           title={drawerOpen ? "收起侧边抽屉" : "展开侧边抽屉"}
           className="lp-rail-btn flex h-9 w-9 items-center justify-center rounded-xl text-zinc-600 hover:bg-black/[0.06] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-zinc-100"
         >
-          {drawerOpen ? (
-            <PanelLeftClose className="h-[18px] w-[18px] stroke-[1.75]" />
-          ) : (
-            <PanelLeftOpen className="h-[18px] w-[18px] stroke-[1.75]" />
-          )}
+          <PanelToggleIcon open={drawerOpen} side="left" className="h-[18px] w-[18px]" />
         </button>
 
         {/* Primary + button */}
