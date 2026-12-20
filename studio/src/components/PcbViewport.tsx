@@ -21,7 +21,7 @@ import type {
   ViewportMode,
 } from "../types/studio";
 import { copperLayerLabel } from "../lib/copperLayers";
-import { FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
+import { clamp01, FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
 import { PanelToggleIcon } from "./PanelToggleIcon";
 import { SpatialPicker } from "../viewport/spatialPick";
 import {
@@ -587,14 +587,19 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     }
   };
 
-  // Whole-toolbar linkage: when the evidence sidebar morphs open,
-  // the entire top-right toolbar (底面镜像/刷新/缩放/侧边栏) flows
-  // with it on the same FLUID_MORPH spring -- sliding left clear of
-  // the panel and easing its radius 12 -> 16 to match the panel --
-  // instead of only the sidebar button animating while the bar sits
-  // static underneath. Flat material throughout; the spring driver
-  // is the only writer of transform/border-radius here.
+  // Whole-toolbar linkage + sidebar-segment fusion: when the evidence
+  // sidebar morphs open, the entire top-right toolbar flows with it on
+  // the same FLUID_MORPH spring -- sliding left clear of the panel and
+  // easing its radius 12 -> 16 to match the panel. The 侧边栏 segment
+  // itself does not stay behind as an independent highlighted button
+  // outside the panel: it fluidly collapses (width on the panel shell's
+  // width shaping, opacity fading early) as the panel shell expands
+  // from the same top-right corner, landing as the panel header's own
+  // open/close glyph; on close it flows back into the toolbar. The
+  // other toolbar icons keep their leftward slide. Flat material
+  // throughout; the spring driver is the only writer of these styles.
   const toolbarRef = useRef<HTMLDivElement>(null);
+  const evidenceSegRef = useRef<HTMLDivElement>(null);
   const applyToolbarMorph = useCallback((t: number) => {
     const bar = toolbarRef.current;
     if (!bar) return;
@@ -604,6 +609,16 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
     const shift = Math.min(desired, room) * morphShape(t, 0.82);
     bar.style.transform = `translateX(${(-shift).toFixed(2)}px)`;
     bar.style.borderRadius = `${(12 + 4 * morphShape(t, 0.55)).toFixed(2)}px`;
+    const seg = evidenceSegRef.current;
+    if (seg) {
+      // scrollWidth stays the natural content width while the segment
+      // is squeezed, so the collapse is measured, not hard-coded.
+      const natural = seg.scrollWidth;
+      const remain = Math.max(0, 1 - morphShape(t, 1.18));
+      seg.style.width = `${(natural * remain).toFixed(2)}px`;
+      seg.style.opacity = String(1 - clamp01(t / 0.35));
+      seg.style.pointerEvents = t > 0.05 ? "none" : "auto";
+    }
   }, []);
   const toolbarDriver = useSpringDriver(
     evidenceOpen ? 1 : 0,
@@ -770,24 +785,26 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
           <Maximize2 className="h-3.5 w-3.5" />
         </button>
         {onToggleEvidence && (
-          <>
-            <div className="mx-0.5 h-3.5 w-px bg-white/15" />
+          <div
+            ref={evidenceSegRef}
+            aria-hidden={evidenceOpen}
+            style={{ willChange: "width, opacity" }}
+            className="flex items-center overflow-hidden"
+          >
+            <div className="mx-0.5 h-3.5 w-px shrink-0 bg-white/15" />
             <button
               type="button"
               onClick={onToggleEvidence}
+              tabIndex={evidenceOpen ? -1 : 0}
               aria-label="证据侧边栏"
               aria-pressed={evidenceOpen}
               title="证据侧边栏（上次点击的问题 + 追问）"
-              className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition ${
-                evidenceOpen
-                  ? "bg-amber-400 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
-              }`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
             >
               <PanelToggleIcon open={evidenceOpen} side="right" className="h-[18px] w-[18px]" />
               <span>侧边栏</span>
             </button>
-          </>
+          </div>
         )}
       </div>
 

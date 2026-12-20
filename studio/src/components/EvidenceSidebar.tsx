@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, SendHorizonal, ShieldAlert, Sparkles, X } from "lucide-react";
+import { Loader2, SendHorizonal, ShieldAlert, Sparkles } from "lucide-react";
+import { PanelToggleIcon } from "./PanelToggleIcon";
 import { studioApi } from "../api/client";
 import { clamp01, FLUID_MORPH, morphShape, useSpringDriver } from "../lib/motion";
 import type {
@@ -27,6 +28,27 @@ const TRIGGER_H = 36;
 const TRIGGER_R = 12;
 const PANEL_W = 340;
 const PANEL_R = 16;
+
+/** Panel-header toggle: the same animated open/close glyph as the
+ * toolbar trigger, living inside the panel (top-right, where the old
+ * × was). The toolbar segment fluidly collapses into the panel on
+ * open and this glyph is where it lands; clicking it collapses the
+ * panel and the segment flows back into the toolbar. */
+const SidebarHeaderToggle: React.FC<{ open: boolean; onClose: () => void }> = ({
+  open,
+  onClose,
+}) => (
+  <button
+    type="button"
+    onClick={onClose}
+    aria-label="收起证据侧边栏"
+    aria-pressed={open}
+    title="收起证据侧边栏"
+    className="shrink-0 rounded-lg p-1 text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-zinc-100"
+  >
+    <PanelToggleIcon open={open} side="right" className="h-[18px] w-[18px]" />
+  </button>
+);
 
 const QUESTIONS: Array<[EvidenceQuestionKind, string]> = [
   ["why_reported", "为什么报"],
@@ -246,14 +268,7 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
           <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
             <Sparkles className="h-3.5 w-3.5 text-amber-500" /> 证据侧边栏
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭证据侧边栏"
-            className="shrink-0 rounded-lg p-1 text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.08]"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <SidebarHeaderToggle open={open} onClose={onClose} />
         </div>
         <div className="flex-1 px-3.5 py-4 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           还没有选中问题。在体检列表或画布上点击任意 finding，这里会显示它的
@@ -296,14 +311,7 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
             {finding.finding_id}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="关闭证据侧边栏"
-          className="shrink-0 rounded-lg p-1 text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.08]"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <SidebarHeaderToggle open={open} onClose={onClose} />
       </div>
 
       <div className="flex gap-1.5 px-3.5 pt-3">
