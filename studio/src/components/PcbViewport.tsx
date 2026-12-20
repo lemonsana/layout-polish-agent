@@ -7,6 +7,7 @@ import {
   Layers2,
   Maximize2,
   MoveHorizontal,
+  PanelRight,
   RefreshCw,
   ZoomIn,
   ZoomOut,
@@ -49,6 +50,8 @@ interface PcbViewportProps {
   loading: boolean;
   stitchingEvents?: StitchingEvent[];
   drawerOpen?: boolean;
+  evidenceOpen?: boolean;
+  onToggleEvidence?: () => void;
 }
 
 function fitMeetViewBox(vb: ViewBox, paneW: number, paneH: number): ViewBox {
@@ -82,6 +85,8 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
   loading,
   stitchingEvents = [],
   drawerOpen = true,
+  evidenceOpen = false,
+  onToggleEvidence,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const glCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -722,6 +727,26 @@ export const PcbViewport: React.FC<PcbViewportProps> = ({
         >
           <Maximize2 className="h-3.5 w-3.5" />
         </button>
+        {onToggleEvidence && (
+          <>
+            <div className="mx-0.5 h-3.5 w-px bg-white/15" />
+            <button
+              type="button"
+              onClick={onToggleEvidence}
+              aria-label="证据侧边栏"
+              aria-pressed={evidenceOpen}
+              title="证据侧边栏（上次点击的问题 + 追问）"
+              className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition ${
+                evidenceOpen
+                  ? "bg-amber-400 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span>侧边栏</span>
+            </button>
+          </>
+        )}
       </div>
 
       <div

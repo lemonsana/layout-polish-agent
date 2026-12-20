@@ -32,7 +32,14 @@ QUESTION_KINDS: dict[str, str] = {
     "why_reported": "为什么报这个问题？",
     "why_fix": "为什么这么修？",
     "if_not_fixed": "不修会怎样？",
+    # Free-form follow-up typed in the sidebar chat box.  Same packet,
+    # same citation gate; without a model it degrades explicitly.
+    "followup": "追问",
 }
+
+_MAX_QUESTION_CHARS = 500
+_MAX_HISTORY_TURNS = 12
+_MAX_HISTORY_CHARS = 6000
 
 _CITATION_RE = re.compile(r"\[(E\d+)\]")
 _MAX_VALUE_CHARS = 1200
@@ -271,6 +278,27 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _clean_history(history: Any) -> list[dict[str, str]]:
+    """Bound client-supplied chat history (context only, never evidence)."""
+    if not isinstance(history, list):
+        return []
+    out: list[dict[str, str]] = []
+    total = 0
+    for turn in history[-_MAX_HISTORY_TURNS:]:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or "")
+        content = str(turn.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        content = content[:1000]
+        total += len(content)
+        if total > _MAX_HISTORY_CHARS:
+            break
+        out.append({"role": role, "content": content})
+    return out
+
+
 def answer_evidence_question(
     finding: dict[str, Any],
     question_kind: str,
@@ -278,6 +306,8 @@ def answer_evidence_question(
     endpoint: Any = None,
     repair_context: dict[str, Any] | None = None,
     call_fn: Callable[..., dict[str, Any]] | None = None,
+    user_question: str | None = None,
+    history: Any = None,
 ) -> dict[str, Any]:
     """Answer one of the three sidebar questions about a finding.
 
@@ -289,26 +319,49 @@ def answer_evidence_question(
     if question_kind not in QUESTION_KINDS:
         raise ValueError(
             f"未知问题类型：{question_kind}（可选 {'/'.join(QUESTION_KINDS)}）")
+    question_text = QUESTION_KINDS[question_kind]
+    if question_kind == "followup":
+        question_text = str(user_question or "").strip()[:_MAX_QUESTION_CHARS]
+        if not question_text:
+            raise ValueError("追问内容不能为空")
     packet = build_evidence_packet(finding, repair_context=repair_context)
-    structured = structured_answer(packet, question_kind)
+    # Follow-up has no deterministic template; the structured fallback
+    # is the why-reported evidence display, labelled as such.
+    structured = structured_answer(
+        packet, "why_reported" if question_kind == "followup" else question_kind)
     base: dict[str, Any] = {
         "ok": True,
         "question_kind": question_kind,
-        "question": QUESTION_KINDS[question_kind],
+        "question": question_text,
         "packet": packet,
         "structured_answer": structured,
     }
     if endpoint is None:
+        if question_kind == "followup":
+            return {**base, "mode": "structured",
+                    "answer": "不知道（未配置/未选用模型，追问无法生成推断性"
+                              "回答；以下为该 finding 的结构化证据）。\n"
+                              + structured,
+                    "model": None, "citation_check": None,
+                    "notice": "未配置/未选用模型：追问已降级为结构化证据展示，"
+                              "未虚构回答。配置模型后可继续追问。"}
         return {**base, "mode": "structured", "answer": structured,
                 "model": None, "citation_check": None,
                 "notice": "未配置/未选用模型：结构化证据展示，未生成推断性回答。"}
     if call_fn is None:
         from layout_polish.agent.llm_client import call_chat_completion
         call_fn = call_chat_completion
+    history_text = ""
+    turns = _clean_history(history)
+    if turns:
+        history_text = "此前对话（仅作上下文，不是证据，不得引用为依据）：\n" + "\n".join(
+            f"{'用户' if t['role'] == 'user' else '助手'}：{t['content']}"
+            for t in turns) + "\n"
     user_prompt = (
-        f"问题：{QUESTION_KINDS[question_kind]}\n"
+        f"问题：{question_text}\n"
         f"规则 ID：{packet['module']}:{packet['rule']}\n"
-        "证据包（引用编号见 citations[].id）：\n"
+        + history_text
+        + "证据包（引用编号见 citations[].id）：\n"
         + json.dumps(packet, ensure_ascii=False)
     )
     try:

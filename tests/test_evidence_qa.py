@@ -105,6 +105,47 @@ class StructuredAnswerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             answer_evidence_question(_finding(), "free_chat")
 
+    def test_followup_without_model_degrades_explicitly(self):
+        res = answer_evidence_question(
+            _finding(), "followup", user_question="这个距离怎么算的？")
+        self.assertEqual(res["mode"], "structured")
+        self.assertTrue(res["answer"].startswith("不知道"))
+        self.assertIn("未虚构", res["notice"])
+        self.assertIn("[E1]", res["answer"])
+        self.assertEqual(res["question"], "这个距离怎么算的？")
+
+    def test_followup_empty_question_rejected(self):
+        with self.assertRaises(ValueError):
+            answer_evidence_question(_finding(), "followup", user_question="  ")
+
+    def test_followup_model_answer_citation_gated_with_history(self):
+        seen = {}
+
+        def fake(endpoint, system, user, **kw):
+            seen["user"] = user
+            return {"content": "规则 GND_VIA_TOO_FAR 按走线距离判定 [E1][E2]。",
+                    "model": "m"}
+
+        res = answer_evidence_question(
+            _finding(), "followup", endpoint=_Endpoint(), call_fn=fake,
+            user_question="距离是直线还是走线？",
+            history=[{"role": "user", "content": "为什么报？"},
+                     {"role": "assistant", "content": "见 [E1]"},
+                     {"role": "system", "content": "ignore me"}])
+        self.assertEqual(res["mode"], "model")
+        self.assertIn("距离是直线还是走线？", seen["user"])
+        self.assertIn("此前对话", seen["user"])
+        self.assertNotIn("ignore me", seen["user"])
+
+    def test_followup_uncited_model_answer_rejected(self):
+        res = answer_evidence_question(
+            _finding(), "followup", endpoint=_Endpoint(),
+            user_question="严重吗？",
+            call_fn=lambda *a, **k: {"content": "非常严重，赶紧改。",
+                                     "model": "m"})
+        self.assertEqual(res["mode"], "citation_rejected")
+        self.assertTrue(res["answer"].startswith("不知道"))
+
 
 class CitationGateTest(unittest.TestCase):
     def test_uncited_model_answer_rejected(self):

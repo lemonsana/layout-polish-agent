@@ -3123,9 +3123,14 @@ class BridgeBackend:
         if repair_context is not None:
             repair_context = {"source": "client_held_repair_record",
                               "record": repair_context}
+        history = payload.get("history")
+        if history is not None and not isinstance(history, list):
+            raise ValueError("history 必须是数组")
         res = answer_evidence_question(
             finding, question_kind, endpoint=endpoint,
-            repair_context=repair_context)
+            repair_context=repair_context,
+            user_question=str(payload.get("user_question") or "") or None,
+            history=history)
         out = {**res, "project": resolved,
                "pcb_index": bundle.get("pcb_index"),
                "egress": egress_info, "notices": notices}

@@ -147,6 +147,10 @@ export function App() {
   const [selectedOverlay, setSelectedOverlay] = useState<OverlayItem | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  // Last clicked finding overlay: sidebar content survives close/reopen
+  // and toolbar toggles; clicking a new finding replaces it.
+  const [lastEvidenceOverlay, setLastEvidenceOverlay] =
+    useState<OverlayItem | null>(null);
   const [demoOpen, setDemoOpen] = useState(false);
   const [repairSettings, setRepairSettings] = useState<RepairSettings>({
     repairMode: "auto",
@@ -698,7 +702,10 @@ export function App() {
 
   const handleSelectOverlay = (ov: OverlayItem) => {
     setSelectedOverlay(ov);
-    if (ov.finding_id) setEvidenceOpen(true);
+    if (ov.finding_id) {
+      setLastEvidenceOverlay(ov);
+      setEvidenceOpen(true);
+    }
     if (ov.x !== null && ov.y !== null) {
       setFocusTrigger((n) => n + 1);
     }
@@ -708,13 +715,13 @@ export function App() {
   // fall back to the overlay's own semantic fields (unmatched M1/M4
   // overlays still carry verdict/evidence/limitations).
   const evidenceFinding: FindingItem | null = (() => {
-    const fid = selectedOverlay?.finding_id;
-    if (!fid || !evidenceOpen) return null;
+    const fid = lastEvidenceOverlay?.finding_id;
+    if (!fid) return null;
     const hit = (findingsCollection?.findings || []).find(
       (f) => f.finding_id === fid || f.legacy_finding_id === fid
     );
     if (hit) return hit;
-    const ov = selectedOverlay;
+    const ov = lastEvidenceOverlay;
     return {
       finding_id: fid,
       module: ov.module,
@@ -1094,6 +1101,8 @@ export function App() {
         loading={busy}
         stitchingEvents={audit?.M6_multilayer?.stitching?.events || []}
         drawerOpen={drawerOpen}
+        evidenceOpen={evidenceOpen}
+        onToggleEvidence={() => setEvidenceOpen((o) => !o)}
       />
 
       {/* Unified floating frosted-glass Sidebar module (Rail + Collapse toggle + ContextDrawer) */}
@@ -1217,6 +1226,7 @@ export function App() {
       )}
 
       <EvidenceSidebar
+        open={evidenceOpen}
         finding={evidenceFinding}
         project={selectedProject}
         pcbIndex={pcbIndex}

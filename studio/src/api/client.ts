@@ -528,6 +528,8 @@ class StudioApiClient {
     model: string;
     pcb_index?: number;
     repair_context?: Record<string, unknown> | null;
+    user_question?: string;
+    history?: Array<{ role: "user" | "assistant"; content: string }>;
   }): Promise<EvidenceQaResponse> {
     return this.postWithEgress(
       "/api/studio/evidence-qa",

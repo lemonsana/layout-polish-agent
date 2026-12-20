@@ -971,7 +971,7 @@ export interface AuditLogResponse {
 
 // ---- Stage 5: evidence sidebar + repair/permission modes ----
 
-export type EvidenceQuestionKind = "why_reported" | "why_fix" | "if_not_fixed";
+export type EvidenceQuestionKind = "why_reported" | "why_fix" | "if_not_fixed" | "followup";
 
 export interface EvidenceCitation {
   id: string;

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, ShieldAlert, Sparkles, X } from "lucide-react";
+import { Loader2, SendHorizonal, ShieldAlert, Sparkles, X } from "lucide-react";
 import { studioApi } from "../api/client";
 import type {
   EvidenceQaResponse,
@@ -8,6 +8,7 @@ import type {
 } from "../types/studio";
 
 interface EvidenceSidebarProps {
+  open: boolean;
   finding: FindingItem | null;
   project: string;
   pcbIndex: number;
@@ -41,7 +42,15 @@ function verdictStyle(verdict: string): string {
  * assembled server-side from the re-collected finding.  Without a
  * configured/selected model the backend returns structured evidence
  * only -- this panel never invents an explanation locally. */
+interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+  mode?: EvidenceQaResponse["mode"];
+  notice?: string | null;
+}
+
 export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
+  open,
   finding,
   project,
   pcbIndex,
@@ -54,6 +63,14 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seqRef = useRef(0);
+  // Chat history is keyed by finding_id: switching findings shows that
+  // finding's own conversation; closing/reopening keeps everything
+  // because this component stays mounted (open only toggles visibility).
+  const [chats, setChats] = useState<Record<string, ChatTurn[]>>({});
+  const [draft, setDraft] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const chatSeqRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const ask = useCallback(
     async (kind: EvidenceQuestionKind) => {
@@ -92,13 +109,98 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [finding?.finding_id, project, pcbIndex, model]);
 
-  if (!finding) return null;
+  const sendFollowup = useCallback(async () => {
+    const text = draft.trim();
+    if (!text || !finding || !project || chatLoading) return;
+    const fid = finding.finding_id;
+    const history = (chats[fid] || []).map((t) => ({
+      role: t.role,
+      content: t.content,
+    }));
+    const seq = ++chatSeqRef.current;
+    setDraft("");
+    setChatLoading(true);
+    setChats((prev) => ({
+      ...prev,
+      [fid]: [...(prev[fid] || []), { role: "user", content: text }],
+    }));
+    try {
+      const res = await studioApi.evidenceQa({
+        project,
+        finding_id: fid,
+        question_kind: "followup",
+        model,
+        pcb_index: pcbIndex,
+        repair_context: repairContext,
+        user_question: text,
+        history,
+      });
+      if (seq !== chatSeqRef.current) return;
+      setChats((prev) => ({
+        ...prev,
+        [fid]: [
+          ...(prev[fid] || []),
+          { role: "assistant", content: res.answer, mode: res.mode, notice: res.notice },
+        ],
+      }));
+    } catch (err) {
+      if (seq !== chatSeqRef.current) return;
+      setChats((prev) => ({
+        ...prev,
+        [fid]: [
+          ...(prev[fid] || []),
+          {
+            role: "assistant",
+            content: `追问失败：${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+      }));
+    } finally {
+      if (seq === chatSeqRef.current) setChatLoading(false);
+    }
+  }, [draft, finding, project, model, pcbIndex, repairContext, chats, chatLoading]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chats, finding?.finding_id, open]);
+
+  // Stay mounted while closed (hidden) so evidence + chat history
+  // survive close/reopen; only visibility toggles.
+  const hiddenCls = open ? "" : "hidden ";
+  if (!finding) {
+    return (
+      <aside
+        data-evidence-sidebar="true"
+        className={`${hiddenCls}studio-glass pointer-events-auto absolute bottom-3 right-3 top-3 z-30 flex w-[340px] max-w-[86vw] flex-col rounded-2xl`}
+      >
+        <div className="flex items-start justify-between gap-2 border-b border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+            <Sparkles className="h-3.5 w-3.5 text-amber-500" /> 证据侧边栏
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭证据侧边栏"
+            className="shrink-0 rounded-lg p-1 text-zinc-500 hover:bg-black/[0.05] dark:text-zinc-400 dark:hover:bg-white/[0.08]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex-1 px-3.5 py-4 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+          还没有选中问题。在体检列表或画布上点击任意 finding，这里会显示它的
+          结构化证据、未验证限制与证据包引用，并可继续追问；关闭再打开会
+          保留上次点击的问题与对话。
+        </div>
+      </aside>
+    );
+  }
   const packet = result?.packet;
 
   return (
     <aside
       data-evidence-sidebar="true"
-      className="studio-glass pointer-events-auto absolute bottom-3 right-3 top-3 z-30 flex w-[340px] max-w-[86vw] flex-col rounded-2xl"
+      className={`${hiddenCls}studio-glass pointer-events-auto absolute bottom-3 right-3 top-3 z-30 flex w-[340px] max-w-[86vw] flex-col rounded-2xl`}
     >
       <div className="flex items-start justify-between gap-2 border-b border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
         <div className="min-w-0">
@@ -161,7 +263,7 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
         ))}
       </div>
 
-      <div className="flex-1 space-y-3 overflow-y-auto px-3.5 py-3 text-xs leading-relaxed">
+      <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto px-3.5 py-3 text-xs leading-relaxed">
         {loading && (
           <div className="flex items-center gap-2 text-zinc-500 dark:text-zinc-400">
             <Loader2 className="h-4 w-4 animate-spin" /> 正在组装证据包…
@@ -236,6 +338,68 @@ export const EvidenceSidebar: React.FC<EvidenceSidebarProps> = ({
             选择上方问题，基于该 finding 的证据包回答；引用不到的内容会明示不知道。
           </div>
         )}
+        {(chats[finding.finding_id] || []).length > 0 && (
+          <div className="space-y-2 border-t border-black/[0.07] pt-3 dark:border-white/[0.08]">
+            <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+              追问记录（仅本 finding）
+            </div>
+            {(chats[finding.finding_id] || []).map((turn, i) => (
+              <div
+                key={i}
+                className={`rounded-xl px-2.5 py-2 ${
+                  turn.role === "user"
+                    ? "ml-6 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                    : "mr-2 border border-black/[0.07] text-zinc-800 dark:border-white/[0.08] dark:text-zinc-100"
+                }`}
+              >
+                <div className="whitespace-pre-wrap break-words">{turn.content}</div>
+                {turn.mode && (
+                  <div className="mt-1 text-[10px] opacity-70">
+                    {MODE_LABEL[turn.mode]}
+                    {turn.notice ? ` · ${turn.notice}` : ""}
+                  </div>
+                )}
+              </div>
+            ))}
+            {chatLoading && (
+              <div className="flex items-center gap-2 text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin" /> 正在基于证据包回答…
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
+        <div className="flex items-end gap-1.5">
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void sendFollowup();
+              }
+            }}
+            rows={2}
+            maxLength={500}
+            placeholder="继续追问这个 finding…（回答须引用证据，引用不到会明示不知道）"
+            aria-label="追问输入框"
+            className="flex-1 resize-none rounded-xl border border-black/[0.1] bg-transparent px-2.5 py-2 text-xs leading-relaxed text-zinc-800 outline-none placeholder:text-zinc-400 focus:border-amber-400/60 dark:border-white/[0.12] dark:text-zinc-100"
+          />
+          <button
+            type="button"
+            disabled={!draft.trim() || chatLoading}
+            onClick={() => void sendFollowup()}
+            aria-label="发送追问"
+            className="shrink-0 rounded-xl bg-zinc-900 p-2 text-white transition disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950"
+          >
+            <SendHorizonal className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="mt-1.5 text-[10px] text-zinc-400">
+          Enter 发送 · Shift+Enter 换行 · 无模型时追问降级为结构化证据，不虚构回答
+        </div>
       </div>
     </aside>
   );
